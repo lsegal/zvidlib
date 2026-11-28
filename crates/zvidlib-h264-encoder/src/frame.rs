@@ -11,8 +11,8 @@
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cavlc::write_block;
 use crate::inter::{
-    MotionSearch, Mv, Neighbor, Partition, Shape, SubMbType, mv_predictor, skip_mv,
-    sub_partitions, ue_bits,
+    MotionSearch, Mv, Neighbor, Partition, Shape, SubMbType, mv_predictor, skip_mv, sub_partitions,
+    ue_bits,
 };
 use crate::params::LOG2_MAX_FRAME_NUM;
 use crate::predict::{
@@ -440,7 +440,8 @@ impl PictureCoder<'_> {
         by: isize,
     ) -> Neighbor {
         if (0..4).contains(&bx) && (0..4).contains(&by) {
-            return current[by as usize * 4 + bx as usize].map_or(Neighbor::Unavailable, Neighbor::Inter);
+            return current[by as usize * 4 + bx as usize]
+                .map_or(Neighbor::Unavailable, Neighbor::Inter);
         }
         if by >= 0 && bx >= 4 {
             // The macroblock to the right is not decoded yet.
@@ -451,7 +452,9 @@ impl PictureCoder<'_> {
         match self.state(mbx as isize + dx, mby as isize + dy) {
             None => Neighbor::Unavailable,
             Some(s) if s.intra => Neighbor::Intra,
-            Some(s) => Neighbor::Inter(s.mvs[by.rem_euclid(4) as usize * 4 + bx.rem_euclid(4) as usize]),
+            Some(s) => {
+                Neighbor::Inter(s.mvs[by.rem_euclid(4) as usize * 4 + bx.rem_euclid(4) as usize])
+            }
         }
     }
 
@@ -555,7 +558,13 @@ impl PictureCoder<'_> {
             }
             let (cw, ch, cx, cy) = (w / 2, h / 2, x / 2, y / 2);
             for (plane, out) in [&reference.cb, &reference.cr].into_iter().zip(&mut chroma) {
-                chroma_mc(plane, (mbx * 8 + cx, mby * 8 + cy), (cw, ch), mv, &mut block);
+                chroma_mc(
+                    plane,
+                    (mbx * 8 + cx, mby * 8 + cy),
+                    (cw, ch),
+                    mv,
+                    &mut block,
+                );
                 for row in 0..ch {
                     out[(cy + row) * 8 + cx..][..cw].copy_from_slice(&block[row * cw..][..cw]);
                 }
@@ -641,17 +650,34 @@ impl PictureCoder<'_> {
             }
         }
         let whole = Shape::P16x16.partitions()[0];
-        let cost = self.search_partition(mbx, mby, source, &mut current, whole, &seeds, &[32, 16, 8, 4]);
+        let cost = self.search_partition(
+            mbx,
+            mby,
+            source,
+            &mut current,
+            whole,
+            &seeds,
+            &[32, 16, 8, 4],
+        );
         let mv16 = current[0].expect("searched");
         let mut best = (Shape::P16x16, [mv16; 16], cost + type_cost(Shape::P16x16));
-        let finish = |current: &[Option<Mv>; 16]| current.map(|mv| mv.expect("every block searched"));
+        let finish =
+            |current: &[Option<Mv>; 16]| current.map(|mv| mv.expect("every block searched"));
         let seeds = [mv16, skip_mv, (0, 0)];
         if budget >= 2 {
             for shape in [Shape::P16x8, Shape::P8x16] {
                 let mut current = [None; 16];
                 let mut cost = type_cost(shape);
                 for p in shape.partitions() {
-                    cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, &[16, 8, 4]);
+                    cost += self.search_partition(
+                        mbx,
+                        mby,
+                        source,
+                        &mut current,
+                        p,
+                        &seeds,
+                        &[16, 8, 4],
+                    );
                 }
                 if cost < best.2 {
                     best = (shape, finish(&current), cost);
@@ -666,7 +692,9 @@ impl PictureCoder<'_> {
         let mut current = [None; 16];
         let mut cost = type_cost(Shape::P8x8([SubMbType::P8x8; 4]));
         for index in 0..4 {
-            let p = sub_partitions(index, SubMbType::P8x8).next().expect("one partition");
+            let p = sub_partitions(index, SubMbType::P8x8)
+                .next()
+                .expect("one partition");
             cost += lambda * ue_bits(SubMbType::P8x8 as u32);
             cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, &[16, 8, 4]);
         }
@@ -695,7 +723,8 @@ impl PictureCoder<'_> {
                 let mut trial = current;
                 let mut sub_cost = lambda * ue_bits(sub as u32);
                 for p in sub_partitions(index, sub) {
-                    sub_cost += self.search_partition(mbx, mby, source, &mut trial, p, &seeds, &[8, 4]);
+                    sub_cost +=
+                        self.search_partition(mbx, mby, source, &mut trial, p, &seeds, &[8, 4]);
                 }
                 if choice.is_none_or(|c| sub_cost < c.2) {
                     choice = Some((sub, trial, sub_cost));

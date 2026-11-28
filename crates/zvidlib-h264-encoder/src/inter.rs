@@ -131,7 +131,8 @@ pub(crate) struct Partition {
 impl Partition {
     /// The raster indices of the 4x4 blocks the partition covers.
     pub(crate) fn blocks(self) -> impl Iterator<Item = usize> {
-        (self.y..self.y + self.h).flat_map(move |by| (self.x..self.x + self.w).map(move |bx| by * 4 + bx))
+        (self.y..self.y + self.h)
+            .flat_map(move |by| (self.x..self.x + self.w).map(move |bx| by * 4 + bx))
     }
 }
 
@@ -174,7 +175,12 @@ pub(crate) fn mv_predictor(partition: Partition, lookup: impl Fn(isize, isize) -
         Neighbor::Inter(mv) => Some(*mv),
         _ => None,
     });
-    if candidates.iter().filter(|n| matches!(n, Neighbor::Inter(_))).count() == 1 {
+    if candidates
+        .iter()
+        .filter(|n| matches!(n, Neighbor::Inter(_)))
+        .count()
+        == 1
+    {
         return inter.next().expect("one inter neighbor");
     }
     let mv = |n: Neighbor| match n {
@@ -330,7 +336,12 @@ mod tests {
                 (2, 2, 2, 2),
             ]
         );
-        for shape in [Shape::P16x16, Shape::P16x8, Shape::P8x16, Shape::P8x8([P4x4; 4])] {
+        for shape in [
+            Shape::P16x16,
+            Shape::P16x8,
+            Shape::P8x16,
+            Shape::P8x8([P4x4; 4]),
+        ] {
             let mut covered = [0; 16];
             for p in shape.partitions() {
                 for block in p.blocks() {
@@ -397,7 +408,10 @@ mod tests {
             (_, -1) => Neighbor::Intra,
             _ => Neighbor::Unavailable,
         });
-        assert_eq!(mv_predictor(Shape::P16x16.partitions()[0], &lookup), (40, -8));
+        assert_eq!(
+            mv_predictor(Shape::P16x16.partitions()[0], &lookup),
+            (40, -8)
+        );
     }
 
     #[test]

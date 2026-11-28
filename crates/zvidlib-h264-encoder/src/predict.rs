@@ -510,7 +510,12 @@ impl LumaReference {
     /// Whether the `width`x`height` block at `(x0, y0)` displaced by `mv`
     /// lies inside the interpolated area, including the sample after it that
     /// quarter positions average with.
-    fn covers(&self, (x0, y0): (usize, usize), (width, height): (usize, usize), mv: (i32, i32)) -> bool {
+    fn covers(
+        &self,
+        (x0, y0): (usize, usize),
+        (width, height): (usize, usize),
+        mv: (i32, i32),
+    ) -> bool {
         let x = x0 as isize + (mv.0 >> 2) as isize;
         let y = y0 as isize + (mv.1 >> 2) as isize;
         let m = MARGIN as isize;
@@ -653,7 +658,11 @@ mod reference_tests {
                     reference.predict_block((16 + bx, 16 + by), (width, height), mv, &mut part);
                     for y in 0..height {
                         let expected = &whole[(by + y) * 16 + bx..][..width];
-                        assert_eq!(&part[y * width..][..width], expected, "{width}x{height} {mv:?}");
+                        assert_eq!(
+                            &part[y * width..][..width],
+                            expected,
+                            "{width}x{height} {mv:?}"
+                        );
                     }
                 }
             }
