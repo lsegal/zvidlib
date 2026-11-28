@@ -1,0 +1,377 @@
+//! H.264/AVC encoding through the platform encoders (#716): VideoToolbox on
+//! macOS and Media Foundation on Windows, in the same order the HEVC factory
+//! tries them. There is no pure-Rust H.264 encoder yet (#718), so where no
+//! platform encoder takes a configuration the factory reports it unsupported.
+
+use crate::{
+    Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
+    VideoEncoderConfig, VideoEncoderFactory,
+};
+
+/// Returns the H.264 encoder factory.
+///
+/// Takes [`CodecProfile::H264Baseline`], [`CodecProfile::H264Main`] or
+/// [`CodecProfile::H264High`]. [`VideoEncoderConfig::configuration`] is four
+/// big-endian bytes of target bitrate in bits a second, optionally followed by
+/// four big-endian bytes of keyframe interval in frames (zero meaning one
+/// second). Samples are four-byte length-prefixed access units without
+/// B-frames, so every sample's DTS equals its PTS, and the encoder's
+/// [`crate::EncoderConfig::decoder_config`] is the `avcC` box an `avc1` MP4
+/// track carries.
+///
+/// On macOS, `Prefer` and `Require` select VideoToolbox's hardware encoder,
+/// which takes limited-range `Rgba8` or `Bgra8` input at even dimensions. On
+/// Windows they select the GPU vendor's hardware Media Foundation encoder
+/// (NVENC, Quick Sync or AMF), with `Prefer` falling back to the software
+/// H.264 encoder Windows ships; `Avoid` selects that software encoder alone.
+/// Media Foundation also takes `Yuv420p8` input. Where no platform encoder
+/// accepts a configuration - every configuration on Linux, and `Avoid` on
+/// macOS - `Require` reports [`CodecSupport::HardwareUnavailable`] and the
+/// other preferences [`CodecSupport::UnsupportedCodec`].
+/// [`VideoEncoder::implementation`] and [`VideoEncoder::backend_name`] report
+/// which encoder a created one is.
+pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
+    H264EncoderFactory
+}
+
+struct H264EncoderFactory;
+
+impl VideoEncoderFactory for H264EncoderFactory {
+    fn capability(&self, c: &VideoEncoderConfig) -> CodecSupport {
+        if c.codec != Codec::H264 {
+            return CodecSupport::UnsupportedCodec;
+        }
+        if !is_h264_profile(c.profile) {
+            return CodecSupport::UnsupportedProfile;
+        }
+        if let Err(reason) = parse_target_bitrate(&c.configuration) {
+            return CodecSupport::InvalidConfiguration {
+                reason: reason.into(),
+            };
+        }
+        if let Some(implementation) = platform::capability(c) {
+            return CodecSupport::Supported { implementation };
+        }
+        match platform::reason(c) {
+            Some(reason) => CodecSupport::InvalidConfiguration { reason },
+            None if c.hardware == crate::HardwarePreference::Require => {
+                CodecSupport::HardwareUnavailable
+            }
+            None => CodecSupport::UnsupportedCodec,
+        }
+    }
+
+    fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        if c.codec != Codec::H264 || !is_h264_profile(c.profile) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the H.264 encoder takes Codec::H264 in the Baseline, Main or High profile",
+            ));
+        }
+        parse_target_bitrate(&c.configuration)
+            .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        platform::create(c, limits)
+    }
+}
+
+fn is_h264_profile(profile: CodecProfile) -> bool {
+    matches!(
+        profile,
+        CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
+    )
+}
+
+const OPERATING_POINT_HELP: &str = "H.264 encoding requires a target-bitrate configuration: four \
+     big-endian bytes of nonzero bits a second, optionally followed by four big-endian bytes of \
+     keyframe interval in frames";
+
+/// The target bitrate and keyframe interval (zero for one second) a
+/// configuration names.
+fn parse_target_bitrate(configuration: &[u8]) -> std::result::Result<(u32, u32), &'static str> {
+    let (bits_per_second, keyframe_interval) = match configuration {
+        [a, b, c, d] => (u32::from_be_bytes([*a, *b, *c, *d]), 0),
+        [a, b, c, d, e, f, g, h] => (
+            u32::from_be_bytes([*a, *b, *c, *d]),
+            u32::from_be_bytes([*e, *f, *g, *h]),
+        ),
+        _ => return Err(OPERATING_POINT_HELP),
+    };
+    if bits_per_second == 0 {
+        return Err(OPERATING_POINT_HELP);
+    }
+    Ok((bits_per_second, keyframe_interval))
+}
+
+/// A keyframe interval of zero is one second, rounded up to a whole frame.
+#[cfg_attr(
+    not(all(feature = "hardware", any(windows, target_os = "macos"))),
+    allow(dead_code)
+)]
+fn keyframe_interval(c: &VideoEncoderConfig, frames: u32) -> u32 {
+    match frames {
+        0 => c.timescale.div_ceil(c.frame_duration.max(1)).max(1),
+        frames => frames,
+    }
+}
+
+#[cfg(all(feature = "hardware", target_os = "macos"))]
+mod platform {
+    use super::{keyframe_interval, parse_target_bitrate};
+    use crate::{
+        Codec, CodecImplementation, ColorRange, Error, ErrorKind, HardwarePreference, Limits,
+        PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
+    };
+    use zvidlib_hardware::videotoolbox_encoder::{self, Settings};
+
+    /// The VideoToolbox request `c` resolves to, or why it cannot be one.
+    fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, &'static str> {
+        let (bits_per_second, frames) = parse_target_bitrate(&c.configuration)?;
+        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+            return Err("VideoToolbox H.264 encoding requires Rgba8 or Bgra8 input");
+        }
+        if c.color_range != ColorRange::Limited {
+            return Err("VideoToolbox H.264 encoding requires limited-range input");
+        }
+        if c.timescale == 0 || c.frame_duration == 0 || i32::try_from(c.timescale).is_err() {
+            return Err(
+                "VideoToolbox H.264 encoding requires a nonzero frame duration and a nonzero \
+                 timescale below 2^31",
+            );
+        }
+        if c.coded_dimensions.width % 2 != 0 || c.coded_dimensions.height % 2 != 0 {
+            return Err("VideoToolbox H.264 encoding requires even dimensions");
+        }
+        let keyframe_interval = keyframe_interval(c, frames);
+        if i32::try_from(bits_per_second).is_err() || i32::try_from(keyframe_interval).is_err() {
+            return Err("VideoToolbox H.264 bitrate and keyframe interval must be below 2^31");
+        }
+        Ok(Settings {
+            bits_per_second,
+            quality: None,
+            keyframe_interval,
+        })
+    }
+
+    pub(super) fn capability(c: &VideoEncoderConfig) -> Option<CodecImplementation> {
+        if c.hardware == HardwarePreference::Avoid {
+            return None;
+        }
+        settings(c).ok()?;
+        videotoolbox_encoder::is_available(Codec::H264, c.coded_dimensions)
+            .then_some(CodecImplementation::Hardware)
+    }
+
+    /// Why VideoToolbox could never take `c`, when that is why it is not
+    /// supported. `None` when the host simply has no encoder for it.
+    pub(super) fn reason(c: &VideoEncoderConfig) -> Option<String> {
+        if c.hardware == HardwarePreference::Avoid {
+            return None;
+        }
+        settings(c).err().map(Into::into)
+    }
+
+    pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        if c.hardware == HardwarePreference::Avoid {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "H.264 encoding is unavailable without hardware on macOS (no software H.264 \
+                 encoder exists yet)",
+            ));
+        }
+        let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        if !videotoolbox_encoder::is_available(Codec::H264, c.coded_dimensions) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "hardware H.264 encoding is unavailable (VideoToolbox has no hardware H.264 \
+                 encoder for this size)",
+            ));
+        }
+        videotoolbox_encoder::create(c, limits, settings)
+    }
+}
+
+#[cfg(all(feature = "hardware", windows))]
+mod platform {
+    use super::{keyframe_interval, parse_target_bitrate};
+    use crate::{
+        CodecImplementation, ColorRange, Error, ErrorKind, HardwarePreference, Limits, Result,
+        VideoEncoder, VideoEncoderConfig,
+    };
+    use zvidlib_hardware::windows_mf_encoder::{self, MftClass, OutputFormat, Settings};
+
+    /// The Media Foundation request `c` resolves to, or why it cannot be one.
+    fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, String> {
+        let (bits_per_second, frames) = parse_target_bitrate(&c.configuration)?;
+        if c.color_range != ColorRange::Limited {
+            return Err("Media Foundation H.264 encoding requires limited-range input".into());
+        }
+        let settings = Settings {
+            format: OutputFormat::H264(c.profile),
+            width: c.coded_dimensions.width,
+            height: c.coded_dimensions.height,
+            input_format: c.input_format,
+            timescale: c.timescale,
+            frame_duration: c.frame_duration,
+            bits_per_second,
+            quality: None,
+            keyframe_interval: keyframe_interval(c, frames),
+        };
+        match settings.unsupported_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(settings),
+        }
+    }
+
+    /// The Media Foundation encoders a preference allows, in order.
+    fn classes(c: &VideoEncoderConfig) -> &'static [MftClass] {
+        match c.hardware {
+            HardwarePreference::Require => &[MftClass::Hardware],
+            HardwarePreference::Avoid => &[MftClass::Software],
+            _ => &[MftClass::Hardware, MftClass::Software],
+        }
+    }
+
+    pub(super) fn capability(c: &VideoEncoderConfig) -> Option<CodecImplementation> {
+        let settings = settings(c).ok()?;
+        classes(c)
+            .iter()
+            .find(|&&class| windows_mf_encoder::probe(settings, class).is_ok())
+            .map(|class| match class {
+                MftClass::Hardware => CodecImplementation::Hardware,
+                MftClass::Software => CodecImplementation::Software,
+            })
+    }
+
+    pub(super) fn reason(c: &VideoEncoderConfig) -> Option<String> {
+        settings(c).err()
+    }
+
+    pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        let mut reasons = Vec::new();
+        for &class in classes(c) {
+            match windows_mf_encoder::create(settings, class, limits) {
+                Ok(encoder) => return Ok(encoder),
+                Err(error) => reasons.push(error.message().to_owned()),
+            }
+        }
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("H.264 encoding is unavailable ({})", reasons.join("; ")),
+        ))
+    }
+}
+
+#[cfg(not(all(feature = "hardware", any(windows, target_os = "macos"))))]
+mod platform {
+    use crate::{
+        CodecImplementation, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig,
+    };
+
+    pub(super) fn capability(_: &VideoEncoderConfig) -> Option<CodecImplementation> {
+        None
+    }
+
+    pub(super) fn reason(_: &VideoEncoderConfig) -> Option<String> {
+        None
+    }
+
+    pub(super) fn create(_: &VideoEncoderConfig, _: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "H.264 encoding is unavailable (no platform H.264 encoder exists for this target, \
+             and no software one exists yet)",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CodecImplementation, ColorRange, HardwarePreference, PixelFormat, VideoDimensions,
+    };
+
+    fn config(hardware: HardwarePreference, configuration: Vec<u8>) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            codec: Codec::H264,
+            profile: CodecProfile::H264High,
+            coded_dimensions: VideoDimensions::new(320, 240, &Limits::default()).unwrap(),
+            input_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware,
+            timescale: 30,
+            frame_duration: 1,
+            configuration,
+        }
+    }
+
+    #[test]
+    fn the_h264_factory_rejects_other_codecs_profiles_and_operating_points() {
+        let factory = native_h264_video_encoder_factory();
+        let bitrate = 1_000_000_u32.to_be_bytes().to_vec();
+        let mut other = config(HardwarePreference::Prefer, bitrate.clone());
+        other.codec = Codec::Hevc;
+        assert_eq!(factory.capability(&other), CodecSupport::UnsupportedCodec);
+        let mut profile = config(HardwarePreference::Prefer, bitrate);
+        profile.profile = CodecProfile::HevcMain;
+        assert_eq!(
+            factory.capability(&profile),
+            CodecSupport::UnsupportedProfile
+        );
+        for configuration in [vec![], vec![30], vec![0, 0, 0, 0], vec![0; 5]] {
+            let c = config(HardwarePreference::Prefer, configuration);
+            assert!(matches!(
+                factory.capability(&c),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+            assert_eq!(
+                factory.create(&c, &Limits::default()).err().unwrap().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            parse_target_bitrate(&[0, 1, 0, 0, 0, 0, 0, 12]),
+            Ok((65_536, 12))
+        );
+    }
+
+    /// Whatever the host, a preference is either met by the implementation it
+    /// asks for or reported the way the factory documents.
+    #[test]
+    fn the_h264_factory_reports_each_preference_consistently() {
+        let factory = native_h264_video_encoder_factory();
+        let bitrate = 1_000_000_u32.to_be_bytes().to_vec();
+        let require = factory.capability(&config(HardwarePreference::Require, bitrate.clone()));
+        assert!(matches!(
+            require,
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware
+            } | CodecSupport::HardwareUnavailable
+        ));
+        let prefer = factory.capability(&config(HardwarePreference::Prefer, bitrate.clone()));
+        if require.is_supported() {
+            assert_eq!(prefer, require);
+        }
+        let avoid = factory.capability(&config(HardwarePreference::Avoid, bitrate.clone()));
+        assert!(matches!(
+            avoid,
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Software
+            } | CodecSupport::UnsupportedCodec
+        ));
+        for (hardware, support) in [
+            (HardwarePreference::Require, require),
+            (HardwarePreference::Prefer, prefer),
+            (HardwarePreference::Avoid, avoid),
+        ] {
+            if !support.is_supported() {
+                let error = factory
+                    .create(&config(hardware, bitrate.clone()), &Limits::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{hardware:?}");
+            }
+        }
+    }
+}
