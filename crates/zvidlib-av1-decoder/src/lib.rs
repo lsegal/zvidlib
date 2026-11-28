@@ -450,6 +450,25 @@ mod tests {
         candidate.configuration = av1c(&[0x81, 0x00, 0x4C, 0x00]);
         assert!(factory.capability(&candidate).is_supported());
 
+        // Yuv420p10 output (issue #731) for a 10-bit av1C, but not an 8-bit one.
+        candidate = config();
+        candidate.output_format = PixelFormat::Yuv420p10;
+        candidate.configuration = av1c(&[0x81, 0x00, 0x4C, 0x00]);
+        assert!(factory.capability(&candidate).is_supported());
+        candidate.configuration = av1c(&[0x81, 0x00, 0x0C, 0x00]);
+        assert!(matches!(
+            factory.capability(&candidate),
+            CodecSupport::InvalidConfiguration { .. }
+        ));
+        assert_eq!(
+            factory
+                .create(&candidate, &Limits::default())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
         // 4:4:4 (High-profile) av1C: neither subsampling bit set.
         candidate = config();
         candidate.configuration = av1c(&[0x81, 0x20, 0x00, 0x00]);
@@ -466,6 +485,67 @@ mod tests {
             [0, 0, 1, 1, 2, 128, 255, 255, 255]
         );
         assert_eq!(to_8bit(&[0, 128, 255], 8), [0, 128, 255]);
+    }
+
+    fn picture(bit_depth: u8, monochrome: bool) -> DecodedPicture {
+        let luma: Vec<u16> = (0..9).map(|v| v * 100 + 3).collect();
+        let mut planes = vec![luma];
+        if !monochrome {
+            planes.push(vec![1, 2, 3, 1023]);
+            planes.push(vec![4, 5, 6, 0]);
+        }
+        DecodedPicture {
+            width: 3,
+            height: 3,
+            planes,
+            bit_depth,
+            monochrome,
+            subsampling_x: true,
+            subsampling_y: true,
+            full_range: false,
+            matrix_coefficients: 1,
+        }
+    }
+
+    fn yuv420p10_config() -> VideoDecoderConfig {
+        VideoDecoderConfig {
+            coded_dimensions: VideoDimensions::new(3, 3, &Limits::default()).unwrap(),
+            output_format: PixelFormat::Yuv420p10,
+            ..config()
+        }
+    }
+
+    fn words(plane: &crate::Plane) -> Vec<u16> {
+        plane
+            .data
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn yuv420p10_output_keeps_every_10_bit_sample() {
+        let limits = Limits::default();
+        let frame =
+            picture_to_yuv420p10(&picture(10, false), &yuv420p10_config(), &limits).unwrap();
+        assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10);
+        assert_eq!(frame.color_range, ColorRange::Limited);
+        assert_eq!(
+            frame.planes.iter().map(|p| p.stride).collect::<Vec<_>>(),
+            [6, 4, 4]
+        );
+        assert_eq!(words(&frame.planes[0]), picture(10, false).planes[0]);
+        assert_eq!(words(&frame.planes[1]), [1, 2, 3, 1023]);
+        assert_eq!(words(&frame.planes[2]), [4, 5, 6, 0]);
+
+        let monochrome =
+            picture_to_yuv420p10(&picture(10, true), &yuv420p10_config(), &limits).unwrap();
+        assert_eq!(words(&monochrome.planes[1]), [512; 4]);
+        assert_eq!(words(&monochrome.planes[2]), [512; 4]);
+
+        let error =
+            picture_to_yuv420p10(&picture(8, false), &yuv420p10_config(), &limits).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     }
 
     #[test]
