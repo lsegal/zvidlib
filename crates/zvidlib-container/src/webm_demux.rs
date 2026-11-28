@@ -101,7 +101,9 @@ pub struct WebmDemuxer {
     /// [`Track::timescale`] is derived from the segment's
     /// `TimestampScale`. A V_AV1 track's `decoder_config` is its
     /// `CodecPrivate` wrapped in an `av1C` box, and an A_OPUS track's is its
-    /// `OpusHead` rewritten as a `dOps` box, as an MP4 track's are. A V_VP9
+    /// `OpusHead` rewritten as a `dOps` box, as an MP4 track's are, and a
+    /// V_MPEG4/ISO/AVC track's is its `CodecPrivate` wrapped in an `avcC`
+    /// box. A V_VP9
     /// track's is the `vpcC` box its `CodecPrivate` describes (see
     /// [`crate::Vp9CodecConfig`]), a V_VP8 track has none, and an A_VORBIS
     /// track's is its Xiph-laced `CodecPrivate`.
@@ -1094,6 +1096,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
 fn video_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "V_AV1" => Some(Codec::Av1),
+        "V_MPEG4/ISO/AVC" => Some(Codec::H264),
         "V_VP8" => Some(Codec::Vp8),
         "V_VP9" => Some(Codec::Vp9),
         _ => None,
@@ -1129,6 +1132,26 @@ fn decoder_config(
             let mut config = Vec::with_capacity(size as usize);
             config.extend_from_slice(&size.to_be_bytes());
             config.extend_from_slice(b"av1C");
+            config.extend_from_slice(record);
+            Ok(config)
+        }
+        // An H.264 track's `CodecPrivate` is the `AVCDecoderConfigurationRecord`
+        // an MP4 `avcC` box holds, and its blocks are the same
+        // length-prefixed NAL units an MP4 sample is.
+        Codec::H264 => {
+            let record = codec_private.ok_or_else(|| {
+                malformed("V_MPEG4/ISO/AVC track has no CodecPrivate avcC record")
+            })?;
+            if record.len() < 7 || record[0] != 1 {
+                return Err(malformed(
+                    "V_MPEG4/ISO/AVC CodecPrivate is not an AVCDecoderConfigurationRecord",
+                ));
+            }
+            let size = u32::try_from(record.len() + 8)
+                .map_err(|_| limit("V_MPEG4/ISO/AVC CodecPrivate is too large"))?;
+            let mut config = Vec::with_capacity(size as usize);
+            config.extend_from_slice(&size.to_be_bytes());
+            config.extend_from_slice(b"avcC");
             config.extend_from_slice(record);
             Ok(config)
         }
@@ -1319,27 +1342,57 @@ pub(crate) fn build_track(
             following = Some(block.timestamp);
         }
     }
+    let block_pts = track
+        .blocks
+        .iter()
+        .map(|block| clock.to_ticks(block.timestamp))
+        .collect::<Result<Vec<_>>>()?;
+    // Matroska stores presentation timestamps in decode order, so a codec
+    // with B-frames has its decode timestamps rebuilt from them, as an MP4
+    // track carries them; see [`decode_timestamps`].
+    let block_dts = reorders_frames(track.codec).then(|| decode_timestamps(&block_pts));
+    let last_pts = block_pts.iter().copied().max();
     let mut samples = Vec::with_capacity(track.frames.len());
     let mut shown = Vec::with_capacity(track.frames.len());
     let mut previous_frame_duration = None;
     let mut dts = 0_u64;
     for (index, block) in track.blocks.iter().enumerate() {
-        let pts = clock.to_ticks(block.timestamp)?;
+        let pts = block_pts[index];
         let next = next_shown[index]
             .map(|raw| clock.to_ticks(raw))
             .transpose()?;
+        // A frame lasts until the next shown block's timestamp. With rebuilt
+        // decode timestamps it lasts until the next block's decode timestamp,
+        // as an MP4 sample does, and the last block until whatever follows
+        // the latest presented frame.
+        let (until_next, until_end) = match &block_dts {
+            Some(block_dts) => (
+                match block_dts.get(index + 1) {
+                    Some(&next_dts) => next_dts.checked_sub(block_dts[index]),
+                    None => next.zip(last_pts).and_then(|(next, last)| next.checked_sub(last)),
+                },
+                segment_end
+                    .zip(last_pts)
+                    .and_then(|(end, last)| end.checked_sub(last)),
+            ),
+            None => (
+                next.and_then(|next| next.checked_sub(pts)),
+                segment_end.and_then(|end| end.checked_sub(pts)),
+            ),
+        };
         let frames = u64::from(block.frames);
         let duration = block
             .duration
             .map(|duration| duration.saturating_mul(ticks_per_raw))
             .or_else(|| {
-                next.and_then(|next| u64::try_from(next.checked_sub(pts)?).ok())
+                until_next
+                    .and_then(|delta| u64::try_from(delta).ok())
                     .filter(|&delta| delta > 0)
             })
             .or_else(|| default_duration.map(|duration| duration.saturating_mul(frames)))
             .or_else(|| {
-                segment_end
-                    .and_then(|end| u64::try_from(end.checked_sub(pts)?).ok())
+                until_end
+                    .and_then(|delta| u64::try_from(delta).ok())
                     .filter(|&delta| delta > 0)
             })
             .or_else(|| previous_frame_duration.map(|duration: u64| duration * frames))
@@ -1361,7 +1414,11 @@ pub(crate) fn build_track(
             } else {
                 frame_duration
             };
-            dts = dts.max(u64::try_from(frame_pts.max(0)).expect("nonnegative"));
+            let frame_dts = match &block_dts {
+                Some(block_dts) => block_dts[index].saturating_add(frame_pts - pts),
+                None => frame_pts,
+            };
+            dts = dts.max(u64::try_from(frame_dts.max(0)).expect("nonnegative"));
             samples.push(TrackSample {
                 offset,
                 size,
@@ -1443,6 +1500,36 @@ pub(crate) fn build_track(
         vorbis_packet_heads: track.vorbis_packet_heads,
     };
     Ok((track, trim))
+}
+
+/// Whether a `codec` stream may store frames out of presentation order, so
+/// its blocks' timestamps are not its decode timestamps.
+fn reorders_frames(codec: Codec) -> bool {
+    matches!(codec, Codec::H264)
+}
+
+/// Decode timestamps for blocks stored in decode order with presentation
+/// timestamps `pts`: the presentation timestamps sorted, so each block is
+/// decoded in the slot the next presented frame takes. They are delayed by
+/// the stream's reorder depth so no frame is decoded after it is presented,
+/// as an MP4 muxer writes a version 0 `ctts`, unless that would put the first
+/// decode before zero, which an MP4 muxer writing negative composition
+/// offsets avoids the same way.
+fn decode_timestamps(pts: &[i64]) -> Vec<i64> {
+    let mut sorted = pts.to_vec();
+    sorted.sort_unstable();
+    let depth = sorted
+        .iter()
+        .zip(pts)
+        .map(|(&decode, &presentation)| decode.saturating_sub(presentation))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let delay = depth.min(sorted.first().copied().unwrap_or(0).max(0));
+    sorted
+        .into_iter()
+        .map(|time| time.saturating_sub(delay))
+        .collect()
 }
 
 fn frame_size(size: u64) -> Result<u32> {
