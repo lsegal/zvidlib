@@ -19,8 +19,8 @@ use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
     CancellationToken, Codec, CodecProfile, ColorRange, CpuFrameSource, EncodedSample,
     EncodedVideoSample, FrameIndex, FrameSource, HardwarePreference, Limits, Orientation,
-    PixelFormat, Plane, SampleDependency, VideoDecoderConfig, VideoDecoderFactory,
-    VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    PixelFormat, Plane, SampleDependency, VideoDecoderConfig, VideoDecoderFactory, VideoDimensions,
+    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -39,7 +39,11 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 fn texture(x: i32, y: i32, index: i32, seed: i32) -> u8 {
     let (u, v) = (x + 3 * index, y + index);
     let wave = ((u * 7 + v * 3 + seed * 11).rem_euclid(97) - 48).abs() * 2;
-    let stripes = if (u / 6 + v / 9).rem_euclid(3) == 0 { 50 } else { 0 };
+    let stripes = if (u / 6 + v / 9).rem_euclid(3) == 0 {
+        50
+    } else {
+        0
+    };
     let (sx, sy) = (x - 30 + 4 * index, y - 6 + 2 * index);
     let square = if (0..10).contains(&sx.rem_euclid(48)) && (0..10).contains(&sy.rem_euclid(40)) {
         110
@@ -53,7 +57,9 @@ fn texture(x: i32, y: i32, index: i32, seed: i32) -> u8 {
 fn yuv_planes(width: u32, height: u32, index: u32) -> [Vec<u8>; 3] {
     let plane = |w: u32, h: u32, scale: i32, seed: i32| -> Vec<u8> {
         (0..h as i32)
-            .flat_map(|y| (0..w as i32).map(move |x| texture(x * scale, y * scale, index as i32, seed)))
+            .flat_map(|y| {
+                (0..w as i32).map(move |x| texture(x * scale, y * scale, index as i32, seed))
+            })
             .collect()
     };
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
@@ -284,7 +290,11 @@ fn inter_samples_are_dependent_between_key_frames() {
         assert_eq!(sample.dependency, dependency, "frame {index}");
         // Every key temporal unit starts with a sequence header OBU (type 1);
         // an inter one is a lone frame OBU (type 6).
-        assert_eq!(sample.data[0] >> 3, if key { 1 } else { 6 }, "frame {index}");
+        assert_eq!(
+            sample.data[0] >> 3,
+            if key { 1 } else { 6 },
+            "frame {index}"
+        );
     }
 }
 
@@ -459,7 +469,12 @@ fn inter_frames_decode_through_dav1d() {
                 }
                 for start in (usize::from(INTERVAL)..FRAMES as usize).step_by(usize::from(INTERVAL))
                 {
-                    let seeked = dav1d("-", &ivf(dimensions, &all[start..]), &["-f", "ivf"], pix_fmt);
+                    let seeked = dav1d(
+                        "-",
+                        &ivf(dimensions, &all[start..]),
+                        &["-f", "ivf"],
+                        pix_fmt,
+                    );
                     assert!(
                         seeked == sequential[start * frame_bytes..],
                         "{width}x{height} {format:?} q{base_q_idx}: dav1d decoding from key \
@@ -512,7 +527,9 @@ fn check_demuxed(bytes: &[u8], track: &Track, container: &str) {
     let sync: Vec<usize> = (0..units.len())
         .filter(|&index| track.samples[index].is_sync)
         .collect();
-    let expected: Vec<usize> = (0..FRAMES as usize).step_by(usize::from(INTERVAL)).collect();
+    let expected: Vec<usize> = (0..FRAMES as usize)
+        .step_by(usize::from(INTERVAL))
+        .collect();
     assert_eq!(sync, expected, "{container} sync samples");
     let dimensions = VideoDimensions {
         width: WIDTH,
@@ -569,7 +586,13 @@ fn check_dav1d_file(bytes: &[u8], extension: &str) {
 #[test]
 fn inter_mp4_round_trips_and_decodes_through_dav1d() {
     let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &Limits::default()).unwrap();
-    let (track, samples) = encode(dimensions, PixelFormat::Rgba8, CONTAINER_Q, INTERVAL, FRAMES);
+    let (track, samples) = encode(
+        dimensions,
+        PixelFormat::Rgba8,
+        CONTAINER_Q,
+        INTERVAL,
+        FRAMES,
+    );
     let bytes = mux_mp4(track, samples);
     let demuxer = block_on(Mp4Demuxer::open(
         &MemorySource::new(bytes.clone()),
@@ -584,7 +607,13 @@ fn inter_mp4_round_trips_and_decodes_through_dav1d() {
 #[test]
 fn inter_webm_round_trips_and_decodes_through_dav1d() {
     let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &Limits::default()).unwrap();
-    let (track, samples) = encode(dimensions, PixelFormat::Rgba8, CONTAINER_Q, INTERVAL, FRAMES);
+    let (track, samples) = encode(
+        dimensions,
+        PixelFormat::Rgba8,
+        CONTAINER_Q,
+        INTERVAL,
+        FRAMES,
+    );
     let bytes = mux_webm(track, samples);
     let demuxer = block_on(WebmDemuxer::open(
         &MemorySource::new(bytes.clone()),

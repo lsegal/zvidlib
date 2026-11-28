@@ -1,17 +1,19 @@
 //! Dependency-free native AV1 encoding.
 //!
-//! The backend is deliberately narrow and honest: all-intra, 8-bit AV1 Main
-//! profile, monochrome for `Gray8` input and 4:2:0 color for `Yuv420p8`,
-//! `Rgba8` and `Bgra8` input (RGB is converted with the BT.601 matrix, which
-//! the sequence header signals). Every sample is an independent temporal unit containing a
-//! sequence header and key frame, so MP4 random access does not depend on
-//! encoder-private state.
+//! The backend is deliberately narrow and honest: 8-bit AV1 Main profile,
+//! monochrome for `Gray8` input and 4:2:0 color for `Yuv420p8`, `Rgba8` and
+//! `Bgra8` input (RGB is converted with the BT.601 matrix, which the sequence
+//! header signals). Every key frame is an independent temporal unit containing
+//! a sequence header, so MP4 random access does not depend on encoder-private
+//! state. Between key frames, inter frames predict from the previous frame
+//! (see `inter`).
 //!
-//! Two quantization profiles are available, selected by
-//! [`VideoEncoderConfig::configuration`]: an empty configuration (the default)
-//! encodes losslessly with the 4x4 WHT, and a single-byte configuration
-//! carrying a nonzero `base_q_idx` encodes non-lossless, which is what gives
-//! [`transform::forward_transform`] a caller. See `parse_configuration`.
+//! [`VideoEncoderConfig::configuration`] selects the quantizer and the key
+//! frame interval: an empty configuration (the default) encodes losslessly with
+//! the 4x4 WHT, a single-byte configuration carrying a nonzero `base_q_idx`
+//! encodes non-lossless, which is what gives [`transform::forward_transform`] a
+//! caller, and both code every frame as a key frame; three bytes add a key
+//! frame interval and with it inter frames. See `parse_configuration`.
 
 pub mod bench;
 #[allow(dead_code)]
@@ -58,10 +60,11 @@ use tile::FrameEncoder;
 
 /// Returns the native software AV1 encoder backend.
 ///
-/// The backend encodes 8-bit AV1 Main-profile key frames: monochrome from `Gray8`
-/// input, and 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, losslessly
-/// or quantized. Inter-frame tools can be added without changing the factory
-/// contract.
+/// The backend encodes 8-bit AV1 Main profile: monochrome from `Gray8` input,
+/// and 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, losslessly or
+/// quantized. Every frame is a key frame unless the configuration names a key
+/// frame interval, which adds inter frames predicted from the previous frame
+/// between the key frames.
 pub fn native_av1_video_encoder_factory() -> impl VideoEncoderFactory {
     NativeAv1EncoderFactory
 }
@@ -431,7 +434,10 @@ impl NativeAv1Encoder {
                 reconstruction,
             )
         } else {
-            let reference = self.reference.as_ref().expect("an inter frame has a reference");
+            let reference = self
+                .reference
+                .as_ref()
+                .expect("an inter frame has a reference");
             let mut frame_payload = headers::inter_frame_header_payload(
                 mi_cols,
                 mi_rows,

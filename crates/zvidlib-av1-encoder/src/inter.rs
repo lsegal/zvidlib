@@ -225,9 +225,8 @@ impl<'a> InterFrameEncoder<'a> {
         let planes = source.len();
         let cols4 = |plane: usize| mi_cols >> usize::from(plane > 0);
         let rows4 = |plane: usize| mi_rows >> usize::from(plane > 0);
-        let per_plane = |len: &dyn Fn(usize) -> usize| {
-            [vec![0; len(0)], vec![0; len(1)], vec![0; len(2)]]
-        };
+        let per_plane =
+            |len: &dyn Fn(usize) -> usize| [vec![0; len(0)], vec![0; len(1)], vec![0; len(2)]];
         Self {
             source,
             reference,
@@ -249,7 +248,12 @@ impl<'a> InterFrameEncoder<'a> {
             left_dc: per_plane(&rows4),
             grid: vec![BlockInfo::default(); mi_cols * mi_rows],
             recon: (0..planes)
-                .map(|plane| vec![0; (coded_w >> usize::from(plane > 0)) * (coded_h >> usize::from(plane > 0))])
+                .map(|plane| {
+                    vec![
+                        0;
+                        (coded_w >> usize::from(plane > 0)) * (coded_h >> usize::from(plane > 0))
+                    ]
+                })
                 .collect(),
             mc: McContext::new(),
             scratch: CoeffScratch::default(),
@@ -423,7 +427,14 @@ impl<'a> InterFrameEncoder<'a> {
 
     /// The inter prediction (§7.11.3) of the `size x size` block of `plane` at `(x0, y0)` with
     /// motion vector `mv`, through the specification's eight-tap regular filter.
-    fn predict(&mut self, plane: usize, x0: usize, y0: usize, size: usize, mv: [i32; 2]) -> Vec<u8> {
+    fn predict(
+        &mut self,
+        plane: usize,
+        x0: usize,
+        y0: usize,
+        size: usize,
+        mv: [i32; 2],
+    ) -> Vec<u8> {
         let reference = self.reference;
         let (pw, ph) = reference.plane_size(plane);
         // A luma vector is in 1/8 luma samples and positions are in 1/16 samples, so luma doubles
@@ -539,7 +550,11 @@ impl<'a> InterFrameEncoder<'a> {
             (r as isize - 1, c as isize),
             (r as isize - 1, (c + bw / 4) as isize),
         ] {
-            if row >= 0 && col >= 0 && (row as usize) < self.mi_rows && (col as usize) < self.mi_cols {
+            if row >= 0
+                && col >= 0
+                && (row as usize) < self.mi_rows
+                && (col as usize) < self.mi_cols
+            {
                 let info = self.grid[row as usize * self.mi_cols + col as usize];
                 if info.written {
                     seeds.push(info.mv);
@@ -684,7 +699,14 @@ impl<'a> InterFrameEncoder<'a> {
 
     /// Predicts the `bw x bw` block at `(r, c)` with `mv` in every plane and decides its residual,
     /// without touching any coding state. `search_types` also tries `IDTX` for luma.
-    fn analyze(&mut self, r: usize, c: usize, bw: usize, mv: [i32; 2], search_types: bool) -> BlockCoding {
+    fn analyze(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw: usize,
+        mv: [i32; 2],
+        search_types: bool,
+    ) -> BlockCoding {
         let lossless = self.lossless();
         let mut planes = Vec::with_capacity(self.source.len());
         let mut skip_cost = Some(0i64);
@@ -698,8 +720,7 @@ impl<'a> InterFrameEncoder<'a> {
             let residual: Vec<i32> = (0..width * width)
                 .map(|index| {
                     let (row, column) = (index / width, index % width);
-                    self.source_sample(plane, x0 + column, y0 + row)
-                        - i32::from(prediction[index])
+                    self.source_sample(plane, x0 + column, y0 + row) - i32::from(prediction[index])
                 })
                 .collect();
             let sse: i64 = residual.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
@@ -710,7 +731,11 @@ impl<'a> InterFrameEncoder<'a> {
             } else if let Some(cost) = skip_cost.as_mut() {
                 *cost += 8 * sse;
             }
-            let tx_size = if lossless { 4 } else { width.min(MAX_CODED_BLOCK) };
+            let tx_size = if lossless {
+                4
+            } else {
+                width.min(MAX_CODED_BLOCK)
+            };
             let mut blocks = Vec::new();
             if coded_cost.is_some() {
                 for ty in (0..width).step_by(tx_size) {
@@ -868,7 +893,12 @@ impl<'a> InterFrameEncoder<'a> {
                     .copy_from_slice(&plane_coding.prediction[row * width..(row + 1) * width]);
             }
             if skip {
-                self.reset_contexts(plane, plane_coding.x0 >> 2, plane_coding.y0 >> 2, width >> 2);
+                self.reset_contexts(
+                    plane,
+                    plane_coding.x0 >> 2,
+                    plane_coding.y0 >> 2,
+                    width >> 2,
+                );
                 continue;
             }
             let size = plane_coding.tx_size;
@@ -885,8 +915,9 @@ impl<'a> InterFrameEncoder<'a> {
                     for row in 0..size {
                         for column in 0..size {
                             let index = (block.y + row) * stride + block.x + column;
-                            self.recon[plane][index] =
-                                (i32::from(self.recon[plane][index]) + i32::from(block.residual[row * size + column])) as u8;
+                            self.recon[plane][index] = (i32::from(self.recon[plane][index])
+                                + i32::from(block.residual[row * size + column]))
+                                as u8;
                         }
                     }
                 }
@@ -921,7 +952,8 @@ impl<'a> InterFrameEncoder<'a> {
     ) {
         // inter_frame_mode_info: skip, then (no segmentation, CDEF or delta-Q syntax) is_inter.
         // Every block of an inter frame is inter, so is_inter's context is always 0.
-        self.sym.encode_symbol(usize::from(skip), &cdf::SKIP[skip_ctx]);
+        self.sym
+            .encode_symbol(usize::from(skip), &cdf::SKIP[skip_ctx]);
         self.sym.encode_symbol(1, &tables::IS_INTER[0]);
         // read_ref_frames: single_ref_p1 = 0, single_ref_p3 = 0, single_ref_p4 = 0 selects
         // LAST_FRAME. Each context compares neighbor reference counts in which every available
@@ -957,7 +989,14 @@ impl<'a> InterFrameEncoder<'a> {
         let txb_ctx = if plane == 0 {
             luma_txb_ctx(above_level, left_level, block_width, size)
         } else {
-            chroma_txb_ctx(above_level, above_dc, left_level, left_dc, block_width, size)
+            chroma_txb_ctx(
+                above_level,
+                above_dc,
+                left_level,
+                left_dc,
+                block_width,
+                size,
+            )
         };
         let dc_ctx = dc_sign_ctx_of(above_dc, left_dc);
         let scan = if self.lossless() {
@@ -1034,7 +1073,11 @@ fn isqrt(value: i64) -> i64 {
 /// The cost of coding `symbol` against `cdf`, in eighth bits, from an integer `log2`.
 fn cost8(cdf: &[u16], symbol: usize) -> i64 {
     let high = u32::from(cdf[symbol]);
-    let low = if symbol == 0 { 0 } else { u32::from(cdf[symbol - 1]) };
+    let low = if symbol == 0 {
+        0
+    } else {
+        u32::from(cdf[symbol - 1])
+    };
     let probability = (high - low).max(1);
     let msb = 31 - probability.leading_zeros();
     // `8 * log2(p)`, linear between powers of two.
@@ -1101,7 +1144,11 @@ fn mv_component(value: i32) -> MvComponent {
     } else {
         (31 - offset.leading_zeros()) as usize - 3
     };
-    let within = if class == 0 { offset } else { offset - (1 << (class + 3)) };
+    let within = if class == 0 {
+        offset
+    } else {
+        offset - (1 << (class + 3))
+    };
     MvComponent {
         negative: value < 0,
         class,
@@ -1128,7 +1175,10 @@ fn mv_symbols(diff: [i32; 2]) -> Vec<(usize, &'static [u16])> {
             ));
         } else {
             for bit in 0..component.class {
-                symbols.push((((component.integer >> bit) & 1) as usize, &tables::MV_BIT[bit][..]));
+                symbols.push((
+                    ((component.integer >> bit) & 1) as usize,
+                    &tables::MV_BIT[bit][..],
+                ));
             }
             symbols.push((component.fraction, &tables::MV_FR[..]));
         }
@@ -1201,9 +1251,15 @@ mod tests {
     fn motion_vector_components_decompose_as_read_mv_component_reads_them() {
         // mag = ((class0_bit << 3) | (fr << 1) | 1) + 1 for class 0.
         let c = mv_component(2);
-        assert_eq!((c.class, c.integer, c.fraction, c.negative), (0, 0, 0, false));
+        assert_eq!(
+            (c.class, c.integer, c.fraction, c.negative),
+            (0, 0, 0, false)
+        );
         let c = mv_component(-16);
-        assert_eq!((c.class, c.integer, c.fraction, c.negative), (0, 1, 3, true));
+        assert_eq!(
+            (c.class, c.integer, c.fraction, c.negative),
+            (0, 1, 3, true)
+        );
         // mag = (2 << (class + 2)) + ((d << 3) | (fr << 1) | 1) + 1 above class 0.
         for value in (2..4000).step_by(2) {
             let c = mv_component(value);

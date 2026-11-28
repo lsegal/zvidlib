@@ -1,5 +1,5 @@
-//! AV1 OBU framing (§5.3, Annex B), the non-reduced sequence header (§5.5), and the lossless
-//! intra-keyframe uncompressed frame header (§5.9.2), specialized to the M0 config.
+//! AV1 OBU framing (§5.3, Annex B), the non-reduced sequence header (§5.5), and the key frame and
+//! inter frame uncompressed headers (§5.9.2), specialized to the M0 config.
 //!
 //! The sequence header is non-reduced with `enable_order_hint = 1` and every other optional tool
 //! disabled, matching the bounded subset [`crate::av1_inter_decoder::Av1InterDecoder`] accepts
@@ -17,9 +17,10 @@ use crate::{Error, ErrorKind, Result};
 const OBU_SEQUENCE_HEADER: u8 = 1;
 /// `OBU_FRAME` (frame header + tile group in one OBU).
 pub(crate) const OBU_FRAME: u8 = 6;
-/// `order_hint_bits_minus_1 + 1`: enough range for any reasonable seek distance while every
-/// frame stays an independent key frame (`refresh_frame_flags` is always implied `0xff`, so the
-/// actual order-hint value never affects reference selection).
+/// `order_hint_bits_minus_1 + 1`. Every inter frame references only the frame before it, and no
+/// tool that compares order hints (`enable_jnt_comp`, skip mode, reference frame motion vectors)
+/// is enabled, so a few bits are enough: the value only has to give that one reference a
+/// backward relative distance, which any nonzero step modulo `2^ORDER_HINT_BITS` does.
 pub(crate) const ORDER_HINT_BITS: u32 = 3;
 
 /// The sequence-header field values that `gamut-avif` must mirror into `av1C` and `colr`
@@ -234,7 +235,6 @@ pub(crate) fn frame_header_payload(
     w.byte_align();
     w.into_bytes()
 }
-
 
 /// The frame header fields from `tile_info()` through `read_tx_mode()` (AV1 §5.9.2), which key
 /// and inter frames write identically except for the transform mode: a single tile, the

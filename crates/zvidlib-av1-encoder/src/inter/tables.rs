@@ -4,12 +4,8 @@
 //! are the CDFs every symbol of every inter frame is coded with.
 
 /// `Default_Is_Inter_Cdf`, by context.
-pub(super) static IS_INTER: [[u16; 2]; 4] = [
-    [806, 32768],
-    [16662, 32768],
-    [20186, 32768],
-    [26538, 32768],
-];
+pub(super) static IS_INTER: [[u16; 2]; 4] =
+    [[806, 32768], [16662, 32768], [20186, 32768], [26538, 32768]];
 
 /// `Default_Single_Ref_Cdf`, by context and then by `single_ref_p1` through `single_ref_p6`.
 pub(super) static SINGLE_REF: [[[u16; 2]; 6]; 3] = [

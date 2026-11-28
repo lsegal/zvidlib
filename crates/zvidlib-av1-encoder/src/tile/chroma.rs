@@ -82,7 +82,10 @@ impl<'a> Chroma<'a> {
     /// The source U and V planes, tightly packed.
     pub(super) fn source_planes(&self) -> [Vec<u8>; 2] {
         let len = self.width * self.height;
-        [self.planes[0][..len].to_vec(), self.planes[1][..len].to_vec()]
+        [
+            self.planes[0][..len].to_vec(),
+            self.planes[1][..len].to_vec(),
+        ]
     }
 
     /// The non-lossless U and V reconstruction, `coded_w x coded_h` each.
