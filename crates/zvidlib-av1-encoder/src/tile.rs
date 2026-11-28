@@ -1470,6 +1470,31 @@ impl<'a> FrameEncoder<'a> {
         (self.sym.finish(), emitted)
     }
 
+    /// [`Self::encode`] plus the reconstructed picture, which is what the decoder holds after the
+    /// frame and what the next inter frame predicts from. A lossless frame reconstructs its source
+    /// exactly.
+    pub(crate) fn encode_with_reconstruction(mut self) -> (Vec<u8>, crate::inter::Picture) {
+        self.encode_superblocks();
+        let picture = if self.qindex == 0 {
+            let mut planes = vec![self.plane[..self.width * self.height].to_vec()];
+            if let Some(chroma) = self.chroma.as_ref() {
+                planes.extend(chroma.source_planes());
+            }
+            crate::inter::Picture {
+                width: self.width,
+                height: self.height,
+                planes,
+            }
+        } else {
+            let mut coded = vec![std::mem::take(&mut self.recon)];
+            if let Some(chroma) = self.chroma.as_mut() {
+                coded.extend(chroma.take_reconstruction());
+            }
+            crate::inter::Picture::crop(self.width, self.height, &coded, self.coded_w)
+        };
+        (self.sym.finish(), picture)
+    }
+
     fn encode_superblocks(&mut self) {
         let mut r = 0;
         while r < self.mi_rows {
@@ -2583,7 +2608,7 @@ impl<'a> FrameEncoder<'a> {
     /// block carried any (`false` means `all_zero` was signaled). The coefficient contexts are
     /// updated either way; only the symbol writes are suppressed when `emit` is false, so a
     /// speculative trial and the replay that follows it derive identical contexts.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn code_coefficients(
         &mut self,
         plane: usize,
@@ -2596,144 +2621,37 @@ impl<'a> FrameEncoder<'a> {
         tx_type_symbol: Option<(usize, &'static [u16])>,
         emit: bool,
     ) -> bool {
-        // Luma codes under plane type 0 and both chroma planes under plane type 1.
-        let ptype = usize::from(plane > 0);
-        // The specification selects every coefficient CDF below by a quantizer context derived
-        // from `base_q_idx` and (except for `dc_sign`) by a transform-size context, exactly as
-        // the decoders do. A lossless TX_4X4 frame lands on `qctx = 0`, `txSzCtx = 0`.
-        let qctx = cdf::coeff_qctx(self.qindex);
-        let tx_ctx = cdf::coeff_tx_size_ctx(size);
         let units = size / 4;
-        let count = size * size;
-        debug_assert_eq!(quant.len(), count);
-        debug_assert_eq!(scan.len(), count);
-
-        let mut eob = 0usize;
-        for c in 0..count {
-            if quant[scan[c]] != 0 {
-                eob = c + 1;
-            }
-        }
-
-        let txb_ctx = match (plane, self.chroma.as_ref()) {
-            (0, _) | (_, None) => self.txb_skip_ctx(x4, y4, units, block_width, size),
-            (_, Some(chroma)) => chroma.txb_skip_ctx(plane - 1, x4, y4, units, block_width, size),
+        let (txb_ctx, dc_ctx) = match (plane, self.chroma.as_ref()) {
+            (0, _) | (_, None) => (
+                self.txb_skip_ctx(x4, y4, units, block_width, size),
+                self.dc_sign_ctx(x4, y4, units),
+            ),
+            (_, Some(chroma)) => (
+                chroma.txb_skip_ctx(plane - 1, x4, y4, units, block_width, size),
+                chroma.dc_sign_ctx(plane - 1, x4, y4, units),
+            ),
         };
-        if emit {
-            self.sym.encode_symbol(
-                usize::from(eob == 0),
-                cdf::txb_skip_cdf(qctx, tx_ctx, txb_ctx),
-            );
-        }
-        if eob == 0 {
-            self.set_plane_ctx(plane, x4, y4, units, 0, 0);
-            return false;
-        }
-
-        // §5.11.39 reads `transform_type()` here: after `all_zero`, before `eob_pt`.
-        if emit {
-            if let Some((symbol, tx_cdf)) = tx_type_symbol {
-                self.sym.encode_symbol(symbol, tx_cdf);
-            }
-        }
-
-        // eob position (TX_CLASS_2D ⇒ eob_pt context 0).
-        let eobpt = eobpt_from_eob(eob);
-        if emit {
-            self.sym
-                .encode_symbol(eobpt - 1, cdf::eob_pt_cdf(qctx, size, ptype));
-        }
-        if eobpt >= 3 {
-            let nbits = eobpt - 2;
-            let base = (1usize << (eobpt - 2)) + 1;
-            let extra = eob - base;
-            if emit {
-                self.sym.encode_symbol(
-                    (extra >> (nbits - 1)) & 1,
-                    cdf::eob_extra_cdf(qctx, tx_ctx, ptype, eobpt - 3),
-                );
-                // The remaining `nbits - 1` bits are equiprobable literals in MSB-first order,
-                // which is one literal run rather than one call per bit.
-                self.sym.encode_literal(extra as u32, nbits as u32 - 1);
-            }
-        }
-
-        // Base levels + base range, scanned from the last coefficient back to DC. Every context
-        // the loop needs is derived for the whole block up front (see `CoeffScratch`), and only
-        // the emitting pass consults them, so a speculative trial skips the derivation outright.
-        if emit {
-            let mut scratch = std::mem::take(&mut self.coeff_ctx);
-            scratch.derive(quant, size);
-            for c in (0..eob).rev() {
-                let pos = scan[c];
-                let level = quant[pos].abs();
-                if c == eob - 1 {
-                    let ctx = coeff_base_eob_ctx(c, count);
-                    self.sym.encode_symbol(
-                        (level.min(3) - 1) as usize,
-                        cdf::coeff_base_eob_cdf(qctx, tx_ctx, ptype, ctx),
-                    );
-                } else {
-                    let ctx = scratch.base[pos] as usize;
-                    self.sym.encode_symbol(
-                        level.min(3) as usize,
-                        cdf::coeff_base_cdf(qctx, tx_ctx, ptype, ctx),
-                    );
-                }
-                if level > NUM_BASE_LEVELS {
-                    let br_ctx = scratch.br[pos] as usize;
-                    let mut rem = level - 3;
-                    for _ in 0..4 {
-                        let brv = rem.min(3);
-                        self.sym.encode_symbol(
-                            brv as usize,
-                            cdf::coeff_br_cdf(qctx, tx_ctx, ptype, br_ctx),
-                        );
-                        rem -= brv;
-                        if brv < 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-            self.coeff_ctx = scratch;
-        }
-
-        // Signs (DC sign is CDF-coded; the rest are raw bits) and golomb tails.
-        for (c, &pos) in scan.iter().enumerate().take(eob) {
-            let level = quant[pos].abs();
-            if level != 0 {
-                let neg = quant[pos] < 0;
-                if emit {
-                    if c == 0 {
-                        let ctx = match (plane, self.chroma.as_ref()) {
-                            (0, _) | (_, None) => self.dc_sign_ctx(x4, y4, units),
-                            (_, Some(chroma)) => chroma.dc_sign_ctx(plane - 1, x4, y4, units),
-                        };
-                        self.sym
-                            .encode_symbol(usize::from(neg), cdf::dc_sign_cdf(qctx, ptype, ctx));
-                    } else {
-                        self.sym.encode_literal(u32::from(neg), 1);
-                    }
-                    if level > COEFF_BASE_PLUS_RANGE {
-                        golomb(&mut self.sym, (level - COEFF_BASE_PLUS_RANGE) as u32);
-                    }
-                }
-            }
-        }
-
-        // Every coefficient at or past the end-of-block is zero by the definition of `eob`, so
-        // summing the whole block's magnitudes is the same `culLevel` the scanned levels gave.
-        let cul = quant.iter().map(|value| value.abs()).sum::<i32>().min(63) as u8;
-        let dc_cat = if quant[0] == 0 {
-            0
-        } else if quant[0] < 0 {
-            1
-        } else {
-            2
-        };
+        let mut scratch = std::mem::take(&mut self.coeff_ctx);
+        let written = write_coefficients(
+            &mut self.sym,
+            &mut scratch,
+            CoefficientBlock {
+                qindex: self.qindex,
+                plane_type: usize::from(plane > 0),
+                size,
+                quant,
+                scan,
+                txb_ctx,
+                dc_ctx,
+                tx_type_symbol,
+            },
+            emit,
+        );
+        self.coeff_ctx = scratch;
+        let (cul, dc_cat) = written.unwrap_or((0, 0));
         self.set_plane_ctx(plane, x4, y4, units, cul, dc_cat);
-        true
+        written.is_some()
     }
 
     /// [`Self::set_ctx`] for luma, or the matching chroma plane's context update.
@@ -2857,7 +2775,7 @@ impl<'a> FrameEncoder<'a> {
 
 /// `getDcSignCtx` (§8.3.2) over the DC sign categories of the above and left 4x4 units a
 /// transform block covers, shared by every plane.
-fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
+pub(crate) fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
     let mut s = 0i32;
     for &cat in above.iter().chain(left.iter()) {
         if cat == 1 {
@@ -2962,7 +2880,7 @@ fn coefficient_bits(level: u32) -> i64 {
 /// coded, the end-of-block position and [`coefficient_bits`] per coefficient up to it. Only the
 /// relative ordering of candidates matters, so this stays a closed form over the quantized levels
 /// rather than a trial arithmetic encode.
-fn estimate_rate(levels: &[i32], scan: &[usize]) -> i64 {
+pub(crate) fn estimate_rate(levels: &[i32], scan: &[usize]) -> i64 {
     let mut eob = 0usize;
     for (index, &position) in scan.iter().enumerate() {
         if levels[position] != 0 {
@@ -2989,7 +2907,7 @@ fn bit_length(value: u32) -> u32 {
 }
 
 /// Selects the partition CDF by `bsl` (`Mi_Width_Log2`); M0 never uses 128×128 superblocks.
-fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
+pub(crate) fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
     match bsl {
         1 => &cdf::PARTITION_W8[ctx],
         2 => &cdf::PARTITION_W16[ctx],
@@ -3000,7 +2918,7 @@ fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
 
 /// Derives the 2-symbol `split_or_horz` CDF from the partition CDF (§8.3.2): the vertical-ish
 /// partition probabilities are folded into the "split" outcome.
-fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
+pub(crate) fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
     let psum = (p[2] - p[1])
         + (p[3] - p[2])
         + (p[4] - p[3])
@@ -3011,7 +2929,7 @@ fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
 }
 
 /// Derives the 2-symbol `split_or_vert` CDF from the partition CDF (§8.3.2).
-fn split_or_vert_cdf(p: &[u16]) -> [u16; 2] {
+pub(crate) fn split_or_vert_cdf(p: &[u16]) -> [u16; 2] {
     let psum = (p[1] - p[0])
         + (p[3] - p[2])
         + (p[4] - p[3])
@@ -3080,6 +2998,162 @@ fn coeff_br_ctx(pos: usize, levels: &[i32], size: usize) -> usize {
     } else {
         mag + 14
     }
+}
+
+/// One transform block's quantized coefficients and the contexts §5.11.39 codes them under,
+/// which the caller derives from its own neighbor state.
+pub(crate) struct CoefficientBlock<'q> {
+    /// `base_q_idx`, which selects the coefficient CDFs' quantizer context.
+    pub(crate) qindex: u8,
+    /// `0` for luma, `1` for both chroma planes.
+    pub(crate) plane_type: usize,
+    /// Transform width and height.
+    pub(crate) size: usize,
+    pub(crate) quant: &'q [i32],
+    pub(crate) scan: &'q [usize],
+    /// `getTXBSkipCtx` and `getDcSignCtx` (§8.3.2).
+    pub(crate) txb_ctx: usize,
+    pub(crate) dc_ctx: usize,
+    /// The `transform_type()` symbol and CDF, written after `all_zero` when the block codes any
+    /// coefficient, or `None` when the type is derived.
+    pub(crate) tx_type_symbol: Option<(usize, &'static [u16])>,
+}
+
+/// Writes one transform block's coefficient symbols (§5.11.39) when `emit` is set, returning the
+/// `culLevel` and DC sign category the block leaves in the neighbor contexts, or `None` when it
+/// codes `all_zero`.
+pub(crate) fn write_coefficients(
+    sym: &mut SymbolEncoder,
+    scratch: &mut CoeffScratch,
+    block: CoefficientBlock<'_>,
+    emit: bool,
+) -> Option<(u8, u8)> {
+    let CoefficientBlock {
+        qindex,
+        plane_type: ptype,
+        size,
+        quant,
+        scan,
+        txb_ctx,
+        dc_ctx,
+        tx_type_symbol,
+    } = block;
+    // The specification selects every coefficient CDF below by a quantizer context derived
+    // from `base_q_idx` and (except for `dc_sign`) by a transform-size context, exactly as
+    // the decoders do. A lossless TX_4X4 frame lands on `qctx = 0`, `txSzCtx = 0`.
+    let qctx = cdf::coeff_qctx(qindex);
+    let tx_ctx = cdf::coeff_tx_size_ctx(size);
+    let count = size * size;
+    debug_assert_eq!(quant.len(), count);
+    debug_assert_eq!(scan.len(), count);
+
+    let mut eob = 0usize;
+    for c in 0..count {
+        if quant[scan[c]] != 0 {
+            eob = c + 1;
+        }
+    }
+
+    if emit {
+        sym.encode_symbol(
+            usize::from(eob == 0),
+            cdf::txb_skip_cdf(qctx, tx_ctx, txb_ctx),
+        );
+    }
+    if eob == 0 {
+        return None;
+    }
+
+    // §5.11.39 reads `transform_type()` here: after `all_zero`, before `eob_pt`.
+    if emit {
+        if let Some((symbol, tx_cdf)) = tx_type_symbol {
+            sym.encode_symbol(symbol, tx_cdf);
+        }
+    }
+
+    // eob position (TX_CLASS_2D ⇒ eob_pt context 0).
+    let eobpt = eobpt_from_eob(eob);
+    if emit {
+        sym.encode_symbol(eobpt - 1, cdf::eob_pt_cdf(qctx, size, ptype));
+    }
+    if eobpt >= 3 {
+        let nbits = eobpt - 2;
+        let base = (1usize << (eobpt - 2)) + 1;
+        let extra = eob - base;
+        if emit {
+            sym.encode_symbol(
+                (extra >> (nbits - 1)) & 1,
+                cdf::eob_extra_cdf(qctx, tx_ctx, ptype, eobpt - 3),
+            );
+            // The remaining `nbits - 1` bits are equiprobable literals in MSB-first order,
+            // which is one literal run rather than one call per bit.
+            sym.encode_literal(extra as u32, nbits as u32 - 1);
+        }
+    }
+
+    // Base levels + base range, scanned from the last coefficient back to DC. Every context
+    // the loop needs is derived for the whole block up front (see `CoeffScratch`), and only
+    // the emitting pass consults them, so a speculative trial skips the derivation outright.
+    if emit {
+        scratch.derive(quant, size);
+        for c in (0..eob).rev() {
+            let pos = scan[c];
+            let level = quant[pos].abs();
+            if c == eob - 1 {
+                let ctx = coeff_base_eob_ctx(c, count);
+                sym.encode_symbol(
+                    (level.min(3) - 1) as usize,
+                    cdf::coeff_base_eob_cdf(qctx, tx_ctx, ptype, ctx),
+                );
+            } else {
+                let ctx = scratch.base[pos] as usize;
+                sym.encode_symbol(
+                    level.min(3) as usize,
+                    cdf::coeff_base_cdf(qctx, tx_ctx, ptype, ctx),
+                );
+            }
+            if level > NUM_BASE_LEVELS {
+                let br_ctx = scratch.br[pos] as usize;
+                let mut rem = level - 3;
+                for _ in 0..4 {
+                    let brv = rem.min(3);
+                    sym.encode_symbol(brv as usize, cdf::coeff_br_cdf(qctx, tx_ctx, ptype, br_ctx));
+                    rem -= brv;
+                    if brv < 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Signs (DC sign is CDF-coded; the rest are raw bits) and golomb tails.
+        for (c, &pos) in scan.iter().enumerate().take(eob) {
+            let level = quant[pos].abs();
+            if level != 0 {
+                let neg = quant[pos] < 0;
+                if c == 0 {
+                    sym.encode_symbol(usize::from(neg), cdf::dc_sign_cdf(qctx, ptype, dc_ctx));
+                } else {
+                    sym.encode_literal(u32::from(neg), 1);
+                }
+                if level > COEFF_BASE_PLUS_RANGE {
+                    golomb(sym, (level - COEFF_BASE_PLUS_RANGE) as u32);
+                }
+            }
+        }
+    }
+
+    // Every coefficient at or past the end-of-block is zero by the definition of `eob`, so
+    // summing the whole block's magnitudes is the same `culLevel` the scanned levels gave.
+    let cul = quant.iter().map(|value| value.abs()).sum::<i32>().min(63) as u8;
+    let dc_cat = if quant[0] == 0 {
+        0
+    } else if quant[0] < 0 {
+        1
+    } else {
+        2
+    };
+    Some((cul, dc_cat))
 }
 
 /// Exp-Golomb tail used for coefficient magnitudes above the base-range cap (§5.11.39).
