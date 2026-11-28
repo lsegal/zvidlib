@@ -98,6 +98,10 @@ pub use vp9_encoder::bench as vp9_encoder_bench;
 #[cfg(all(feature = "h264-encoder", not(target_arch = "wasm32")))]
 mod h264_encoder;
 
+// The browser H.264 encoder's level table, unit tested natively.
+#[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
+mod avc_level;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
