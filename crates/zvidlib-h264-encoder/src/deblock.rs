@@ -19,8 +19,8 @@ const ALPHA: [u8; 52] = [
 
 /// `beta'` by `indexB` (table 8-16).
 const BETA: [u8; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8,
-    8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
 ];
 
 /// `tC0'` by `indexA` from 17 up for `bS` 1, 2 and 3 (table 8-17); below 17
@@ -256,7 +256,17 @@ pub(crate) fn deblock_picture(
                 for (edge, edge_strengths) in strengths.iter().enumerate() {
                     if let Some(s) = edge_strengths {
                         let (x, y) = (mbx * 16, mby * 16);
-                        filter_edge(&mut picture.y, x, y, 16, vertical, edge * 4, s, &luma, false);
+                        filter_edge(
+                            &mut picture.y,
+                            x,
+                            y,
+                            16,
+                            vertical,
+                            edge * 4,
+                            s,
+                            &luma,
+                            false,
+                        );
                     }
                 }
                 // Chroma edges 0 and 1 lie on luma edges 0 and 2.
