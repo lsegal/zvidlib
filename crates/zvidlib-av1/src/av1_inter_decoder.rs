@@ -324,9 +324,9 @@ impl Av1InterDecoder {
                 generation,
                 key_shown_existing: false,
             };
-            for i in 0..NUM_REF_FRAMES {
+            for (i, entry) in self.refs.iter_mut().enumerate() {
                 if header.refresh_frame_flags & (1 << i) != 0 {
-                    self.refs[i] = Some(slot.clone());
+                    *entry = Some(slot.clone());
                 }
             }
         }

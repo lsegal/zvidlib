@@ -274,10 +274,7 @@ impl SaoBoundaries {
                 }
             }
         }
-        if !self.across_tiles && self.tile_id_of_ctb.get(a) != self.tile_id_of_ctb.get(b) {
-            return false;
-        }
-        true
+        self.across_tiles || self.tile_id_of_ctb.get(a) == self.tile_id_of_ctb.get(b)
     }
 
     /// Whether every §8.7.3.2 neighbor read from inside the CTB containing

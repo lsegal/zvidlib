@@ -37,7 +37,9 @@ import datetime as dt
 import email.utils
 import json
 import re
-import subprocess
+import shutil
+# Runs only fixed cargo argument lists, never a shell.
+import subprocess  # nosec B404
 import sys
 import time
 import urllib.error
@@ -57,6 +59,9 @@ RETRY_MARGIN = dt.timedelta(seconds=5)
 # A 429 for one crate this many times in a row is not a rate limit being waited
 # out, and is reported instead of retried forever.
 MAX_RATE_LIMITED_ATTEMPTS = 6
+
+# The crates.io sparse index, always over https.
+CRATES_INDEX_URL = "https://index.crates.io"
 
 RETRY_AFTER = re.compile(r"try again after (.+? GMT)")
 
@@ -174,9 +179,10 @@ def index_path(name: str) -> str:
 
 def published_versions(name: str) -> set[str] | None:
     """The versions of `name` on crates.io, or `None` if it is a new crate."""
-    url = f"https://index.crates.io/{index_path(name)}"
+    url = f"{CRATES_INDEX_URL}/{index_path(name)}"
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
+        # Always the constant https:// sparse-index base, never a caller URL.
+        with urllib.request.urlopen(url, timeout=60) as response:  # nosec B310
             lines = response.read().decode().splitlines()
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -188,10 +194,12 @@ def published_versions(name: str) -> set[str] | None:
 def run_streaming(command: list[str]) -> tuple[int, str]:
     """Run `command`, echoing its output as it arrives, and return both."""
     print("+ " + " ".join(command), flush=True)
-    process = subprocess.Popen(
+    # `cargo` argument lists built by this script; no shell.
+    process = subprocess.Popen(  # nosec B603
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    assert process.stdout is not None
+    if process.stdout is None:
+        raise RuntimeError("the subprocess has no stdout pipe")
     lines = []
     for line in process.stdout:
         print(line, end="", flush=True)
@@ -270,9 +278,13 @@ class Publisher:
 
 
 def publishable_packages() -> list[dict]:
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise SystemExit("::error::cargo is not on PATH")
     metadata = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        # Fixed arguments, absolute cargo path.
+        subprocess.run(  # nosec B603
+            [cargo, "metadata", "--no-deps", "--format-version", "1"],
             check=True,
             capture_output=True,
             text=True,
