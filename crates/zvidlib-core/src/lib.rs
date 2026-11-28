@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod audio;
+pub mod avc_config;
 pub mod codec;
 pub mod codec_config;
 pub mod io;
@@ -22,6 +23,7 @@ pub use audio::{
     AacDecoder, AacSampleReader, AudioDecoder, AudioEdit, AudioSampleReader, AudioTrackTiming,
     EncodedAudioSample,
 };
+pub use avc_config::AvcConfigurationRecord;
 pub use codec::{
     AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, AudioEncoderFormat,
     AudioGapless, CancellationToken, CodecImplementation, CodecProfile, CodecSupport,

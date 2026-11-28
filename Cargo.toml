@@ -33,6 +33,7 @@ zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.1",
 zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.1", default-features = false }
 zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.1" }
 zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.1", default-features = false }
+zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.1", default-features = false }
 zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.1", default-features = false }
 zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.1" }
 zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.1" }
@@ -220,14 +221,14 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["av1", "vp8", "vp9", "hevc", "h264", "opus", "vorbis", "aac"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
+h264 = ["h264-decoder", "h264-encoder"]
 av1 = ["av1-decoder", "av1-encoder"]
 vp8 = ["vp8-decoder", "vp8-encoder"]
 vp9 = ["vp9-decoder", "vp9-encoder"]
 hevc = ["hevc-decoder", "hevc-encoder"]
-h264 = ["h264-encoder"]
 opus = ["opus-decoder", "opus-encoder"]
 vorbis = ["vorbis-decoder", "vorbis-encoder"]
 aac = ["aac-decoder", "aac-encoder"]
@@ -236,6 +237,9 @@ aac = ["aac-decoder", "aac-encoder"]
 # directions (VP8, Opus), both features enable it. The containers, the shared
 # core and the codec syntax crates they write configuration records with are
 # built in every configuration.
+# H.264 decodes through the platform hardware decoders only (NVDEC, Media
+# Foundation, VideoToolbox), so without `hardware` it is reported unavailable.
+h264-decoder = ["dep:zvidlib-h264-decoder"]
 av1-decoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-decoder"]
 av1-encoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-encoder"]
 vp8-decoder = ["dep:zvidlib-vp8"]
@@ -267,6 +271,7 @@ aac-encoder = ["dep:zvidlib-aac-encoder"]
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
 # `Prefer` falls back to software as it does on a host with no backend.
 hardware = [
+    "zvidlib-h264-decoder?/hardware",
     "zvidlib-vp8?/hardware",
     "zvidlib-vp9-decoder?/hardware",
     "zvidlib-vp9-encoder?/hardware",
@@ -300,6 +305,7 @@ zvidlib-hevc-syntax = { workspace = true }
 zvidlib-vp8 = { workspace = true, optional = true }
 zvidlib-vp9-decoder = { workspace = true, optional = true }
 zvidlib-vp9-encoder = { workspace = true, optional = true }
+zvidlib-h264-decoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
 zvidlib-h264-encoder = { workspace = true, optional = true }
@@ -340,6 +346,10 @@ web-sys = { version = "0.3.104", optional = true, features = [
     "AudioScheduledSourceNode",
     "BaseAudioContext",
     "Blob",
+    # Cropping a WebCodecs H.264 frame its decoder returned at the
+    # macroblock-aligned size (issue #709).
+    "DomRectInit",
+    "DomRectReadOnly",
     "EncodedAudioChunk",
     "EncodedAudioChunkInit",
     "EncodedAudioChunkMetadata",
