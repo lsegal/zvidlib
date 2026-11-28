@@ -727,6 +727,102 @@ mod tests {
         assert!(reframe_length_prefixed(&sample[..7], &mut sets).is_none());
     }
 
+    /// A High profile level 3.0 SPS and a PPS, as x264 writes them.
+    const AVC_HIGH_SPS: [u8; 25] = [
+        0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x2f, 0xf9, 0x61, 0x00, 0x00, 0x03, 0x00,
+        0x01, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x8f, 0x16, 0x2d, 0x96,
+    ];
+    const AVC_PPS: [u8; 5] = [0x68, 0xeb, 0xe3, 0xcb, 0x22];
+
+    #[test]
+    fn builds_an_avcc_from_h264_parameter_sets() {
+        let info = parse_avc_sps(&AVC_HIGH_SPS).unwrap();
+        assert_eq!(
+            info,
+            AvcSpsInfo {
+                profile_idc: 100,
+                constraint_flags: 0,
+                level_idc: 30,
+                chroma_format_idc: 1,
+                bit_depth_luma_minus8: 0,
+                bit_depth_chroma_minus8: 0,
+            }
+        );
+        assert!(parse_avc_sps(&AVC_PPS).is_none(), "not an SPS");
+
+        let mut sets = ParameterSets::new(NalCodec::H264);
+        assert!(sets.collect(&AVC_HIGH_SPS));
+        assert!(!sets.is_complete(), "no PPS yet");
+        assert!(sets.collect(&AVC_PPS));
+        assert!(!sets.collect(&AVC_PPS), "repeats are ignored");
+        assert!(sets.is_complete(), "H.264 has no VPS");
+        assert!(sets.hvcc().is_none());
+        let avcc = sets.decoder_config().unwrap();
+        assert_eq!(avcc, sets.avcc().unwrap());
+        let mut expected = vec![0, 0, 0, 0];
+        expected.extend_from_slice(b"avcC");
+        expected.extend_from_slice(&[1, 100, 0, 30, 0xff, 0xe1, 0, 25]);
+        expected.extend_from_slice(&AVC_HIGH_SPS);
+        expected.extend_from_slice(&[1, 0, 5]);
+        expected.extend_from_slice(&AVC_PPS);
+        // 4:2:0, 8-bit luma and chroma, no SPS extensions.
+        expected.extend_from_slice(&[0xfd, 0xf8, 0xf8, 0]);
+        expected[3] = expected.len() as u8;
+        assert_eq!(avcc, expected);
+
+        // A Baseline SPS has no chroma fields, and its avcC no trailer.
+        let baseline = [0x67, 0x42, 0xc0, 0x1e, 0xda, 0x02, 0x80, 0xbf, 0xe5, 0x84];
+        let info = parse_avc_sps(&baseline).unwrap();
+        assert_eq!((info.profile_idc, info.constraint_flags), (66, 0xc0));
+        assert_eq!(info.chroma_format_idc, 1);
+        let avcc = avcc_box(&[&baseline], &[&AVC_PPS]).unwrap();
+        assert_eq!(
+            avcc.len(),
+            8 + 6 + 2 + baseline.len() + 1 + 2 + AVC_PPS.len()
+        );
+        assert!(avcc_box(&[&baseline], &[]).is_none(), "no PPS");
+    }
+
+    #[test]
+    fn reframes_an_h264_access_unit_without_its_parameter_sets() {
+        // AUD, SPS, PPS, SEI and an IDR slice, then a non-IDR slice.
+        let mut stream = vec![0, 0, 0, 1, 0x09, 0xf0];
+        for unit in [
+            &AVC_HIGH_SPS[..],
+            &AVC_PPS,
+            &[0x06, 5, 1, 0x80],
+            &[0x65, 0x88, 9],
+        ] {
+            stream.extend_from_slice(&[0, 0, 1]);
+            stream.extend_from_slice(unit);
+        }
+        let mut sets = ParameterSets::new(NalCodec::H264);
+        let unit = reframe_access_unit(&stream, &mut sets).unwrap();
+        assert_eq!(sets.sps, [AVC_HIGH_SPS.to_vec()]);
+        assert_eq!(sets.pps, [AVC_PPS.to_vec()]);
+        assert!(sets.vps.is_empty());
+        assert!(unit.is_irap, "IDR");
+        assert_eq!(
+            unit.data,
+            [0, 0, 0, 4, 0x06, 5, 1, 0x80, 0, 0, 0, 3, 0x65, 0x88, 9]
+        );
+
+        let trailing = [0, 0, 0, 2, 0x41, 0x9a];
+        let unit = reframe_length_prefixed(&trailing, &mut sets).unwrap();
+        assert!(!unit.is_irap, "non-IDR slice");
+        assert_eq!(unit.data, trailing);
+        // Parameter sets alone are no picture.
+        let mut header = vec![0, 0, 0, AVC_PPS.len() as u8];
+        header.extend_from_slice(&AVC_PPS);
+        assert!(reframe_length_prefixed(&header, &mut sets).is_none());
+
+        // Read as HEVC, the same SPS byte is not a parameter set.
+        assert!(!ParameterSets::default().collect(&AVC_HIGH_SPS));
+        assert_eq!(NalCodec::H264.nal_type(&[0x65]), AVC_NAL_IDR);
+        assert!(NalCodec::H264.is_out_of_band(&[0x6d]), "SPS extension");
+        assert!(!NalCodec::H264.is_vcl(&[0x06]), "SEI");
+    }
+
     #[test]
     fn removes_emulation_prevention() {
         assert_eq!(rbsp(&[1, 0, 0, 3, 1, 0, 0, 3]), [1, 0, 0, 1, 0, 0]);

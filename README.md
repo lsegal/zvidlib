@@ -53,7 +53,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | HEVC, AV1, VP9 (`vp09`) | AAC, Opus |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | HEVC, H.264 (`avc1`, native Windows and macOS), AV1, VP9 (`vp09`) | AAC, Opus |
 | **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
@@ -289,6 +289,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Encoder | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | HEVC Main (`native_hevc_video_encoder_factory`) | **Hardware**: Media Foundation (NVENC, Quick Sync, AMF) for `Prefer`/`Require` target-bitrate configurations, with `Prefer` falling back to Media Foundation's **software** HEVC encoder. **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the last `Prefer` fallback | **Hardware**: VideoToolbox for `Prefer`/`Require` target-bitrate configurations (`Rgba8`/`Bgra8`, even dimensions). **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the `Prefer` fallback | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
+| H.264 Baseline, Main or High (`native_h264_video_encoder_factory`) | **Hardware**: Media Foundation (NVENC, Quick Sync, AMF) for `Prefer`/`Require` target-bitrate configurations, with `Prefer` falling back to Windows' **software** H.264 Media Foundation encoder, which `Avoid` selects alone | **Hardware**: VideoToolbox for `Prefer`/`Require` target-bitrate configurations (`Rgba8`/`Bgra8`, even dimensions); `Avoid` reports `UnsupportedCodec` | None: `Require` reports `HardwareUnavailable` and the other preferences `UnsupportedCodec` (no pure-Rust H.264 encoder yet) |
 | AV1 Main, 8-bit monochrome (`native_av1_video_encoder_factory`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
 | VP8 (`native_vp8_video_encoder_factory`) | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | VP9 profile 0 (`native_vp9_video_encoder_factory`) | **Hardware**: Media Foundation (for example Quick Sync) for `Prefer`/`Require` where the adapter has a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Hardware**: VideoToolbox for `Prefer`/`Require` on Macs with a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
@@ -353,6 +354,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | VP8 | `vp8-decoder` | `vp8-encoder` | `vp8` |
 | VP9 | `vp9-decoder` | `vp9-encoder` | `vp9` |
 | HEVC | `hevc-decoder` | `hevc-encoder` | `hevc` |
+| H.264 | | `h264-encoder` (platform encoders only; needs `hardware`) | |
 | Opus | `opus-decoder` | `opus-encoder` | `opus` |
 | Vorbis | `vorbis-decoder` | `vorbis-encoder` | `vorbis` |
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |

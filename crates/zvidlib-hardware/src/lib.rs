@@ -1,4 +1,4 @@
-//! The platform hardware video backends zvidlib's HEVC, VP8 and VP9 factories
+//! The platform hardware video backends zvidlib's HEVC, H.264, VP8 and VP9 factories
 //! select between: NVIDIA NVDEC on 64-bit Windows and Linux, Media Foundation
 //! on Windows, and VideoToolbox on macOS, with the readback and reframing they
 //! share.
