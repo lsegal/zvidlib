@@ -29,9 +29,12 @@
 #![allow(clippy::needless_range_loop)]
 
 mod block;
+mod highbd_idct1d;
 pub mod idct1d;
 #[doc(hidden)]
 pub mod loopfilter;
+#[doc(hidden)]
+pub mod pixel;
 mod probs;
 #[doc(hidden)]
 pub mod recon;
@@ -44,6 +47,7 @@ mod tests;
 use std::sync::Arc;
 
 use block::{FrameDecoder, MvRef};
+use pixel::Pixel;
 use probs::{FrameContext, FrameCounts};
 use zvidlib_vp9_syntax::bits::{BitReader, BoolDecoder};
 pub use zvidlib_vp9_syntax::{
@@ -60,8 +64,8 @@ const BORDER: usize = 8;
 
 /// One plane of a decoded frame.
 #[derive(Clone, Debug)]
-pub struct Plane {
-    pub data: Vec<u8>,
+pub struct Plane<P = u8> {
+    pub data: Vec<P>,
     pub stride: usize,
     /// The index of the top-left pixel in `data`.
     pub origin: usize,
@@ -73,7 +77,7 @@ pub struct Plane {
     pub crop_height: usize,
 }
 
-impl Plane {
+impl<P: Pixel> Plane<P> {
     fn new(width: usize, height: usize, crop_width: usize, crop_height: usize, sb: usize) -> Self {
         // Blocks may extend past the decoded area to the end of their
         // superblock, so the allocation covers whole superblocks.
@@ -81,7 +85,7 @@ impl Plane {
         let alloc_height = height.div_ceil(sb) * sb;
         let stride = alloc_width + 2 * BORDER;
         Self {
-            data: vec![0; stride * (alloc_height + 2 * BORDER)],
+            data: vec![P::default(); stride * (alloc_height + 2 * BORDER)],
             stride,
             origin: BORDER * stride + BORDER,
             width,
@@ -99,16 +103,18 @@ impl Plane {
 
 /// A decoded frame: the buffer a reference slot holds.
 #[derive(Clone, Debug)]
-pub struct Frame {
+pub struct Frame<P = u8> {
     pub width: usize,
     pub height: usize,
-    pub planes: [Plane; 3],
+    pub planes: [Plane<P>; 3],
     pub color_space: u8,
     pub full_range: bool,
+    /// 8, or 10 or 12 for a profile 2 frame, whose samples are `u16`.
+    pub bit_depth: u8,
 }
 
-impl Frame {
-    fn new(width: usize, height: usize, color_space: u8, full_range: bool) -> Self {
+impl<P: Pixel> Frame<P> {
+    fn new(width: usize, height: usize, color_space: u8, full_range: bool, bit_depth: u8) -> Self {
         let aligned_width = (width + 7) & !7;
         let aligned_height = (height + 7) & !7;
         let luma = Plane::new(aligned_width, aligned_height, width, height, 64);
@@ -127,6 +133,7 @@ impl Frame {
             planes: [luma, chroma(), chroma()],
             color_space,
             full_range,
+            bit_depth,
         }
     }
 
@@ -134,10 +141,12 @@ impl Frame {
     pub fn picture(&self) -> DecodedPicture {
         let planes = std::array::from_fn(|index| {
             let plane = &self.planes[index];
-            let mut packed = Vec::with_capacity(plane.crop_width * plane.crop_height);
+            let bytes_per_sample = std::mem::size_of::<P>();
+            let mut packed =
+                Vec::with_capacity(plane.crop_width * plane.crop_height * bytes_per_sample);
             for y in 0..plane.crop_height {
                 let start = plane.index(0, y);
-                packed.extend_from_slice(&plane.data[start..start + plane.crop_width]);
+                P::extend_bytes(&plane.data[start..start + plane.crop_width], &mut packed);
             }
             packed
         });
@@ -147,6 +156,82 @@ impl Frame {
             planes,
             color_space: self.color_space,
             full_range: self.full_range,
+            bit_depth: self.bit_depth,
+        }
+    }
+}
+
+/// The reference frames an inter frame uses, with their scales, for
+/// `LAST_FRAME`, `GOLDEN_FRAME` and `ALTREF_FRAME`.
+pub type References<P> = [Option<(Arc<Frame<P>>, Scale)>; 3];
+
+/// A reference slot's frame, at the bit depth it was decoded at.
+#[derive(Clone, Debug)]
+pub enum RefFrame {
+    /// An 8-bit (profile 0) frame.
+    Low(Arc<Frame<u8>>),
+    /// A 10- or 12-bit (profile 2) frame.
+    High(Arc<Frame<u16>>),
+}
+
+impl RefFrame {
+    pub fn width(&self) -> usize {
+        match self {
+            Self::Low(frame) => frame.width,
+            Self::High(frame) => frame.width,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        match self {
+            Self::Low(frame) => frame.height,
+            Self::High(frame) => frame.height,
+        }
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Low(frame) => frame.bit_depth,
+            Self::High(frame) => frame.bit_depth,
+        }
+    }
+
+    pub fn picture(&self) -> DecodedPicture {
+        match self {
+            Self::Low(frame) => frame.picture(),
+            Self::High(frame) => frame.picture(),
+        }
+    }
+}
+
+/// Converts between [`RefFrame`] and the frame of one sample type.
+pub trait FrameStore: Pixel {
+    fn wrap(frame: Arc<Frame<Self>>) -> RefFrame;
+    fn unwrap(frame: &RefFrame) -> Option<&Arc<Frame<Self>>>;
+}
+
+impl FrameStore for u8 {
+    fn wrap(frame: Arc<Frame<Self>>) -> RefFrame {
+        RefFrame::Low(frame)
+    }
+
+    fn unwrap(frame: &RefFrame) -> Option<&Arc<Frame<Self>>> {
+        match frame {
+            RefFrame::Low(frame) => Some(frame),
+            RefFrame::High(_) => None,
+        }
+    }
+}
+
+impl FrameStore for u16 {
+    fn wrap(frame: Arc<Frame<Self>>) -> RefFrame {
+        RefFrame::High(frame)
+    }
+
+    fn unwrap(frame: &RefFrame) -> Option<&Arc<Frame<Self>>> {
+        match frame {
+            RefFrame::High(frame) => Some(frame),
+            RefFrame::Low(_) => None,
         }
     }
 }
@@ -303,7 +388,7 @@ impl FrameHeader {
 /// bitstream carries from one frame to the next.
 pub struct Decoder {
     limits: Limits,
-    refs: [Option<Arc<Frame>>; 8],
+    refs: [Option<RefFrame>; 8],
     frame_contexts: Box<[FrameContext; 4]>,
     segmentation: Segmentation,
     lf_mode_ref_delta_enabled: bool,
@@ -324,6 +409,9 @@ pub struct Decoder {
     prev_mvs: Option<Arc<Vec<MvRef>>>,
     color_space: u8,
     full_range: bool,
+    /// `cm->bit_depth`: 8, or 10 or 12 after a profile 2 key frame or
+    /// intra-only frame.
+    bit_depth: u8,
     /// Whether a key frame has been decoded since the last reset.
     have_key_frame: bool,
     output_wanted: bool,
@@ -352,6 +440,7 @@ impl Decoder {
             prev_mvs: None,
             color_space: 0,
             full_range: false,
+            bit_depth: 8,
             have_key_frame: false,
             output_wanted: true,
             frames_shown: 0,
@@ -366,6 +455,12 @@ impl Decoder {
 
     pub fn set_output_wanted(&mut self, wanted: bool) {
         self.output_wanted = wanted;
+    }
+
+    /// The bit depth of the frames being decoded: 8, or 10 or 12 after a
+    /// profile 2 key frame or intra-only frame.
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
     }
 
     /// How many frames have been shown since the decoder was created or
@@ -423,7 +518,7 @@ impl Decoder {
 
     /// Decodes one frame, returning it if it is shown and how many bytes
     /// of `data` it used.
-    fn decode_frame(&mut self, data: &[u8]) -> Result<(Option<Arc<Frame>>, usize)> {
+    fn decode_frame(&mut self, data: &[u8]) -> Result<(Option<RefFrame>, usize)> {
         let mut reader = BitReader::new(data);
         if reader.literal(2)? != 2 {
             return Err(malformed("VP9 frame marker is invalid"));
@@ -432,9 +527,13 @@ impl Decoder {
         if profile > 2 {
             profile += reader.literal(1)?;
         }
-        if profile != 0 {
+        if profile > 3 {
+            return Err(malformed("VP9 frame names an invalid profile"));
+        }
+        if profile == 1 || profile == 3 {
             return Err(unsupported(format!(
-                "VP9 profile {profile} is not supported; the decoder implements profile 0 (8-bit 4:2:0)"
+                "VP9 profile {profile} (4:2:2, 4:4:0 or 4:4:4) is not supported; the decoder \
+                 implements profiles 0 (8-bit 4:2:0) and 2 (10- and 12-bit 4:2:0)"
             )));
         }
         if reader.bit()? {
@@ -458,7 +557,7 @@ impl Decoder {
 
         if header.key_frame {
             read_sync_code(&mut reader)?;
-            self.read_color_config(&mut reader)?;
+            self.read_color_config(&mut reader, profile)?;
             header.refresh_frame_flags = 0xff;
             self.read_frame_size(&mut reader, &mut header)?;
             self.have_key_frame = true;
@@ -475,9 +574,15 @@ impl Decoder {
             };
             if header.intra_only {
                 read_sync_code(&mut reader)?;
-                // Profile 0 intra-only frames are BT.601 studio-range 4:2:0.
-                self.color_space = 1;
-                self.full_range = false;
+                if profile > 0 {
+                    self.read_color_config(&mut reader, profile)?;
+                } else {
+                    // Profile 0 intra-only frames are 8-bit BT.601
+                    // studio-range 4:2:0.
+                    self.color_space = 1;
+                    self.full_range = false;
+                    self.bit_depth = 8;
+                }
                 header.refresh_frame_flags = reader.literal(8)? as u8;
                 self.read_frame_size(&mut reader, &mut header)?;
                 self.have_key_frame = true;
@@ -497,6 +602,15 @@ impl Decoder {
                     header.ref_frame_sign_bias[1 + i] = reader.bit()?;
                 }
                 self.read_frame_size_with_refs(&mut reader, &mut header)?;
+                // `valid_ref_frame_img_fmt` of `setup_frame_size_with_refs`.
+                for index in header.ref_frame_idx {
+                    let reference = self.refs[index].as_ref().expect("checked");
+                    if reference.bit_depth() != self.bit_depth {
+                        return Err(malformed(
+                            "VP9 frame references a frame of another bit depth",
+                        ));
+                    }
+                }
                 header.allow_high_precision_mv = reader.bit()?;
                 header.interp_filter = if reader.bit()? {
                     SWITCHABLE
@@ -509,8 +623,8 @@ impl Decoder {
                         .as_ref()
                         .expect("checked");
                     scales[i] = Some(Scale::new(
-                        reference.width,
-                        reference.height,
+                        reference.width(),
+                        reference.height(),
                         header.width,
                         header.height,
                     ));
@@ -559,48 +673,35 @@ impl Decoder {
             &mut fc,
         )?;
 
-        let mut frame = Frame::new(
-            header.width,
-            header.height,
-            self.color_space,
-            self.full_range,
-        );
         let mi_cols = (header.width + 7) >> 3;
         let mi_rows = (header.height + 7) >> 3;
-        let references: [Option<(Arc<Frame>, Scale)>; 3] = std::array::from_fn(|i| {
-            scales[i].map(|scale| {
-                (
-                    self.refs[header.ref_frame_idx[i]].clone().expect("checked"),
-                    scale,
-                )
-            })
-        });
         let prev_mvs = if use_prev_frame_mvs {
             self.prev_mvs.clone()
         } else {
             None
         };
-        let counting = !header.error_resilient && !header.frame_parallel_decoding_mode;
-        let mut decoder = FrameDecoder::new(
-            &header,
-            &fc,
-            &self.segmentation,
-            self.lf_mode_ref_delta_enabled,
-            self.lf_ref_deltas,
-            self.lf_mode_deltas,
-            &references,
-            prev_mvs.as_deref().map(Vec::as_slice),
-            &self.last_frame_seg_map,
-            &mut self.current_frame_seg_map,
-            &mut frame,
-            mi_rows,
-            mi_cols,
-            counting,
-        )?;
-        let tiles_end = compressed_end + decoder.decode_tiles(&data[compressed_end..])?;
-        let counts = decoder.counts.take();
-        let cur_mvs = std::mem::take(&mut decoder.cur_mvs);
-        drop(decoder);
+        let (frame, tiles_end, counts, cur_mvs) = if self.bit_depth == 8 {
+            self.reconstruct::<u8>(
+                &data[compressed_end..],
+                &header,
+                &fc,
+                &scales,
+                prev_mvs.as_deref().map(Vec::as_slice),
+                mi_rows,
+                mi_cols,
+            )?
+        } else {
+            self.reconstruct::<u16>(
+                &data[compressed_end..],
+                &header,
+                &fc,
+                &scales,
+                prev_mvs.as_deref().map(Vec::as_slice),
+                mi_rows,
+                mi_cols,
+            )?
+        };
+        let tiles_end = compressed_end + tiles_end;
 
         if let Some(counts) = counts {
             adapt(
@@ -618,7 +719,6 @@ impl Decoder {
         // it (`use_prev_frame_mvs` is false after one).
         self.prev_mvs = (!header.is_intra_only()).then(|| Arc::new(cur_mvs));
 
-        let frame = Arc::new(frame);
         for (slot, reference) in self.refs.iter_mut().enumerate() {
             if header.refresh_frame_flags & (1 << slot) != 0 {
                 *reference = Some(frame.clone());
@@ -640,12 +740,77 @@ impl Decoder {
         Ok((header.show_frame.then_some(frame), tiles_end))
     }
 
-    fn read_color_config(&mut self, reader: &mut BitReader) -> Result<()> {
+    /// Decodes the tiles of a frame whose headers have been read into a new
+    /// buffer of `P` samples, returning the frame, the size of its tile data,
+    /// the symbol counts of backward adaptation and its motion vectors.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn reconstruct<P: FrameStore>(
+        &mut self,
+        tile_data: &[u8],
+        header: &FrameHeader,
+        fc: &FrameContext,
+        scales: &[Option<Scale>; 3],
+        prev_mvs: Option<&[MvRef]>,
+        mi_rows: usize,
+        mi_cols: usize,
+    ) -> Result<(RefFrame, usize, Option<Box<FrameCounts>>, Vec<MvRef>)> {
+        let mut frame = Frame::<P>::new(
+            header.width,
+            header.height,
+            self.color_space,
+            self.full_range,
+            self.bit_depth,
+        );
+        let mut references: References<P> = [None, None, None];
+        for i in 0..3 {
+            if let Some(scale) = scales[i] {
+                let reference = self.refs[header.ref_frame_idx[i]]
+                    .as_ref()
+                    .expect("checked");
+                let reference = P::unwrap(reference).ok_or_else(|| {
+                    malformed("VP9 frame references a frame of another bit depth")
+                })?;
+                references[i] = Some((reference.clone(), scale));
+            }
+        }
+        let counting = !header.error_resilient && !header.frame_parallel_decoding_mode;
+        let mut decoder = FrameDecoder::new(
+            header,
+            fc,
+            &self.segmentation,
+            self.lf_mode_ref_delta_enabled,
+            self.lf_ref_deltas,
+            self.lf_mode_deltas,
+            &references,
+            prev_mvs,
+            &self.last_frame_seg_map,
+            &mut self.current_frame_seg_map,
+            &mut frame,
+            mi_rows,
+            mi_cols,
+            counting,
+        )?;
+        let tiles_end = decoder.decode_tiles(tile_data)?;
+        let counts = decoder.counts.take();
+        let cur_mvs = std::mem::take(&mut decoder.cur_mvs);
+        drop(decoder);
+        Ok((P::wrap(Arc::new(frame)), tiles_end, counts, cur_mvs))
+    }
+
+    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2, the 4:2:0
+    /// ones: profile 2 starts with the bit depth, and neither codes the
+    /// subsampling.
+    fn read_color_config(&mut self, reader: &mut BitReader, profile: u32) -> Result<()> {
+        self.bit_depth = if profile >= 2 {
+            if reader.bit()? { 12 } else { 10 }
+        } else {
+            8
+        };
         self.color_space = reader.literal(3)? as u8;
         if self.color_space == 7 {
-            return Err(unsupported(
-                "VP9 sRGB (4:4:4) color is not supported in profile 0",
-            ));
+            return Err(unsupported(format!(
+                "VP9 sRGB (4:4:4) color is not supported in profile {profile}"
+            )));
         }
         self.full_range = reader.bit()?;
         Ok(())
@@ -669,7 +834,7 @@ impl Decoder {
                 let reference = self.refs[header.ref_frame_idx[i]]
                     .as_ref()
                     .expect("checked");
-                found = Some((reference.width, reference.height));
+                found = Some((reference.width(), reference.height()));
                 break;
             }
         }
@@ -682,7 +847,7 @@ impl Decoder {
         };
         let any_valid = header.ref_frame_idx.iter().any(|&index| {
             let reference = self.refs[index].as_ref().expect("checked");
-            valid_ref_frame_size(reference.width, reference.height, width, height)
+            valid_ref_frame_size(reference.width(), reference.height(), width, height)
         });
         if !any_valid {
             return Err(malformed("VP9 frame has no reference of a usable size"));
@@ -703,7 +868,8 @@ impl Decoder {
         }
         let luma = (((width + 63) & !63) + 2 * BORDER) as u64
             * (((height + 63) & !63) + 2 * BORDER) as u64;
-        if luma.saturating_mul(3) / 2 > self.limits.max_allocation_bytes {
+        let bytes_per_sample = if self.bit_depth > 8 { 2 } else { 1 };
+        if luma.saturating_mul(3 * bytes_per_sample) / 2 > self.limits.max_allocation_bytes {
             return Err(limit("VP9 frame exceeds the allocation limit"));
         }
         let mi_count = ((width + 7) >> 3) * ((height + 7) >> 3);

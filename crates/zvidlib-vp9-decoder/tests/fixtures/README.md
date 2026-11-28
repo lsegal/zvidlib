@@ -27,8 +27,9 @@ ffmpeg -i bbb_odd.y4m $O -pass 1 -passlogfile b -f null /dev/null
 ffmpeg -i bbb_odd.y4m $O -pass 2 -passlogfile b -movflags +faststart vp9_bbb_250x142.mp4
 ```
 
-`libvpx_vp9_test_vectors.txt` lists the VP9 profile 0 test vectors of libvpx's
-own test suite (the `vp90-2-*` names of libvpx's `test/test_vectors.cc`).
+`libvpx_vp9_test_vectors.txt` lists the VP9 profile 0 and profile 2 test vectors of
+libvpx's own test suite (the `vp90-2-*` and `vp92-2-*` names of libvpx's
+`test/test_vectors.cc`).
 They are not checked in: CI downloads each, with the `.md5` file of per-frame
 digests libvpx's test harness checks, from the WebM project's test-data bucket
 and runs the ignored `vp9_dec::tests::libvpx_test_vectors` test over them, which
@@ -39,3 +40,29 @@ match libvpx's.
 re-encoding (`ffmpeg -i vp9_bbb_256x144.mp4 -c copy vp9_bbb_256x144.webm`), a
 `V_VP9` track with no `CodecPrivate`; `crates/zvidlib-vp9-decoder/src/vp9_dec/tests.rs` checks that
 `WebmDemuxer` yields the same chunks and that they decode to the same digests.
+
+`vp9_bbb_160x90_10bit.mp4` and `vp9_bbb_160x90_12bit.webm` are VP9 profile 2
+tracks encoded by libvpx from the bundled sample, for profile 2 decoding (issue
+#706): 24 frames at 10 bits in MP4, a two-pass encode whose superframes carry
+hidden alternate reference frames, and 12 frames at 12 bits in WebM. 90 rows is
+not a multiple of 8. Each `_yuv.sha256` line is the SHA-256 of one frame as
+libvpx decodes it, its Y, U and V planes with two little-endian bytes a sample,
+which the native unit test and the browser test check;
+`vp9_bbb_160x90_10bit_rgba.sha256` is this crate's `Rgba8` conversion of those
+frames, which the conformance test and the browser's software fallback check.
+They were generated offline with FFmpeg 9.1's libvpx wrapper:
+
+```sh
+B=../../../../examples/media/BigBuckBunny.mp4
+ffmpeg -ss 10 -i $B -an -frames:v 24 -vf scale=160:90 -pix_fmt yuv420p10le -strict -1 f10.y4m
+ffmpeg -ss 20 -i $B -an -frames:v 12 -vf scale=160:90 -pix_fmt yuv420p12le -strict -1 f12.y4m
+A="-c:v libvpx-vp9 -profile:v 2 -auto-alt-ref 1 -deadline good -cpu-used 2 -row-mt 0"
+W="$A -b:v 120k -g 24 -keyint_min 24 -lag-in-frames 16 -arnr-maxframes 5"
+O="$A -b:v 150k -g 12 -keyint_min 12 -lag-in-frames 8"
+ffmpeg -i f10.y4m $W -pass 1 -passlogfile p10 -f null /dev/null
+ffmpeg -i f10.y4m $W -pass 2 -passlogfile p10 -movflags +faststart vp9_bbb_160x90_10bit.mp4
+ffmpeg -i f12.y4m $O -pass 1 -passlogfile p12 -f null /dev/null
+ffmpeg -i f12.y4m $O -pass 2 -passlogfile p12 vp9_bbb_160x90_12bit.webm
+ffmpeg -c:v libvpx-vp9 -i vp9_bbb_160x90_10bit.mp4 -f framehash -hash sha256 -pix_fmt yuv420p10le -
+ffmpeg -c:v libvpx-vp9 -i vp9_bbb_160x90_12bit.webm -f framehash -hash sha256 -pix_fmt yuv420p12le -
+```
