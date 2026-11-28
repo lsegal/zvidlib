@@ -79,6 +79,11 @@ pub enum PixelFormat {
     Rgb8,
     Gray8,
     Yuv420p8,
+    /// Planar 4:2:0 Y, U and V with 10-bit samples, each stored in the low
+    /// bits of a little-endian 16-bit word: FFmpeg's `yuv420p10le` layout.
+    /// Each plane's row is two bytes per sample, and `Plane::stride` is in
+    /// bytes.
+    Yuv420p10,
 }
 
 /// Whether component values use the full numeric range or video range.
@@ -248,6 +253,17 @@ pub fn required_plane_layouts(
             (width.div_ceil(2), height.div_ceil(2)),
             (width.div_ceil(2), height.div_ceil(2)),
         ]),
+        PixelFormat::Yuv420p10 => {
+            let luma_row = width
+                .checked_mul(2)
+                .ok_or_else(|| resource_limit("video row size overflow"))?;
+            let chroma_row = width.div_ceil(2) * 2;
+            Ok(vec![
+                (luma_row, height),
+                (chroma_row, height.div_ceil(2)),
+                (chroma_row, height.div_ceil(2)),
+            ])
+        }
     }
 }
 
@@ -334,6 +350,46 @@ mod tests {
             &limits,
         );
         assert!(frame.is_ok());
+    }
+
+    #[test]
+    fn ten_bit_planar_rows_hold_two_bytes_per_sample() {
+        let limits = Limits::default();
+        let dimensions = VideoDimensions::new(3, 3, &limits).unwrap();
+        let planes = |luma_stride: usize, chroma_stride: usize| {
+            vec![
+                Plane {
+                    data: vec![0; luma_stride * 3],
+                    stride: luma_stride,
+                },
+                Plane {
+                    data: vec![0; chroma_stride * 2],
+                    stride: chroma_stride,
+                },
+                Plane {
+                    data: vec![0; chroma_stride * 2],
+                    stride: chroma_stride,
+                },
+            ]
+        };
+        let frame = |planes| {
+            VideoFrame::new(
+                dimensions,
+                PixelFormat::Yuv420p10,
+                ColorRange::Limited,
+                planes,
+                &limits,
+            )
+        };
+        assert!(frame(planes(6, 4)).is_ok());
+        assert_eq!(
+            frame(planes(3, 4)).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            frame(planes(6, 2)).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
     }
 
     #[test]

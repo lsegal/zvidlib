@@ -7,8 +7,12 @@
 //! prediction tool, CDF adaptation, tiles, and the deblocking, CDEF,
 //! super-resolution, loop restoration and film grain stages.
 //!
-//! Decoded pictures are converted to `Rgba8` with [`convert_to_rgba8`]; 10-bit
-//! samples are first rounded to the nearest 8-bit value. Color
+//! With `Rgba8` output, decoded pictures are converted with
+//! [`convert_to_rgba8`]; 10-bit samples are first rounded to the nearest 8-bit
+//! value. With `Yuv420p10` output, which only 10-bit streams can request,
+//! the decoder's 10-bit Y, U and V samples are returned unchanged, so no
+//! precision is lost; a monochrome picture's chroma planes hold the neutral
+//! value 512. For `Rgba8`, color
 //! pictures use the matrix their sequence header signals (BT.601 when it is
 //! unspecified or one the conversion does not implement); monochrome pictures
 //! carry neutral chroma, for which the matrix choice is a no-op on the
@@ -117,8 +121,13 @@ impl Av1DecoderFactory {
         if configuration.hardware == HardwarePreference::Require {
             return CodecSupport::HardwareUnavailable;
         }
-        if configuration.output_format != PixelFormat::Rgba8 {
-            return invalid_configuration("native AV1 Main decoding currently outputs RGBA8");
+        if !matches!(
+            configuration.output_format,
+            PixelFormat::Rgba8 | PixelFormat::Yuv420p10
+        ) {
+            return invalid_configuration(
+                "native AV1 Main decoding outputs Rgba8, or Yuv420p10 for 10-bit streams",
+            );
         }
         CodecSupport::Supported {
             implementation: CodecImplementation::Software,
@@ -156,6 +165,12 @@ impl ParsedConfiguration {
                 "native AV1 decoder requires an 8- or 10-bit 4:2:0 or monochrome Main-profile av1C configuration",
             ));
         }
+        if configuration.output_format == PixelFormat::Yuv420p10 && !record.high_bitdepth {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Yuv420p10 output requires a 10-bit (high_bitdepth) av1C configuration",
+            ));
+        }
         Ok(Self)
     }
 }
@@ -187,7 +202,12 @@ impl VideoDecoder for Av1Decoder {
             // The caller asked not to see this frame.
             return Ok(Vec::new());
         };
-        let frame = picture_to_rgba(&picture, &self.configuration, &self.limits)?;
+        let frame = match self.configuration.output_format {
+            PixelFormat::Yuv420p10 => {
+                picture_to_yuv420p10(&picture, &self.configuration, &self.limits)?
+            }
+            _ => picture_to_rgba(&picture, &self.configuration, &self.limits)?,
+        };
         Ok(vec![DecodedVideoFrame {
             presentation_index: sample.presentation_index,
             frame,
@@ -216,20 +236,78 @@ impl VideoDecoder for Av1Decoder {
     }
 }
 
-fn picture_to_rgba(
-    picture: &DecodedPicture,
-    configuration: &VideoDecoderConfig,
-    limits: &Limits,
-) -> Result<VideoFrame> {
-    let width = picture.width;
-    let height = picture.height;
-    if width as u64 != u64::from(configuration.coded_dimensions.width)
-        || height as u64 != u64::from(configuration.coded_dimensions.height)
+fn check_dimensions(picture: &DecodedPicture, configuration: &VideoDecoderConfig) -> Result<()> {
+    if picture.width as u64 != u64::from(configuration.coded_dimensions.width)
+        || picture.height as u64 != u64::from(configuration.coded_dimensions.height)
     {
         return Err(malformed(
             "decoded AV1 frame does not match its display dimensions",
         ));
     }
+    Ok(())
+}
+
+fn picture_color_range(picture: &DecodedPicture) -> ColorRange {
+    if picture.full_range {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    }
+}
+
+/// Returns a 10-bit picture's samples unchanged as a `Yuv420p10` frame: each
+/// sample a little-endian 16-bit word, tightly packed rows.
+fn picture_to_yuv420p10(
+    picture: &DecodedPicture,
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    check_dimensions(picture, configuration)?;
+    if picture.bit_depth != 10 {
+        return Err(malformed(
+            "Yuv420p10 output requires a 10-bit AV1 stream, but this frame is not 10-bit",
+        ));
+    }
+    if !picture.monochrome && !(picture.subsampling_x && picture.subsampling_y) {
+        return Err(malformed("Yuv420p10 output requires a 4:2:0 AV1 stream"));
+    }
+    let chroma_samples = picture
+        .width
+        .div_ceil(2)
+        .checked_mul(picture.height.div_ceil(2))
+        .ok_or_else(|| limit("AV1 chroma plane size overflows"))?;
+    let plane = |samples: &[u16], width: usize| crate::Plane {
+        data: samples.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        stride: width * 2,
+    };
+    let neutral = vec![512u16; chroma_samples];
+    let (u, v) = if picture.monochrome {
+        (neutral.as_slice(), neutral.as_slice())
+    } else {
+        (picture.planes[1].as_slice(), picture.planes[2].as_slice())
+    };
+    let chroma_width = picture.width.div_ceil(2);
+    VideoFrame::new(
+        configuration.coded_dimensions,
+        PixelFormat::Yuv420p10,
+        picture_color_range(picture),
+        vec![
+            plane(&picture.planes[0], picture.width),
+            plane(u, chroma_width),
+            plane(v, chroma_width),
+        ],
+        limits,
+    )
+}
+
+fn picture_to_rgba(
+    picture: &DecodedPicture,
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    check_dimensions(picture, configuration)?;
+    let width = picture.width;
+    let height = picture.height;
     let to_8bit = |plane: usize| to_8bit(&picture.planes[plane], picture.bit_depth);
     let y = FilterPlane::from_samples(width, height, to_8bit(0), limits)
         .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
@@ -250,11 +328,7 @@ fn picture_to_rgba(
         };
         (frame, matrix)
     };
-    let color_range = if picture.full_range {
-        ColorRange::Full
-    } else {
-        ColorRange::Limited
-    };
+    let color_range = picture_color_range(picture);
     let rgba = convert_to_rgba8(&filter_frame, color_range, matrix, limits)?;
     let stride = width
         .checked_mul(4)
