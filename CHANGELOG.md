@@ -6,6 +6,8 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder now writes Main profile streams with B-frames (issue #747). `native_h264_video_encoder_factory`'s software fallback takes `CodecProfile::H264Main`, so `put(n)` with `Codec::H264`, `CodecProfile::H264Main` and `HardwarePreference::Avoid` (or `Prefer` where no platform encoder takes it, as on Linux) writes an MP4 with two B-frames between each pair of anchor frames, which reach a higher quality than P frames alone at the same bit rate. Samples come out in decoding order with each frame's own presentation time, so the MP4 track records composition offsets and still starts at zero with the audio aligned; FFmpeg and QuickTime show the frames in order. The encoder holds up to two frames until the frame after them is encoded, so `encode` can return no samples or several, and `finish` returns any still held. Baseline output is unchanged, and Windows now falls back to Media Foundation's software encoder under `Avoid` only for High.
 
+## 0.5.6 - 2026-11-28
+
 ## 0.5.5 - 2026-11-28
 
 ## 0.5.4 - 2026-11-28
