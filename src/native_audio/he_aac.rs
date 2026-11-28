@@ -1,26 +1,36 @@
-//! The pure-Rust AAC backend for [`super::NativeAacDecoder`], on the native
-//! targets whose operating system has no AAC decoder of its own: everything
-//! but macOS and Windows.
+//! The [`super::NativeAacDecoder`] backend everywhere but macOS: AAC-LC
+//! through Media Foundation on Windows and Symphonia's decoder elsewhere, and
+//! HE-AAC v1 and v2 through `rusty_aac`'s pure-Rust decoder, which
+//! reconstructs spectral band replication and parametric stereo.
 //!
-//! AAC-LC decodes through Symphonia's decoder. Symphonia has no spectral band
-//! replication or parametric stereo, so HE-AAC v1 and v2 decode through
-//! `rusty_aac`'s, which reconstructs both.
+//! Symphonia has neither. Media Foundation's decoder has both, but emits each
+//! access unit's PCM only once the next one arrives, so `NativeAacDecoder`
+//! restarts it for every unit and replays the one before. AAC-LC comes out
+//! exact that way, but SBR fills the high band partly from noise and sinusoid
+//! generators that run on from wherever decoding started, so a restarted
+//! decoder's high band never matches an in-order decode, and Media Foundation
+//! returned silence for HE-AAC v2 outright.
 
 use rusty_aac::config::StreamConfig;
 use rusty_aac::decode::Decoder as HeAacDecoder;
 
+#[cfg(not(windows))]
 use super::symphonia::Decoder as LcDecoder;
+#[cfg(windows)]
+use super::windows_mf::Decoder as LcDecoder;
 use crate::{AacTrackConfig, Error, ErrorKind, Result};
 
 pub(super) enum Decoder {
     Lc(LcDecoder),
-    He(HeAac),
+    // `rusty_aac`'s decoder holds its filter-bank state inline, so it is boxed
+    // to keep the AAC-LC variant small.
+    He(Box<HeAac>),
 }
 
 impl Decoder {
     pub(super) fn new(config: &AacTrackConfig) -> Result<Self> {
         if config.has_sbr() {
-            HeAac::new(config).map(Self::He)
+            HeAac::new(config).map(|decoder| Self::He(Box::new(decoder)))
         } else {
             LcDecoder::new(config).map(Self::Lc)
         }

@@ -4,13 +4,17 @@
 //! Where the operating system has an AAC decoder, zvidlib decodes through it,
 //! as it encodes (see [`crate::AudioEncoder`]): macOS through AudioToolbox and
 //! Windows through Media Foundation's AAC decoder MFT. Linux and the other
-//! native targets have none, and decode AAC-LC through Symphonia's decoder and
-//! HE-AAC through `rusty_aac`'s.
+//! native targets have none, and decode AAC-LC through Symphonia's decoder.
+//! HE-AAC decodes through AudioToolbox on macOS and through the pure-Rust
+//! `rusty_aac` everywhere else: Media Foundation's decoder holds each access
+//! unit back until the next one arrives, which [`NativeAacDecoder`] can only
+//! undo by restarting it for every unit, and a restarted SBR decoder does not
+//! reproduce an in-order decode (see `he_aac`).
 
 #[cfg(all(feature = "aac-decoder", target_os = "macos"))]
 mod audiotoolbox;
-#[cfg(all(feature = "aac-decoder", not(any(target_os = "macos", windows))))]
-mod software;
+#[cfg(all(feature = "aac-decoder", not(target_os = "macos")))]
+mod he_aac;
 #[cfg(all(feature = "aac-decoder", not(any(target_os = "macos", windows))))]
 mod symphonia;
 #[cfg(all(feature = "aac-decoder", windows))]
@@ -29,21 +33,12 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(all(feature = "aac-decoder", target_os = "macos"))]
 use audiotoolbox::Decoder as Backend;
-#[cfg(all(feature = "aac-decoder", not(any(target_os = "macos", windows))))]
-use software::Decoder as Backend;
-#[cfg(all(feature = "aac-decoder", windows))]
-use windows_mf::Decoder as Backend;
+#[cfg(all(feature = "aac-decoder", not(target_os = "macos")))]
+use he_aac::Decoder as Backend;
 
-/// How many earlier access units [`NativeAacDecoder::decode_trailing`] replays
-/// before an HE-AAC one: the SBR filter banks and the HF generator reach back
-/// into the previous frame's core output, which overlaps the frame before it,
-/// and parametric stereo's decorrelator delays reach a little further.
-#[cfg(feature = "aac-decoder")]
-const HE_AAC_HISTORY: usize = 3;
-
-/// AAC access-unit decoder: AudioToolbox on macOS, Media Foundation on
-/// Windows, and on the native targets with no platform AAC decoder, such as
-/// Linux, Symphonia's decoder for AAC-LC and `rusty_aac`'s for HE-AAC.
+/// AAC access-unit decoder: AudioToolbox on macOS; elsewhere Media Foundation
+/// on Windows and Symphonia's decoder on the native targets with no platform
+/// AAC decoder, such as Linux, for AAC-LC, and `rusty_aac`'s for HE-AAC.
 ///
 /// Mono and stereo AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (SBR and parametric
 /// stereo, a mono core decoded to stereo) are accepted. HE-AAC decodes at its
@@ -57,12 +52,9 @@ pub struct NativeAacDecoder {
     /// Whether the backend has been seen to trail its input by one access
     /// unit; see [`NativeAacDecoder::decode_trailing`].
     trailing: bool,
-    /// The access units last decoded and their positions, oldest first, whose
-    /// state the next one needs; empty when the backend is fresh or was just
-    /// reset. At most `history` are kept.
-    previous: VecDeque<(Vec<u8>, u64)>,
-    /// How many earlier access units an access unit's PCM depends on.
-    history: usize,
+    /// The access unit last decoded and its position, whose overlap the next
+    /// one needs; `None` when the backend is fresh or was just reset.
+    previous: Option<(Vec<u8>, u64)>,
 }
 
 #[cfg(feature = "aac-decoder")]
@@ -80,11 +72,7 @@ impl NativeAacDecoder {
             channels: config.channels,
             limits,
             trailing: false,
-            previous: VecDeque::new(),
-            // An AAC-LC frame overlaps only the one before it. SBR runs its
-            // filter banks and envelopes on from earlier frames too, so
-            // HE-AAC needs those frames' core decoded correctly as well.
-            history: if config.has_sbr() { HE_AAC_HISTORY } else { 1 },
+            previous: None,
         })
     }
 
@@ -92,16 +80,15 @@ impl NativeAacDecoder {
     /// once the next unit arrives, as Media Foundation's decoder does.
     ///
     /// An AAC-LC frame's PCM depends only on its own access unit and the one
-    /// before it, and an HE-AAC frame's on [`HE_AAC_HISTORY`] before it, so
-    /// this starts the backend clean, feeds those units and the current one,
-    /// and pushes the current frame out by repeating its unit. The repeat's own
-    /// PCM is never emitted: the next call starts clean again. After a reset
-    /// there are no previous units, and the frame overlaps silence, as a clean
-    /// decoder's first frame does.
+    /// before it, so this starts the backend clean, feeds that pair, and pushes
+    /// the current frame out by repeating its unit. The repeat's own PCM is
+    /// never emitted: the next call starts clean again. After a reset there is
+    /// no previous unit, and the frame overlaps silence, as a clean decoder's
+    /// first frame does.
     fn decode_trailing(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
         self.backend.reset()?;
         let mut discarded = Vec::new();
-        for (previous, previous_position) in &self.previous {
+        if let Some((previous, previous_position)) = &self.previous {
             self.backend
                 .decode(previous, *previous_position, &mut discarded)?;
         }
@@ -130,22 +117,19 @@ impl AudioDecoder for NativeAacDecoder {
             self.backend.decode(&sample.data, position, &mut samples)?;
             // A backend that emits nothing for the first unit it is given is
             // holding that unit's frame back until the next one arrives.
-            if samples.is_empty() && self.previous.is_empty() {
+            if samples.is_empty() && self.previous.is_none() {
                 self.trailing = true;
                 self.decode_trailing(&sample.data, position, &mut samples)?;
             }
         }
-        let mut previous = if self.previous.len() >= self.history {
-            self.previous
-                .pop_front()
-                .map(|(previous, _)| previous)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut previous = self
+            .previous
+            .take()
+            .map(|(previous, _)| previous)
+            .unwrap_or_default();
         previous.clear();
         previous.extend_from_slice(&sample.data);
-        self.previous.push_back((previous, position));
+        self.previous = Some((previous, position));
         let frames = (samples.len() / channels) as u64;
         if frames != sample.decoded_range.len() {
             return Err(codec(format!(
@@ -163,7 +147,7 @@ impl AudioDecoder for NativeAacDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        self.previous.clear();
+        self.previous = None;
         self.backend.reset()
     }
 }
