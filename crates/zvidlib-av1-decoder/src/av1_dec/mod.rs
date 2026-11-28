@@ -1,6 +1,6 @@
 //! A dependency-free AV1 Main-profile decoder following the decoding process
 //! of the AV1 Bitstream & Decoding Process Specification (with its errata)
-//! for 8-bit 4:2:0 and monochrome streams.
+//! for 8- and 10-bit 4:2:0 and monochrome streams.
 //!
 //! The decoder is organized as the specification is: `header` parses the
 //! sequence and frame headers (sections 5.5 and 5.9), `tile`, `residual` and
@@ -105,8 +105,10 @@ pub(crate) struct RefSlot {
 pub(crate) struct DecodedPicture {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    /// Luma, then (unless monochrome) the two chroma planes.
-    pub(crate) planes: Vec<Vec<u8>>,
+    /// Luma, then (unless monochrome) the two chroma planes, at `bit_depth`.
+    pub(crate) planes: Vec<Vec<u16>>,
+    /// `BitDepth`: 8 or 10 bits per sample.
+    pub(crate) bit_depth: u8,
     pub(crate) monochrome: bool,
     pub(crate) subsampling_x: bool,
     pub(crate) subsampling_y: bool,
@@ -660,10 +662,8 @@ impl Decoder {
         DecodedPicture {
             width: w,
             height: h,
-            planes: planes
-                .into_iter()
-                .map(|p| p.into_iter().map(|v| v.min(255) as u8).collect())
-                .collect(),
+            planes,
+            bit_depth: seq.bit_depth,
             monochrome: seq.mono_chrome,
             subsampling_x: seq.subsampling_x,
             subsampling_y: seq.subsampling_y,
