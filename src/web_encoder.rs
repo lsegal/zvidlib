@@ -6,11 +6,13 @@
 //! the portable, synchronous [`crate::codec::VideoEncoder`] trait: that
 //! trait's `config()` must return a complete MP4 sample-entry `decoder_config`
 //! before any frame is encoded, but `WebCodecs` only reveals the real
-//! `av1C`/`hvcC`/`vpcC` description once the encoder emits its first chunk. Callers
+//! `av1C`/`avcC`/`hvcC`/`vpcC` description once the encoder emits its first chunk. Callers
 //! ([`crate::WasmMediaOutput`]) instead buffer chunks from this session and
 //! build the MP4 track configuration once that first chunk arrives.
 //!
-//! Scope for this bridge: AV1 Main, HEVC Main and VP9 profile 0 output from
+//! Scope for this bridge: AV1 Main, H.264 (High, Main or Constrained
+//! Baseline, whichever the browser offers), HEVC Main, VP8 and VP9 profile 0
+//! output from
 //! RGBA8, BGRA8, and YUV 4:2:0 planar 8-bit input frames, and AAC-LC audio
 //! output from interleaved f32 PCM. Broader video codec and pixel-format
 //! coverage is tracked as follow-up work.
@@ -42,7 +44,7 @@ use web_sys::{
 pub struct WebEncodedVideoChunk {
     pub data: Vec<u8>,
     pub is_sync: bool,
-    /// Complete `av1C`/`hvcC`/`vpcC` configuration box (size + fourcc + payload),
+    /// Complete `av1C`/`avcC`/`hvcC`/`vpcC` configuration box (size + fourcc + payload),
     /// present only on the first chunk a session ever emits.
     pub decoder_config: Option<Vec<u8>>,
 }
@@ -64,6 +66,10 @@ pub fn video_encode_capability(
     let supported = matches!(
         (codec, profile),
         (Codec::Av1, CodecProfile::Av1Main)
+            | (
+                Codec::H264,
+                CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
+            )
             | (Codec::Hevc, CodecProfile::HevcMain)
             | (Codec::Vp8, CodecProfile::Vp8)
             | (Codec::Vp9, CodecProfile::Vp9Profile0)
@@ -88,9 +94,8 @@ pub fn video_encode_capability(
     }
 }
 
-/// A lazily-driven `WebCodecs` encode session producing AV1 Main, HEVC Main or
-/// VP9 profile 0
-/// chunks from RGBA8 frames.
+/// A lazily-driven `WebCodecs` encode session producing AV1 Main, H.264, HEVC
+/// Main, VP8 or VP9 profile 0 chunks from RGBA8, BGRA8 or YUV 4:2:0 frames.
 pub struct WebVideoEncodeSession {
     encoder: JsVideoEncoder,
     codec: Codec,
@@ -109,8 +114,8 @@ pub struct WebVideoEncodeSession {
 }
 
 impl WebVideoEncodeSession {
-    /// Opens a session targeting `codec` (AV1 Main, HEVC Main, VP8 or VP9
-    /// profile 0) at `width`x`height` and `timescale / frame_duration` frames
+    /// Opens a session targeting `codec` (AV1 Main, H.264, HEVC Main, VP8 or
+    /// VP9 profile 0) at `width`x`height` and `timescale / frame_duration` frames
     /// a second, timestamps and durations given in microseconds.
     pub async fn open(
         codec: Codec,
@@ -129,28 +134,36 @@ impl WebVideoEncodeSession {
         )
         .unwrap_or(62);
         let vp9_codec_string = format!("vp09.00.{vp9_level:02}.08");
-        let initial_codec_string = match codec {
-            Codec::Av1 => "av01.0.00M.08",
+        let candidates: Vec<String> = match codec {
+            Codec::Av1 => vec!["av01.0.00M.08".to_owned()],
+            // High, Main, then Constrained Baseline at the level the frame
+            // size and rate need: the first one the browser can encode wins,
+            // and the `avcC` it emits records which that was.
+            Codec::H264 => {
+                let level = crate::avc_level::pick_level(width, height, timescale, frame_duration)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Unsupported,
+                            "the frame size and rate exceed every H.264 level",
+                        )
+                    })?;
+                crate::avc_level::codec_strings(level).into()
+            }
             // Main profile, tier L, level 3.1, no constraint flags. Only a
             // starting point for `configure()`: like AV1, the real profile
             // and level are read back from what the encoder actually emits.
-            Codec::Hevc => "hev1.1.6.L93.B0",
-            Codec::Vp8 => "vp8",
-            Codec::Vp9 => vp9_codec_string.as_str(),
-            // Uncompressed video, H.264, the audio codecs, and any codec a
-            // later zvidlib-core adds.
+            Codec::Hevc => vec!["hev1.1.6.L93.B0".to_owned()],
+            Codec::Vp8 => vec!["vp8".to_owned()],
+            Codec::Vp9 => vec![vp9_codec_string],
+            // Uncompressed video, the audio codecs, and any codec a later
+            // zvidlib-core adds.
             _ => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "the WebCodecs video encoder bridge only supports AV1, HEVC, VP8 and VP9",
+                    "the WebCodecs video encoder bridge only supports AV1, H.264, HEVC, VP8 and VP9",
                 ));
             }
         };
-
-        let config = JsVideoEncoderConfig::new(initial_codec_string, height, width);
-        if let Some(bitrate) = bitrate_bits_per_second {
-            config.set_bitrate(bitrate);
-        }
 
         // `configure()` only ever synchronously validates the shape of the
         // config; a codec/profile the browser cannot actually encode is
@@ -159,17 +172,36 @@ impl WebVideoEncodeSession {
         // unsupported codec (e.g. no HEVC software encoder) surfaces here as
         // a normal error rather than as a "closed codec" failure on the
         // first `encode()` call.
-        let support: VideoEncoderSupport =
-            JsFuture::from(js_to_promise(JsVideoEncoder::is_config_supported(&config)))
-                .await
-                .map_err(|error| normalize_js_error(error, "querying WebCodecs encoder support"))?
-                .unchecked_into();
-        if !support.get_supported().unwrap_or(false) {
+        let mut supported_config = None;
+        for codec_string in &candidates {
+            let config = JsVideoEncoderConfig::new(codec_string, height, width);
+            if let Some(bitrate) = bitrate_bits_per_second {
+                config.set_bitrate(bitrate);
+            }
+            if codec == Codec::H264 {
+                set_avc_bitstream_format(&config)?;
+            }
+            let support: VideoEncoderSupport =
+                JsFuture::from(js_to_promise(JsVideoEncoder::is_config_supported(&config)))
+                    .await
+                    .map_err(|error| {
+                        normalize_js_error(error, "querying WebCodecs encoder support")
+                    })?
+                    .unchecked_into();
+            if support.get_supported().unwrap_or(false) {
+                supported_config = Some(config);
+                break;
+            }
+        }
+        let Some(config) = supported_config else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                format!("this browser cannot encode {initial_codec_string} via WebCodecs"),
+                format!(
+                    "this browser cannot encode {} via WebCodecs",
+                    candidates.join(" or ")
+                ),
             ));
-        }
+        };
 
         let pending_chunks: Rc<RefCell<VecDeque<(EncodedVideoChunk, EncodedVideoChunkMetadata)>>> =
             Rc::new(RefCell::new(VecDeque::new()));
@@ -179,7 +211,7 @@ impl WebVideoEncodeSession {
         let output_chunks = Rc::clone(&pending_chunks);
         let output_waker = Rc::clone(&waker);
         // AV1's sequence header travels in-band in the chunk's own bytes
-        // (see `av1c_from_bitstream`), but HEVC's parameter sets are
+        // (see `av1c_from_bitstream`), but H.264's and HEVC's parameter sets are
         // genuinely out-of-band, so `metadata` is kept alongside the chunk
         // for `take_ready_chunk` to read `decoderConfig.description` from.
         // It is typed here rather than checked later: a WebIDL dictionary
@@ -329,18 +361,20 @@ impl WebVideoEncodeSession {
 
         // AV1's sequence header travels in-band in the bitstream, so the
         // real `av1C` is derived from the key chunk's own bytes, and so is
-        // VP9's color description for its `vpcC`. HEVC's
-        // parameter sets are genuinely out-of-band, so its `hvcC` is instead
-        // read from `EncodedVideoChunkMetadata.decoderConfig.description`.
+        // VP9's color description for its `vpcC`. H.264's and HEVC's
+        // parameter sets are genuinely out-of-band in the `avc`/`hevc`
+        // bitstream formats, so their `avcC`/`hvcC` are instead read from
+        // `EncodedVideoChunkMetadata.decoderConfig.description`.
         // VP8 has no configuration record at all: its key frames carry
         // everything a decoder needs.
         let decoder_config = if !self.emitted_config && is_sync {
             let config = match self.codec {
                 Codec::Av1 => av1c_from_bitstream(&data),
-                Codec::Hevc => hvcc_from_metadata(&metadata),
+                Codec::H264 => config_box_from_metadata(&metadata, b"avcC"),
+                Codec::Hevc => config_box_from_metadata(&metadata, b"hvcC"),
                 Codec::Vp8 => Some(Vec::new()),
                 Codec::Vp9 => zvidlib_vp9_syntax::vpcc_from_key_frame(&data, self.vp9_level),
-                // The encoder is only ever configured for the four above.
+                // The encoder is only ever configured for the five above.
                 _ => None,
             };
             config.inspect(|_| {
@@ -854,19 +888,37 @@ fn av1c_from_bitstream(data: &[u8]) -> Option<Vec<u8>> {
     Some(wrap_box(b"av1C", &payload))
 }
 
-/// Builds a complete `hvcC` box from a key chunk's `EncodedVideoChunkMetadata`.
+/// Builds a complete `avcC` or `hvcC` box from a key chunk's
+/// `EncodedVideoChunkMetadata`.
 ///
-/// Unlike AV1, `WebCodecs` gives HEVC's parameter sets to the caller
-/// out-of-band: the first key chunk's metadata carries a `decoderConfig`
-/// whose `description` is exactly the `HEVCDecoderConfigurationRecord`
+/// Unlike AV1, `WebCodecs` gives H.264's and HEVC's parameter sets to the
+/// caller out-of-band: in the `avc`/`hevc` bitstream formats the first key
+/// chunk's metadata carries a `decoderConfig` whose `description` is exactly
+/// the `AVCDecoderConfigurationRecord` or `HEVCDecoderConfigurationRecord`
 /// payload (see `codec_config::derive_codec_string`'s `hvcC` parse), so this
 /// wraps that payload with its box header rather than scanning the
 /// bitstream.
-fn hvcc_from_metadata(metadata: &EncodedVideoChunkMetadata) -> Option<Vec<u8>> {
+fn config_box_from_metadata(
+    metadata: &EncodedVideoChunkMetadata,
+    fourcc: &[u8; 4],
+) -> Option<Vec<u8>> {
     let decoder_config = metadata.get_decoder_config()?;
     let description = decoder_config.get_description()?;
     let bytes = js_sys::Uint8Array::new(&description).to_vec();
-    Some(wrap_box(b"hvcC", &bytes))
+    Some(wrap_box(fourcc, &bytes))
+}
+
+/// Asks the H.264 encoder for the `avc` bitstream format: length-prefixed NAL
+/// units with the SPS and PPS in `decoderConfig.description`, which is what an
+/// MP4 `avc1` track stores, rather than Annex B start codes with in-band
+/// parameter sets. web-sys has no binding for `VideoEncoderConfig.avc`, so the
+/// dictionary member is set directly.
+fn set_avc_bitstream_format(config: &JsVideoEncoderConfig) -> Result<()> {
+    let avc = js_sys::Object::new();
+    js_sys::Reflect::set(&avc, &JsValue::from_str("format"), &JsValue::from_str("avc"))
+        .and_then(|_| js_sys::Reflect::set(config, &JsValue::from_str("avc"), &avc))
+        .map(|_| ())
+        .map_err(|error| normalize_js_error(error, "setting the H.264 bitstream format"))
 }
 
 /// Scans a raw "low overhead bitstream format" OBU stream (AV1 §5.2) for its

@@ -720,13 +720,15 @@ impl WasmCreateOptions {
     }
 
     /// The browser video codec for [`WasmVideoStream::put`]: `"av1"`
-    /// (default), `"hevc"`, `"vp8"` or `"vp9"`, each encoded through
-    /// `WebCodecs` `VideoEncoder`. WebM permits no HEVC and MP4 has no widely
-    /// supported mapping for VP8, so an `"mp4"` output takes `"av1"`, `"hevc"`
-    /// or `"vp9"` and a `"webm"` output `"av1"`, `"vp8"` or `"vp9"`.
+    /// (default), `"h264"`, `"hevc"`, `"vp8"` or `"vp9"`, each encoded through
+    /// `WebCodecs` `VideoEncoder`. WebM permits no H.264 or HEVC and MP4 has no
+    /// widely supported mapping for VP8, so an `"mp4"` output takes `"av1"`,
+    /// `"h264"`, `"hevc"` or `"vp9"` and a `"webm"` output `"av1"`, `"vp8"` or
+    /// `"vp9"`.
     #[wasm_bindgen(getter, js_name = videoCodec)]
     pub fn video_codec(&self) -> String {
         match self.video_codec {
+            Codec::H264 => "h264".to_owned(),
             Codec::Hevc => "hevc".to_owned(),
             Codec::Vp8 => "vp8".to_owned(),
             Codec::Vp9 => "vp9".to_owned(),
@@ -738,6 +740,13 @@ impl WasmCreateOptions {
     pub fn set_video_codec(&mut self, value: String) -> Result<(), JsValue> {
         self.video_codec = match value.as_str() {
             "av1" => Codec::Av1,
+            "h264" if self.container == Container::WebM => {
+                return Err(js_error(
+                    ErrorKind::Unsupported,
+                    "WebM permits only VP8, VP9 or AV1 video; write H.264 to an mp4 output",
+                ));
+            }
+            "h264" => Codec::H264,
             "hevc" if self.container == Container::WebM => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
@@ -1176,8 +1185,8 @@ pub fn seek_latency_budget_ms() -> f64 {
 }
 
 /// Reports whether this browser's `WebCodecs` bridge can encode AV1 Main,
-/// HEVC Main, VP8 or VP9 profile 0 video: `codec` is `"av1"` (the default),
-/// `"hevc"`, `"vp8"` or `"vp9"`.
+/// H.264, HEVC Main, VP8 or VP9 profile 0 video: `codec` is `"av1"` (the
+/// default), `"h264"`, `"hevc"`, `"vp8"` or `"vp9"`.
 ///
 /// `hardware` accepts `"require"`, `"prefer"` (the default), or `"avoid"`,
 /// mirroring [`crate::HardwarePreference`]. This is a synchronous,
@@ -1203,6 +1212,9 @@ pub fn video_encode_support(
     };
     let (codec, profile) = match codec.as_deref() {
         None | Some("av1") => (Codec::Av1, CodecProfile::Av1Main),
+        // Constrained Baseline is the profile every WebCodecs H.264 encoder
+        // offers; a session asks for High or Main first where it can.
+        Some("h264") => (Codec::H264, CodecProfile::H264Baseline),
         Some("hevc") => (Codec::Hevc, CodecProfile::HevcMain),
         Some("vp8") => (Codec::Vp8, CodecProfile::Vp8),
         Some("vp9") => (Codec::Vp9, CodecProfile::Vp9Profile0),
