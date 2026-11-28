@@ -1215,7 +1215,7 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::Unsupported);
             return;
         }
-        let session = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
+        let mut session = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
             .await
             .unwrap();
         assert!(!session.is_software());
