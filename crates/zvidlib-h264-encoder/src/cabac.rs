@@ -325,10 +325,10 @@ impl CabacWriter {
     }
 }
 
-/// The `cabac_zero_word`s to append to a slice of `rbsp_bytes` (counting its
-/// one-byte NAL header) holding `bins` bins in a picture of `macroblocks`
-/// macroblocks, so the bin count stays within section 7.4.2.10's bound:
-/// at most 32/3 bins per byte plus 96 per macroblock. Each word adds three
+/// The `cabac_zero_word`s to append to a slice NAL unit of `nal_bytes`
+/// holding `bins` bins in a picture of `macroblocks` macroblocks, so the bin
+/// count stays within section 7.4.2.10's bound: at most 32/3 bins per byte
+/// plus 96 per macroblock. Each word adds three
 /// bytes once emulation prevention escapes it.
 pub(crate) fn cabac_zero_words(bins: u64, nal_bytes: u64, macroblocks: u64) -> u64 {
     let allowed = |bytes: u64| 32 * bytes / 3 + 96 * macroblocks;
@@ -381,6 +381,9 @@ mod tests {
         let words = cabac_zero_words(4000, 100, 4);
         let bytes = 100 + 3 * words;
         assert!(4000 <= 32 * bytes / 3 + 384, "{words} words");
-        assert!(4000 > 32 * (bytes - 3) / 3 + 384, "{words} words is not the fewest");
+        assert!(
+            4000 > 32 * (bytes - 3) / 3 + 384,
+            "{words} words is not the fewest"
+        );
     }
 }

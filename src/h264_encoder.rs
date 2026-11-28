@@ -1,6 +1,6 @@
 //! H.264/AVC encoding through the platform encoders (#716), VideoToolbox on
 //! macOS and Media Foundation on Windows, in the same order the HEVC factory
-//! tries them, and then the pure-Rust Constrained Baseline encoder (#718) as
+//! tries them, and then the pure-Rust Baseline and Main encoder (#718) as
 //! the last fallback, as the HEVC factory falls back to its software encoder.
 
 use crate::{
@@ -27,8 +27,10 @@ use crate::{
 ///
 /// zvidlib's own pure-Rust encoder (`zvidlib-h264-encoder`) is the last
 /// fallback: `Prefer` uses it where no platform encoder takes a configuration,
-/// as on Linux, and `Avoid` uses it first. It writes Constrained Baseline, so
-/// it takes [`CodecProfile::H264Baseline`] only, with limited-range `Rgba8` or
+/// as on Linux, and `Avoid` uses it first. It takes
+/// [`CodecProfile::H264Baseline`], which it writes as Constrained Baseline
+/// with CAVLC, and [`CodecProfile::H264Main`], which it writes with CABAC, but
+/// not [`CodecProfile::H264High`], with limited-range `Rgba8` or
 /// `Bgra8` input at even dimensions, and besides the target-bitrate forms it
 /// takes an empty configuration (QP 26) or one byte of fixed QP from 0 to 51.
 /// `Avoid` falls back to Windows' software Media Foundation encoder for what
@@ -455,7 +457,13 @@ mod tests {
         // Never under `Require`, and never for the profiles it does not write.
         let require = baseline(HardwarePreference::Require, vec![30]);
         assert!(!factory.capability(&require).is_supported());
-        let main = config(HardwarePreference::Prefer, vec![30]);
-        assert!(!factory.capability(&main).is_supported());
+        let high = config(HardwarePreference::Prefer, vec![30]);
+        assert!(!factory.capability(&high).is_supported());
+        let mut main = high.clone();
+        main.profile = CodecProfile::H264Main;
+        assert_eq!(factory.capability(&main), software);
+        let encoder = factory.create(&main, &Limits::default()).unwrap();
+        assert_eq!(encoder.backend_name(), "zvidlib");
+        assert_eq!(encoder.config().decoder_config[9], 77, "Main profile");
     }
 }

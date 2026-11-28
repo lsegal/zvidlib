@@ -94,9 +94,19 @@ struct ChromaResidual {
 enum Block {
     LumaDc,
     /// The 4x4 luma block at `(bx, by)`, Intra16x16 AC when `ac`.
-    Luma { bx: usize, by: usize, ac: bool },
-    ChromaDc { component: usize },
-    ChromaAc { component: usize, bx: usize, by: usize },
+    Luma {
+        bx: usize,
+        by: usize,
+        ac: bool,
+    },
+    ChromaDc {
+        component: usize,
+    },
+    ChromaAc {
+        component: usize,
+        bx: usize,
+        by: usize,
+    },
 }
 
 /// How a macroblock is coded.
@@ -536,7 +546,12 @@ impl PictureCoder<'_> {
 
     /// How many of the left and top neighbors are available and satisfy
     /// `condition`: the `ctxIdxInc` of several macroblock-level flags.
-    fn neighbor_count(&self, mbx: usize, mby: usize, condition: impl Fn(&MbState) -> bool) -> usize {
+    fn neighbor_count(
+        &self,
+        mbx: usize,
+        mby: usize,
+        condition: impl Fn(&MbState) -> bool,
+    ) -> usize {
         let (x, y) = (mbx as isize, mby as isize);
         [self.state(x - 1, y), self.state(x, y - 1)]
             .into_iter()
@@ -798,12 +813,18 @@ impl PictureCoder<'_> {
         let (x, y) = (mbx as isize, mby as isize);
         let dc_neighbors = |bit: u8| {
             let flag = |s: &MbState| u8::from(s.coded_dc & bit != 0);
-            (self.state(x - 1, y).map(flag), self.state(x, y - 1).map(flag))
+            (
+                self.state(x - 1, y).map(flag),
+                self.state(x, y - 1).map(flag),
+            )
         };
         let (cat, (left, top)) = match block {
             Block::LumaDc if self.cabac.is_some() => (BlockCat::LumaDc, dc_neighbors(1)),
             // CAVLC predicts the DC block from block 0's neighbors.
-            Block::LumaDc => (BlockCat::LumaDc, self.luma_neighbors(current, mbx, mby, 0, 0)),
+            Block::LumaDc => (
+                BlockCat::LumaDc,
+                self.luma_neighbors(current, mbx, mby, 0, 0),
+            ),
             Block::Luma { bx, by, ac } => (
                 if ac {
                     BlockCat::LumaAc
@@ -910,13 +931,7 @@ impl PictureCoder<'_> {
             if in_p_slice {
                 cabac.decision(ctx::MB_TYPE_P, true); // the intra prefix
             }
-            cabac.intra16_mb_type(
-                !in_p_slice,
-                type_inc,
-                mode as u8,
-                chroma.cbp,
-                luma.cbp != 0,
-            );
+            cabac.intra16_mb_type(!in_p_slice, type_inc, mode as u8, chroma.cbp, luma.cbp != 0);
             cabac.intra_chroma_pred_mode(chroma_inc, chroma_mode as u8);
             cabac.zero_mb_qp_delta();
         } else {

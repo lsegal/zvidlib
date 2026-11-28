@@ -168,8 +168,8 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp} (CABAC {cabac}): frame {index} differs from the reconstruction first \
-                 at sample {first} (luma row {}, column {})",
+                "{width}x{height} qp {qp} (CABAC {cabac}): frame {index} differs from the \
+                 reconstruction first at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );

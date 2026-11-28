@@ -110,7 +110,10 @@ impl VideoEncoderFactory for H264EncoderFactory {
         if c.codec != Codec::H264 {
             return CodecSupport::UnsupportedCodec;
         }
-        if !matches!(c.profile, CodecProfile::H264Baseline | CodecProfile::H264Main) {
+        if !matches!(
+            c.profile,
+            CodecProfile::H264Baseline | CodecProfile::H264Main
+        ) {
             return CodecSupport::UnsupportedProfile;
         }
         if c.hardware == HardwarePreference::Require {
