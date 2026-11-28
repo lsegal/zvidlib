@@ -47,3 +47,39 @@ presentation length plus 333 frames, and the last full window. The samples are
 interleaved little-endian `f32`, 36,864 bytes in all. It must only ever be
 regenerated with Symphonia, on Linux; a platform decoder is compared against it
 by signal-to-noise ratio, since AAC decoders are not bit-exact with each other.
+
+The HE-AAC fixtures are what `tests/native_he_aac_decoder.rs` holds every
+`NativeAacDecoder` backend to on HE-AAC v1 and v2 (#702). They share a 2.048 s
+44.1 kHz source with a tremolo tone, a 5 kHz tone and high-passed pink noise in
+the SBR band, its right channel delayed seven samples, generated with
+
+```sh
+ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2.048" \
+  -f lavfi -i "anoisesrc=color=pink:sample_rate=44100:duration=2.048:amplitude=0.2:seed=7" \
+  -f lavfi -i "sine=frequency=5000:sample_rate=44100:duration=2.048" \
+  -filter_complex "[0]volume=0.4,tremolo=f=5:d=0.6[s];[1]highpass=f=6000[n];[2]volume=0.15[h];\
+[s][n][h]amix=inputs=3:normalize=0,aformat=channel_layouts=mono,asplit=2[l][r0];\
+[r0]adelay=7[r];[l][r]join=inputs=2:channel_layout=stereo[a]" -map "[a]" source.wav
+```
+
+- `aac_he_v1_stereo_44k.m4a` is AudioToolbox's HE-AAC through FFmpeg
+  (`ffmpeg -i source.wav -c:a aac_at -profile:a 4 -b:a 40k -movflags +faststart`):
+  the backward-compatible SBR extension, a sample entry and timescale at the
+  44.1 kHz output rate, and an edit list trimming 2112 frames of priming.
+  FFmpeg gave one sample-table entry a duration of 1843 ticks where its
+  access unit decodes to 2048 frames like every other; that one entry was
+  patched to 2048 in place.
+- `aac_he_v2_44k.m4a` is AudioToolbox's own HE-AAC v2
+  (`afconvert -f m4af -d aacp -b 24000 source.wav`): a mono core with the SBR
+  and PS extensions, a sample entry and timescale at the 22.05 kHz core rate
+  that still gives two channels, and no edit list.
+- `aac_he_v1_implicit_44k.m4a` is the first fixture remuxed through ADTS by
+  FFmpeg (`-c copy -f adts`, then `-c copy` back to MP4), which leaves a plain
+  AAC-LC configuration whose SBR only the 44.1 kHz sample entry gives away.
+
+`aac_he_reference.bin` holds FFmpeg's decode of three 1024-frame windows of
+each HE-AAC fixture's presentation, written by
+`tools/aac_he_reference/make_reference.py`, which describes the format.
+FFmpeg decodes every access unit in order with no trimming of its own, and the
+script applies each fixture's edit list. As above, FFmpeg is only the offline
+reference and is not a build, test, or runtime dependency.
