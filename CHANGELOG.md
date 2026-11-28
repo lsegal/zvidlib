@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.3 - 2026-11-28
+
 - zvidlib can now write H.264 video without a platform encoder (issue #718). `native_h264_video_encoder_factory` falls back to a new pure-Rust Constrained Baseline encoder (the `zvidlib-h264-encoder` crate, behind the `h264-encoder` feature) where no platform encoder takes a configuration, and uses it first under `HardwarePreference::Avoid`. It runs natively on every platform and is the whole factory in WebAssembly builds, so `put(n)` with `Codec::H264` and `HardwarePreference::Avoid` now writes an MP4 that browsers, QuickTime and FFmpeg play, with the audio aligned to it. It takes `CodecProfile::H264Baseline` with limited-range `Rgba8` or `Bgra8` frames of even dimensions, codes IDR key frames and P frames with quarter-sample motion compensation and CAVLC, and puts its parameter sets in an `avcC` box for the MP4 muxer's `avc1` track. Its configuration takes the same forms as the VP8 encoder's: empty for the default quality, one byte for a fixed QP from 0 to 51, or a target bit rate optionally followed by a keyframe interval. Unlike the platform encoders it also takes a fixed QP, but only the Baseline profile; Windows still falls back to Media Foundation's software encoder under `Avoid` for Main and High.
 
 ## 0.5.2 - 2026-11-28
