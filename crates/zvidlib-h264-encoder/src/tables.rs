@@ -115,15 +115,15 @@ pub(crate) const COEFF_TOKEN: [[Vlc; 68]; 4] = [
         ],
         [
             1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4,
-            11, 14, 5, 4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13,
-            8, 15, 1, 9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8,
+            11, 14, 5, 4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8,
+            15, 1, 9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8,
         ],
     ),
     vlc_table(
         [
-            2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6,
-            11, 9, 9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13,
-            12, 13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14,
+            2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11,
+            9, 9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12,
+            13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14,
         ],
         [
             3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8,
@@ -165,9 +165,7 @@ const fn fixed_length_coeff_token() -> [Vlc; 68] {
 
 /// `coeff_token` for chroma DC (`nC == -1`), indexed like [`COEFF_TOKEN`].
 pub(crate) const CHROMA_DC_COEFF_TOKEN: [Vlc; 20] = vlc_table(
-    [
-        2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7,
-    ],
+    [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7],
     [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0],
 );
 
@@ -243,7 +241,10 @@ mod tests {
     fn assert_prefix_free(name: &str, table: &[Vlc]) {
         let codes: Vec<Vlc> = table.iter().copied().filter(|&(len, _)| len > 0).collect();
         for (i, &(la, va)) in codes.iter().enumerate() {
-            assert!(u32::from(va) < 1 << la, "{name}: code {i} overflows its length");
+            assert!(
+                u32::from(va) < 1 << la,
+                "{name}: code {i} overflows its length"
+            );
             for (j, &(lb, vb)) in codes.iter().enumerate() {
                 if i == j {
                     continue;
@@ -267,7 +268,11 @@ mod tests {
         assert_prefix_free("chroma DC coeff_token", &CHROMA_DC_COEFF_TOKEN);
         for (n, table) in TOTAL_ZEROS.iter().enumerate() {
             assert_prefix_free(&format!("total_zeros[{n}]"), table);
-            assert_eq!(table.len(), 16 - n, "total_zeros[{n}] covers 0..=15-TotalCoeff");
+            assert_eq!(
+                table.len(),
+                16 - n,
+                "total_zeros[{n}] covers 0..=15-TotalCoeff"
+            );
         }
         for (n, table) in CHROMA_DC_TOTAL_ZEROS.iter().enumerate() {
             assert_prefix_free(&format!("chroma DC total_zeros[{n}]"), table);

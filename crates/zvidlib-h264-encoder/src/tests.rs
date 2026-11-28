@@ -30,8 +30,11 @@ pub(crate) fn moving_picture(width: usize, height: usize, index: usize) -> Pictu
             let texture = 128.0 + 60.0 * (fx * 0.21).sin() * (fy * 0.13).cos() + (fx + fy) * 0.2;
             let square = (x as isize - 10 - index as isize * 3).rem_euclid(pw as isize) < 14
                 && (y as isize - 6 - index as isize * 2).rem_euclid(ph as isize) < 12;
-            picture.y.data[y * pw + x] =
-                if square { 235 } else { texture.clamp(16.0, 235.0) as u8 };
+            picture.y.data[y * pw + x] = if square {
+                235
+            } else {
+                texture.clamp(16.0, 235.0) as u8
+            };
         }
     }
     for y in 0..ph / 2 {
@@ -48,8 +51,18 @@ pub(crate) fn moving_picture(width: usize, height: usize, index: usize) -> Pictu
 pub(crate) fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
     let mut child = Command::new("ffmpeg")
         .args([
-            "-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "-", "-f", "rawvideo",
-            "-pix_fmt", "yuv420p", "-",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "h264",
+            "-i",
+            "-",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -69,7 +82,11 @@ pub(crate) fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<V
         String::from_utf8_lossy(&output.stderr)
     );
     let frame = width * height * 3 / 2;
-    assert_eq!(output.stdout.len() % frame, 0, "ffmpeg returned a partial frame");
+    assert_eq!(
+        output.stdout.len() % frame,
+        0,
+        "ffmpeg returned a partial frame"
+    );
     output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
 }
 
@@ -96,7 +113,13 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     stream
 }
 
-fn encode_and_compare(width: usize, height: usize, frames: usize, keyframe_interval: usize, qp: u8) {
+fn encode_and_compare(
+    width: usize,
+    height: usize,
+    frames: usize,
+    keyframe_interval: usize,
+    qp: u8,
+) {
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
@@ -109,13 +132,25 @@ fn encode_and_compare(width: usize, height: usize, frames: usize, keyframe_inter
         let source = moving_picture(width, height, index);
         let (nal, _) = encoder.encode(&source, index % keyframe_interval == 0, qp);
         units.push(nal);
-        expected.push(cropped(encoder.reference().expect("reconstruction"), width, height));
+        expected.push(cropped(
+            encoder.reference().expect("reconstruction"),
+            width,
+            height,
+        ));
     }
     let decoded = ffmpeg_decode(&annex_b(&units), width, height);
-    assert_eq!(decoded.len(), frames, "ffmpeg decoded a different frame count");
+    assert_eq!(
+        decoded.len(),
+        frames,
+        "ffmpeg decoded a different frame count"
+    );
     for (index, (decoded, expected)) in decoded.iter().zip(&expected).enumerate() {
         if decoded != expected {
-            let first = decoded.iter().zip(expected).position(|(a, b)| a != b).unwrap();
+            let first = decoded
+                .iter()
+                .zip(expected)
+                .position(|(a, b)| a != b)
+                .unwrap();
             panic!(
                 "{width}x{height} qp {qp}: frame {index} differs from the reconstruction first \
                  at sample {first} (luma row {}, column {})",
@@ -140,4 +175,3 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
     }
     encode_and_compare(70, 38, 10, 4, 22);
 }
-

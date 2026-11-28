@@ -210,7 +210,10 @@ mod tests {
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
-        assert_eq!(u32::from_be_bytes(avcc[..4].try_into().unwrap()) as usize, avcc.len());
+        assert_eq!(
+            u32::from_be_bytes(avcc[..4].try_into().unwrap()) as usize,
+            avcc.len()
+        );
         assert_eq!(&avcc[8..12], &[1, 66, 0xC0, 12]);
         assert_eq!(avcc[16] & 0x1F, 7, "the record's first unit is the SPS");
     }

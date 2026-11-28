@@ -11,7 +11,7 @@ use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cavlc::write_block;
 use crate::params::LOG2_MAX_FRAME_NUM;
 use crate::predict::{
-    ChromaMode, Intra16Mode, Neighbors, Plane, chroma_mc, intra_chroma, intra16, luma_mc,
+    ChromaMode, Intra16Mode, LumaReference, Neighbors, Plane, chroma_mc, intra_chroma, intra16,
 };
 use crate::tables::{INTER_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, chroma_qp};
 use crate::transform::{
@@ -114,9 +114,12 @@ impl FrameEncoder {
         if idr {
             self.frame_num = 0;
         }
+        let reference = if idr { None } else { self.reference.as_ref() };
+        let luma_reference = reference.map(|picture| LumaReference::new(&picture.y));
         let mut picture = PictureCoder {
             source,
-            reference: if idr { None } else { self.reference.as_ref() },
+            reference,
+            luma_reference: luma_reference.as_ref(),
             recon: Picture::new(self.mb_width, self.mb_height),
             states: vec![MbState::default(); self.mb_width * self.mb_height],
             mb_width: self.mb_width,
@@ -178,14 +181,6 @@ fn satd(source: &[u8], prediction: &[u8], width: usize) -> u32 {
     total
 }
 
-fn sad(source: &[u8], prediction: &[u8]) -> u32 {
-    source
-        .iter()
-        .zip(prediction)
-        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
-        .sum()
-}
-
 fn read_block<const N: usize, const S: usize>(plane: &Plane, x0: usize, y0: usize) -> [u8; S] {
     let mut out = [0u8; S];
     for y in 0..N {
@@ -222,9 +217,9 @@ fn reconstruct_4x4(
     by: usize,
 ) {
     inverse_4x4(block);
-    for i in 0..16 {
+    for (i, residual) in block.iter().enumerate() {
         let at = (by * 4 + i / 4) * width + bx * 4 + i % 4;
-        recon[at] = (i32::from(prediction[at]) + block[i]).clamp(0, 255) as u8;
+        recon[at] = (i32::from(prediction[at]) + residual).clamp(0, 255) as u8;
     }
 }
 
@@ -308,8 +303,13 @@ fn code_chroma(
     for component in 0..2 {
         let mut dc = [0i32; 4];
         for (index, levels) in result.ac[component].iter_mut().enumerate() {
-            let mut block =
-                residual_4x4(source[component], prediction[component], 8, index % 2, index / 2);
+            let mut block = residual_4x4(
+                source[component],
+                prediction[component],
+                8,
+                index % 2,
+                index / 2,
+            );
             forward_4x4(&mut block);
             dc[index] = block[0];
             quantize_4x4(&mut block, qpc, intra, true);
@@ -350,6 +350,8 @@ fn code_chroma(
 struct PictureCoder<'a> {
     source: &'a Picture,
     reference: Option<&'a Picture>,
+    /// The reference's interpolated luma, for motion search and compensation.
+    luma_reference: Option<&'a LumaReference>,
     recon: Picture,
     states: Vec<MbState>,
     mb_width: usize,
@@ -396,7 +398,9 @@ impl PictureCoder<'_> {
         let (x, y) = (mbx as isize, mby as isize);
         let a = self.state(x - 1, y);
         let b = self.state(x, y - 1);
-        let c = self.state(x + 1, y - 1).or_else(|| self.state(x - 1, y - 1));
+        let c = self
+            .state(x + 1, y - 1)
+            .or_else(|| self.state(x - 1, y - 1));
         let info = |n: Option<&MbState>| match n {
             Some(s) if !s.intra => (true, s.mv),
             _ => (false, (0, 0)),
@@ -476,10 +480,17 @@ impl PictureCoder<'_> {
         ]
     }
 
-    fn inter_prediction(&self, mbx: usize, mby: usize, mv: (i32, i32)) -> ([u8; 256], [[u8; 64]; 2]) {
+    fn inter_prediction(
+        &self,
+        mbx: usize,
+        mby: usize,
+        mv: (i32, i32),
+    ) -> ([u8; 256], [[u8; 64]; 2]) {
         let reference = self.reference.expect("inter prediction needs a reference");
         let mut luma = [0u8; 256];
-        luma_mc(&reference.y, mbx * 16, mby * 16, mv, &mut luma);
+        self.luma_reference
+            .expect("a reference has interpolated luma")
+            .predict(mbx * 16, mby * 16, mv, &mut luma);
         let mut chroma = [[0u8; 64]; 2];
         chroma_mc(&reference.cb, mbx * 8, mby * 8, mv, &mut chroma[0]);
         chroma_mc(&reference.cr, mbx * 8, mby * 8, mv, &mut chroma[1]);
@@ -542,23 +553,31 @@ impl PictureCoder<'_> {
         predictor: (i32, i32),
         skip_mv: (i32, i32),
     ) -> ((i32, i32), u32) {
-        let reference = self.reference.expect("motion search needs a reference");
+        let reference = self
+            .luma_reference
+            .expect("motion search needs a reference");
         let lambda = self.lambda;
         let mut prediction = [0u8; 256];
-        let rate = |mv: (i32, i32)| {
-            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
+        let rate =
+            |mv: (i32, i32)| lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1));
+        let clamp = |mv: (i32, i32)| {
+            (
+                mv.0.clamp(-MV_LIMIT, MV_LIMIT),
+                mv.1.clamp(-MV_LIMIT, MV_LIMIT),
+            )
         };
-        let clamp = |mv: (i32, i32)| (mv.0.clamp(-MV_LIMIT, MV_LIMIT), mv.1.clamp(-MV_LIMIT, MV_LIMIT));
-        let integer_cost = |mv: (i32, i32), prediction: &mut [u8; 256]| {
-            luma_mc(&reference.y, mbx * 16, mby * 16, mv, prediction);
-            sad(source, prediction) + rate(mv)
-        };
+        let integer_cost =
+            |mv: (i32, i32)| reference.integer_sad(mbx * 16, mby * 16, mv, source) + rate(mv);
         let round = |v: i32| ((v + 2) >> 2) << 2;
         let (x, y) = (mbx as isize, mby as isize);
         let mut candidates = vec![(0, 0), skip_mv, predictor];
-        for neighbor in [self.state(x - 1, y), self.state(x, y - 1), self.state(x + 1, y - 1)]
-            .into_iter()
-            .flatten()
+        for neighbor in [
+            self.state(x - 1, y),
+            self.state(x, y - 1),
+            self.state(x + 1, y - 1),
+        ]
+        .into_iter()
+        .flatten()
         {
             if !neighbor.intra {
                 candidates.push(neighbor.mv);
@@ -568,7 +587,7 @@ impl PictureCoder<'_> {
         for candidate in candidates {
             let mv = clamp((round(candidate.0), round(candidate.1)));
             let mv = (mv.0 & !3, mv.1 & !3);
-            let cost = integer_cost(mv, &mut prediction);
+            let cost = integer_cost(mv);
             if cost < best.1 {
                 best = (mv, cost);
             }
@@ -580,7 +599,7 @@ impl PictureCoder<'_> {
                 for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
                     let mv = clamp((center.0 + dx, center.1 + dy));
                     let mv = (mv.0 & !3, mv.1 & !3);
-                    let cost = integer_cost(mv, &mut prediction);
+                    let cost = integer_cost(mv);
                     if cost < best.1 {
                         best = (mv, cost);
                     }
@@ -592,7 +611,7 @@ impl PictureCoder<'_> {
         }
         // Half- then quarter-sample refinement, judged by SATD.
         let subpel_cost = |mv: (i32, i32), prediction: &mut [u8; 256]| {
-            luma_mc(&reference.y, mbx * 16, mby * 16, mv, prediction);
+            reference.predict(mbx * 16, mby * 16, mv, prediction);
             satd(source, prediction, 16) + rate(mv)
         };
         let mut best = (best.0, subpel_cost(best.0, &mut prediction));
@@ -614,7 +633,14 @@ impl PictureCoder<'_> {
         (best.0, best.1 + lambda)
     }
 
-    fn store(&mut self, mbx: usize, mby: usize, luma: &[u8; 256], chroma: &[[u8; 64]; 2], state: MbState) {
+    fn store(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        luma: &[u8; 256],
+        chroma: &[[u8; 64]; 2],
+        state: MbState,
+    ) {
         write_block_samples::<16>(&mut self.recon.y, mbx * 16, mby * 16, luma);
         write_block_samples::<8>(&mut self.recon.cb, mbx * 8, mby * 8, &chroma[0]);
         write_block_samples::<8>(&mut self.recon.cr, mbx * 8, mby * 8, &chroma[1]);
@@ -661,7 +687,8 @@ impl PictureCoder<'_> {
         let left = if bx > 0 {
             Some(current.chroma[component][by * 2])
         } else {
-            self.state(x - 1, y).map(|s| s.chroma[component][by * 2 + 1])
+            self.state(x - 1, y)
+                .map(|s| s.chroma[component][by * 2 + 1])
         };
         let top = if by > 0 {
             Some(current.chroma[component][bx])
@@ -671,7 +698,13 @@ impl PictureCoder<'_> {
         combine_nc(left, top)
     }
 
-    fn write_chroma(&mut self, residual: &ChromaResidual, state: &mut MbState, mbx: usize, mby: usize) {
+    fn write_chroma(
+        &mut self,
+        residual: &ChromaResidual,
+        state: &mut MbState,
+        mbx: usize,
+        mby: usize,
+    ) {
         if residual.cbp == 0 {
             return;
         }
@@ -728,7 +761,8 @@ impl PictureCoder<'_> {
             true,
         );
 
-        let mb_type = 1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
+        let mb_type =
+            1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
         self.writer.ue(mb_type + if in_p_slice { 5 } else { 0 });
         self.writer.ue(chroma_mode as u32);
         self.writer.se(0); // mb_qp_delta
@@ -769,7 +803,8 @@ impl PictureCoder<'_> {
         self.writer.se(mv.0 - predictor.0);
         self.writer.se(mv.1 - predictor.1);
         let cbp = luma.cbp | (chroma.cbp << 4);
-        self.writer.ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
+        self.writer
+            .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
         if cbp != 0 {
             self.writer.se(0); // mb_qp_delta
         }

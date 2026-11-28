@@ -59,8 +59,8 @@ pub(crate) fn hadamard_2x2(block: &mut [i32; 4]) {
 
 /// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed.
 fn quantize(value: i32, mf: i32, offset: i32, shift: u32) -> i32 {
-    let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(mf) + i64::from(offset))
-        >> shift) as i32;
+    let magnitude =
+        ((i64::from(value.unsigned_abs()) * i64::from(mf) + i64::from(offset)) >> shift) as i32;
     let magnitude = magnitude.min(MAX_LEVEL);
     if value < 0 { -magnitude } else { magnitude }
 }

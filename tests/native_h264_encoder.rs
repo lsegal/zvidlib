@@ -10,10 +10,10 @@ use zvidlib::io::MemorySink;
 use zvidlib::{
     AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory,
     AudioEncoderFormat, Codec, CodecProfile, ColorRange, CpuFrameSource, EncodedSample,
-    EncoderConfig, EncoderFuture, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits, MediaOutput,
-    Orientation, OutputOptions, PixelFormat, Plane, Timeline, VideoDimensions, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame, native_h264_video_encoder_factory,
-    native_opus_audio_encoder_factory,
+    EncoderConfig, EncoderFuture, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits,
+    MediaOutput, Orientation, OutputOptions, PixelFormat, Plane, Timeline, VideoDimensions,
+    VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
+    native_h264_video_encoder_factory, native_opus_audio_encoder_factory,
 };
 
 /// Not a multiple of 16 on either axis, so the stream crops.
@@ -218,7 +218,11 @@ fn ffprobe(path: &std::path::Path, stream: &str, entries: &str) -> Vec<String> {
         .arg(path)
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -279,7 +283,10 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
         );
         let psnr = decoded_psnr(&path);
         let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(worst >= bound, "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}");
+        assert!(
+            worst >= bound,
+            "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 }
@@ -297,8 +304,16 @@ fn audio_and_video_cover_the_same_span() {
     let seconds = |text: &str| text.parse::<f64>().unwrap();
     assert_eq!(audio[0], "opus");
     assert_eq!(seconds(&video[0]), 0.0);
-    assert!((seconds(&video[1]) - 1.5).abs() < 1e-6, "video lasts {}", video[1]);
-    assert!(seconds(&audio[1]).abs() < 1e-3, "audio starts at {}", audio[1]);
+    assert!(
+        (seconds(&video[1]) - 1.5).abs() < 1e-6,
+        "video lasts {}",
+        video[1]
+    );
+    assert!(
+        seconds(&audio[1]).abs() < 1e-3,
+        "audio starts at {}",
+        audio[1]
+    );
     assert!(
         (seconds(&audio[2]) - seconds(&video[1])).abs() < 1.0 / f64::from(RATE),
         "audio lasts {} against video {}",

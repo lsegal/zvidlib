@@ -162,7 +162,9 @@ mod tests {
     #[test]
     fn returns_the_total_coefficient_count() {
         let mut writer = BitWriter::new();
-        let coefficients: Vec<i32> = (0..15).map(|i| if i % 2 == 0 { 40 - i } else { 0 }).collect();
+        let coefficients: Vec<i32> = (0..15)
+            .map(|i| if i % 2 == 0 { 40 - i } else { 0 })
+            .collect();
         assert_eq!(write_block(&mut writer, &coefficients, Some(3)), 8);
     }
 }

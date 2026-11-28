@@ -12,8 +12,8 @@ mod frame;
 mod params;
 mod predict;
 mod tables;
-mod transform;
 #[cfg(test)]
 mod tests;
+mod transform;
 
 pub use encoder::native_h264_video_encoder_factory;

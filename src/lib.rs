@@ -327,12 +327,12 @@ pub use vp8::native_vp8_video_encoder_factory;
 #[cfg(feature = "vp9-decoder")]
 #[doc(inline)]
 pub use vp9_decoder::native_vp9_video_decoder_factory;
+#[cfg(feature = "h264-encoder")]
+#[doc(inline)]
+pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;
 #[cfg(feature = "hevc-decoder")]
 #[doc(inline)]
 pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 #[cfg(all(feature = "hevc-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
 pub use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
-#[cfg(feature = "h264-encoder")]
-#[doc(inline)]
-pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;
