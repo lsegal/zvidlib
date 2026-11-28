@@ -150,41 +150,6 @@ simd_entry_points! {
 }
 simd_entry_points! {
     #[allow(clippy::fn_params_excessive_bools)]
-    fn [tx4_sse41, tx4_avx2, tx4_neon](
-        dequantized: &[i32], column: Tx1d, row: Tx1d,
-        lr_flip: bool, ud_flip: bool, out: &mut [i16]
-    ) -> bool = transforms::inverse_transform4, avx2 = Sse4;
-}
-simd_entry_points! {
-    #[allow(clippy::fn_params_excessive_bools)]
-    fn [tx8_sse41, tx8_avx2, tx8_neon](
-        dequantized: &[i32], column: Tx1d, row: Tx1d,
-        lr_flip: bool, ud_flip: bool, out: &mut [i16]
-    ) -> bool = transforms::inverse_transform8, avx2 = Sse4;
-}
-simd_entry_points! {
-    #[allow(clippy::fn_params_excessive_bools)]
-    fn [tx16_sse41, tx16_avx2, tx16_neon](
-        dequantized: &[i32], column: Tx1d, row: Tx1d,
-        lr_flip: bool, ud_flip: bool, out: &mut [i16]
-    ) -> bool = transforms::inverse_transform16, avx2 = Sse4;
-}
-simd_entry_points! {
-    #[allow(clippy::fn_params_excessive_bools)]
-    fn [tx32_sse41, tx32_avx2, tx32_neon](
-        dequantized: &[i32], column: Tx1d, row: Tx1d,
-        lr_flip: bool, ud_flip: bool, out: &mut [i16]
-    ) -> bool = transforms::inverse_transform32, avx2 = Sse4;
-}
-simd_entry_points! {
-    #[allow(clippy::fn_params_excessive_bools)]
-    fn [tx64_sse41, tx64_avx2, tx64_neon](
-        dequantized: &[i32], column: Tx1d, row: Tx1d,
-        lr_flip: bool, ud_flip: bool, out: &mut [i16]
-    ) -> bool = transforms::inverse_transform64, avx2 = Sse4;
-}
-simd_entry_points! {
-    #[allow(clippy::fn_params_excessive_bools)]
     fn [fwd4_sse41, fwd4_avx2, fwd4_neon](
         residual: &[i32], column: Tx1d, row: Tx1d,
         lr_flip: bool, ud_flip: bool, out: &mut [i32]
@@ -477,98 +442,9 @@ pub(crate) fn fwht4x4(isa: SimdIsa, residual: &[i32; 16]) -> Option<[i32; 16]> {
     Some(coefficients)
 }
 
-/// Vectorized non-lossless inverse transform for one `size x size` block.
-///
-/// `column` and `row` are the vertical and horizontal 1-D kernels and
-/// `lr_flip`/`ud_flip` the flipped-ADST output reversals, as reported by
-/// [`crate::av1_intra::Av1TxType::kernels`]. Returns `false` (leaving `out`
-/// untouched) when the caller should use the scalar path: an unsupported
-/// size, an instruction set this build cannot reach, or coefficients large
-/// enough that a 32-bit lane could overflow.
-#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
-pub(crate) fn inverse_transform(
-    isa: SimdIsa,
-    dequantized: &[i32],
-    size: usize,
-    column: Tx1d,
-    row: Tx1d,
-    lr_flip: bool,
-    ud_flip: bool,
-    out: &mut [i16],
-) -> bool {
-    if !transforms::within_limit(dequantized, transforms::input_limit(size)) {
-        return false;
-    }
-    let arguments = (dequantized, column, row, lr_flip, ud_flip, out);
-    match size {
-        4 => dispatch!(
-            isa,
-            [tx4_sse41, tx4_avx2, tx4_neon](
-                arguments.0,
-                arguments.1,
-                arguments.2,
-                arguments.3,
-                arguments.4,
-                arguments.5
-            ),
-            false
-        ),
-        8 => dispatch!(
-            isa,
-            [tx8_sse41, tx8_avx2, tx8_neon](
-                arguments.0,
-                arguments.1,
-                arguments.2,
-                arguments.3,
-                arguments.4,
-                arguments.5
-            ),
-            false
-        ),
-        16 => dispatch!(
-            isa,
-            [tx16_sse41, tx16_avx2, tx16_neon](
-                arguments.0,
-                arguments.1,
-                arguments.2,
-                arguments.3,
-                arguments.4,
-                arguments.5
-            ),
-            false
-        ),
-        32 => dispatch!(
-            isa,
-            [tx32_sse41, tx32_avx2, tx32_neon](
-                arguments.0,
-                arguments.1,
-                arguments.2,
-                arguments.3,
-                arguments.4,
-                arguments.5
-            ),
-            false
-        ),
-        64 => dispatch!(
-            isa,
-            [tx64_sse41, tx64_avx2, tx64_neon](
-                arguments.0,
-                arguments.1,
-                arguments.2,
-                arguments.3,
-                arguments.4,
-                arguments.5
-            ),
-            false
-        ),
-        _ => false,
-    }
-}
-
 /// Vectorized non-lossless forward transform for one `size x size` block.
 ///
-/// The encoder-side counterpart of [`inverse_transform`]: `column` and `row`
-/// are the vertical and horizontal 1-D kernels and `lr_flip`/`ud_flip` the
+/// `column` and `row` are the vertical and horizontal 1-D kernels and `lr_flip`/`ud_flip` the
 /// flipped-ADST reversals, as reported by
 /// [`crate::av1_intra::Av1TxType::kernels`]. Returns `false` (leaving `out`
 /// untouched) when the caller should use the scalar path: an unsupported
