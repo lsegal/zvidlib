@@ -33,6 +33,7 @@ zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.0",
 zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.0", default-features = false }
 zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.0" }
 zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.0", default-features = false }
+zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.0", default-features = false }
 zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.0", default-features = false }
 zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.0" }
 zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.0" }

@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod audio;
+pub mod avc_config;
 pub mod codec;
 pub mod codec_config;
 pub mod io;
@@ -31,6 +32,7 @@ pub use codec::{
     VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
     uncompressed_video_decoder_factory,
 };
+pub use avc_config::AvcConfigurationRecord;
 pub use codec_config::Vp9CodecConfig;
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
