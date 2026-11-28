@@ -282,7 +282,7 @@ pub(crate) fn crate_video_decoder(
             CodecProfile::Av1Main,
             av1_color_range(track, samples, limits),
         ),
-        Codec::Vp9 => (profile, vp9_color_range(track, samples)),
+        Codec::Vp9 => (vp9_profile(profile, samples), vp9_color_range(track, samples)),
         _ => (profile, ColorRange::Limited),
     };
     // The decoders validate the configuration record itself, so a stream
@@ -328,6 +328,19 @@ fn av1_color_range(track: &Track, samples: &[EncodedVideoSample], limits: &Limit
 /// its pictures are decoded in. The `vpcC` box's `videoFullRangeFlag` stands
 /// in when the first sample does not parse, and limited range when neither
 /// says, which leaves the reader to reject the first frame that disagrees.
+/// The VP9 profile to open a track with: profile 2 when the first sample is a
+/// profile 2 frame, which a WebM track without `CodecPrivate` (whose profile
+/// therefore reads as 0) can carry, and otherwise the configured profile.
+fn vp9_profile(configured: CodecProfile, samples: &[EncodedVideoSample]) -> CodecProfile {
+    match samples
+        .first()
+        .and_then(|sample| zvidlib_vp9_syntax::chunk_profile(&sample.data))
+    {
+        Some(2) => CodecProfile::Vp9Profile2,
+        _ => configured,
+    }
+}
+
 fn vp9_color_range(track: &Track, samples: &[EncodedVideoSample]) -> ColorRange {
     let full = samples
         .first()

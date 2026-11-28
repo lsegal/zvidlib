@@ -466,6 +466,7 @@ impl Stage {
                     data: &mut plane,
                     stride,
                     isa: super::active_isa(),
+                    bit_depth: 8,
                 };
                 let count = if *taps == LoopFilterTaps::Sixteen {
                     16
