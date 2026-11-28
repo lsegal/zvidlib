@@ -17,6 +17,29 @@ pub fn matrix_for(color_space: u8) -> MatrixCoefficients {
     }
 }
 
+/// The 8-bit samples of a plane: the plane itself at 8 bits, and above it
+/// each little-endian sample rounded to 8 bits, so that 10- and 12-bit
+/// pictures convert with the same matrix and range handling as 8-bit ones.
+fn eight_bit_samples(plane: &[u8], bit_depth: u8) -> Result<Vec<u8>> {
+    if bit_depth == 8 {
+        return Ok(plane.to_vec());
+    }
+    if !(9..=16).contains(&bit_depth) || plane.len() % 2 != 0 {
+        return Err(malformed(format!(
+            "invalid VP9 decoded plane of bit depth {bit_depth}"
+        )));
+    }
+    let shift = u32::from(bit_depth - 8);
+    let round = 1u32 << (shift - 1);
+    Ok(plane
+        .chunks_exact(2)
+        .map(|pair| {
+            let sample = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+            ((sample + round) >> shift).min(255) as u8
+        })
+        .collect())
+}
+
 pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<VideoFrame> {
     let width = picture.width;
     let height = picture.height;
@@ -25,7 +48,7 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
         FilterPlane::from_samples(
             plane_width,
             plane_height,
-            picture.planes[index].clone(),
+            eight_bit_samples(&picture.planes[index], picture.bit_depth)?,
             limits,
         )
         .map_err(|error| malformed(format!("invalid VP9 decoded plane: {error}")))

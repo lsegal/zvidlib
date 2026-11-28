@@ -2,8 +2,9 @@
 //! dependency-free software decoder, and the platform's hardware decoder
 //! where the host has one.
 //!
-//! This wraps the crate's VP9 profile 0 decoder (`crate::vp9_dec`), which
-//! decodes 8-bit 4:2:0 streams bit for bit as libvpx does: hidden frames,
+//! This wraps the crate's VP9 profile 0 and 2 decoder (`crate::vp9_dec`),
+//! which decodes 8-bit, 10-bit and 12-bit 4:2:0 streams bit for bit as libvpx
+//! does: hidden frames,
 //! superframes, `show_existing_frame`, intra-only frames, reference frames
 //! of another size, tiles, segmentation, lossless coding and every
 //! interpolation filter.
@@ -14,7 +15,12 @@
 //! [`convert_to_rgba8`], using the matrix the frame's `color_space` names
 //! (BT.601 when it is unknown or one the conversion does not implement), at
 //! the size the frame was coded at: a stream that changes resolution emits
-//! frames of each size.
+//! frames of each size. A 10- or 12-bit picture is rounded to 8 bits before
+//! that conversion.
+//!
+//! Profile 2 is decoded in software only: `Prefer` decodes it with the
+//! software decoder, and `Require` reports that no hardware backend is
+//! available for it.
 //!
 //! The hardware backends decode the same chunks. A chunk's headers are read
 //! before it reaches the platform decoder, so each sample still shows exactly
@@ -43,7 +49,8 @@ pub(crate) use zvidlib_vp9_syntax::picture_to_rgba;
 #[allow(unused_imports)]
 use zvidlib_container::*;
 
-/// Returns the native VP9 profile 0 (8-bit 4:2:0) decoder backend.
+/// Returns the native VP9 profile 0 (8-bit 4:2:0) and profile 2 (10- and
+/// 12-bit 4:2:0) decoder backend.
 ///
 /// `Prefer` and `Require` select a hardware decoder where the host has one
 /// that decodes VP9 profile 0 at the configured size: NVIDIA NVDEC on 64-bit
@@ -53,6 +60,8 @@ use zvidlib_container::*;
 /// `Prefer` falls back to the dependency-free software
 /// decoder when none is available, and `Require` reports
 /// [`CodecSupport::HardwareUnavailable`]. `Avoid` always selects software.
+/// Profile 2 has no hardware backend yet: it always decodes in software, and
+/// `Require` reports [`CodecSupport::HardwareUnavailable`].
 pub fn native_vp9_video_decoder_factory() -> impl VideoDecoderFactory {
     Vp9DecoderFactory
 }
@@ -99,7 +108,7 @@ impl VideoDecoderFactory for Vp9DecoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native VP9 decoder supports profile 0",
+                    "native VP9 decoder supports profiles 0 and 2",
                 ));
             }
             CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
@@ -143,7 +152,10 @@ impl Vp9DecoderFactory {
         if configuration.codec != Codec::Vp9 {
             return CodecSupport::UnsupportedCodec;
         }
-        if configuration.profile != CodecProfile::Vp9Profile0 {
+        if !matches!(
+            configuration.profile,
+            CodecProfile::Vp9Profile0 | CodecProfile::Vp9Profile2
+        ) {
             return CodecSupport::UnsupportedProfile;
         }
         if configuration.output_format != PixelFormat::Rgba8 {
@@ -156,6 +168,10 @@ impl Vp9DecoderFactory {
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
+    // Every backend below decodes profile 0 (8-bit) only.
+    if _configuration.profile != CodecProfile::Vp9Profile0 {
+        return false;
+    }
     // The probes for the backends this target builds, in preference order.
     let backends: &[fn(VideoDimensions) -> bool] = &[
         #[cfg(all(
@@ -180,6 +196,11 @@ fn create_hardware(
     _configuration: &VideoDecoderConfig,
     _limits: &Limits,
 ) -> std::result::Result<Box<dyn VideoDecoder>, Vec<String>> {
+    if _configuration.profile != CodecProfile::Vp9Profile0 {
+        return Err(vec![
+            "no hardware backend decodes VP9 profile 2 (10- and 12-bit)".to_owned(),
+        ]);
+    }
     #[cfg_attr(
         not(all(
             feature = "hardware",
@@ -253,17 +274,26 @@ fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
 
 /// Validates the track's `vpcC` box (or WebM `CodecPrivate`). Either may be
 /// empty or absent from a stream, since the VP9 bitstream describes itself;
-/// when present it must describe a profile 0 8-bit 4:2:0 stream.
+/// when present it must describe a 4:2:0 stream of the configured profile:
+/// 8-bit for profile 0, 10- or 12-bit for profile 2.
 fn parse_configuration(configuration: &VideoDecoderConfig, limits: &Limits) -> Result<()> {
     if configuration.configuration.len() as u64 > limits.max_allocation_bytes {
         return Err(limit("VP9 configuration exceeds the allocation limit"));
     }
+    if configuration.configuration.is_empty() {
+        return Ok(());
+    }
     let record = Vp9CodecConfig::parse(&configuration.configuration)
         .map_err(|error| malformed(format!("invalid VP9 configuration: {error}")))?;
-    if record.profile != 0 || record.bit_depth != 8 || !record.is_420() {
+    let supported = match configuration.profile {
+        CodecProfile::Vp9Profile0 => record.profile == 0 && record.bit_depth == 8,
+        _ => record.profile == 2 && matches!(record.bit_depth, 10 | 12),
+    };
+    if !supported || !record.is_420() {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "native VP9 decoder requires a profile 0, 8-bit 4:2:0 configuration",
+            "native VP9 decoder requires a profile 0 8-bit or profile 2 10- or 12-bit 4:2:0 \
+             configuration",
         ));
     }
     Ok(())
@@ -377,12 +407,60 @@ mod tests {
             CodecSupport::UnsupportedCodec
         );
 
-        candidate = config();
-        candidate.profile = CodecProfile::Vp9Profile2;
-        assert_eq!(
-            factory.capability(&candidate),
-            CodecSupport::UnsupportedProfile
-        );
+        for profile in [CodecProfile::Vp9Profile1, CodecProfile::Vp9Profile3] {
+            candidate = config();
+            candidate.profile = profile;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::UnsupportedProfile
+            );
+        }
+
+        // Profile 2 (#706) decodes in software only, from a 10- or 12-bit
+        // 4:2:0 configuration or none.
+        for configuration in [
+            vpcc(&[2, 10, 0xa2, 2, 2, 2, 0, 0]),
+            vpcc(&[2, 10, 0xc2, 2, 2, 2, 0, 0]),
+            Vec::new(),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            for hardware in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+                candidate.hardware = hardware;
+                assert_eq!(
+                    factory.capability(&candidate),
+                    CodecSupport::Supported {
+                        implementation: CodecImplementation::Software
+                    }
+                );
+                assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            }
+            candidate.hardware = HardwarePreference::Require;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::HardwareUnavailable
+            );
+            let error = factory
+                .create(&candidate, &Limits::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(error.message().contains("profile 2"), "{error:?}");
+        }
+        // A profile 2 track configured as 8-bit or 4:4:4 is refused.
+        for configuration in [
+            vpcc(&[2, 10, 0x82, 2, 2, 2, 0, 0]),
+            vpcc(&[2, 10, 0xa6, 2, 2, 2, 0, 0]),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            assert!(matches!(
+                factory.capability(&candidate),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+        }
 
         // Require and Prefer agree on whether this host has hardware.
         candidate = config();
