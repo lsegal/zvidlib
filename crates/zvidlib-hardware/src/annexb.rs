@@ -1,18 +1,78 @@
-//! Annex B framing for platform HEVC encoders: splitting an encoder's byte
-//! stream into NAL units, rewriting an access unit as the four-byte
-//! length-prefixed sample an `hvc1` track carries, and building that track's
-//! `hvcC` from the VPS/SPS/PPS the encoder emitted.
+//! Annex B framing for platform HEVC and H.264 encoders: splitting an
+//! encoder's byte stream into NAL units, rewriting an access unit as the
+//! four-byte length-prefixed sample an `hvc1` or `avc1` track carries, and
+//! building that track's `hvcC` or `avcC` from the parameter sets the encoder
+//! emitted.
 //!
 //! The crate's own encoder never needs this - it writes its parameter sets
 //! itself and knows every field of them - but a platform encoder only hands
-//! back an Annex B stream, so the `hvcC` has to be recovered from the SPS it
-//! actually wrote, profile and constraint flags included. Ported from
-//! lsegal/zvid@7fe6a80 `record/bitstream.rs` (issue #487).
+//! back an Annex B stream, so the decoder configuration has to be recovered
+//! from the SPS it actually wrote, profile and constraint flags included.
+//! Ported from lsegal/zvid@7fe6a80 `record/bitstream.rs` (issue #487); the
+//! H.264 half is #716.
 
 pub const NAL_VPS: u8 = 32;
 pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
 pub const NAL_AUD: u8 = 35;
+
+/// H.264 NAL unit types (ITU-T H.264 table 7-1).
+pub const AVC_NAL_IDR: u8 = 5;
+pub const AVC_NAL_SPS: u8 = 7;
+pub const AVC_NAL_PPS: u8 = 8;
+pub const AVC_NAL_AUD: u8 = 9;
+/// Sequence parameter set extension, which `avcC` carries only for the
+/// High profiles and this module never needs.
+pub const AVC_NAL_SPS_EXT: u8 = 13;
+
+/// Which codec's NAL unit header a stream uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NalCodec {
+    /// Two-byte HEVC headers, VPS/SPS/PPS, carried as `hvc1`/`hvcC`.
+    #[default]
+    Hevc,
+    /// One-byte H.264 headers, SPS/PPS, carried as `avc1`/`avcC`.
+    H264,
+}
+
+impl NalCodec {
+    /// The NAL unit type of `nal`, header included.
+    pub fn nal_type(self, nal: &[u8]) -> u8 {
+        match self {
+            Self::Hevc => nal_type(nal),
+            Self::H264 => nal.first().map_or(0, |byte| byte & 0x1f),
+        }
+    }
+
+    /// Whether `nal` carries slice data.
+    pub fn is_vcl(self, nal: &[u8]) -> bool {
+        match self {
+            Self::Hevc => is_vcl(nal),
+            Self::H264 => (1..=AVC_NAL_IDR).contains(&self.nal_type(nal)),
+        }
+    }
+
+    /// Whether `nal` starts a random access point: an HEVC IRAP picture or an
+    /// H.264 IDR picture.
+    pub fn is_irap(self, nal: &[u8]) -> bool {
+        match self {
+            Self::Hevc => is_irap(nal),
+            Self::H264 => self.nal_type(nal) == AVC_NAL_IDR,
+        }
+    }
+
+    /// Whether `nal` is a parameter set or delimiter, which the track carries
+    /// in its sample entry rather than in samples.
+    pub fn is_out_of_band(self, nal: &[u8]) -> bool {
+        match self {
+            Self::Hevc => is_out_of_band(nal),
+            Self::H264 => matches!(
+                self.nal_type(nal),
+                AVC_NAL_SPS | AVC_NAL_PPS | AVC_NAL_AUD | AVC_NAL_SPS_EXT
+            ),
+        }
+    }
+}
 
 /// The NAL unit type of an HEVC NAL unit (with its two-byte header).
 pub fn nal_type(nal: &[u8]) -> u8 {
@@ -236,23 +296,129 @@ pub fn hvcc_box(vps: &[&[u8]], sps: &[&[u8]], pps: &[&[u8]]) -> Option<Vec<u8>> 
     Some(out)
 }
 
+/// Fields of an H.264 SPS that `avcC` repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvcSpsInfo {
+    pub profile_idc: u8,
+    /// `constraint_set0_flag` through `constraint_set5_flag` and the two
+    /// reserved zero bits, as the byte the SPS carries them in.
+    pub constraint_flags: u8,
+    pub level_idc: u8,
+    pub chroma_format_idc: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+}
+
+impl AvcSpsInfo {
+    /// Whether `avcC` carries the chroma format and bit depth trailer for
+    /// this profile (ISO/IEC 14496-15 5.3.3.1.2).
+    fn has_high_profile_trailer(self) -> bool {
+        matches!(self.profile_idc, 100 | 110 | 122 | 144)
+    }
+}
+
+/// Parses the fields `avcC` needs from an H.264 SPS NAL unit.
+pub fn parse_avc_sps(nal: &[u8]) -> Option<AvcSpsInfo> {
+    if NalCodec::H264.nal_type(nal) != AVC_NAL_SPS {
+        return None;
+    }
+    let data = rbsp(nal);
+    let mut bits = Bits {
+        data: data.get(1..)?,
+        position: 0,
+    };
+    let profile_idc = bits.bits(8)? as u8;
+    let constraint_flags = bits.bits(8)? as u8;
+    let level_idc = bits.bits(8)? as u8;
+    bits.ue()?; // seq_parameter_set_id
+    let (mut chroma_format_idc, mut bit_depth_luma_minus8, mut bit_depth_chroma_minus8) = (1, 0, 0);
+    // The profiles whose SPS carries chroma_format_idc (7.3.2.1.1).
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = u8::try_from(bits.ue()?).ok()?;
+        if chroma_format_idc == 3 {
+            bits.bit()?; // separate_colour_plane_flag
+        }
+        bit_depth_luma_minus8 = u8::try_from(bits.ue()?).ok()?;
+        bit_depth_chroma_minus8 = u8::try_from(bits.ue()?).ok()?;
+    }
+    Some(AvcSpsInfo {
+        profile_idc,
+        constraint_flags,
+        level_idc,
+        chroma_format_idc,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+    })
+}
+
+/// Builds an `avcC` box (with header) from SPS and PPS NAL units, declaring
+/// four-byte NAL lengths.
+pub fn avcc_box(sps: &[&[u8]], pps: &[&[u8]]) -> Option<Vec<u8>> {
+    let info = parse_avc_sps(sps.first()?)?;
+    if pps.is_empty() || sps.len() > 31 {
+        return None;
+    }
+    let mut body = vec![
+        1,
+        info.profile_idc,
+        info.constraint_flags,
+        info.level_idc,
+        0xfc | 3, // lengthSizeMinusOne
+        0xe0 | sps.len() as u8,
+    ];
+    for unit in sps {
+        body.extend_from_slice(&u16::try_from(unit.len()).ok()?.to_be_bytes());
+        body.extend_from_slice(unit);
+    }
+    body.push(u8::try_from(pps.len()).ok()?);
+    for unit in pps {
+        body.extend_from_slice(&u16::try_from(unit.len()).ok()?.to_be_bytes());
+        body.extend_from_slice(unit);
+    }
+    if info.has_high_profile_trailer() {
+        body.push(0xfc | info.chroma_format_idc);
+        body.push(0xf8 | info.bit_depth_luma_minus8);
+        body.push(0xf8 | info.bit_depth_chroma_minus8);
+        body.push(0); // numOfSequenceParameterSetExt
+    }
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(b"avcC");
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
 /// Collects parameter sets from NAL units, in the order first seen and
 /// without exact repeats.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ParameterSets {
+    /// Whose NAL unit headers [`Self::collect`] reads.
+    pub codec: NalCodec,
+    /// HEVC only.
     pub vps: Vec<Vec<u8>>,
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,
 }
 
 impl ParameterSets {
+    /// An empty collection for `codec`'s NAL units.
+    pub fn new(codec: NalCodec) -> Self {
+        Self {
+            codec,
+            ..Self::default()
+        }
+    }
+
     /// Records `nal` if it is a parameter set, returning whether it was one
     /// this collection had not seen before.
     pub fn collect(&mut self, nal: &[u8]) -> bool {
-        let list = match nal_type(nal) {
-            NAL_VPS => &mut self.vps,
-            NAL_SPS => &mut self.sps,
-            NAL_PPS => &mut self.pps,
+        let list = match (self.codec, self.codec.nal_type(nal)) {
+            (NalCodec::Hevc, NAL_VPS) => &mut self.vps,
+            (NalCodec::Hevc, NAL_SPS) | (NalCodec::H264, AVC_NAL_SPS) => &mut self.sps,
+            (NalCodec::Hevc, NAL_PPS) | (NalCodec::H264, AVC_NAL_PPS) => &mut self.pps,
             _ => return false,
         };
         if list.iter().any(|known| known == nal) {
@@ -265,7 +431,9 @@ impl ParameterSets {
     /// Whether every kind of parameter set has been seen.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn is_complete(&self) -> bool {
-        !self.vps.is_empty() && !self.sps.is_empty() && !self.pps.is_empty()
+        (self.codec == NalCodec::H264 || !self.vps.is_empty())
+            && !self.sps.is_empty()
+            && !self.pps.is_empty()
     }
 
     /// Whether every parameter set in `other` is one of these.
@@ -278,15 +446,37 @@ impl ParameterSets {
             && within(&self.pps, &other.pps)
     }
 
+    /// The `hvcC` these HEVC parameter sets make.
     pub fn hvcc(&self) -> Option<Vec<u8>> {
-        fn refs(list: &[Vec<u8>]) -> Vec<&[u8]> {
-            list.iter().map(Vec::as_slice).collect()
+        if self.codec != NalCodec::Hevc {
+            return None;
         }
         hvcc_box(&refs(&self.vps), &refs(&self.sps), &refs(&self.pps))
     }
+
+    /// The `avcC` these H.264 parameter sets make.
+    pub fn avcc(&self) -> Option<Vec<u8>> {
+        if self.codec != NalCodec::H264 {
+            return None;
+        }
+        avcc_box(&refs(&self.sps), &refs(&self.pps))
+    }
+
+    /// The track's decoder configuration: `hvcC` or `avcC`.
+    pub fn decoder_config(&self) -> Option<Vec<u8>> {
+        match self.codec {
+            NalCodec::Hevc => self.hvcc(),
+            NalCodec::H264 => self.avcc(),
+        }
+    }
 }
 
-/// One access unit from a platform encoder, reframed for an `hvc1` track.
+fn refs(list: &[Vec<u8>]) -> Vec<&[u8]> {
+    list.iter().map(Vec::as_slice).collect()
+}
+
+/// One access unit from a platform encoder, reframed for an `hvc1` or `avc1`
+/// track.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessUnit {
     /// The VCL and SEI NAL units, four-byte length-prefixed.
@@ -296,7 +486,8 @@ pub struct AccessUnit {
 }
 
 /// Splits an Annex B access unit into its in-band parameter sets, which are
-/// added to `sets`, and the length-prefixed rest. `None` when the unit carries
+/// added to `sets` and classified by its [`ParameterSets::codec`], and the
+/// length-prefixed rest. `None` when the unit carries
 /// no picture - an encoder that emits its parameter sets on their own, ahead
 /// of the first picture, produces one of these.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -327,15 +518,16 @@ pub fn reframe_length_prefixed(data: &[u8], sets: &mut ParameterSets) -> Option<
 }
 
 fn reframe_units(units: Vec<&[u8]>, sets: &mut ParameterSets) -> Option<AccessUnit> {
+    let codec = sets.codec;
     let mut is_irap = false;
     let mut has_picture = false;
     let mut picture = Vec::new();
     for unit in units {
-        if is_out_of_band(unit) {
+        if codec.is_out_of_band(unit) {
             sets.collect(unit);
         } else {
-            is_irap |= self::is_irap(unit);
-            has_picture |= is_vcl(unit);
+            is_irap |= codec.is_irap(unit);
+            has_picture |= codec.is_vcl(unit);
             picture.push(unit);
         }
     }

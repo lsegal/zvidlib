@@ -1,6 +1,7 @@
-//! Windows Media Foundation HEVC Main and VP9 profile 0 encode: the GPU
+//! Windows Media Foundation HEVC Main, H.264 and VP9 profile 0 encode: the GPU
 //! vendor's hardware MFT when one is registered (NVENC, Quick Sync, AMF), else,
-//! for HEVC, Microsoft's software HEVC MFT from the HEVC Video Extensions.
+//! for HEVC, Microsoft's software HEVC MFT from the HEVC Video Extensions, and
+//! for H.264, the software H.264 MFT Windows ships.
 //!
 //! Each encoder runs on its own worker thread, as the Media Foundation decoder
 //! in [`super::windows_mf`] does, so the MFT lives in a multithreaded COM
@@ -10,9 +11,9 @@
 //! bitrate, a caller-chosen keyframe interval, no B-frames (so output order is
 //! input order and every sample's DTS equals its PTS) and low latency. Hardware
 //! MFTs are asynchronous and are driven through their event queue; software
-//! ones are synchronous. HEVC output is Annex B, so each access unit is
-//! reframed with four-byte lengths and its parameter sets are moved into the
-//! `hvcC`, which has to exist before the first frame is submitted and is
+//! ones are synchronous. HEVC and H.264 output is Annex B, so each access unit
+//! is reframed with four-byte lengths and its parameter sets are moved into the
+//! `hvcC` or `avcC`, which has to exist before the first frame is submitted and is
 //! therefore taken from the MFT's sequence header or, for an MFT that does not
 //! publish one, from a one-frame probe encode. VP9 output is already one chunk
 //! a sample, and its `vpcC` always comes from a probe encode's key frame, since
@@ -55,10 +56,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
     MFVideoTransferMatrix_BT601, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncH265VProfile_Main_420_8, eAVEncVP9VProfile_420_8,
+    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncVP9VProfile_420_8,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -66,9 +68,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
-use super::annexb::{self, ParameterSets};
+use super::annexb::{self, NalCodec, ParameterSets};
 use crate::{
-    Codec, CodecImplementation, ColorRange, EncodedSample, EncoderConfig, EncoderFuture, Error,
+    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig, EncoderFuture, Error,
     ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat, Result, SampleDependency,
     VideoEncoder, VideoEncoderFormat,
 };
@@ -117,6 +119,9 @@ impl MftClass {
 pub enum OutputFormat {
     /// HEVC Main, rate controlled to [`Settings::bits_per_second`].
     Hevc,
+    /// H.264 in the given Baseline, Main or High profile, rate controlled to
+    /// [`Settings::bits_per_second`].
+    H264(CodecProfile),
     /// VP9 profile 0, rate controlled to [`Settings::quality`].
     Vp9,
 }
@@ -125,6 +130,7 @@ impl OutputFormat {
     fn subtype(self) -> GUID {
         match self {
             Self::Hevc => MFVideoFormat_HEVC,
+            Self::H264(_) => MFVideoFormat_H264,
             Self::Vp9 => MFVideoFormat_VP90,
         }
     }
@@ -133,6 +139,9 @@ impl OutputFormat {
     fn profile(self) -> u32 {
         match self {
             Self::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+            Self::H264(CodecProfile::H264Baseline) => eAVEncH264VProfile_Base.0 as u32,
+            Self::H264(CodecProfile::H264Main) => eAVEncH264VProfile_Main.0 as u32,
+            Self::H264(_) => eAVEncH264VProfile_High.0 as u32,
             Self::Vp9 => eAVEncVP9VProfile_420_8.0 as u32,
         }
     }
@@ -140,6 +149,7 @@ impl OutputFormat {
     fn codec(self) -> Codec {
         match self {
             Self::Hevc => Codec::Hevc,
+            Self::H264(_) => Codec::H264,
             Self::Vp9 => Codec::Vp9,
         }
     }
@@ -147,7 +157,17 @@ impl OutputFormat {
     fn name(self) -> &'static str {
         match self {
             Self::Hevc => "HEVC",
+            Self::H264(_) => "H.264",
             Self::Vp9 => "VP9",
+        }
+    }
+
+    /// The NAL unit syntax of the formats framed as NAL units.
+    fn nal(self) -> Option<NalCodec> {
+        match self {
+            Self::Hevc => Some(NalCodec::Hevc),
+            Self::H264(_) => Some(NalCodec::H264),
+            Self::Vp9 => None,
         }
     }
 }
@@ -595,8 +615,8 @@ impl Mft {
     }
 
     /// Parameter sets the MFT publishes on its output type, if it does.
-    fn sequence_header(&self) -> ParameterSets {
-        let mut sets = ParameterSets::default();
+    fn sequence_header(&self, nal: NalCodec) -> ParameterSets {
+        let mut sets = ParameterSets::new(nal);
         // SAFETY: the blob is copied and then freed.
         unsafe {
             let Ok(kind) = self.transform.GetOutputCurrentType(0) else {
@@ -899,8 +919,8 @@ fn set(result: windows::core::Result<()>, what: &str) -> Result<()> {
 /// held to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Declared {
-    /// The parameter sets the `hvcC` carries.
-    Hevc(ParameterSets),
+    /// The parameter sets the `hvcC` or `avcC` carries.
+    Nal(ParameterSets),
     /// The `vpcC`, and the level it names, as the probe's key frame signaled
     /// them.
     Vp9 { vpcc: Vec<u8>, level: u8 },
@@ -909,7 +929,7 @@ enum Declared {
 impl Declared {
     fn decoder_config(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Hevc(sets) => sets.hvcc(),
+            Self::Nal(sets) => sets.decoder_config(),
             Self::Vp9 { vpcc, .. } => Some(vpcc.clone()),
         }
     }
@@ -965,26 +985,27 @@ impl Core {
         settings: Settings,
     ) -> Result<(Mft, Declared)> {
         let mut mft = Mft::open(activate.clone(), class, &settings)?;
-        let declared = match settings.format {
-            OutputFormat::Hevc => {
-                let mut sets = mft.sequence_header();
+        let declared = match settings.format.nal() {
+            Some(nal) => {
+                let mut sets = mft.sequence_header(nal);
                 if !sets.is_complete() {
                     // This MFT only writes its parameter sets in-band, so
                     // encode one throwaway frame to learn them. The probe has
                     // to be a separate instance: the real stream must start
                     // with its own first frame.
                     drop(mft);
-                    sets = probe_parameter_sets(activate.clone(), class, &settings)?;
+                    sets = probe_parameter_sets(activate.clone(), class, &settings, nal)?;
                     mft = Mft::open(activate, class, &settings)?;
                 }
-                if sets.hvcc().is_none() {
-                    return Err(codec(
-                        "encoder parameter sets do not describe an HEVC stream",
-                    ));
+                if sets.decoder_config().is_none() {
+                    return Err(codec(format!(
+                        "encoder parameter sets do not describe an {} stream",
+                        settings.format.name()
+                    )));
                 }
-                Declared::Hevc(sets)
+                Declared::Nal(sets)
             }
-            OutputFormat::Vp9 => {
+            None => {
                 // VP9 carries everything in band, so the color space the
                 // `vpcC` declares is whatever the encoder's key frames signal.
                 drop(mft);
@@ -1057,15 +1078,19 @@ impl Core {
         let mut samples = Vec::with_capacity(outputs.len());
         for output in outputs {
             let (data, is_sync) = match &self.declared {
-                Declared::Hevc(declared) => {
-                    let mut seen = ParameterSets::default();
+                Declared::Nal(declared) => {
+                    let mut seen = ParameterSets::new(declared.codec);
                     let Some(unit) = annexb::reframe_access_unit(&output.stream, &mut seen) else {
                         continue;
                     };
                     if !declared.contains_all(&seen) {
-                        return Err(codec(
-                            "encoder changed its parameter sets mid-stream, which an hvc1 track cannot carry",
-                        ));
+                        return Err(codec(format!(
+                            "encoder changed its parameter sets mid-stream, which an {} track cannot carry",
+                            match declared.codec {
+                                NalCodec::Hevc => "hvc1",
+                                NalCodec::H264 => "avc1",
+                            }
+                        )));
                     }
                     (unit.data, unit.is_irap || output.clean_point)
                 }
@@ -1156,8 +1181,9 @@ fn probe_parameter_sets(
     activate: IMFActivate,
     class: MftClass,
     settings: &Settings,
+    nal: NalCodec,
 ) -> Result<ParameterSets> {
-    let mut sets = ParameterSets::default();
+    let mut sets = ParameterSets::new(nal);
     for output in &probe_encode(activate, class, settings)? {
         for nal in annexb::split_annex_b(&output.stream) {
             sets.collect(nal);
@@ -2115,21 +2141,27 @@ mod tests {
     /// host whose encoder never needs it.
     #[test]
     fn the_probe_encode_finds_the_parameter_sets_the_sequence_header_declares() {
-        let settings = round_trip_settings(PixelFormat::Rgba8);
         let checked = run_on_mf_thread("zvidlib-mf-hevc-test", move || {
             let mut checked = 0;
-            for class in [MftClass::Hardware, MftClass::Software] {
-                for activate in candidates(class, OutputFormat::Hevc)? {
-                    let Ok(mft) = Mft::open(activate.clone(), class, &settings) else {
-                        continue;
-                    };
-                    let header = mft.sequence_header();
-                    drop(mft);
-                    let probed = probe_parameter_sets(activate, class, &settings)?;
-                    assert!(probed.hvcc().is_some());
-                    if header.is_complete() {
-                        assert_eq!(probed, header);
-                        checked += 1;
+            for format in [OutputFormat::Hevc, OutputFormat::H264(CodecProfile::H264High)] {
+                let settings = Settings {
+                    format,
+                    ..round_trip_settings(PixelFormat::Rgba8)
+                };
+                let nal = format.nal().unwrap();
+                for class in [MftClass::Hardware, MftClass::Software] {
+                    for activate in candidates(class, format)? {
+                        let Ok(mft) = Mft::open(activate.clone(), class, &settings) else {
+                            continue;
+                        };
+                        let header = mft.sequence_header(nal);
+                        drop(mft);
+                        let probed = probe_parameter_sets(activate, class, &settings, nal)?;
+                        assert!(probed.decoder_config().is_some(), "{format:?}");
+                        if header.is_complete() {
+                            assert_eq!(probed, header, "{format:?}");
+                            checked += 1;
+                        }
                     }
                 }
             }
