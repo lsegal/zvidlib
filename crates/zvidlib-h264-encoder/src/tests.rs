@@ -47,6 +47,36 @@ pub(crate) fn moving_picture(width: usize, height: usize, index: usize) -> Pictu
     picture
 }
 
+/// Detailed content: sharp-edged gratings whose orientation changes from
+/// region to region, the kind of texture 4x4 blocks predict better than whole
+/// macroblocks. It drifts a sample a frame, and every fourth frame the
+/// regions trade orientations, so P pictures meet content the reference
+/// cannot predict.
+pub(crate) fn detailed_picture(width: usize, height: usize, index: usize) -> Picture {
+    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let (pw, ph) = (picture.y.width, picture.y.height);
+    let scene = index / 4;
+    for y in 0..ph {
+        for x in 0..pw {
+            let (fx, fy) = ((x + index) as f64, y as f64);
+            let region = x / 13 + y / 11 * 3 + scene * 5;
+            let angle = region as f64 * 0.7;
+            let phase = (fx * angle.cos() + fy * angle.sin()) * 0.9;
+            let edge = if phase.sin() > 0.0 { 50.0 } else { -50.0 };
+            let value = 128.0 + edge + 20.0 * (fx * 0.05).sin();
+            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u8;
+        }
+    }
+    for y in 0..ph / 2 {
+        for x in 0..pw / 2 {
+            let fx = (x + index / 2) as f64;
+            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.2).sin()) as u8;
+            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (y as f64 * 0.3).cos()) as u8;
+        }
+    }
+    picture
+}
+
 /// Decodes an Annex B stream with FFmpeg to cropped 4:2:0 frames.
 pub(crate) fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
     let mut child = Command::new("ffmpeg")
@@ -113,12 +143,21 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     stream
 }
 
+/// Intra4x4 macroblocks the encoder coded in I and in P pictures.
+#[derive(Default)]
+struct Intra4x4Counts {
+    i: usize,
+    p: usize,
+}
+
 fn encode_and_compare(
+    picture: fn(usize, usize, usize) -> Picture,
     width: usize,
     height: usize,
     frames: usize,
     keyframe_interval: usize,
     qp: u8,
+    counts: &mut Intra4x4Counts,
 ) {
     let parameters = StreamParameters {
         width: width as u32,
@@ -129,8 +168,13 @@ fn encode_and_compare(
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
-        let source = moving_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, index % keyframe_interval == 0, qp);
+        let source = picture(width, height, index);
+        let (nal, idr) = encoder.encode(&source, index % keyframe_interval == 0, qp);
+        if idr {
+            counts.i += encoder.intra4x4_macroblocks();
+        } else {
+            counts.p += encoder.intra4x4_macroblocks();
+        }
         units.push(nal);
         expected.push(cropped(
             encoder.reference().expect("reconstruction"),
@@ -168,10 +212,73 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
         return;
     }
     // Whole macroblocks, then a cropped size; key frames only, then long
-    // runs of P frames; fine to coarse quantizers.
-    encode_and_compare(64, 48, 3, 1, 26);
+    // runs of P frames; fine to coarse quantizers; smooth moving content,
+    // then detailed content with scene changes.
+    let mut counts = Intra4x4Counts::default();
+    encode_and_compare(moving_picture, 64, 48, 3, 1, 26, &mut counts);
     for qp in [0, 12, 26, 40, 51] {
-        encode_and_compare(64, 48, 8, 100, qp);
+        encode_and_compare(moving_picture, 64, 48, 8, 100, qp, &mut counts);
+        encode_and_compare(detailed_picture, 64, 48, 8, 100, qp, &mut counts);
     }
-    encode_and_compare(70, 38, 10, 4, 22);
+    encode_and_compare(moving_picture, 70, 38, 10, 4, 22, &mut counts);
+    encode_and_compare(detailed_picture, 70, 38, 10, 4, 22, &mut counts);
+    eprintln!("intra4x4 I {} P {}", counts.i, counts.p);
+    assert!(counts.i > 0, "no Intra4x4 macroblocks in I pictures");
+    assert!(counts.p > 0, "no Intra4x4 macroblocks in P pictures");
 }
+
+/// Bytes and luma PSNR against the source of `frames` frames of detailed
+/// content, a key frame every third frame, at `qp`.
+fn size_and_psnr(intra4x4: bool, frames: usize, qp: u8) -> (usize, f64) {
+    let (width, height) = (96, 64);
+    let mut encoder = FrameEncoder::new(width / 16, height / 16);
+    if !intra4x4 {
+        encoder = encoder.without_intra4x4();
+    }
+    let (mut bytes, mut squared_error) = (0, 0u64);
+    for index in 0..frames {
+        let source = detailed_picture(width, height, index);
+        let (nal, _) = encoder.encode(&source, index % KEY == 0, qp);
+        bytes += nal.len();
+        let recon = encoder.reference().expect("reconstruction");
+        squared_error += source
+            .y
+            .data
+            .iter()
+            .zip(&recon.y.data)
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+            .sum::<u64>();
+    }
+    let mse = squared_error as f64 / (width * height * frames) as f64;
+    (bytes, 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10())
+}
+
+#[test]
+fn intra4x4_improves_quality_at_equal_bitrate_on_detailed_content() {
+    for qp in [20, 28, 36] {
+        let (budget, without) = size_and_psnr(false, 6, qp);
+        // The finest quantizer whose Intra4x4 stream fits the same budget.
+        let (bytes, with) = (0..=51)
+            .map(|qp| size_and_psnr(true, 6, qp))
+            .find(|&(bytes, _)| bytes <= budget)
+            .expect("QP 51 fits the budget");
+        eprintln!("qp {qp}: {budget} B {without:.2} dB, intra4x4 {bytes} B {with:.2} dB");
+        assert!(
+            with > without + 0.5,
+            "QP {qp}: Intra4x4 gives {with:.2} dB in {bytes} bytes, Intra16x16 alone \
+             {without:.2} dB in {budget} bytes"
+        );
+    }
+}
+#[test]
+fn sweep_tmp() {
+    for qp in (16..=40).step_by(2) {
+        let a = size_and_psnr(false, 6, qp);
+        let b = size_and_psnr(true, 6, qp);
+        eprintln!("qp {qp}: off {} {:.2}  on {} {:.2}", a.0, a.1, b.0, b.1);
+    }
+}
+
+
+
+const KEY: usize = 3;
