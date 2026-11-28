@@ -43,8 +43,9 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// coding, IDR key frames of Intra16x16 macroblocks, and P frames predicted from the
 /// previous frame with skipped macroblocks, 16x16 partitions with
 /// quarter-sample motion compensation, and intra macroblocks where they are
-/// cheaper. The in-loop deblocking filter is turned off in the stream, so
-/// decoders reconstruct exactly the pictures the encoder predicts from.
+/// cheaper. The in-loop deblocking filter is on, and the encoder filters its
+/// own reconstruction the same way, so decoders reconstruct exactly the
+/// pictures the encoder predicts from.
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point, as for
 /// the native VP8 encoder:

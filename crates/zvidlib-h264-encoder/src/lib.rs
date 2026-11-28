@@ -8,6 +8,7 @@
 mod bitstream;
 mod cabac;
 mod cavlc;
+mod deblock;
 mod encoder;
 mod frame;
 mod params;
