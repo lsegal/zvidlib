@@ -35,17 +35,20 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 /// unspecified), for sequential, reverse and alternating access. The
 /// 256x144 track's superframes carry hidden alternate reference frames and
 /// it has two random-access points; the 250x142 one has edges that are not
-/// a multiple of 8. See `tests/fixtures/README.md`.
+/// a multiple of 8. The 160x90 one is a 10-bit profile 2 track (#706), which
+/// decodes in software whatever the preference and is rounded to 8 bits
+/// before the same conversion. See `tests/fixtures/README.md`.
 #[test]
 fn native_vp9_decoder_conforms_to_libvpx_for_sequential_reverse_and_alternating_seeks() {
     let limits = Limits::default();
-    for (name, mp4, expected, (width, height), frames) in [
+    for (name, mp4, expected, (width, height), frames, profile) in [
         (
             "VP9 256x144 with hidden frames",
             include_bytes!("fixtures/vp9_bbb_256x144.mp4").as_slice(),
             include_str!("fixtures/vp9_bbb_256x144_rgba.sha256"),
             (256, 144),
             48,
+            CodecProfile::Vp9Profile0,
         ),
         (
             "VP9 250x142",
@@ -53,6 +56,15 @@ fn native_vp9_decoder_conforms_to_libvpx_for_sequential_reverse_and_alternating_
             include_str!("fixtures/vp9_bbb_250x142_rgba.sha256"),
             (250, 142),
             12,
+            CodecProfile::Vp9Profile0,
+        ),
+        (
+            "VP9 profile 2 160x90 10-bit",
+            include_bytes!("fixtures/vp9_bbb_160x90_10bit.mp4").as_slice(),
+            include_str!("fixtures/vp9_bbb_160x90_10bit_rgba.sha256"),
+            (160, 90),
+            24,
+            CodecProfile::Vp9Profile2,
         ),
     ] {
         let expected = expected
@@ -70,7 +82,7 @@ fn native_vp9_decoder_conforms_to_libvpx_for_sequential_reverse_and_alternating_
             1,
             VideoDecoderConfig {
                 codec: Codec::Vp9,
-                profile: CodecProfile::Vp9Profile0,
+                profile,
                 coded_dimensions: VideoDimensions::new(width, height, &limits).unwrap(),
                 output_format: PixelFormat::Rgba8,
                 color_range: ColorRange::Limited,
