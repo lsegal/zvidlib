@@ -824,8 +824,8 @@ fn smaller_and_sharper_than_the_8x8_only_encoder() {
                     .sum::<usize>();
                 let picture =
                     source_picture(&encoder.geometry, &frame, Orientation::TopLeft).unwrap();
-                for plane in 0..3 {
-                    sources.extend_from_slice(&picture.planes[plane]);
+                for plane in &picture.planes[..3] {
+                    sources.extend_from_slice(plane);
                 }
             }
             let samples = block_on(encoder.finish()).unwrap();
@@ -834,8 +834,8 @@ fn smaller_and_sharper_than_the_8x8_only_encoder() {
                 .map(|sample| sample.data.len())
                 .sum::<usize>();
             for reconstruction in &encoder.reconstructions {
-                for plane in 0..3 {
-                    decoded.extend_from_slice(&reconstruction.planes[plane]);
+                for plane in &reconstruction.planes[..3] {
+                    decoded.extend_from_slice(plane);
                 }
             }
             let quality = psnr(&decoded, &sources);
