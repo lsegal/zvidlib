@@ -126,7 +126,10 @@ impl VideoEncoderFactory for H264EncoderFactory {
         if c.codec != Codec::H264 {
             return CodecSupport::UnsupportedCodec;
         }
-        if !matches!(c.profile, CodecProfile::H264Baseline | CodecProfile::H264Main) {
+        if !matches!(
+            c.profile,
+            CodecProfile::H264Baseline | CodecProfile::H264Main
+        ) {
             return CodecSupport::UnsupportedProfile;
         }
         if c.hardware == HardwarePreference::Require {
@@ -774,7 +777,9 @@ mod tests {
         let order: Vec<i64> = samples.iter().map(|s| s.pts).collect();
         assert_eq!(
             order,
-            [0, 3, 1, 2, 6, 4, 5, 7, 8, 11, 9, 10, 14, 12, 13, 15, 16, 18, 17]
+            [
+                0, 3, 1, 2, 6, 4, 5, 7, 8, 11, 9, 10, 14, 12, 13, 15, 16, 18, 17
+            ]
         );
         for (position, sample) in samples.iter().enumerate() {
             let pts = sample.pts;

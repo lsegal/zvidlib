@@ -1,7 +1,9 @@
 //! `put(n)` through the native H.264 encoder under `HardwarePreference::Avoid`
-//! writes an MP4 that FFmpeg plays: a Constrained Baseline `avc1` track that
-//! decodes close to the source frames, with the Opus audio beside it covering
-//! the same span.
+//! writes an MP4 that FFmpeg plays: a Constrained Baseline `avc1` track, or a
+//! Main one with B-frames, that decodes close to the source frames in
+//! presentation order, with the Opus audio beside it covering the same span.
+//! On macOS AVFoundation has to decode the Main track's B-frames in
+//! presentation order too.
 
 use std::future::Future;
 use std::process::{Command, Stdio};
@@ -118,7 +120,7 @@ fn source_rgba(index: u64) -> Vec<u8> {
         .collect()
 }
 
-fn record(configuration: Vec<u8>) -> Vec<u8> {
+fn record(profile: CodecProfile, configuration: Vec<u8>) -> Vec<u8> {
     block_on(async {
         let limits = Limits::default();
         let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap();
@@ -127,7 +129,7 @@ fn record(configuration: Vec<u8>) -> Vec<u8> {
             .create(
                 &VideoEncoderConfig {
                     codec: Codec::H264,
-                    profile: CodecProfile::H264Baseline,
+                    profile,
                     coded_dimensions: dimensions,
                     input_format: PixelFormat::Rgba8,
                     color_range: ColorRange::Limited,
@@ -274,7 +276,10 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     // PSNR tops out near 39 dB even at fine quantizers, because 4:2:0 halves
     // the chroma resolution.
     for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
-        let path = write_temp(&record(configuration.clone()), "h264.mp4");
+        let path = write_temp(
+            &record(CodecProfile::H264Baseline, configuration.clone()),
+            "h264.mp4",
+        );
         let video = ffprobe(&path, "v:0", "codec_name,profile,width,height,nb_frames");
         assert_eq!(
             video,
@@ -291,13 +296,110 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     }
 }
 
+/// Main B-frames decode in presentation order: every decoded frame, in the
+/// order FFmpeg presents them, has to be close to the source frame of that
+/// index, which a frame out of order is not.
+#[test]
+fn put_writes_main_b_frames_ffmpeg_decodes_in_presentation_order() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the H.264 MP4 check because ffmpeg is unavailable");
+        return;
+    }
+    for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
+        let path = write_temp(
+            &record(CodecProfile::H264Main, configuration.clone()),
+            "h264-main.mp4",
+        );
+        let video = ffprobe(
+            &path,
+            "v:0",
+            "codec_name,profile,width,height,nb_frames,has_b_frames",
+        );
+        assert_eq!(
+            video,
+            ["h264", "Main", "100", "58", "1", "45"],
+            "{configuration:?}"
+        );
+        let psnr = decoded_psnr(&path);
+        let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            worst >= bound,
+            "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// AVFoundation reads the Main track's composition offsets: it decodes all
+/// 45 frames, presents them one frame apart from time zero, and the track
+/// covers the same second and a half as the audio. `tests/support/
+/// avfoundation_h264_decode.swift` does the reading.
+#[cfg(target_os = "macos")]
+#[test]
+fn put_writes_main_b_frames_avfoundation_decodes_in_presentation_order() {
+    let path = write_temp(
+        &record(CodecProfile::H264Main, Vec::new()),
+        "h264-main-avf.mp4",
+    );
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/support/avfoundation_h264_decode.swift");
+    // The Swift toolchain comes with the Xcode command line tools zvidlib
+    // already needs on macOS, so a missing `swift` is a broken host.
+    let check = Command::new("xcrun")
+        .arg("swift")
+        .arg(&script)
+        .arg(&path)
+        .output()
+        .expect("xcrun swift runs the AVFoundation check");
+    std::fs::remove_file(&path).unwrap();
+    let report = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check.status.success(),
+        "AVFoundation could not read the file:\n{report}{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let times: String = (0..FRAMES)
+        .map(|index| format!("{}/{RATE}", index))
+        .collect::<Vec<_>>()
+        .join(",");
+    for expected in [
+        "track_decodable=true".to_owned(),
+        "video_start=0.000".to_owned(),
+        "video_duration=1.500".to_owned(),
+        "audio_start=0.000".to_owned(),
+        format!("decoded_frames={FRAMES}"),
+        format!("presentation_times={times}"),
+    ] {
+        assert!(
+            report.lines().any(|line| line == expected),
+            "{expected} not in:\n{report}"
+        );
+    }
+    let audio_duration: f64 = report
+        .lines()
+        .find_map(|line| line.strip_prefix("audio_duration="))
+        .expect("an audio track")
+        .parse()
+        .unwrap();
+    assert!(
+        (audio_duration - 1.5).abs() < 1.0 / f64::from(RATE),
+        "audio lasts {audio_duration}"
+    );
+}
+
 #[test]
 fn audio_and_video_cover_the_same_span() {
     if !ffmpeg_available() {
         eprintln!("skipping the H.264 MP4 check because ffmpeg is unavailable");
         return;
     }
-    let path = write_temp(&record(Vec::new()), "h264-av.mp4");
+    for profile in [CodecProfile::H264Baseline, CodecProfile::H264Main] {
+        check_audio_and_video_span(profile);
+    }
+}
+
+fn check_audio_and_video_span(profile: CodecProfile) {
+    let path = write_temp(&record(profile, Vec::new()), "h264-av.mp4");
     let video = ffprobe(&path, "v:0", "start_time,duration");
     let audio = ffprobe(&path, "a:0", "codec_name,start_time,duration");
     std::fs::remove_file(&path).unwrap();
@@ -306,7 +408,7 @@ fn audio_and_video_cover_the_same_span() {
     assert_eq!(seconds(&video[0]), 0.0);
     assert!(
         (seconds(&video[1]) - 1.5).abs() < 1e-6,
-        "video lasts {}",
+        "{profile:?} video lasts {}",
         video[1]
     );
     assert!(

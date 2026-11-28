@@ -251,6 +251,13 @@ mod tests {
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
         assert_eq!(avcc[17..19], [77, 0x40], "the SPS repeats the profile");
-        assert_ne!(params.sps(), StreamParameters { main: false, ..params }.sps());
+        assert_ne!(
+            params.sps(),
+            StreamParameters {
+                main: false,
+                ..params
+            }
+            .sps()
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! Native H.264/AVC encoding: a dependency-free, pure-Rust Constrained
-//! Baseline software encoder.
+//! Native H.264/AVC encoding: a dependency-free, pure-Rust software encoder
+//! of Constrained Baseline and of Main with B pictures.
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib),
 //! which re-exports `native_h264_video_encoder_factory`. Depend on `zvidlib`

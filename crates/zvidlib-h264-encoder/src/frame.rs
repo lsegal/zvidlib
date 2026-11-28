@@ -104,8 +104,13 @@ enum MbChoice {
     /// An inter macroblock with residual: `mb_type` 0 is P_L0_16x16 in a P
     /// slice; in a B slice 0 is B_Direct_16x16 and 1 to 3 are B_L0_16x16,
     /// B_L1_16x16 and B_Bi_16x16.
-    Inter { mb_type: u32, motion: Motion },
-    Intra { mode: Intra16Mode },
+    Inter {
+        mb_type: u32,
+        motion: Motion,
+    },
+    Intra {
+        mode: Intra16Mode,
+    },
 }
 
 /// How a picture is coded.
@@ -598,8 +603,8 @@ impl PictureCoder<'_> {
         }
         // colZeroFlag: the colocated macroblock of list 1's picture, an
         // anchor whose inter macroblocks use list 0 at index 0, barely moves.
-        let colocated = self.colocated.expect("B pictures have a colocated picture")
-            [mby * self.mb_width + mbx];
+        let colocated =
+            self.colocated.expect("B pictures have a colocated picture")[mby * self.mb_width + mbx];
         let (cx, cy) = colocated.motion.mv[0];
         let col_zero = !colocated.intra
             && colocated.motion.uses[0]
@@ -719,8 +724,7 @@ impl PictureCoder<'_> {
             self.qp,
             false,
         )
-        .cbp
-            == 0
+        .cbp == 0
     }
 
     /// The cheapest available Intra16x16 mode and its SATD.
@@ -1056,14 +1060,12 @@ impl PictureCoder<'_> {
             1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
         // Intra types follow the 5 inter types of a P slice and the 23 of a B
         // slice.
-        self.writer.ue(
-            mb_type
-                + match self.kind {
-                    PictureType::Idr => 0,
-                    PictureType::P => 5,
-                    PictureType::B => 23,
-                },
-        );
+        self.writer.ue(mb_type
+            + match self.kind {
+                PictureType::Idr => 0,
+                PictureType::P => 5,
+                PictureType::B => 23,
+            });
         self.writer.ue(chroma_mode as u32);
         self.writer.se(0); // mb_qp_delta
         let mut state = MbState {

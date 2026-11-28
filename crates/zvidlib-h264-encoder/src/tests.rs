@@ -274,7 +274,12 @@ fn rate_and_quality(b_pictures: usize, qp: u8) -> (f64, f64) {
         .iter()
         .enumerate()
         .map(|(index, picture)| {
-            luma_psnr(picture, &moving_picture(width, height, index), width, height)
+            luma_psnr(
+                picture,
+                &moving_picture(width, height, index),
+                width,
+                height,
+            )
         })
         .sum::<f64>()
         / frames as f64;
@@ -285,7 +290,10 @@ fn rate_and_quality(b_pictures: usize, qp: u8) -> (f64, f64) {
 fn b_pictures_improve_quality_at_equal_bitrate() {
     // P-only quality as a function of rate, from a sweep of quantizers, and
     // the quality B pictures reach at the rates they spend.
-    let anchors: Vec<_> = (16..=40).step_by(2).map(|qp| rate_and_quality(0, qp)).collect();
+    let anchors: Vec<_> = (16..=40)
+        .step_by(2)
+        .map(|qp| rate_and_quality(0, qp))
+        .collect();
     for qp in [20, 26, 30] {
         let (bits, psnr) = rate_and_quality(2, qp);
         let at = anchors
