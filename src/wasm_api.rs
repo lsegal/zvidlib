@@ -3576,6 +3576,243 @@ mod tests {
         );
     }
 
+    /// The luma of frame `frame` at (`x`, `y`) in the H.264 tests: a diagonal
+    /// gradient with a bright bar eight pixels further right each frame, so the
+    /// bar names the frame. `tests/browser_h264_ffmpeg.rs` regenerates the same
+    /// pattern to measure FFmpeg's decode of this test's output.
+    fn h264_test_luma(x: u32, y: u32, frame: u32) -> u8 {
+        if (frame * 8..frame * 8 + 16).contains(&x) {
+            return 220;
+        }
+        (32 + (x + 2 * y) * 128 / (H264_TEST_WIDTH + 2 * H264_TEST_HEIGHT)) as u8
+    }
+
+    const H264_TEST_WIDTH: u32 = 256;
+    const H264_TEST_HEIGHT: u32 = 144;
+    const H264_TEST_FRAMES: u32 = 30;
+
+    /// Issue #717: `videoCodec = "h264"` encodes through WebCodecs into an MP4
+    /// with Opus audio that the browser itself plays back, its video decoded
+    /// by the browser's own H.264 decoder within a PSNR bound and its audio by
+    /// `decodeAudioData`.
+    ///
+    /// Compiled with `ZVIDLIB_EXPORT_BROWSER_H264=1`, the test also logs the
+    /// file as hex between `ZVIDLIB_BROWSER_H264_MP4` markers, which CI hands
+    /// to `tests/browser_h264_ffmpeg.rs` to decode the same file through
+    /// FFmpeg.
+    #[wasm_bindgen_test(async)]
+    async fn put_encodes_h264_with_audio_through_webcodecs_into_a_playable_mp4() {
+        const PIXELS: usize = (H264_TEST_WIDTH * H264_TEST_HEIGHT) as usize;
+        const SAMPLE_RATE: u32 = 48_000;
+        const FRAMES_PER_BUFFER: u64 = 1_600;
+        if !video_encode_support(None, Some("h264".to_owned())).unwrap() {
+            return;
+        }
+        let mut options = WasmCreateOptions::new(Some("mp4".to_owned())).unwrap();
+        options.set_video_codec("h264".to_owned()).unwrap();
+        assert_eq!(options.video_codec(), "h264");
+        options.set_audio_codec("opus".to_owned()).unwrap();
+        let mut output = browser_output(&options);
+        let video = output.video(0).unwrap();
+        let chroma = PIXELS / 4;
+        for frame_index in 0..H264_TEST_FRAMES {
+            let mut planes = Vec::with_capacity(PIXELS + 2 * chroma);
+            for y in 0..H264_TEST_HEIGHT {
+                for x in 0..H264_TEST_WIDTH {
+                    planes.push(h264_test_luma(x, y, frame_index));
+                }
+            }
+            planes.resize(PIXELS + 2 * chroma, 128);
+            let frame = WasmVideoFrame::yuv420p8(
+                H264_TEST_WIDTH,
+                H264_TEST_HEIGHT,
+                owned_u8_array(&planes),
+            )
+            .unwrap();
+            if let Err(error) =
+                JsFuture::from(video.put(BigInt::from(frame_index).into(), &frame, None)).await
+            {
+                // The synchronous probe only establishes that this bridge
+                // supports H.264; a browser without an H.264 encoder (such as
+                // a Chromium built without proprietary codecs) refuses here.
+                assert_error_code(&error, "UNSUPPORTED");
+                return;
+            }
+        }
+        // One second of a 440 Hz tone, the length of the video.
+        let audio = output.audio(0).unwrap();
+        for buffer_index in 0..30_u64 {
+            let start = buffer_index * FRAMES_PER_BUFFER;
+            let tone: Vec<f32> = (start..start + FRAMES_PER_BUFFER)
+                .map(|index| {
+                    (index as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32).sin() * 0.5
+                })
+                .collect();
+            let range =
+                WasmSampleRange(CoreSampleRange::new(start, start + FRAMES_PER_BUFFER).unwrap());
+            let buffer =
+                WasmAudioBuffer::new(&range, SAMPLE_RATE, 1, Float32Array::from(&tone[..]))
+                    .unwrap();
+            JsFuture::from(audio.put(BigInt::from(buffer_index).into(), &buffer, None))
+                .await
+                .expect("encoding Opus audio must succeed");
+        }
+        let blob: Blob = JsFuture::from(output.finish())
+            .await
+            .expect("an H.264 output must finish with the encoder's avcC")
+            .unchecked_into();
+        assert_eq!(blob.type_(), "video/mp4");
+        let bytes = Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
+
+        if option_env!("ZVIDLIB_EXPORT_BROWSER_H264") == Some("1") {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            console_log!("ZVIDLIB_BROWSER_H264_MP4_BEGIN{hex}ZVIDLIB_BROWSER_H264_MP4_END");
+        }
+
+        let source = MemorySource::new(bytes.clone());
+        let demuxer = crate::Mp4Demuxer::open(&source, crate::Mp4DemuxerOptions::default())
+            .await
+            .expect("the browser-encoded output must be a parseable MP4");
+        assert_eq!(demuxer.tracks.len(), 2);
+        let track = &demuxer.tracks[0];
+        assert_eq!(track.codec, Codec::H264);
+        assert_eq!(track.samples.len(), H264_TEST_FRAMES as usize);
+        assert!(track.samples[0].is_sync);
+        assert_eq!(demuxer.tracks[1].codec, Codec::Opus);
+        assert!(!demuxer.tracks[1].samples.is_empty());
+
+        // The avcC is an AVCDecoderConfigurationRecord: version 1, then the
+        // profile, constraint flags and level the codec string names.
+        let config = &track.decoder_config;
+        assert_eq!(&config[4..8], b"avcC");
+        let record = &config[8..];
+        assert_eq!(record[0], 1, "configurationVersion");
+        assert!(
+            [66, 77, 100].contains(&record[1]),
+            "the encoder produced Constrained Baseline, Main or High, not profile {}",
+            record[1]
+        );
+        let length_size = usize::from(record[4] & 0b11) + 1;
+        assert!(record[5] & 0b1_1111 >= 1, "the avcC carries an SPS");
+
+        // The samples are length-prefixed NAL units, not Annex B, and the
+        // first is an IDR picture.
+        let mut first = vec![0; track.samples[0].size as usize];
+        track
+            .read_sample_into(&source, 0, &mut first)
+            .await
+            .unwrap();
+        let mut offset = 0;
+        let mut nal_types = Vec::new();
+        while offset < first.len() {
+            let length = first[offset..offset + length_size]
+                .iter()
+                .fold(0_usize, |value, byte| (value << 8) | usize::from(*byte));
+            offset += length_size;
+            nal_types.push(first[offset] & 0b1_1111);
+            offset += length;
+        }
+        assert_eq!(offset, first.len(), "the NAL unit lengths frame the sample exactly");
+        assert!(nal_types.contains(&5), "the first sample holds an IDR slice: {nal_types:?}");
+
+        // The browser's own H.264 decoder plays the track back.
+        let codec_string = format!("avc1.{:02x}{:02x}{:02x}", record[1], record[2], record[3]);
+        let decoded = Rc::new(RefCell::new(Vec::<web_sys::VideoFrame>::new()));
+        let decode_error = Rc::new(RefCell::new(None::<String>));
+        let sink = Rc::clone(&decoded);
+        let on_output = Closure::<dyn FnMut(web_sys::VideoFrame)>::new(
+            move |frame: web_sys::VideoFrame| sink.borrow_mut().push(frame),
+        );
+        let error_sink = Rc::clone(&decode_error);
+        let on_error = Closure::<dyn FnMut(JsValue)>::new(move |error: JsValue| {
+            *error_sink.borrow_mut() = Some(format!("{error:?}"));
+        });
+        let decoder = web_sys::VideoDecoder::new(&web_sys::VideoDecoderInit::new(
+            on_error.as_ref().unchecked_ref(),
+            on_output.as_ref().unchecked_ref(),
+        ))
+        .unwrap();
+        let decoder_config = web_sys::VideoDecoderConfig::new(&codec_string);
+        decoder_config.set_description_u8_array(&Uint8Array::from(record));
+        decoder.configure(&decoder_config).unwrap();
+        for (index, sample) in track.samples.iter().enumerate() {
+            let mut data = vec![0; sample.size as usize];
+            track
+                .read_sample_into(&source, index, &mut data)
+                .await
+                .unwrap();
+            let kind = if sample.is_sync {
+                web_sys::EncodedVideoChunkType::Key
+            } else {
+                web_sys::EncodedVideoChunkType::Delta
+            };
+            let init =
+                web_sys::EncodedVideoChunkInit::new_with_u8_array(&Uint8Array::from(&data[..]), 0, kind);
+            init.set_timestamp_f64(sample.pts as f64);
+            decoder
+                .decode(&web_sys::EncodedVideoChunk::new(&init).unwrap())
+                .unwrap();
+        }
+        JsFuture::from(crate::web_decoder::js_to_promise(decoder.flush()))
+            .await
+            .expect("the browser must decode the H.264 track it encoded");
+        assert_eq!(*decode_error.borrow(), None);
+        let mut frames = decoded.take();
+        assert_eq!(frames.len(), H264_TEST_FRAMES as usize);
+        frames.sort_by(|a, b| a.timestamp().total_cmp(&b.timestamp()));
+        let mut squared_error = 0_f64;
+        for (frame_index, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.display_width(), H264_TEST_WIDTH);
+            assert_eq!(frame.display_height(), H264_TEST_HEIGHT);
+            // Every 4:2:0 layout the decoder may pick (I420, NV12) starts
+            // with the tightly packed Y plane.
+            let destination = Uint8Array::new_with_length(frame.allocation_size().unwrap());
+            JsFuture::from(crate::web_decoder::js_to_promise(
+                frame.copy_to_with_u8_array(&destination),
+            ))
+            .await
+            .unwrap();
+            let luma = destination.to_vec();
+            for y in 0..H264_TEST_HEIGHT {
+                for x in 0..H264_TEST_WIDTH {
+                    let expected = f64::from(h264_test_luma(x, y, frame_index as u32));
+                    let actual = f64::from(luma[(y * H264_TEST_WIDTH + x) as usize]);
+                    squared_error += (expected - actual).powi(2);
+                }
+            }
+            frame.close();
+        }
+        decoder.close().unwrap();
+        let mse = squared_error / (PIXELS as f64 * f64::from(H264_TEST_FRAMES));
+        let psnr = 10.0 * (255.0_f64.powi(2) / mse.max(f64::EPSILON)).log10();
+        // The encoder runs at the browser's default bitrate, which leaves
+        // about 31 dB here. A frame decoded in the wrong place moves the bar
+        // and costs ~14 dB, so 25 dB still pins every frame.
+        assert!(psnr > 25.0, "the browser decodes the H.264 track at {psnr:.1} dB PSNR");
+
+        // ...and its own media stack decodes the Opus track from the same file.
+        let context =
+            web_sys::OfflineAudioContext::new_with_number_of_channels_and_length_and_sample_rate(
+                1, 48_000, 48_000.0,
+            )
+            .unwrap();
+        let decoded_audio: web_sys::AudioBuffer = JsFuture::from(
+            context
+                .decode_audio_data(&Uint8Array::from(bytes.as_slice()).buffer())
+                .expect("decodeAudioData must accept the call"),
+        )
+        .await
+        .expect("the browser must decode the H.264 MP4's audio")
+        .unchecked_into();
+        assert!(decoded_audio.length() >= 47_000, "{} frames", decoded_audio.length());
+        let peak = decoded_audio
+            .get_channel_data(0)
+            .unwrap()
+            .iter()
+            .fold(0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak > 0.3, "the decoded tone peaks at {peak}");
+    }
+
     /// Issue #528: `videoCodec = "vp9"` encodes through WebCodecs into a
     /// demuxable `vp09` MP4 and a `V_VP9` WebM.
     #[wasm_bindgen_test(async)]

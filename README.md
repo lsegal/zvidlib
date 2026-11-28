@@ -227,7 +227,7 @@ import init, { AudioBuffer, CreateOptions, MediaOutput, SampleRange, VideoFrame 
 await init();
 
 const options = new CreateOptions("webm");
-options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "hevc" or "vp9" for MP4
+options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "h264", "hevc" or "vp9" for MP4
 options.setTimeline(30, 1, 48_000); // 30 fps video, 48 kHz audio
 const output = await MediaOutput.create(options);
 
