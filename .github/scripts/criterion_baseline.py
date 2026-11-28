@@ -42,7 +42,8 @@ import math
 import os
 import pathlib
 import re
-import subprocess
+# Runs only fixed git argument lists, never a shell.
+import subprocess  # nosec B404
 import sys
 
 SCHEMA = 1
@@ -657,7 +658,10 @@ def _sites_at_commit(commit: str, repo_root: pathlib.Path, slug: str | None) -> 
 
 def _run(command: list[str]) -> str | None:
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        # Fixed `git` argument lists from this script; no shell.
+        result = subprocess.run(  # nosec B603
+            command, capture_output=True, text=True, check=False
+        )
     except OSError:
         return None
     return result.stdout if result.returncode == 0 else None
