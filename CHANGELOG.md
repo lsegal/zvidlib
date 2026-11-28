@@ -6,6 +6,8 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, and the stream is still Constrained Baseline, so every H.264 decoder plays it.
 
+## 0.5.8 - 2026-11-28
+
 ## 0.5.7 - 2026-11-28
 
 ## 0.5.6 - 2026-11-28
