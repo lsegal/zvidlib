@@ -1,4 +1,8 @@
-//! macOS VideoToolbox HEVC backend.
+//! macOS VideoToolbox HEVC and H.264 backend.
+//!
+//! Both codecs are handed over as the length-prefixed access units MP4 stores, under a format
+//! description built from the configuration record's parameter sets; everything after that -
+//! the session, its asynchronous submission, the NV12 readback and conversion - is shared.
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +16,9 @@ use videotoolbox::{Codec as VtCodec, DecompressionSession};
 use super::engine::hvcc::HvccRecord;
 use super::readback;
 use crate::{
-    CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits,
-    PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
+    AvcConfigurationRecord, CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error,
+    ErrorKind, FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
+    VideoDimensions, VideoFrame,
 };
 
 type OutputQueue = Arc<Mutex<Vec<Result<DecodedVideoFrame>>>>;
@@ -38,12 +43,38 @@ pub fn create(
             "VideoToolbox does not advertise hardware HEVC decoding",
         ));
     }
-    VideoToolboxDecoder::new(configuration.clone(), *limits, record)
+    let format = create_format_description(record)?;
+    VideoToolboxDecoder::new(configuration.clone(), *limits, format, "HEVC")
+        .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
+/// Whether this Mac advertises a hardware H.264 decoder.
+#[doc(hidden)]
+pub fn is_h264_available(_dimensions: VideoDimensions) -> bool {
+    DecompressionSession::is_hardware_decode_supported(VtCodec::H264)
+}
+
+/// Creates a VideoToolbox H.264 decoder configured from `record`'s parameter sets.
+#[doc(hidden)]
+pub fn create_h264(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    record: &AvcConfigurationRecord,
+) -> Result<Box<dyn VideoDecoder>> {
+    if !is_h264_available(configuration.coded_dimensions) {
+        return Err(unsupported(
+            "VideoToolbox does not advertise hardware H.264 decoding",
+        ));
+    }
+    let format = create_h264_format_description(record)?;
+    VideoToolboxDecoder::new(configuration.clone(), *limits, format, "H.264")
         .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 struct VideoToolboxDecoder {
     configuration: VideoDecoderConfig,
+    /// The codec's name, for messages.
+    name: &'static str,
     limits: Limits,
     format: CMFormatDescription,
     output: OutputQueue,
@@ -59,8 +90,12 @@ struct VideoToolboxDecoder {
 }
 
 impl VideoToolboxDecoder {
-    fn new(configuration: VideoDecoderConfig, limits: Limits, record: &HvccRecord) -> Result<Self> {
-        let format = create_format_description(record)?;
+    fn new(
+        configuration: VideoDecoderConfig,
+        limits: Limits,
+        format: CMFormatDescription,
+        name: &'static str,
+    ) -> Result<Self> {
         let output = Arc::new(Mutex::new(Vec::new()));
         let output_wanted = Arc::new(AtomicBool::new(true));
         let session = create_session(
@@ -69,9 +104,11 @@ impl VideoToolboxDecoder {
             limits,
             Arc::clone(&output),
             Arc::clone(&output_wanted),
+            name,
         )?;
         Ok(Self {
             configuration,
+            name,
             limits,
             format,
             output,
@@ -101,9 +138,12 @@ impl VideoToolboxDecoder {
             return Ok(());
         }
         self.pending_async = false;
-        self.session()?
-            .wait_for_async_frames()
-            .map_err(|error| codec(format!("VideoToolbox did not finish HEVC input: {error}")))
+        self.session()?.wait_for_async_frames().map_err(|error| {
+            codec(format!(
+                "VideoToolbox did not finish {} input: {error}",
+                self.name
+            ))
+        })
     }
 
     fn clear_output(&self) -> Result<()> {
@@ -123,9 +163,12 @@ impl VideoDecoder for VideoToolboxDecoder {
     ) -> Result<Vec<DecodedVideoFrame>> {
         check_canceled(cancellation)?;
         if sample.data.len() as u64 > self.limits.max_allocation_bytes {
-            return Err(limit("HEVC access unit exceeds the allocation limit"));
+            return Err(limit(format!(
+                "{} access unit exceeds the allocation limit",
+                self.name
+            )));
         }
-        let sample_buffer = create_sample_buffer(sample, &self.format)?;
+        let sample_buffer = create_sample_buffer(sample, &self.format, self.name)?;
         // `kVTDecodeFrame_DoNotOutputFrame` is VideoToolbox's own name for this: the sample is
         // decoded, and stays a reference for the frames after it, but no picture comes back and
         // the callback has nothing to lock or convert.
@@ -141,7 +184,12 @@ impl VideoDecoder for VideoToolboxDecoder {
         }
         self.session()?
             .decode_with_options(&sample_buffer, flags, None)
-            .map_err(|error| codec(format!("VideoToolbox rejected HEVC input: {error}")))?;
+            .map_err(|error| {
+                codec(format!(
+                    "VideoToolbox rejected {} input: {error}",
+                    self.name
+                ))
+            })?;
         self.pending_async = true;
         // A picture nobody will look at is worth nothing until the one that was asked for
         // arrives, so a suppressed sample returns to the caller with the session still working.
@@ -157,9 +205,12 @@ impl VideoDecoder for VideoToolboxDecoder {
 
     fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
         check_canceled(cancellation)?;
-        self.session()?
-            .finish_delayed_frames()
-            .map_err(|error| codec(format!("VideoToolbox could not drain HEVC output: {error}")))?;
+        self.session()?.finish_delayed_frames().map_err(|error| {
+            codec(format!(
+                "VideoToolbox could not drain {} output: {error}",
+                self.name
+            ))
+        })?;
         self.pending_async = true;
         self.wait_for_pending()?;
         check_canceled(cancellation)?;
@@ -179,6 +230,7 @@ impl VideoDecoder for VideoToolboxDecoder {
             self.limits,
             Arc::clone(&self.output),
             Arc::clone(&self.output_wanted),
+            self.name,
         )?);
         Ok(())
     }
@@ -213,6 +265,7 @@ fn create_session(
     limits: Limits,
     output: OutputQueue,
     output_wanted: OutputWanted,
+    name: &'static str,
 ) -> Result<DecompressionSession> {
     let pixel_format = CFNumber::from_u64(u64::from(
         raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -235,7 +288,7 @@ fn create_session(
             if !output_wanted.load(Ordering::Acquire) {
                 return;
             }
-            let result = decoded_frame(decoded, &callback_configuration, &limits);
+            let result = decoded_frame(decoded, &callback_configuration, &limits, name);
             if let Ok(mut queue) = output.lock() {
                 queue.push(result);
             }
@@ -243,7 +296,7 @@ fn create_session(
     )
     .map_err(|error| {
         unsupported(format!(
-            "could not create VideoToolbox HEVC decoder: {error}"
+            "could not create VideoToolbox {name} decoder: {error}"
         ))
     })?;
 
@@ -254,7 +307,7 @@ fn create_session(
     }
     .map_err(|error| {
         codec(format!(
-            "could not inspect VideoToolbox HEVC decoder: {error}"
+            "could not inspect VideoToolbox {name} decoder: {error}"
         ))
     })?
     .is_some_and(|value| {
@@ -309,14 +362,53 @@ fn create_format_description(record: &HvccRecord) -> Result<CMFormatDescription>
         .ok_or_else(|| codec("VideoToolbox did not return an HEVC format description"))
 }
 
+/// The format description for an H.264 stream: its sequence and picture parameter sets, and the
+/// length of each sample's NAL unit size prefix.
+fn create_h264_format_description(record: &AvcConfigurationRecord) -> Result<CMFormatDescription> {
+    let parameter_sets: Vec<&[u8]> = record
+        .sequence_parameter_sets
+        .iter()
+        .chain(&record.picture_parameter_sets)
+        .map(Vec::as_slice)
+        .collect();
+    let pointers: Vec<*const u8> = parameter_sets.iter().map(|set| set.as_ptr()).collect();
+    let sizes: Vec<usize> = parameter_sets.iter().map(|set| set.len()).collect();
+    let mut format: raw::CMFormatDescriptionRef = ptr::null_mut();
+    let status = unsafe {
+        raw::CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            raw::kCFAllocatorDefault,
+            parameter_sets.len(),
+            pointers.as_ptr(),
+            sizes.as_ptr(),
+            i32::try_from(record.length_size)
+                .map_err(|_| codec("H.264 NAL length size overflows"))?,
+            &mut format,
+        )
+    };
+    if status != 0 || format.is_null() {
+        return Err(unsupported(format!(
+            "VideoToolbox rejected the H.264 format description (OSStatus {status})"
+        )));
+    }
+    CMFormatDescription::from_raw(format.cast_mut().cast())
+        .ok_or_else(|| codec("VideoToolbox did not return an H.264 format description"))
+}
+
 fn create_sample_buffer(
     sample: &EncodedVideoSample,
     format: &CMFormatDescription,
+    name: &str,
 ) -> Result<CMSampleBuffer> {
-    let presentation = i64::try_from(sample.presentation_index.0)
-        .map_err(|_| limit("HEVC presentation index exceeds VideoToolbox timestamp range"))?;
-    let block = CMBlockBuffer::create(&sample.data)
-        .ok_or_else(|| codec("could not allocate a CoreMedia HEVC block buffer"))?;
+    let presentation = i64::try_from(sample.presentation_index.0).map_err(|_| {
+        limit(format!(
+            "{name} presentation index exceeds VideoToolbox timestamp range"
+        ))
+    })?;
+    let block = CMBlockBuffer::create(&sample.data).ok_or_else(|| {
+        codec(format!(
+            "could not allocate a CoreMedia {name} block buffer"
+        ))
+    })?;
     let valid_time = |value| raw::CMTime {
         value,
         timescale: 1,
@@ -350,30 +442,35 @@ fn create_sample_buffer(
     };
     if status != 0 || sample_buffer.is_null() {
         return Err(codec(format!(
-            "could not create a CoreMedia HEVC sample (OSStatus {status})"
+            "could not create a CoreMedia {name} sample (OSStatus {status})"
         )));
     }
     CMSampleBuffer::from_raw(sample_buffer.cast())
-        .ok_or_else(|| codec("CoreMedia did not return an HEVC sample buffer"))
+        .ok_or_else(|| codec(format!("CoreMedia did not return a {name} sample buffer")))
 }
 
 fn decoded_frame(
     decoded: videotoolbox::DecodedFrame,
     configuration: &VideoDecoderConfig,
     limits: &Limits,
+    name: &str,
 ) -> Result<DecodedVideoFrame> {
     if decoded.status != 0 {
         return Err(codec(format!(
-            "VideoToolbox HEVC decode failed with OSStatus {}",
+            "VideoToolbox {name} decode failed with OSStatus {}",
             decoded.status
         )));
     }
-    let buffer = decoded
-        .image_buffer
-        .ok_or_else(|| codec("VideoToolbox completed HEVC decode without an image"))?;
+    let buffer = decoded.image_buffer.ok_or_else(|| {
+        codec(format!(
+            "VideoToolbox completed {name} decode without an image"
+        ))
+    })?;
     let (presentation, timescale) = decoded.presentation_time;
     if presentation < 0 || timescale != 1 {
-        return Err(codec("VideoToolbox returned an unexpected HEVC timestamp"));
+        return Err(codec(format!(
+            "VideoToolbox returned an unexpected {name} timestamp"
+        )));
     }
     if buffer.pixel_format() != raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
         return Err(codec(format!(
@@ -384,7 +481,9 @@ fn decoded_frame(
     let width = configuration.coded_dimensions.width as usize;
     let height = configuration.coded_dimensions.height as usize;
     if buffer.width() != width || buffer.height() != height {
-        return Err(codec("VideoToolbox returned unexpected HEVC dimensions"));
+        return Err(codec(format!(
+            "VideoToolbox returned unexpected {name} dimensions"
+        )));
     }
     if buffer.plane_count() != 2 {
         return Err(codec("VideoToolbox NV12 output does not have two planes"));
