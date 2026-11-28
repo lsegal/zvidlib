@@ -690,7 +690,7 @@ jobs:
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --workspace
           features=()
           if [ "$PACKAGE" = zvidlib ]; then
@@ -738,7 +738,7 @@ jobs:
         env:
           ZVIDLIB_VP9_VECTORS: ${{ github.workspace }}/vp9-test-vectors
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo nextest run --profile ci -p zvidlib-vp9-decoder --lib \
             --run-ignored only -E 'test(=vp9_dec::tests::libvpx_test_vectors)'
 
@@ -746,7 +746,7 @@ jobs:
       # can affect, and Qlty carries forward the latest coverage of the others.
       - name: Write the coverage report
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov report --lcov --output-path lcov.info
       # Pull requests from forks get no OIDC token.
       - name: Upload coverage to Qlty
@@ -1168,7 +1168,7 @@ jobs:
         env:
           PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --workspace
           packages=()
           targets() {
@@ -1210,7 +1210,7 @@ jobs:
         if: needs.changes.outputs.packages == 'all'
         shell: bash
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload coverage to Qlty
         if: needs.changes.outputs.packages == 'all' && github.event.pull_request.head.repo.fork != true
