@@ -209,21 +209,21 @@ fn each_hardware_backend_matches_ffmpeg_and_seeks_exactly() {
         }
     }
 
-    #[allow(unused_mut)]
-    let mut backends: Vec<(&str, Create)> = Vec::new();
-    #[cfg(all(
-        feature = "hardware",
-        any(windows, target_os = "linux"),
-        target_pointer_width = "64"
-    ))]
-    backends.push(("NVDEC", zvidlib_hardware::nvdec::create_h264));
-    #[cfg(all(feature = "hardware", windows))]
-    backends.push((
-        "Media Foundation",
-        zvidlib_hardware::windows_mf::create_h264,
-    ));
-    #[cfg(all(feature = "hardware", target_os = "macos"))]
-    backends.push(("VideoToolbox", zvidlib_hardware::videotoolbox::create_h264));
+    let backends: [(&str, Create); _] = [
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        ("NVDEC", zvidlib_hardware::nvdec::create_h264),
+        #[cfg(all(feature = "hardware", windows))]
+        (
+            "Media Foundation",
+            zvidlib_hardware::windows_mf::create_h264,
+        ),
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        ("VideoToolbox", zvidlib_hardware::videotoolbox::create_h264),
+    ];
 
     let limits = Limits::default();
     let vector = fixture_vector(HardwarePreference::Require);

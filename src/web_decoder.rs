@@ -74,17 +74,18 @@ pub(crate) fn schedule_event_loop_tick(resolve: &js_sys::Function) {
 
 fn codec_description(codec: Codec, decoder_config: &[u8]) -> Result<&[u8]> {
     match codec {
+        Codec::H264 => box_payload(decoder_config, b"avcC"),
         Codec::Hevc => box_payload(decoder_config, b"hvcC"),
         Codec::Av1 => box_payload(decoder_config, b"av1C"),
         // WebCodecs' VP8 registration takes no description.
         Codec::Vp8 => Ok(&[]),
         // Nor does VP9's: its bitstream describes itself.
         Codec::Vp9 => Ok(&[]),
-        // Uncompressed video, H.264, the audio codecs, and any codec a later
+        // Uncompressed video, the audio codecs, and any codec a later
         // zvidlib-core adds.
         _ => Err(Error::new(
             ErrorKind::Unsupported,
-            "only HEVC, AV1, VP8 and VP9 have a WebCodecs decoder backend",
+            "only H.264, HEVC, AV1, VP8 and VP9 have a WebCodecs decoder backend",
         )),
     }
 }
@@ -1011,6 +1012,8 @@ mod tests {
 
     const SMALL_HEVC: &[u8] =
         include_bytes!("../crates/zvidlib-hevc-decoder/tests/fixtures/bbb_hevc_512x288_gop32.mp4");
+    const SMALL_H264: &[u8] =
+        include_bytes!("../crates/zvidlib-h264-decoder/tests/fixtures/bbb_h264_high_256x140.mp4");
 
     fn digest(dimensions: VideoDimensions, rgba: Vec<u8>) -> String {
         let limits = Limits::default();
@@ -1189,6 +1192,45 @@ mod tests {
             session.is_software(),
             !support.get_supported().unwrap_or(false)
         );
+    }
+
+    /// H.264 decodes through `WebCodecs` from the `avcC` record and its
+    /// `avc1.*` codec string, cropped to the track's 256x140 from the coded
+    /// 256x144, and `get(n)` returns the same frame however it is reached. A
+    /// browser without H.264 has no fallback to turn to (#708), so the
+    /// session is refused rather than opened.
+    #[wasm_bindgen_test(async)]
+    async fn h264_decodes_through_webcodecs_from_its_avcc_record() {
+        let limits = Limits::default();
+        let source = MemorySource::new(SMALL_H264.to_vec());
+        let track = parse_video_track(&source, 0, &limits).await.unwrap();
+        let derived = derive_codec_string(track.codec, &track.decoder_config).unwrap();
+        assert_eq!(derived.codec_string, "avc1.64000C");
+        let config = webcodecs_config(&track, &derived, track.dimensions.unwrap()).unwrap();
+        if !webcodecs_supports(&config).await.unwrap() {
+            let error = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
+                .await
+                .err()
+                .expect("no software H.264 decoder");
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            return;
+        }
+        let session = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
+            .await
+            .unwrap();
+        assert!(!session.is_software());
+        assert_eq!(session.frame_count(), 48);
+        let mut frames = Vec::new();
+        for frame in [0_u64, 47, 10, 30, 10] {
+            let (dimensions, rgba) = session
+                .get(FrameIndex(frame), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (256, 140));
+            frames.push(rgba);
+        }
+        assert_eq!(frames[2], frames[4], "frame 10 reached twice");
+        assert_ne!(frames[0], frames[1]);
     }
 
     /// A lossless monochrome AV1 track decodes through the fallback back to

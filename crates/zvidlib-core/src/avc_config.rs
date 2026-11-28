@@ -195,7 +195,7 @@ impl SpsSummary {
                 return Err(malformed("H.264 SPS chroma_format_idc is out of range"));
             }
             if chroma_format_idc == 3 {
-                bits.read_bits(1)?; // separate_colour_plane_flag
+                bits.read_bits(1)?; // separate_color_plane_flag
             }
             let luma = bits.read_ue()?;
             let chroma = bits.read_ue()?;
@@ -402,7 +402,7 @@ mod tests {
         );
 
         // High 4:4:4 Predictive: chroma_format_idc 3 carries a
-        // separate_colour_plane_flag before the bit depths.
+        // separate_color_plane_flag before the bit depths.
         let high444 = sps(&[
             Bits(244, 8),
             Bits(0, 16),

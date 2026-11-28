@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_CMSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer,
+    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer,
     IMFDXGIDeviceManager, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
@@ -882,7 +882,7 @@ fn create_transform(format: Format) -> Result<IMFTransform> {
     match format {
         Format::H264 | Format::Hevc => {
             let clsid = if format == Format::H264 {
-                CLSID_CMSH264DecoderMFT
+                CLSID_MSH264DecoderMFT
             } else {
                 CLSID_MSH265DecoderMFT
             };
