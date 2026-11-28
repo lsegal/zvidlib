@@ -79,7 +79,8 @@ ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2.048" \
 
 `aac_he_reference.bin` holds FFmpeg's decode of three 1024-frame windows of
 each HE-AAC fixture's presentation, written by
-`tools/aac_he_reference/make_reference.py`, which describes the format.
+`tools/aac_he_reference/make_reference.py` from FFmpeg decodes made as its
+docstring shows; it also describes the format.
 FFmpeg decodes every access unit in order with no trimming of its own, and the
 script applies each fixture's edit list. As above, FFmpeg is only the offline
 reference and is not a build, test, or runtime dependency.

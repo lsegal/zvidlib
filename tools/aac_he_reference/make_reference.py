@@ -12,13 +12,19 @@ silence, one starting at half the presentation length plus 333 frames, and the
 last full window.
 
 FFmpeg is only the offline reference here; it is not a build, test or runtime
-dependency. Run from the repository root:
+dependency. Decode each fixture with FFmpeg into a scratch directory, then run
+this from the repository root with that directory:
 
-    python3 tools/aac_he_reference/make_reference.py
+    mkdir -p /tmp/aac_he
+    for fixture in tests/fixtures/codec/aac_he_*.m4a; do
+      ffmpeg -v error -ignore_editlist 1 -flags2 +skip_manual -c:a aac \
+        -i "$fixture" -f f32le "/tmp/aac_he/$(basename "$fixture" .m4a).f32"
+    done
+    python3 tools/aac_he_reference/make_reference.py /tmp/aac_he
 """
 
+import os
 import struct
-import subprocess
 import sys
 
 FIXTURES = [
@@ -69,23 +75,20 @@ def edit(data):
     return media_time, duration
 
 
-def decode(path):
-    pcm = subprocess.run(
-        [
-            "ffmpeg", "-v", "error", "-ignore_editlist", "1", "-flags2", "+skip_manual",
-            "-c:a", "aac", "-i", path, "-f", "f32le", "-",
-        ],
-        check=True,
-        capture_output=True,
-    ).stdout
+def decoded(directory, path):
+    """FFmpeg's decode of the fixture at `path`, from `directory`."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    pcm = open(os.path.join(directory, name + ".f32"), "rb").read()
     return struct.unpack(f"<{len(pcm) // 4}f", pcm)
 
 
 def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: make_reference.py DECODED_DIRECTORY")
     out = bytearray()
     for path in FIXTURES:
         data = open(path, "rb").read()
-        samples = decode(path)
+        samples = decoded(sys.argv[1], path)
         frames = len(samples) // CHANNELS
         found = edit(data)
         if found is None:
