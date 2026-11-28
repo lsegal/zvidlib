@@ -167,6 +167,11 @@ path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "native_h264_encoder"
+path = "tests/native_h264_encoder.rs"
+required-features = ["h264-encoder", "aac-encoder"]
+
+[[test]]
 name = "native_aac_encoder"
 path = "tests/native_aac_encoder.rs"
 required-features = ["aac-decoder", "aac-encoder", "av1-encoder"]
@@ -217,9 +222,8 @@ zvidlib-build = { workspace = true }
 default = ["all", "hardware"]
 all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
-# with the direction features: `features = ["av1", "hevc-encoder"]`. H.264
-# has a decoder only, so `h264` is the same as `h264-decoder`.
-h264 = ["h264-decoder"]
+# with the direction features: `features = ["av1", "hevc-encoder"]`.
+h264 = ["h264-decoder", "h264-encoder"]
 av1 = ["av1-decoder", "av1-encoder"]
 vp8 = ["vp8-decoder", "vp8-encoder"]
 vp9 = ["vp9-decoder", "vp9-encoder"]
@@ -243,6 +247,10 @@ vp9-decoder = ["dep:zvidlib-vp9-decoder"]
 vp9-encoder = ["dep:zvidlib-vp9-encoder"]
 hevc-decoder = ["dep:zvidlib-hevc-decoder"]
 hevc-encoder = ["dep:zvidlib-hevc-encoder"]
+# H.264 encoding through the platform encoders (VideoToolbox on macOS, Media
+# Foundation on Windows). There is no pure-Rust H.264 encoder yet (#718), so
+# without `hardware` this factory reports every configuration unsupported.
+h264-encoder = ["dep:zvidlib-hardware"]
 opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
@@ -300,6 +308,7 @@ zvidlib-vp9-encoder = { workspace = true, optional = true }
 zvidlib-h264-decoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
+zvidlib-hardware = { workspace = true, optional = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-opus = { workspace = true, optional = true }
 zvidlib-vorbis-syntax = { workspace = true }
