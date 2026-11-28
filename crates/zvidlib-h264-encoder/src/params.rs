@@ -4,9 +4,14 @@
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 
 /// Constrained Baseline: `profile_idc` 66 with `constraint_set0_flag` and
-/// `constraint_set1_flag` set.
-pub(crate) const PROFILE_IDC: u8 = 66;
-pub(crate) const CONSTRAINT_FLAGS: u8 = 0xC0;
+/// `constraint_set1_flag` set, the profile of CAVLC streams.
+const BASELINE_PROFILE_IDC: u8 = 66;
+const BASELINE_CONSTRAINT_FLAGS: u8 = 0xC0;
+
+/// Main: `profile_idc` 77 with `constraint_set1_flag` set, the profile of
+/// CABAC streams.
+const MAIN_PROFILE_IDC: u8 = 77;
+const MAIN_CONSTRAINT_FLAGS: u8 = 0x40;
 
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
@@ -69,6 +74,8 @@ pub(crate) struct StreamParameters {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) level_idc: u8,
+    /// CABAC entropy coding, which makes the stream Main profile.
+    pub(crate) cabac: bool,
 }
 
 impl StreamParameters {
@@ -80,11 +87,21 @@ impl StreamParameters {
         self.height.div_ceil(16)
     }
 
+    /// `profile_idc` and the byte of constraint flags after it.
+    fn profile(&self) -> (u8, u8) {
+        if self.cabac {
+            (MAIN_PROFILE_IDC, MAIN_CONSTRAINT_FLAGS)
+        } else {
+            (BASELINE_PROFILE_IDC, BASELINE_CONSTRAINT_FLAGS)
+        }
+    }
+
     /// The sequence parameter set NAL unit.
     pub(crate) fn sps(&self) -> Vec<u8> {
+        let (profile_idc, constraint_flags) = self.profile();
         let mut w = BitWriter::new();
-        w.bits(8, u32::from(PROFILE_IDC));
-        w.bits(8, u32::from(CONSTRAINT_FLAGS));
+        w.bits(8, u32::from(profile_idc));
+        w.bits(8, u32::from(constraint_flags));
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
         w.ue(LOG2_MAX_FRAME_NUM - 4);
@@ -143,7 +160,7 @@ impl StreamParameters {
         let mut w = BitWriter::new();
         w.ue(0); // pic_parameter_set_id
         w.ue(0); // seq_parameter_set_id
-        w.flag(false); // entropy_coding_mode_flag: CAVLC
+        w.flag(self.cabac); // entropy_coding_mode_flag
         w.flag(false); // bottom_field_pic_order_in_frame_present_flag
         w.ue(0); // num_slice_groups_minus1
         w.ue(0); // num_ref_idx_l0_default_active_minus1
@@ -164,10 +181,11 @@ impl StreamParameters {
     pub(crate) fn avcc_box(&self) -> Vec<u8> {
         let sps = self.sps();
         let pps = self.pps();
+        let (profile_idc, constraint_flags) = self.profile();
         let mut record = vec![
             1, // configurationVersion
-            PROFILE_IDC,
-            CONSTRAINT_FLAGS,
+            profile_idc,
+            constraint_flags,
             self.level_idc,
             0xFF, // lengthSizeMinusOne = 3
             0xE1, // one sequence parameter set
@@ -207,6 +225,7 @@ mod tests {
             width: 100,
             height: 60,
             level_idc: 12,
+            cabac: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -216,5 +235,29 @@ mod tests {
         );
         assert_eq!(&avcc[8..12], &[1, 66, 0xC0, 12]);
         assert_eq!(avcc[16] & 0x1F, 7, "the record's first unit is the SPS");
+        assert_eq!(&avcc[17..19], &[66, 0xC0], "the SPS agrees");
+    }
+
+    #[test]
+    fn cabac_streams_declare_main_profile() {
+        let params = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: true,
+        };
+        let avcc = params.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
+        assert_eq!(&avcc[17..19], &[77, 0x40], "the SPS agrees");
+        // The PPS's first bits: pic_parameter_set_id and
+        // seq_parameter_set_id are both ue(0) "1", then
+        // entropy_coding_mode_flag.
+        let pps = params.pps();
+        assert_eq!(pps[1] >> 5, 0b111);
+        let cavlc = StreamParameters {
+            cabac: false,
+            ..params
+        };
+        assert_eq!(cavlc.pps()[1] >> 5, 0b110);
     }
 }

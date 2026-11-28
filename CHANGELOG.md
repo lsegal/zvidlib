@@ -4,7 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
-- The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, and the stream is still Constrained Baseline, so every H.264 decoder plays it.
+- The pure-Rust H.264 encoder now writes Main profile streams with CABAC entropy coding (issue #746). `native_h264_video_encoder_factory` takes `CodecProfile::H264Main` in its software fallback and, for it, codes the same pictures as for `H264Baseline` with CABAC instead of CAVLC, so the stream is 14 to 20% smaller at the same quality. `H264Baseline` still writes Constrained Baseline with CAVLC. Under `HardwarePreference::Avoid`, Windows now encodes Main with the pure-Rust encoder rather than Media Foundation's software encoder, which it still uses for High.
+- The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, in both Constrained Baseline and Main profile streams.
 
 ## 0.5.10 - 2026-11-28
 

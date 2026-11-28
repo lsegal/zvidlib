@@ -1,0 +1,391 @@
+//! The CABAC arithmetic encoder (H.264 section 9.3.4), its context
+//! initialization (section 9.3.1.1), and the binarizations of the syntax
+//! elements the encoder writes (section 9.3.2) that do not depend on
+//! neighboring macroblocks.
+
+use crate::bitstream::BitWriter;
+use crate::tables::{CABAC_CONTEXTS, CABAC_INIT_I, CABAC_INIT_P, RANGE_TAB_LPS, TRANS_IDX_LPS};
+
+/// `ctxBlockCat` of the residual blocks the encoder writes (table 9-42).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BlockCat {
+    LumaDc = 0,
+    LumaAc = 1,
+    Luma4x4 = 2,
+    ChromaDc = 3,
+    ChromaAc = 4,
+}
+
+/// The `ctxIdxOffset`s of the syntax elements the encoder writes (table
+/// 9-34).
+pub(crate) mod ctx {
+    pub(crate) const MB_TYPE_I: usize = 3;
+    pub(crate) const MB_SKIP_P: usize = 11;
+    pub(crate) const MB_TYPE_P: usize = 14;
+    pub(crate) const MB_TYPE_P_INTRA: usize = 17;
+    pub(crate) const MVD_X: usize = 40;
+    pub(crate) const MVD_Y: usize = 47;
+    pub(crate) const MB_QP_DELTA: usize = 60;
+    pub(crate) const INTRA_CHROMA_PRED_MODE: usize = 64;
+    pub(crate) const PREV_INTRA4X4_PRED_MODE: usize = 68;
+    pub(crate) const REM_INTRA4X4_PRED_MODE: usize = 69;
+    pub(crate) const CBP_LUMA: usize = 73;
+    pub(crate) const CBP_CHROMA: usize = 77;
+    pub(crate) const CODED_BLOCK_FLAG: usize = 85;
+    pub(crate) const SIGNIFICANT: usize = 105;
+    pub(crate) const LAST_SIGNIFICANT: usize = 166;
+    pub(crate) const ABS_LEVEL: usize = 227;
+}
+
+/// Per `ctxBlockCat`: `ctxIdxBlockCatOffset` of `coded_block_flag`,
+/// of the significance maps, and of `coeff_abs_level_minus1` (table 9-40).
+const CODED_BLOCK_FLAG_CAT: [usize; 5] = [0, 4, 8, 12, 16];
+const SIGNIFICANT_CAT: [usize; 5] = [0, 15, 29, 44, 47];
+const ABS_LEVEL_CAT: [usize; 5] = [0, 10, 20, 30, 39];
+
+/// The context variables of a slice: `pStateIdx << 1 | valMPS`.
+fn init_contexts(slice_qp: u8, intra: bool) -> [u8; CABAC_CONTEXTS] {
+    let table = if intra { &CABAC_INIT_I } else { &CABAC_INIT_P };
+    let qp = i32::from(slice_qp.min(51));
+    std::array::from_fn(|i| {
+        let (m, n) = table[i];
+        let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
+        if pre <= 63 {
+            ((63 - pre) << 1) as u8
+        } else {
+            (((pre - 64) << 1) | 1) as u8
+        }
+    })
+}
+
+/// The arithmetic encoder of one slice's data.
+pub(crate) struct CabacWriter {
+    contexts: [u8; CABAC_CONTEXTS],
+    low: u32,
+    range: u32,
+    outstanding: u32,
+    first_bit: bool,
+    out: BitWriter,
+    /// Bins coded so far, which bound the slice's size from below (section
+    /// 7.4.2.10).
+    bins: u64,
+}
+
+impl CabacWriter {
+    /// Starts the slice data of an I slice (`intra`) or a P slice coded with
+    /// `cabac_init_idc` 0 at `slice_qp`.
+    pub(crate) fn new(slice_qp: u8, intra: bool) -> Self {
+        Self {
+            contexts: init_contexts(slice_qp, intra),
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            first_bit: true,
+            out: BitWriter::new(),
+            bins: 0,
+        }
+    }
+
+    fn put_bit(&mut self, bit: u32) {
+        if self.first_bit {
+            self.first_bit = false;
+        } else {
+            self.out.bits(1, bit);
+        }
+        while self.outstanding > 0 {
+            self.out.bits(1, 1 - bit);
+            self.outstanding -= 1;
+        }
+    }
+
+    fn renormalize(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put_bit(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put_bit(1);
+            } else {
+                self.low -= 256;
+                self.outstanding += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    /// Codes `bin` with the context `ctx_idx` (section 9.3.4.2).
+    pub(crate) fn decision(&mut self, ctx_idx: usize, bin: bool) {
+        self.bins += 1;
+        let state = self.contexts[ctx_idx];
+        let p_state = usize::from(state >> 1);
+        let mps = state & 1 == 1;
+        let lps = u32::from(RANGE_TAB_LPS[p_state][((self.range >> 6) & 3) as usize]);
+        self.range -= lps;
+        if bin == mps {
+            self.contexts[ctx_idx] = (((p_state + 1).min(62) as u8) << 1) | u8::from(mps);
+        } else {
+            self.low += self.range;
+            self.range = lps;
+            let mps = if p_state == 0 { !mps } else { mps };
+            self.contexts[ctx_idx] = (TRANS_IDX_LPS[p_state] << 1) | u8::from(mps);
+        }
+        self.renormalize();
+    }
+
+    /// Codes `bin` with equal probabilities (section 9.3.4.4).
+    pub(crate) fn bypass(&mut self, bin: bool) {
+        self.bins += 1;
+        self.low <<= 1;
+        if bin {
+            self.low += self.range;
+        }
+        if self.low >= 1024 {
+            self.put_bit(1);
+            self.low -= 1024;
+        } else if self.low < 512 {
+            self.put_bit(0);
+        } else {
+            self.low -= 512;
+            self.outstanding += 1;
+        }
+    }
+
+    /// Codes a terminating bin (section 9.3.4.5): `end_of_slice_flag`, or
+    /// the bin of an intra `mb_type` that selects I_PCM. A set bin flushes
+    /// the engine, writing the `rbsp_stop_one_bit` last.
+    pub(crate) fn terminate(&mut self, bin: bool) {
+        self.bins += 1;
+        self.range -= 2;
+        if bin {
+            self.low += self.range;
+            self.range = 2;
+            self.renormalize();
+            self.put_bit((self.low >> 9) & 1);
+            self.out.bits(2, ((self.low >> 7) & 3) | 1);
+        } else {
+            self.renormalize();
+        }
+    }
+
+    /// The slice data after the final `end_of_slice_flag`, padded to a byte
+    /// boundary, and the number of bins it codes.
+    pub(crate) fn finish(self) -> (Vec<u8>, u64) {
+        (self.out.finish_aligned(), self.bins)
+    }
+
+    /// The `k`-th order Exp-Golomb bypass suffix of `value` (section
+    /// 9.3.2.3).
+    fn exp_golomb(&mut self, mut value: u32, mut k: u32) {
+        while value >= 1 << k {
+            self.bypass(true);
+            value -= 1 << k;
+            k += 1;
+        }
+        self.bypass(false);
+        while k > 0 {
+            k -= 1;
+            self.bypass((value >> k) & 1 == 1);
+        }
+    }
+
+    /// The suffix of an Intra16x16 `mb_type` after its prefix (table 9-36):
+    /// in an I slice at offset 3 with the first bin's increment `inc`, or in
+    /// a P slice at offset 17 after the intra prefix bin.
+    pub(crate) fn intra16_mb_type(
+        &mut self,
+        intra_slice: bool,
+        inc: usize,
+        mode: u8,
+        chroma_cbp: u8,
+        luma_coded: bool,
+    ) {
+        // Bins 0, 2 and 3 onwards, and whether the chroma bins shift the
+        // prediction mode bins' contexts.
+        let (first, state, s) = if intra_slice {
+            (ctx::MB_TYPE_I + inc, ctx::MB_TYPE_I + 2, 1)
+        } else {
+            (ctx::MB_TYPE_P_INTRA, ctx::MB_TYPE_P_INTRA, 0)
+        };
+        self.decision(first, true); // not I_NxN
+        self.terminate(false); // not I_PCM
+        self.decision(state + 1, luma_coded);
+        self.decision(state + 2, chroma_cbp != 0);
+        if chroma_cbp != 0 {
+            self.decision(state + 2 + s, chroma_cbp == 2);
+        }
+        self.decision(state + 3 + s, mode & 2 != 0);
+        self.decision(state + 3 + 2 * s, mode & 1 != 0);
+    }
+
+    /// `mvd_lX[][][comp]`: `offset` is [`ctx::MVD_X`] or [`ctx::MVD_Y`] and
+    /// `inc` the first bin's increment.
+    pub(crate) fn mvd(&mut self, offset: usize, inc: usize, value: i32) {
+        let magnitude = value.unsigned_abs();
+        self.decision(offset + inc, magnitude != 0);
+        if magnitude == 0 {
+            return;
+        }
+        let prefix = magnitude.min(9);
+        let mut ctx_inc = 3;
+        for _ in 1..prefix {
+            self.decision(offset + ctx_inc, true);
+            ctx_inc = (ctx_inc + 1).min(6);
+        }
+        if prefix < 9 {
+            self.decision(offset + ctx_inc, false);
+        } else {
+            self.exp_golomb(magnitude - 9, 3);
+        }
+        self.bypass(value < 0);
+    }
+
+    /// `intra_chroma_pred_mode` (truncated unary, cMax 3).
+    pub(crate) fn intra_chroma_pred_mode(&mut self, inc: usize, mode: u8) {
+        self.decision(ctx::INTRA_CHROMA_PRED_MODE + inc, mode != 0);
+        for bin in 1..3 {
+            if mode < bin {
+                return;
+            }
+            self.decision(ctx::INTRA_CHROMA_PRED_MODE + 3, mode > bin);
+        }
+    }
+
+    /// A zero `mb_qp_delta`. The encoder codes every macroblock at the slice
+    /// QP, so the previous macroblock's delta is zero too and the increment
+    /// is 0.
+    pub(crate) fn zero_mb_qp_delta(&mut self) {
+        self.decision(ctx::MB_QP_DELTA, false);
+    }
+
+    /// One residual block (section 7.3.5.3.3): its `coded_block_flag`
+    /// with the increment `inc`, then, for a block with nonzero levels, the
+    /// significance map and the levels. `coefficients` are in scan order.
+    /// Returns the number of nonzero coefficients.
+    pub(crate) fn residual_block(&mut self, cat: BlockCat, inc: usize, coefficients: &[i32]) -> u8 {
+        let cat_index = cat as usize;
+        let coded = coefficients.iter().filter(|&&v| v != 0).count();
+        self.decision(
+            ctx::CODED_BLOCK_FLAG + CODED_BLOCK_FLAG_CAT[cat_index] + inc,
+            coded != 0,
+        );
+        if coded == 0 {
+            return 0;
+        }
+        let last_index = coefficients.len() - 1;
+        let last = coefficients
+            .iter()
+            .rposition(|&v| v != 0)
+            .expect("the block has a nonzero level");
+        let significant = ctx::SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
+        let last_significant = ctx::LAST_SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
+        for (i, &value) in coefficients[..last_index].iter().enumerate() {
+            // Chroma DC of 4:2:0 shares one context from the third
+            // coefficient on.
+            let inc = if cat == BlockCat::ChromaDc {
+                i.min(2)
+            } else {
+                i
+            };
+            self.decision(significant + inc, value != 0);
+            if value != 0 {
+                self.decision(last_significant + inc, i == last);
+                if i == last {
+                    break;
+                }
+            }
+        }
+        let abs_level = ctx::ABS_LEVEL + ABS_LEVEL_CAT[cat_index];
+        let greater_cap = if cat == BlockCat::ChromaDc { 3 } else { 4 };
+        let (mut equal_one, mut greater_one) = (0usize, 0usize);
+        for &value in coefficients[..=last].iter().rev().filter(|&&v| v != 0) {
+            let minus1 = value.unsigned_abs() - 1;
+            let first = if greater_one != 0 {
+                0
+            } else {
+                (1 + equal_one).min(4)
+            };
+            self.decision(abs_level + first, minus1 != 0);
+            if minus1 != 0 {
+                let ctx = abs_level + 5 + greater_one.min(greater_cap);
+                let prefix = minus1.min(14);
+                for _ in 1..prefix {
+                    self.decision(ctx, true);
+                }
+                if prefix < 14 {
+                    self.decision(ctx, false);
+                } else {
+                    self.exp_golomb(minus1 - 14, 0);
+                }
+                greater_one += 1;
+            } else {
+                equal_one += 1;
+            }
+            self.bypass(value < 0);
+        }
+        coded as u8
+    }
+}
+
+/// The `cabac_zero_word`s to append to a slice NAL unit of `nal_bytes`
+/// holding `bins` bins in a picture of `macroblocks` macroblocks, so the bin
+/// count stays within section 7.4.2.10's bound: at most 32/3 bins per byte
+/// plus 96 per macroblock. Each word adds three
+/// bytes once emulation prevention escapes it.
+pub(crate) fn cabac_zero_words(bins: u64, nal_bytes: u64, macroblocks: u64) -> u64 {
+    let allowed = |bytes: u64| 32 * bytes / 3 + 96 * macroblocks;
+    if bins <= allowed(nal_bytes) {
+        return 0;
+    }
+    let needed_bytes = ((bins - 96 * macroblocks) * 3).div_ceil(32);
+    (needed_bytes - nal_bytes).div_ceil(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contexts_initialize_by_the_formula() {
+        // ctxIdx 0 in an I slice is (20, -15): at QP 26, preCtxState is
+        // ((20 * 26) >> 4) - 15 = 17, so pStateIdx 46 with valMPS 0.
+        assert_eq!(init_contexts(26, true)[0], 46 << 1);
+        // ctxIdx 11 (mb_skip_flag) in a P slice is (23, 33): at QP 26,
+        // 37 + 33 = 70, so pStateIdx 6 with valMPS 1.
+        assert_eq!(init_contexts(26, false)[11], (6 << 1) | 1);
+    }
+
+    #[test]
+    fn a_flushed_empty_slice_ends_with_the_stop_bit() {
+        let mut writer = CabacWriter::new(26, true);
+        writer.terminate(true);
+        let (bytes, bins) = writer.finish();
+        assert_eq!(bins, 1);
+        // A decoder's first nine bits, 509, reach past codIRange - 2 = 508,
+        // so it reads the flag as set; the stop bit and zero padding follow.
+        assert_eq!(bytes, [0b1111_1110, 0b1000_0000]);
+    }
+
+    #[test]
+    fn exp_golomb_suffix_codes_by_order() {
+        // EG0 of 0 is one bin, of 1 is three (1, 0, 0), of 5 is five.
+        for (value, k, expected) in [(0, 0, 1), (1, 0, 3), (5, 0, 5), (0, 3, 4), (8, 3, 6)] {
+            let mut writer = CabacWriter::new(26, true);
+            writer.exp_golomb(value, k);
+            assert_eq!(writer.bins, expected, "EG{k} of {value}");
+        }
+    }
+
+    #[test]
+    fn zero_words_restore_the_bin_bound() {
+        assert_eq!(cabac_zero_words(1000, 100, 4), 0);
+        // 4000 bins in 4 macroblocks need 3616 * 3 / 32 = 339 bytes.
+        let words = cabac_zero_words(4000, 100, 4);
+        let bytes = 100 + 3 * words;
+        assert!(4000 <= 32 * bytes / 3 + 384, "{words} words");
+        assert!(
+            4000 > 32 * (bytes - 3) / 3 + 384,
+            "{words} words is not the fewest"
+        );
+    }
+}

@@ -150,21 +150,27 @@ struct Intra4x4Counts {
     p: usize,
 }
 
-fn encode_and_compare(
+/// Encodes `frames` pictures drawn by `picture`, returning the NAL units,
+/// parameter sets first, and the encoder's reconstruction of each picture,
+/// and adding up its Intra4x4 macroblocks in `counts`.
+#[allow(clippy::too_many_arguments)]
+fn encode(
     picture: fn(usize, usize, usize) -> Picture,
     width: usize,
     height: usize,
     frames: usize,
     keyframe_interval: usize,
     qp: u8,
+    cabac: bool,
     counts: &mut Intra4x4Counts,
-) {
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc: 40,
+        cabac,
     };
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), cabac);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
@@ -182,6 +188,30 @@ fn encode_and_compare(
             height,
         ));
     }
+    (units, expected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_compare(
+    picture: fn(usize, usize, usize) -> Picture,
+    width: usize,
+    height: usize,
+    frames: usize,
+    keyframe_interval: usize,
+    qp: u8,
+    cabac: bool,
+    counts: &mut Intra4x4Counts,
+) {
+    let (units, expected) = encode(
+        picture,
+        width,
+        height,
+        frames,
+        keyframe_interval,
+        qp,
+        cabac,
+        counts,
+    );
     let decoded = ffmpeg_decode(&annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -196,8 +226,8 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp}: frame {index} differs from the reconstruction first \
-                 at sample {first} (luma row {}, column {})",
+                "{width}x{height} qp {qp} (CABAC {cabac}): frame {index} differs from the \
+                 reconstruction first at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );
@@ -213,30 +243,54 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
     }
     // Whole macroblocks, then a cropped size; key frames only, then long
     // runs of P frames; fine to coarse quantizers; smooth moving content,
-    // then detailed content with scene changes.
-    let mut counts = Intra4x4Counts::default();
-    encode_and_compare(moving_picture, 64, 48, 3, 1, 26, &mut counts);
-    for qp in [0, 12, 26, 40, 51] {
-        encode_and_compare(moving_picture, 64, 48, 8, 100, qp, &mut counts);
-        encode_and_compare(detailed_picture, 64, 48, 8, 100, qp, &mut counts);
+    // then detailed content with scene changes; CAVLC, then CABAC.
+    for cabac in [false, true] {
+        let mut counts = Intra4x4Counts::default();
+        let counts = &mut counts;
+        encode_and_compare(moving_picture, 64, 48, 3, 1, 26, cabac, counts);
+        for qp in [0, 12, 26, 40, 51] {
+            encode_and_compare(moving_picture, 64, 48, 8, 100, qp, cabac, counts);
+            encode_and_compare(detailed_picture, 64, 48, 8, 100, qp, cabac, counts);
+        }
+        encode_and_compare(moving_picture, 70, 38, 10, 4, 22, cabac, counts);
+        encode_and_compare(detailed_picture, 70, 38, 10, 4, 22, cabac, counts);
+        // Deblocking strengths in every range: key frames, then P frames, at
+        // quantizers where the filter is off (below 16), weak and strong.
+        for qp in [15, 20, 30, 36, 45] {
+            encode_and_compare(moving_picture, 96, 64, 3, 1, qp, cabac, counts);
+            encode_and_compare(moving_picture, 96, 64, 6, 6, qp, cabac, counts);
+        }
+        assert!(
+            counts.i > 0,
+            "CABAC {cabac}: no Intra4x4 macroblocks in I pictures"
+        );
+        assert!(
+            counts.p > 0,
+            "CABAC {cabac}: no Intra4x4 macroblocks in P pictures"
+        );
     }
-    encode_and_compare(moving_picture, 70, 38, 10, 4, 22, &mut counts);
-    encode_and_compare(detailed_picture, 70, 38, 10, 4, 22, &mut counts);
-    // Deblocking strengths in every range: key frames, then P frames, at
-    // quantizers where the filter is off (below 16), weak and strong.
-    for qp in [15, 20, 30, 36, 45] {
-        encode_and_compare(moving_picture, 96, 64, 3, 1, qp, &mut counts);
-        encode_and_compare(moving_picture, 96, 64, 6, 6, qp, &mut counts);
+}
+
+/// CABAC codes the same pictures, reconstructed identically, in fewer bits
+/// than CAVLC at every quantizer.
+#[test]
+fn cabac_is_smaller_than_cavlc_for_the_same_pictures() {
+    for qp in [12, 26, 40] {
+        let counts = &mut Intra4x4Counts::default();
+        let (cavlc, cavlc_recon) = encode(moving_picture, 96, 64, 12, 6, qp, false, counts);
+        let (cabac, cabac_recon) = encode(moving_picture, 96, 64, 12, 6, qp, true, counts);
+        assert_eq!(cavlc_recon, cabac_recon, "QP {qp} reconstructions differ");
+        let bytes = |units: &[Vec<u8>]| units[2..].iter().map(Vec::len).sum::<usize>();
+        let (cavlc, cabac) = (bytes(&cavlc), bytes(&cabac));
+        assert!(cabac < cavlc, "QP {qp}: CABAC {cabac} bytes, CAVLC {cavlc}");
     }
-    assert!(counts.i > 0, "no Intra4x4 macroblocks in I pictures");
-    assert!(counts.p > 0, "no Intra4x4 macroblocks in P pictures");
 }
 
 #[test]
 fn deblocking_changes_the_reference() {
     let (width, height) = (64, 48);
-    let mut on = FrameEncoder::new(4, 3);
-    let mut off = FrameEncoder::new(4, 3).without_deblocking();
+    let mut on = FrameEncoder::new(4, 3, false);
+    let mut off = FrameEncoder::new(4, 3, false).without_deblocking();
     for index in 0..3 {
         let source = moving_picture(width, height, index);
         let (filtered, _) = on.encode(&source, index == 0, 36);
@@ -263,7 +317,7 @@ fn rate_and_psnr(
     qp: u8,
     deblocking: bool,
 ) -> (f64, f64) {
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), false);
     if !deblocking {
         encoder = encoder.without_deblocking();
     }
@@ -334,7 +388,7 @@ fn deblocking_raises_psnr_at_equal_bitrate() {
 /// a key frame every third frame, at `qp`, with or without Intra4x4.
 fn detailed_rate_and_psnr(qp: u8, intra4x4: bool) -> (f64, f64) {
     let (width, height, frames) = (96, 64, 6);
-    let mut encoder = FrameEncoder::new(width / 16, height / 16);
+    let mut encoder = FrameEncoder::new(width / 16, height / 16, false);
     if !intra4x4 {
         encoder = encoder.without_intra4x4();
     }
