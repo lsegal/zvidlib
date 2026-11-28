@@ -1011,6 +1011,92 @@ mod tests {
         assert_eq!(shortcut, full);
     }
 
+    /// The high-bit-depth transforms, run at 8 bits on coefficients small
+    /// enough that the 8-bit kernels' 16-bit stores never wrap, agree with
+    /// the 8-bit kernels for every size, type, end-of-block shortcut and the
+    /// lossless transform: the two differ only in those stores and in the
+    /// clipping range.
+    #[test]
+    fn high_bit_depth_transforms_match_the_8_bit_ones_where_neither_wraps() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let cases: [(u8, &[u8], &[usize]); 4] = [
+            (0, &[DCT_DCT, ADST_DCT, DCT_ADST, 3], &[1, 2, 16]),
+            (1, &[DCT_DCT, ADST_DCT, DCT_ADST, 3], &[1, 12, 13, 64]),
+            (2, &[DCT_DCT, ADST_DCT, DCT_ADST, 3], &[1, 10, 38, 39, 256]),
+            (3, &[DCT_DCT], &[1, 34, 135, 136, 1024]),
+        ];
+        for (tx_size, types, eobs) in cases {
+            let n = 4usize << tx_size;
+            for &tx_type in types {
+                for &eob in eobs {
+                    for lossless in [false, true] {
+                        if lossless && tx_size != 0 {
+                            continue;
+                        }
+                        for _ in 0..20 {
+                            let mut coefficients = vec![0i32; n * n];
+                            for value in coefficients.iter_mut().take(if eob == 1 { 1 } else { n * n }) {
+                                *value = (next() % 129) as i32 - 64;
+                            }
+                            // A row of zeros exercises the 32x32 row skip.
+                            if tx_size == 3 {
+                                coefficients[5 * n..6 * n].fill(0);
+                            }
+                            let pixels: Vec<u8> = (0..n * n).map(|_| next() as u8).collect();
+                            let mut low = pixels.clone();
+                            inverse_transform_add_scalar(
+                                &coefficients,
+                                &mut low,
+                                n,
+                                tx_size,
+                                tx_type,
+                                eob,
+                                lossless,
+                            );
+                            let mut high: Vec<u16> = pixels.iter().map(|&p| u16::from(p)).collect();
+                            inverse_transform_add_high(
+                                &coefficients,
+                                &mut high,
+                                n,
+                                tx_size,
+                                tx_type,
+                                eob,
+                                lossless,
+                                8,
+                            );
+                            let high: Vec<u8> = high.iter().map(|&p| p as u8).collect();
+                            assert_eq!(
+                                low, high,
+                                "tx size {tx_size} type {tx_type} eob {eob} lossless {lossless}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// At 10 and 12 bits the transforms clip to the deeper range and keep
+    /// residuals the 8-bit kernels would narrow: a large DC lifts a block
+    /// past 255 without wrapping, and saturates at the bit depth's maximum.
+    #[test]
+    fn high_bit_depth_transforms_clip_to_the_bit_depth() {
+        // An 8x8 DC of 8000 adds 125: 8000 * 11585^2 / 2^28, rounded, over 32.
+        for (bit_depth, start, dc, expected) in [(10u8, 500, 8000, 625), (12, 1000, 1 << 20, 4095)] {
+            let mut coefficients = vec![0i32; 64];
+            coefficients[0] = dc;
+            let mut dest = vec![start; 64];
+            inverse_transform_add_high(&coefficients, &mut dest, 8, 1, DCT_DCT, 1, false, bit_depth);
+            assert!(dest.iter().all(|&p| p == expected), "{bit_depth}: {:?}", &dest[..4]);
+        }
+    }
+
     #[test]
     fn integer_positions_copy_the_source() {
         let kernel = super::super::tables::FILTER_KERNELS[0];

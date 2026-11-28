@@ -408,12 +408,60 @@ mod tests {
             CodecSupport::UnsupportedCodec
         );
 
-        candidate = config();
-        candidate.profile = CodecProfile::Vp9Profile2;
-        assert_eq!(
-            factory.capability(&candidate),
-            CodecSupport::UnsupportedProfile
-        );
+        for profile in [CodecProfile::Vp9Profile1, CodecProfile::Vp9Profile3] {
+            candidate = config();
+            candidate.profile = profile;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::UnsupportedProfile
+            );
+        }
+
+        // Profile 2 (#706) decodes in software only, from a 10- or 12-bit
+        // 4:2:0 configuration or none.
+        for configuration in [
+            vpcc(&[2, 10, 0xa2, 2, 2, 2, 0, 0]),
+            vpcc(&[2, 10, 0xc2, 2, 2, 2, 0, 0]),
+            Vec::new(),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            for hardware in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+                candidate.hardware = hardware;
+                assert_eq!(
+                    factory.capability(&candidate),
+                    CodecSupport::Supported {
+                        implementation: CodecImplementation::Software
+                    }
+                );
+                assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            }
+            candidate.hardware = HardwarePreference::Require;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::HardwareUnavailable
+            );
+            let error = factory
+                .create(&candidate, &Limits::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(error.message().contains("profile 2"), "{error:?}");
+        }
+        // A profile 2 track configured as 8-bit or 4:4:4 is refused.
+        for configuration in [
+            vpcc(&[2, 10, 0x82, 2, 2, 2, 0, 0]),
+            vpcc(&[2, 10, 0xa6, 2, 2, 2, 0, 0]),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            assert!(matches!(
+                factory.capability(&candidate),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+        }
 
         // Require and Prefer agree on whether this host has hardware.
         candidate = config();
