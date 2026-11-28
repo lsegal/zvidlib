@@ -70,9 +70,9 @@ use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 use super::annexb::{self, NalCodec, ParameterSets};
 use crate::{
-    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig, EncoderFuture, Error,
-    ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat, Result, SampleDependency,
-    VideoEncoder, VideoEncoderFormat,
+    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig,
+    EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat,
+    Result, SampleDependency, VideoEncoder, VideoEncoderFormat,
 };
 use zvidlib_color::colorconv;
 
@@ -2143,7 +2143,10 @@ mod tests {
     fn the_probe_encode_finds_the_parameter_sets_the_sequence_header_declares() {
         let checked = run_on_mf_thread("zvidlib-mf-hevc-test", move || {
             let mut checked = 0;
-            for format in [OutputFormat::Hevc, OutputFormat::H264(CodecProfile::H264High)] {
+            for format in [
+                OutputFormat::Hevc,
+                OutputFormat::H264(CodecProfile::H264High),
+            ] {
                 let settings = Settings {
                     format,
                     ..round_trip_settings(PixelFormat::Rgba8)

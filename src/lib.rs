@@ -95,6 +95,9 @@ pub use zvidlib_hevc_decoder::readback as hevc_hardware_readback;
 #[doc(hidden)]
 pub use vp9_encoder::bench as vp9_encoder_bench;
 
+#[cfg(all(feature = "h264-encoder", not(target_arch = "wasm32")))]
+mod h264_encoder;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
@@ -306,6 +309,8 @@ pub use aac_encoder::native_aac_audio_encoder_factory;
 #[cfg(feature = "av1-decoder")]
 #[doc(inline)]
 pub use av1_decoder::native_av1_video_decoder_factory;
+#[cfg(all(feature = "h264-encoder", not(target_arch = "wasm32")))]
+pub use h264_encoder::native_h264_video_encoder_factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_audio::DefaultAudioOutput;
 #[cfg(all(feature = "aac-decoder", not(target_arch = "wasm32")))]

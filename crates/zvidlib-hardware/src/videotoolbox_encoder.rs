@@ -42,9 +42,10 @@ use std::sync::{Arc, Mutex};
 
 use super::annexb::{NalCodec, ParameterSets, reframe_length_prefixed};
 use crate::{
-    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig, EncoderFuture, Error,
-    ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat, Result, SampleDependency,
-    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFormat, VideoFrame,
+    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig,
+    EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat,
+    Result, SampleDependency, VideoDimensions, VideoEncoder, VideoEncoderConfig,
+    VideoEncoderFormat, VideoFrame,
 };
 
 type OSStatus = i32;
@@ -600,8 +601,9 @@ impl VideoToolboxEncoder {
         for output in self.take_outputs() {
             match output {
                 Output::Picture(picture) => {
-                    reframe_length_prefixed(&picture.data, &mut declared)
-                        .ok_or_else(|| codec(format!("VideoToolbox primed with no {name} picture")))?;
+                    reframe_length_prefixed(&picture.data, &mut declared).ok_or_else(|| {
+                        codec(format!("VideoToolbox primed with no {name} picture"))
+                    })?;
                     for set in [
                         &picture.parameter_sets.vps,
                         &picture.parameter_sets.sps,
@@ -806,7 +808,9 @@ impl VideoToolboxEncoder {
                     let mut sets = picture.parameter_sets;
                     let data = reframe_length_prefixed(&picture.data, &mut sets)
                         .ok_or_else(|| {
-                            codec(format!("VideoToolbox returned a malformed {name} access unit"))
+                            codec(format!(
+                                "VideoToolbox returned a malformed {name} access unit"
+                            ))
                         })?
                         .data;
                     if !declared.contains_all(&sets) {
