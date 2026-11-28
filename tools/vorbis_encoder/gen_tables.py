@@ -692,7 +692,8 @@ def fmt_f32(v):
         s = np.format_float_scientific(v, unique=True, trim="0")
         mant, exp = s.split("e")
         s = mant + "e" + str(int(exp))
-    assert np.float32(float(s)) == v, (s, v)
+    if np.float32(float(s)) != v:
+        raise ValueError(f"{s!r} does not round-trip to {v!r}")
     return s
 
 
@@ -705,7 +706,8 @@ def fmt_f64(v):
         s = mant + "e" + str(int(exp))
     elif "." not in s and "inf" not in s and "nan" not in s:
         s += ".0"
-    assert float(s) == v
+    if float(s) != v:
+        raise ValueError(f"{s!r} does not round-trip to {v!r}")
     return s
 
 
@@ -746,7 +748,8 @@ class Emitter:
         # Determine the Rust element type for this object.
         if isinstance(o.elem_t, tuple) and o.elem_t[0] in ("ptr1", "ptr2"):
             # array of pointers: element type comes from the referencing context
-            assert want[0] == "slice", (name, want)
+            if want[0] != "slice":
+                raise ValueError(f"{name}: expected a slice context, got {want!r}")
             et = want[1]
             self.reachable[name] = ("slice", et)
             self.order.append(name)
@@ -903,8 +906,9 @@ def main():
 
     # psy.c carries an identical copy of FLOOR1_fromdB_LOOKUP; make sure.
     psy_copy = build_objects(parse_file(os.path.join(lib, "psy.c"), ["FLOOR1_fromdB_LOOKUP"]), "lib/psy.c")
-    assert [float(x) for x in psy_copy["FLOOR1_fromdB_LOOKUP"].value] == \
-        [float(x) for x in objs["FLOOR1_fromdB_LOOKUP"].value]
+    if [float(x) for x in psy_copy["FLOOR1_fromdB_LOOKUP"].value] != \
+            [float(x) for x in objs["FLOOR1_fromdB_LOOKUP"].value]:
+        raise ValueError("lib/psy.c's FLOOR1_fromdB_LOOKUP differs from the shared table")
 
     # setup_list order from vorbisenc.c
     with open(os.path.join(lib, "vorbisenc.c")) as f:
@@ -927,7 +931,8 @@ def main():
     em.mark("FLOOR1_fromdB_LOOKUP", ("slice", "f32"))
 
     names = [rust_name(n) for n in em.order]
-    assert len(set(names)) == len(names), "rust name collision"
+    if len(set(names)) != len(names):
+        raise ValueError("rust name collision")
 
     groups = {
         "gen_books_floor.rs": [],
