@@ -38,7 +38,9 @@ fn digests(text: &str) -> Vec<FrameDigest> {
 }
 
 fn yuv_digest(picture: &DecodedPicture) -> FrameDigest {
+    assert_eq!(picture.bit_depth, 8);
     let limits = Limits::default();
+    let bytes = |plane: usize| -> Vec<u8> { picture.planes[plane].iter().map(|&v| v as u8).collect() };
     let chroma_width = picture.width.div_ceil(2);
     let frame = VideoFrame::new(
         VideoDimensions::new(picture.width as u32, picture.height as u32, &limits).unwrap(),
@@ -50,15 +52,15 @@ fn yuv_digest(picture: &DecodedPicture) -> FrameDigest {
         },
         vec![
             Plane {
-                data: picture.planes[0].clone(),
+                data: bytes(0),
                 stride: picture.width,
             },
             Plane {
-                data: picture.planes[1].clone(),
+                data: bytes(1),
                 stride: chroma_width,
             },
             Plane {
-                data: picture.planes[2].clone(),
+                data: bytes(2),
                 stride: chroma_width,
             },
         ],

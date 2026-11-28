@@ -3,11 +3,12 @@
 //!
 //! This wraps the crate's AV1 Main-profile decoder (`crate::av1_dec`), which
 //! implements the complete decoding process of the AV1 specification for
-//! 8-bit 4:2:0 color and monochrome streams: every intra and inter
+//! 8- and 10-bit 4:2:0 color and monochrome streams: every intra and inter
 //! prediction tool, CDF adaptation, tiles, and the deblocking, CDEF,
 //! super-resolution, loop restoration and film grain stages.
 //!
-//! Decoded pictures are converted to `Rgba8` with [`convert_to_rgba8`]. Color
+//! Decoded pictures are converted to `Rgba8` with [`convert_to_rgba8`]; 10-bit
+//! samples are first rounded to the nearest 8-bit value. Color
 //! pictures use the matrix their sequence header signals (BT.601 when it is
 //! unspecified or one the conversion does not implement); monochrome pictures
 //! carry neutral chroma, for which the matrix choice is a no-op on the
@@ -35,8 +36,8 @@ use zvidlib_core::*;
 #[allow(unused_imports)]
 use zvidlib_container::*;
 
-/// Returns the dependency-free native AV1 Main-profile (8-bit 4:2:0 and
-/// monochrome) software decoder backend.
+/// Returns the dependency-free native AV1 Main-profile (8- and 10-bit 4:2:0
+/// and monochrome) software decoder backend.
 pub fn native_av1_video_decoder_factory() -> impl VideoDecoderFactory {
     Av1DecoderFactory
 }
@@ -147,13 +148,12 @@ impl ParsedConfiguration {
             .map_err(|error| malformed(format!("invalid av1C configuration: {error}")))?;
         let four_two_zero = record.chroma_subsampling_x && record.chroma_subsampling_y;
         if record.support != Av1SyntaxSupport::MainProfile
-            || record.high_bitdepth
             || record.twelve_bit
             || !(record.monochrome || four_two_zero)
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "native AV1 decoder requires an 8-bit 4:2:0 or monochrome Main-profile av1C configuration",
+                "native AV1 decoder requires an 8- or 10-bit 4:2:0 or monochrome Main-profile av1C configuration",
             ));
         }
         Ok(Self)
@@ -230,7 +230,8 @@ fn picture_to_rgba(
             "decoded AV1 frame does not match its display dimensions",
         ));
     }
-    let y = FilterPlane::from_samples(width, height, picture.planes[0].clone(), limits)
+    let to_8bit = |plane: usize| to_8bit(&picture.planes[plane], picture.bit_depth);
+    let y = FilterPlane::from_samples(width, height, to_8bit(0), limits)
         .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
     let (filter_frame, matrix) = if picture.monochrome {
         (FilterFrame::new_monochrome(y), MatrixCoefficients::Bt601)
@@ -240,14 +241,14 @@ fn picture_to_rgba(
         let u = FilterPlane::from_samples(
             chroma_width,
             chroma_height,
-            picture.planes[1].clone(),
+            to_8bit(1),
             limits,
         )
         .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
         let v = FilterPlane::from_samples(
             chroma_width,
             chroma_height,
-            picture.planes[2].clone(),
+            to_8bit(2),
             limits,
         )
         .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
@@ -275,6 +276,20 @@ fn picture_to_rgba(
         vec![crate::Plane { data: rgba, stride }],
         limits,
     )
+}
+
+/// Rounds `bit_depth`-bit samples to the nearest 8-bit value, so 10-bit
+/// pictures reach the same 8-bit `Rgba8` conversion as 8-bit ones.
+fn to_8bit(samples: &[u16], bit_depth: u8) -> Vec<u8> {
+    let shift = u32::from(bit_depth.saturating_sub(8));
+    if shift == 0 {
+        return samples.iter().map(|&v| v.min(255) as u8).collect();
+    }
+    let half = 1u32 << (shift - 1);
+    samples
+        .iter()
+        .map(|&v| ((u32::from(v) + half) >> shift).min(255) as u8)
+        .collect()
 }
 
 fn check_canceled(cancellation: &CancellationToken) -> Result<()> {
@@ -369,6 +384,11 @@ mod tests {
         // 10-bit (high_bitdepth) Main-profile av1C.
         candidate = config();
         candidate.configuration = av1c(&[0x81, 0x00, 0x4C, 0x00]);
+        assert!(factory.capability(&candidate).is_supported());
+
+        // 4:4:4 (High-profile) av1C: neither subsampling bit set.
+        candidate = config();
+        candidate.configuration = av1c(&[0x81, 0x20, 0x00, 0x00]);
         assert!(matches!(
             factory.capability(&candidate),
             CodecSupport::InvalidConfiguration { .. }
