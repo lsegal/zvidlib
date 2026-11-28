@@ -193,10 +193,13 @@ impl<'a> CabacDecoder<'a> {
                 return Err(malformed("CABAC Exp-Golomb suffix is too long"));
             }
         }
-        for bit in (0..k).rev() {
-            value |= self.bypass() << bit;
+        let mut suffix = 0u32;
+        for _ in 0..k {
+            suffix = (suffix << 1) | self.bypass();
         }
-        Ok(value)
+        value
+            .checked_add(suffix)
+            .ok_or_else(|| malformed("CABAC Exp-Golomb suffix overflows"))
     }
 
     /// One `mvd_lX` component: `ctx_offset` is 40 (x) or 47 (y) and
@@ -454,6 +457,7 @@ impl<'a> CabacDecoder<'a> {
             }
             let magnitude = i32::try_from(abs_minus1 + 1).map_err(|_| malformed("coefficient overflows"))?;
             coeffs[significant[k]] = if self.bypass() == 1 { -magnitude } else { magnitude };
+            if std::env::var("H264_CABAC").is_ok() { eprintln!("  cat {cat} pos {} abs_minus1 {abs_minus1} -> {}", significant[k], coeffs[significant[k]]); }
         }
         Ok(count as u32)
     }
