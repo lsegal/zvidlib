@@ -496,7 +496,7 @@ jobs:
           set -euo pipefail
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
           for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
-            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             for hardware in "" hardware; do
@@ -573,7 +573,7 @@ jobs:
         run: |
           set -euo pipefail
           for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
-            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             echo "::group::web $feature"
