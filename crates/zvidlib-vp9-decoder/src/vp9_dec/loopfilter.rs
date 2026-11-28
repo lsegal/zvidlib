@@ -6,8 +6,9 @@
 //! (`vp9_filter_block_plane_ss00`/`_ss11`). The order matters because
 //! neighboring edges' filters overlap, so it is kept exactly.
 
+use super::pixel::{FilterTaps, Pixel};
 use super::tables::UV_TXSIZE_LOOKUP;
-use crate::vp9_simd::{self, SimdIsa, loopfilter::Taps};
+use crate::vp9_simd::{self, SimdIsa};
 
 /// The edge masks of one 64x64 superblock (`LOOP_FILTER_MASK`): one bit per
 /// 8x8 luma block (row-major, low bit first) or per 8x8 chroma block.
@@ -270,83 +271,102 @@ pub fn thresholds(sharpness: u8) -> [Thresholds; 64] {
 
 /// A view of one plane for the filters: `data[offset]` is the pixel the
 /// current edge starts at.
-pub struct Pixels<'a> {
-    pub data: &'a mut [u8],
+pub struct Pixels<'a, P = u8> {
+    pub data: &'a mut [P],
     pub stride: usize,
     /// The instruction set the filters run on, resolved once per frame.
     pub isa: SimdIsa,
+    /// The sample bit depth: 8, or 10 or 12 for profile 2. libvpx's
+    /// `vpx_highbd_lpf_*` filters are the 8-bit ones with every threshold
+    /// and the signed range scaled by `1 << (bit_depth - 8)`.
+    pub bit_depth: u8,
 }
 
+/// `signed_char_clamp_high`, which at 8 bits is `signed_char_clamp`.
 #[inline]
-fn signed_char_clamp(value: i32) -> i32 {
-    value.clamp(-128, 127)
+fn signed_clamp(value: i32, shift: u32) -> i32 {
+    value.clamp(-(128 << shift), (128 << shift) - 1)
 }
 
+/// `filter_mask` and `highbd_filter_mask`.
 #[inline]
-fn filter_mask(limit: u8, blimit: u8, p: [u8; 4], q: [u8; 4]) -> bool {
-    let limit = i32::from(limit);
-    let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
+fn filter_mask(limit: u8, blimit: u8, p: [i32; 4], q: [i32; 4], shift: u32) -> bool {
+    let limit = i32::from(limit) << shift;
+    let blimit = i32::from(blimit) << shift;
+    let d = |a: i32, b: i32| (a - b).abs();
     !(d(p[3], p[2]) > limit
         || d(p[2], p[1]) > limit
         || d(p[1], p[0]) > limit
         || d(q[1], q[0]) > limit
         || d(q[2], q[1]) > limit
         || d(q[3], q[2]) > limit
-        || d(p[0], q[0]) * 2 + d(p[1], q[1]) / 2 > i32::from(blimit))
+        || d(p[0], q[0]) * 2 + d(p[1], q[1]) / 2 > blimit)
 }
 
+/// `flat_mask4(1, ...)` and `highbd_flat_mask4(1, ...)`.
 #[inline]
-fn flat_mask4(p: [u8; 4], q: [u8; 4]) -> bool {
-    let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
-    !(d(p[1], p[0]) > 1
-        || d(q[1], q[0]) > 1
-        || d(p[2], p[0]) > 1
-        || d(q[2], q[0]) > 1
-        || d(p[3], p[0]) > 1
-        || d(q[3], q[0]) > 1)
+fn flat_mask4(p: [i32; 4], q: [i32; 4], shift: u32) -> bool {
+    let flat = 1 << shift;
+    let d = |a: i32, b: i32| (a - b).abs();
+    !(d(p[1], p[0]) > flat
+        || d(q[1], q[0]) > flat
+        || d(p[2], p[0]) > flat
+        || d(q[2], q[0]) > flat
+        || d(p[3], p[0]) > flat
+        || d(q[3], q[0]) > flat)
 }
 
-impl Pixels<'_> {
+impl<P: Pixel> Pixels<'_, P> {
     #[inline]
-    fn get(&self, index: isize) -> u8 {
-        self.data[index as usize]
+    fn get(&self, index: isize) -> i32 {
+        self.data[index as usize].to_i32()
     }
 
     #[inline]
-    fn set(&mut self, index: isize, value: u8) {
-        self.data[index as usize] = value;
+    fn set(&mut self, index: isize, value: i32) {
+        self.data[index as usize] = P::from_i32(value);
+    }
+
+    #[inline]
+    fn shift(&self) -> u32 {
+        u32::from(self.bit_depth - 8)
     }
 
     /// `filter4`, on the four pixels at `base + k * step` for k in -2..2.
     #[inline]
     fn filter4(&mut self, base: isize, step: isize, mask: bool, thresh: u8) {
+        let shift = self.shift();
+        let offset = 0x80 << shift;
         let p1 = self.get(base - 2 * step);
         let p0 = self.get(base - step);
         let q0 = self.get(base);
         let q1 = self.get(base + step);
-        let ps1 = i32::from(p1 as i8 ^ -128);
-        let ps0 = i32::from(p0 as i8 ^ -128);
-        let qs0 = i32::from(q0 as i8 ^ -128);
-        let qs1 = i32::from(q1 as i8 ^ -128);
-        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
-        let hev = d(p1, p0) > i32::from(thresh) || d(q1, q0) > i32::from(thresh);
-        let mut filter = if hev { signed_char_clamp(ps1 - qs1) } else { 0 };
-        filter = if mask {
-            signed_char_clamp(filter + 3 * (qs0 - ps0))
+        let ps1 = p1 - offset;
+        let ps0 = p0 - offset;
+        let qs0 = q0 - offset;
+        let qs1 = q1 - offset;
+        let thresh = i32::from(thresh) << shift;
+        let hev = (p1 - p0).abs() > thresh || (q1 - q0).abs() > thresh;
+        let mut filter = if hev {
+            signed_clamp(ps1 - qs1, shift)
         } else {
             0
         };
-        let filter1 = signed_char_clamp(filter + 4) >> 3;
-        let filter2 = signed_char_clamp(filter + 3) >> 3;
-        let to_pixel = |value: i32| (signed_char_clamp(value) as i8 ^ -128) as u8;
-        self.set(base, to_pixel(qs0 - filter1));
-        self.set(base - step, to_pixel(ps0 + filter2));
+        filter = if mask {
+            signed_clamp(filter + 3 * (qs0 - ps0), shift)
+        } else {
+            0
+        };
+        let filter1 = signed_clamp(filter + 4, shift) >> 3;
+        let filter2 = signed_clamp(filter + 3, shift) >> 3;
+        self.set(base, signed_clamp(qs0 - filter1, shift) + offset);
+        self.set(base - step, signed_clamp(ps0 + filter2, shift) + offset);
         let outer = if hev { 0 } else { (filter1 + 1) >> 1 };
-        self.set(base + step, to_pixel(qs1 - outer));
-        self.set(base - 2 * step, to_pixel(ps1 + outer));
+        self.set(base + step, signed_clamp(qs1 - outer, shift) + offset);
+        self.set(base - 2 * step, signed_clamp(ps1 + outer, shift) + offset);
     }
 
-    fn taps4(&self, base: isize, step: isize) -> ([u8; 4], [u8; 4]) {
+    fn taps4(&self, base: isize, step: isize) -> ([i32; 4], [i32; 4]) {
         let p = [
             self.get(base - step),
             self.get(base - 2 * step),
@@ -365,45 +385,29 @@ impl Pixels<'_> {
     /// The 4-tap filter along `count` pixels of an edge. `step` crosses
     /// the edge and `along` moves along it.
     pub fn lpf4(&mut self, start: isize, step: isize, along: isize, count: usize, t: Thresholds) {
-        if vp9_simd::filter_edge(
-            self.isa,
-            self.data,
-            start,
-            step,
-            along,
-            count,
-            t,
-            Taps::Four,
-        ) {
+        if P::filter_edge_vector(self, start, step, along, count, t, FilterTaps::Four) {
             return;
         }
+        let shift = self.shift();
         for i in 0..count as isize {
             let base = start + i * along;
             let (p, q) = self.taps4(base, step);
-            let mask = filter_mask(t.lim, t.mblim, p, q);
+            let mask = filter_mask(t.lim, t.mblim, p, q, shift);
             self.filter4(base, step, mask, t.hev_thr);
         }
     }
 
     /// `filter8` along `count` pixels of an edge.
     pub fn lpf8(&mut self, start: isize, step: isize, along: isize, count: usize, t: Thresholds) {
-        if vp9_simd::filter_edge(
-            self.isa,
-            self.data,
-            start,
-            step,
-            along,
-            count,
-            t,
-            Taps::Eight,
-        ) {
+        if P::filter_edge_vector(self, start, step, along, count, t, FilterTaps::Eight) {
             return;
         }
+        let shift = self.shift();
         for i in 0..count as isize {
             let base = start + i * along;
             let (p, q) = self.taps4(base, step);
-            let mask = filter_mask(t.lim, t.mblim, p, q);
-            if mask && flat_mask4(p, q) {
+            let mask = filter_mask(t.lim, t.mblim, p, q, shift);
+            if mask && flat_mask4(p, q, shift) {
                 self.filter7(base, step, p, q);
             } else {
                 self.filter4(base, step, mask, t.hev_thr);
@@ -411,10 +415,10 @@ impl Pixels<'_> {
         }
     }
 
-    fn filter7(&mut self, base: isize, step: isize, p: [u8; 4], q: [u8; 4]) {
-        let [p0, p1, p2, p3] = p.map(u32::from);
-        let [q0, q1, q2, q3] = q.map(u32::from);
-        let r = |sum: u32| ((sum + 4) >> 3) as u8;
+    fn filter7(&mut self, base: isize, step: isize, p: [i32; 4], q: [i32; 4]) {
+        let [p0, p1, p2, p3] = p;
+        let [q0, q1, q2, q3] = q;
+        let r = |sum: i32| (sum + 4) >> 3;
         self.set(base - 3 * step, r(p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0));
         self.set(base - 2 * step, r(p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1));
         self.set(base - step, r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2));
@@ -425,37 +429,32 @@ impl Pixels<'_> {
 
     /// `filter16` along `count` pixels of an edge.
     pub fn lpf16(&mut self, start: isize, step: isize, along: isize, count: usize, t: Thresholds) {
-        if vp9_simd::filter_edge(
-            self.isa,
-            self.data,
-            start,
-            step,
-            along,
-            count,
-            t,
-            Taps::Sixteen,
-        ) {
+        if P::filter_edge_vector(self, start, step, along, count, t, FilterTaps::Sixteen) {
             return;
         }
+        let shift = self.shift();
+        let flat_threshold = 1 << shift;
         for i in 0..count as isize {
             let base = start + i * along;
             let (p, q) = self.taps4(base, step);
-            let mask = filter_mask(t.lim, t.mblim, p, q);
-            let flat = flat_mask4(p, q);
+            let mask = filter_mask(t.lim, t.mblim, p, q, shift);
+            let flat = flat_mask4(p, q, shift);
             if !(mask && flat) {
                 self.filter4(base, step, mask, t.hev_thr);
                 continue;
             }
             // p7..p0 then q0..q7.
-            let mut wide = [0u32; 16];
+            let mut wide = [0i32; 16];
             for k in 0..8isize {
-                wide[(7 - k) as usize] = u32::from(self.get(base - (k + 1) * step));
-                wide[(8 + k) as usize] = u32::from(self.get(base + k * step));
+                wide[(7 - k) as usize] = self.get(base - (k + 1) * step);
+                wide[(8 + k) as usize] = self.get(base + k * step);
             }
-            let d = |a: u32, b: u32| (a as i32 - b as i32).abs();
+            let d = |a: i32, b: i32| (a - b).abs();
             // flat_mask5: p4..p7 against p0 and q4..q7 against q0.
-            let flat2 =
-                (4..8).all(|k| d(wide[7 - k], wide[7]) <= 1 && d(wide[8 + k], wide[8]) <= 1);
+            let flat2 = (4..8).all(|k| {
+                d(wide[7 - k], wide[7]) <= flat_threshold
+                    && d(wide[8 + k], wide[8]) <= flat_threshold
+            });
             if !flat2 {
                 self.filter7(base, step, p, q);
                 continue;
@@ -467,7 +466,7 @@ impl Pixels<'_> {
                 for k in -7..=7isize {
                     sum += wide[(out + k).clamp(0, 15) as usize];
                 }
-                self.set(base + (out - 8) * step, ((sum + 8) >> 4) as u8);
+                self.set(base + (out - 8) * step, (sum + 8) >> 4);
             }
         }
     }
@@ -476,8 +475,8 @@ impl Pixels<'_> {
 /// `filter_selectively_vert_row2`: the vertical edges of two rows of 8x8
 /// blocks (`lfl_forward` apart in the level array).
 #[allow(clippy::too_many_arguments)]
-fn filter_selectively_vert_row2(
-    pixels: &mut Pixels,
+fn filter_selectively_vert_row2<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
     start: isize,
     subsampled: bool,
     mut mask_16x16: u32,
@@ -550,8 +549,8 @@ fn filter_selectively_vert_row2(
 /// `filter_selectively_horiz`: the horizontal edges of one row of 8x8
 /// blocks.
 #[allow(clippy::too_many_arguments)]
-fn filter_selectively_horiz(
-    pixels: &mut Pixels,
+fn filter_selectively_horiz<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
     start: isize,
     mut mask_16x16: u32,
     mut mask_8x8: u32,
@@ -626,8 +625,8 @@ fn filter_selectively_horiz(
 
 /// One plane of the frame being filtered.
 #[doc(hidden)]
-pub struct FilterPlane<'a> {
-    pub data: &'a mut [u8],
+pub struct FilterPlane<'a, P = u8> {
+    pub data: &'a mut [P],
     pub stride: usize,
     /// The index of the plane's top-left pixel in `data`.
     pub origin: usize,
@@ -642,6 +641,19 @@ pub fn filter_frame(
     mi_rows: usize,
     mi_cols: usize,
     sharpness: u8,
+) {
+    filter_frame_at_depth(planes, masks, mi_rows, mi_cols, sharpness, 8);
+}
+
+/// [`filter_frame`] for samples of `bit_depth` bits.
+#[doc(hidden)]
+pub fn filter_frame_at_depth<P: Pixel>(
+    planes: &mut [FilterPlane<'_, P>; 3],
+    masks: &mut [LoopFilterMask],
+    mi_rows: usize,
+    mi_cols: usize,
+    sharpness: u8,
+    bit_depth: u8,
 ) {
     let thresholds = thresholds(sharpness);
     let isa = vp9_simd::active_isa();
@@ -660,9 +672,10 @@ pub fn filter_frame(
                 };
                 let start = (plane.origin + y * plane.stride + x) as isize;
                 let mut pixels = Pixels {
-                    data: plane.data,
+                    data: &mut *plane.data,
                     stride: plane.stride,
                     isa,
+                    bit_depth,
                 };
                 if subsampled {
                     filter_plane_ss11(&mut pixels, start, &lfm, mi_row, mi_rows, &thresholds);
@@ -675,8 +688,8 @@ pub fn filter_frame(
 }
 
 /// `vp9_filter_block_plane_ss00`.
-fn filter_plane_ss00(
-    pixels: &mut Pixels,
+fn filter_plane_ss00<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
     start: isize,
     lfm: &LoopFilterMask,
     mi_row: usize,
@@ -742,8 +755,8 @@ fn filter_plane_ss00(
 }
 
 /// `vp9_filter_block_plane_ss11`.
-fn filter_plane_ss11(
-    pixels: &mut Pixels,
+fn filter_plane_ss11<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
     start: isize,
     lfm: &LoopFilterMask,
     mi_row: usize,

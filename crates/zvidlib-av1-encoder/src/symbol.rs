@@ -45,6 +45,25 @@ pub struct SymbolEncoder {
     /// Length of the run of `0xFF` bytes at the end of `out`, which is exactly the span an
     /// incoming carry has to sweep before it lands.
     ff_run: usize,
+    /// Writes held back by [`SymbolEncoder::defer`], in order, until
+    /// [`SymbolEncoder::take_deferred`] hands them back for [`SymbolEncoder::replay`].
+    deferred: Option<Vec<DeferredWrite>>,
+}
+
+/// One symbol or literal write held back by [`SymbolEncoder::defer`]. A symbol is kept as its
+/// already-resolved interval rather than its CDF, so holding it back copies no table.
+#[derive(Debug, Clone, Copy)]
+pub enum DeferredWrite {
+    Symbol {
+        fl: u32,
+        fh: u32,
+        s: u32,
+        nsyms: u32,
+    },
+    Literal {
+        value: u32,
+        n: u32,
+    },
 }
 
 impl Default for SymbolEncoder {
@@ -63,6 +82,31 @@ impl SymbolEncoder {
             cnt: -9,
             out: Vec::new(),
             ff_run: 0,
+            deferred: None,
+        }
+    }
+
+    /// Holds back every following write until [`SymbolEncoder::take_deferred`], so a caller can
+    /// code syntax elements whose values are only known after later ones were decided and still
+    /// write them in bitstream order. The coder's state is untouched while writes are held.
+    pub fn defer(&mut self) {
+        debug_assert!(self.deferred.is_none(), "deferral does not nest");
+        self.deferred = Some(Vec::new());
+    }
+
+    /// Ends a [`SymbolEncoder::defer`] and returns the writes it held, in order. Later writes go
+    /// straight to the stream again.
+    pub fn take_deferred(&mut self) -> Vec<DeferredWrite> {
+        self.deferred.take().unwrap_or_default()
+    }
+
+    /// Writes held-back `writes` to the stream exactly as if they had never been deferred.
+    pub fn replay(&mut self, writes: &[DeferredWrite]) {
+        for &write in writes {
+            match write {
+                DeferredWrite::Symbol { fl, fh, s, nsyms } => self.encode_q15(fl, fh, s, nsyms),
+                DeferredWrite::Literal { value, n } => self.encode_literal(value, n),
+            }
         }
     }
 
@@ -83,6 +127,15 @@ impl SymbolEncoder {
             CDF_PROB_TOP
         };
         let fh = CDF_PROB_TOP - u32::from(cdf[symbol]);
+        if let Some(deferred) = self.deferred.as_mut() {
+            deferred.push(DeferredWrite::Symbol {
+                fl,
+                fh,
+                s: symbol as u32,
+                nsyms: nsyms as u32,
+            });
+            return;
+        }
         self.encode_q15(fl, fh, symbol as u32, nsyms as u32);
     }
 
@@ -93,6 +146,10 @@ impl SymbolEncoder {
     pub fn encode_literal(&mut self, value: u32, n: u32) {
         debug_assert!(n <= 32);
         if n == 0 {
+            return;
+        }
+        if let Some(deferred) = self.deferred.as_mut() {
+            deferred.push(DeferredWrite::Literal { value, n });
             return;
         }
         // Specialization of `encode_q15` for the fixed CDF `{1 << 14, 1 << 15}`, which is the only
@@ -609,5 +666,42 @@ mod tests {
                 assert_eq!(dec.read_symbol(&cdf) as u32, payload);
             }
         }
+    }
+
+    #[test]
+    fn deferred_writes_replay_into_the_same_stream() {
+        let mut rng = Lcg(0x5eed_d3f3_44ed_0001);
+        let cdf = random_cdf(&mut rng, 6);
+        let events: Vec<(bool, u32)> = (0..3000)
+            .map(|_| {
+                if rng.next_u32() & 1 == 0 {
+                    (false, rng.below(cdf.len() as u32))
+                } else {
+                    (true, rng.next_u32() & 0x3f)
+                }
+            })
+            .collect();
+        let write = |enc: &mut SymbolEncoder, &(is_literal, payload): &(bool, u32)| {
+            if is_literal {
+                enc.encode_literal(payload, 6);
+            } else {
+                enc.encode_symbol(payload as usize, &cdf);
+            }
+        };
+        let mut direct = SymbolEncoder::new();
+        events.iter().for_each(|event| write(&mut direct, event));
+        // Hold back a middle stretch, write the tail's head first, then replay: the stream must
+        // read back in that reordered sequence.
+        let (head, rest) = events.split_at(1000);
+        let (held, tail) = rest.split_at(1000);
+        let mut deferred = SymbolEncoder::new();
+        head.iter().for_each(|event| write(&mut deferred, event));
+        deferred.defer();
+        held.iter().for_each(|event| write(&mut deferred, event));
+        let writes = deferred.take_deferred();
+        assert_eq!(writes.len(), held.len());
+        deferred.replay(&writes);
+        tail.iter().for_each(|event| write(&mut deferred, event));
+        assert_eq!(deferred.finish(), direct.finish());
     }
 }

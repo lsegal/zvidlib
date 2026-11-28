@@ -1568,6 +1568,107 @@ mod tests {
         }
     }
 
+    /// Issue #706: in wasm too, the VP9 decoder decodes both profile 2
+    /// fixtures to exactly the 10- and 12-bit samples libvpx decodes them to,
+    /// before any conversion: the lines of the fixtures' `_yuv.sha256` files
+    /// the native unit test checks.
+    #[wasm_bindgen_test(async)]
+    async fn vp9_profile_2_decodes_bit_exactly_against_libvpx() {
+        const TEN: &[u8] =
+            include_bytes!("../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit.mp4");
+        const TWELVE: &[u8] = include_bytes!(
+            "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_12bit.webm"
+        );
+        let limits = Limits::default();
+        for (bytes, expected, bit_depth) in [
+            (
+                TEN,
+                include_str!(
+                    "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit_yuv.sha256"
+                ),
+                10,
+            ),
+            (
+                TWELVE,
+                include_str!(
+                    "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_12bit_yuv.sha256"
+                ),
+                12,
+            ),
+        ] {
+            let source = MemorySource::new(bytes.to_vec());
+            let track = parse_video_track(&source, 0, &limits).await.unwrap();
+            let expected: Vec<&str> = expected
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().1)
+                .collect();
+            assert_eq!(track.samples.len(), expected.len());
+            let mut decoder = crate::vp9_decoder::vp9_dec::Decoder::new(limits);
+            for (index, digest) in expected.iter().enumerate() {
+                let mut data = vec![0_u8; track.samples[index].size as usize];
+                track
+                    .read_sample_into(&source, index, &mut data)
+                    .await
+                    .unwrap();
+                let picture = decoder.decode_chunk(&data).unwrap().unwrap();
+                assert_eq!(picture.bit_depth, bit_depth);
+                let mut hex = String::new();
+                for byte in crate::conformance::sha256(&picture.planes.concat()) {
+                    hex.push_str(&format!("{byte:02x}"));
+                }
+                assert_eq!(&hex, digest, "{bit_depth}-bit frame {index}");
+            }
+        }
+    }
+
+    /// The 10-bit profile 2 fixture decodes through the fallback, which
+    /// `WebCodecs` would hand it to wherever the browser lacks `vp09.02`, to
+    /// the frames the native conformance test checks: libvpx's samples rounded
+    /// to 8 bits and converted to RGBA.
+    #[wasm_bindgen_test(async)]
+    async fn software_fallback_decodes_vp9_profile_2() {
+        const VP9: &[u8] =
+            include_bytes!("../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit.mp4");
+        let expected: Vec<&str> = include_str!(
+            "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit_rgba.sha256"
+        )
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect();
+        let source = MemorySource::new(VP9.to_vec());
+        let track = parse_video_track(&source, 0, &Limits::default())
+            .await
+            .unwrap();
+        let derived = derive_codec_string(track.codec, &track.decoder_config).unwrap();
+        assert!(
+            derived.codec_string.starts_with("vp09.02.") && derived.codec_string.ends_with(".10"),
+            "{}",
+            derived.codec_string
+        );
+        let mut session = WebVideoDecodeSession::open_with(
+            VP9,
+            0,
+            &Limits::default(),
+            BackendChoice::SoftwareOnly,
+        )
+        .await
+        .unwrap();
+        assert!(session.is_software());
+        assert_eq!(session.frame_count(), 24);
+        for frame in [0_u64, 1, 17, 5] {
+            let (dimensions, rgba) = session
+                .get(FrameIndex(frame), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (160, 90));
+            assert_eq!(
+                digest(dimensions, rgba),
+                expected[frame as usize],
+                "frame {frame}"
+            );
+        }
+    }
+
     /// The same VP9 track opened the ordinary way, through `WebCodecs` with a
     /// `vp09.00.LL.08` codec string wherever the browser decodes VP9, and the
     /// fallback otherwise. Either way it yields whole RGBA frames of the
