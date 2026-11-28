@@ -35,6 +35,7 @@ zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.2" }
 zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.2", default-features = false }
 zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.2", default-features = false }
 zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.2", default-features = false }
+zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.2" }
 zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.2" }
 zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.2" }
 zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.2" }
@@ -172,6 +173,11 @@ path = "tests/native_h264_encoder.rs"
 required-features = ["h264-encoder", "aac-encoder"]
 
 [[test]]
+name = "native_h264_software_encoder"
+path = "tests/native_h264_software_encoder.rs"
+required-features = ["h264-encoder", "opus-encoder"]
+
+[[test]]
 name = "native_aac_encoder"
 path = "tests/native_aac_encoder.rs"
 required-features = ["aac-decoder", "aac-encoder", "av1-encoder"]
@@ -247,10 +253,10 @@ vp9-decoder = ["dep:zvidlib-vp9-decoder"]
 vp9-encoder = ["dep:zvidlib-vp9-encoder"]
 hevc-decoder = ["dep:zvidlib-hevc-decoder"]
 hevc-encoder = ["dep:zvidlib-hevc-encoder"]
-# H.264 encoding through the platform encoders (VideoToolbox on macOS, Media
-# Foundation on Windows). There is no pure-Rust H.264 encoder yet (#718), so
-# without `hardware` this factory reports every configuration unsupported.
-h264-encoder = ["dep:zvidlib-hardware"]
+# H.264 encoding: the platform encoders (VideoToolbox on macOS, Media
+# Foundation on Windows) under `hardware`, then the pure-Rust Constrained
+# Baseline encoder, which also builds for WebAssembly.
+h264-encoder = ["dep:zvidlib-h264-encoder", "dep:zvidlib-hardware"]
 opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
@@ -308,6 +314,7 @@ zvidlib-vp9-encoder = { workspace = true, optional = true }
 zvidlib-h264-decoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
+zvidlib-h264-encoder = { workspace = true, optional = true }
 zvidlib-hardware = { workspace = true, optional = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-opus = { workspace = true, optional = true }

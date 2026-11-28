@@ -200,6 +200,7 @@ jobs:
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
               - 'crates/zvidlib-hevc-decoder/**'
+              - 'crates/zvidlib-h264-encoder/**'
               - 'crates/zvidlib-hevc-encoder/**'
               - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus/**'
@@ -281,6 +282,15 @@ jobs:
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
               - 'crates/zvidlib-vp9-syntax/**'
+            zvidlib-h264-encoder:
+              - 'crates/zvidlib-av1-decoder/**'
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-color/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-encoder/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-hardware:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-build/**'
@@ -426,6 +436,7 @@ jobs:
             zvidlib-container
             zvidlib-core
             zvidlib-h264-decoder
+            zvidlib-h264-encoder
             zvidlib-hardware
             zvidlib-hevc
             zvidlib-hevc-decoder
@@ -692,7 +703,7 @@ jobs:
         timeout-minutes: 15
         run: >-
           python3 .github/scripts/apt_install.py libasound2-dev
-          ${{ contains(fromJSON('["zvidlib", "zvidlib-av1", "zvidlib-av1-encoder", "zvidlib-container", "zvidlib-hevc-encoder", "zvidlib-opus", "zvidlib-vorbis-encoder", "zvidlib-vp8", "zvidlib-vp9-encoder"]'), matrix.package) && 'ffmpeg' || '' }}
+          ${{ contains(fromJSON('["zvidlib", "zvidlib-av1", "zvidlib-av1-encoder", "zvidlib-container", "zvidlib-h264-encoder", "zvidlib-hevc-encoder", "zvidlib-opus", "zvidlib-vorbis-encoder", "zvidlib-vp8", "zvidlib-vp9-encoder"]'), matrix.package) && 'ffmpeg' || '' }}
       # A release binary rather than `cargo install`, which would compile the
       # runner and its dependency tree on every run. cargo-llvm-cov records the
       # coverage that is uploaded to Qlty at the end of the job.

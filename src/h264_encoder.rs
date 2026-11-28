@@ -1,7 +1,7 @@
-//! H.264/AVC encoding through the platform encoders (#716): VideoToolbox on
+//! H.264/AVC encoding through the platform encoders (#716), VideoToolbox on
 //! macOS and Media Foundation on Windows, in the same order the HEVC factory
-//! tries them. There is no pure-Rust H.264 encoder yet (#718), so where no
-//! platform encoder takes a configuration the factory reports it unsupported.
+//! tries them, and then the pure-Rust Constrained Baseline encoder (#718) as
+//! the last fallback, as the HEVC factory falls back to its software encoder.
 
 use crate::{
     Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
@@ -23,11 +23,19 @@ use crate::{
 /// which takes limited-range `Rgba8` or `Bgra8` input at even dimensions. On
 /// Windows they select the GPU vendor's hardware Media Foundation encoder
 /// (NVENC, Quick Sync or AMF), with `Prefer` falling back to the software
-/// H.264 encoder Windows ships; `Avoid` selects that software encoder alone.
-/// Media Foundation also takes `Yuv420p8` input. Where no platform encoder
-/// accepts a configuration - every configuration on Linux, and `Avoid` on
-/// macOS - `Require` reports [`CodecSupport::HardwareUnavailable`] and the
-/// other preferences [`CodecSupport::UnsupportedCodec`].
+/// H.264 encoder Windows ships. Media Foundation also takes `Yuv420p8` input.
+///
+/// zvidlib's own pure-Rust encoder (`zvidlib-h264-encoder`) is the last
+/// fallback: `Prefer` uses it where no platform encoder takes a configuration,
+/// as on Linux, and `Avoid` uses it first. It writes Constrained Baseline, so
+/// it takes [`CodecProfile::H264Baseline`] only, with limited-range `Rgba8` or
+/// `Bgra8` input at even dimensions, and besides the target-bitrate forms it
+/// takes an empty configuration (QP 26) or one byte of fixed QP from 0 to 51.
+/// `Avoid` falls back to Windows' software Media Foundation encoder for what
+/// the pure-Rust encoder does not take. Where nothing accepts a
+/// configuration, `Require` reports [`CodecSupport::HardwareUnavailable`] and
+/// the other preferences [`CodecSupport::UnsupportedCodec`] or why the
+/// configuration is invalid.
 /// [`VideoEncoder::implementation`] and [`VideoEncoder::backend_name`] report
 /// which encoder a created one is.
 pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
@@ -36,8 +44,38 @@ pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
 
 struct H264EncoderFactory;
 
-impl VideoEncoderFactory for H264EncoderFactory {
-    fn capability(&self, c: &VideoEncoderConfig) -> CodecSupport {
+/// Which encoder a configuration goes to.
+enum Choice {
+    Platform,
+    Software,
+}
+
+impl H264EncoderFactory {
+    /// Picks the encoder for `c` with what the factory reports for it: the
+    /// platform encoders first, except under `Avoid`, then the pure-Rust one.
+    fn choose(c: &VideoEncoderConfig) -> (Choice, CodecSupport) {
+        let software = zvidlib_h264_encoder::native_h264_video_encoder_factory().capability(c);
+        if c.hardware == crate::HardwarePreference::Avoid && software.is_supported() {
+            return (Choice::Software, software);
+        }
+        let platform = Self::platform_capability(c);
+        if platform.is_supported() || c.hardware == crate::HardwarePreference::Require {
+            return (Choice::Platform, platform);
+        }
+        if software.is_supported() {
+            return (Choice::Software, software);
+        }
+        // Neither takes it. Where no platform encoder exists at all and the
+        // pure-Rust encoder takes the profile, its reason is the useful one.
+        if platform == CodecSupport::UnsupportedCodec
+            && matches!(software, CodecSupport::InvalidConfiguration { .. })
+        {
+            return (Choice::Software, software);
+        }
+        (Choice::Platform, platform)
+    }
+
+    fn platform_capability(c: &VideoEncoderConfig) -> CodecSupport {
         if c.codec != Codec::H264 {
             return CodecSupport::UnsupportedCodec;
         }
@@ -61,7 +99,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
     }
 
-    fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+    fn create_platform(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
         if c.codec != Codec::H264 || !is_h264_profile(c.profile) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -71,6 +109,21 @@ impl VideoEncoderFactory for H264EncoderFactory {
         parse_target_bitrate(&c.configuration)
             .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
         platform::create(c, limits)
+    }
+}
+
+impl VideoEncoderFactory for H264EncoderFactory {
+    fn capability(&self, c: &VideoEncoderConfig) -> CodecSupport {
+        Self::choose(c).1
+    }
+
+    fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        match Self::choose(c).0 {
+            Choice::Platform => Self::create_platform(c, limits),
+            Choice::Software => {
+                zvidlib_h264_encoder::native_h264_video_encoder_factory().create(c, limits)
+            }
+        }
     }
 }
 
@@ -174,8 +227,7 @@ mod platform {
         if c.hardware == HardwarePreference::Avoid {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "H.264 encoding is unavailable without hardware on macOS (no software H.264 \
-                 encoder exists yet)",
+                "VideoToolbox does not encode H.264 under HardwarePreference::Avoid",
             ));
         }
         let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
@@ -279,8 +331,7 @@ mod platform {
     pub(super) fn create(_: &VideoEncoderConfig, _: &Limits) -> Result<Box<dyn VideoEncoder>> {
         Err(Error::new(
             ErrorKind::Unsupported,
-            "H.264 encoding is unavailable (no platform H.264 encoder exists for this target, \
-             and no software one exists yet)",
+            "H.264 encoding is unavailable (no platform H.264 encoder exists for this target)",
         ))
     }
 }
@@ -373,5 +424,38 @@ mod tests {
                 assert_eq!(error.kind(), ErrorKind::Unsupported, "{hardware:?}");
             }
         }
+    }
+
+    /// The pure-Rust encoder takes `Avoid` first, and whatever the platform
+    /// encoders do not take, such as a fixed QP, under `Prefer`.
+    #[test]
+    fn the_h264_factory_falls_back_to_the_pure_rust_encoder() {
+        let factory = native_h264_video_encoder_factory();
+        let software = CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        };
+        let baseline = |hardware, configuration| {
+            let mut c = config(hardware, configuration);
+            c.profile = CodecProfile::H264Baseline;
+            c
+        };
+        for c in [
+            baseline(HardwarePreference::Avoid, Vec::new()),
+            baseline(
+                HardwarePreference::Avoid,
+                1_000_000_u32.to_be_bytes().to_vec(),
+            ),
+            baseline(HardwarePreference::Prefer, vec![30]),
+        ] {
+            assert_eq!(factory.capability(&c), software, "{:?}", c.configuration);
+            let encoder = factory.create(&c, &Limits::default()).unwrap();
+            assert_eq!(encoder.backend_name(), "zvidlib");
+            assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
+        }
+        // Never under `Require`, and never for the profiles it does not write.
+        let require = baseline(HardwarePreference::Require, vec![30]);
+        assert!(!factory.capability(&require).is_supported());
+        let main = config(HardwarePreference::Prefer, vec![30]);
+        assert!(!factory.capability(&main).is_supported());
     }
 }
