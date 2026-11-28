@@ -260,9 +260,9 @@ impl EnvelopeLookup {
             if self.stretch > VE_MAXSTRETCH * 2 {
                 self.stretch = VE_MAXSTRETCH * 2;
             }
-            for i in 0..self.ch {
+            for (i, channel) in v.pcm[..self.ch].iter().enumerate() {
                 let off = (step * j) as usize;
-                let pcm = &v.pcm[i][off..off + self.winlength];
+                let pcm = &channel[off..off + self.winlength];
                 ret |= self.amp(isa, gi, pcm, i * VE_BANDS);
             }
             let ju = j as usize;

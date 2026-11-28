@@ -59,7 +59,8 @@ import argparse
 import pathlib
 import platform
 import re
-import subprocess
+# Runs only fixed cargo argument lists, never a shell.
+import subprocess  # nosec B404
 import sys
 
 # How many findings to print. One un-inlined kernel instantiates every intrinsic
@@ -325,24 +326,39 @@ def build(args: argparse.Namespace) -> int:
             "symbol-mangling-version=v0",
         ]
         print(f"$ {' '.join(command)}", flush=True)
-        completed = subprocess.run(command, check=False)
+        # An argument list built above from fixed flags and workspace package
+        # names; no shell.
+        completed = subprocess.run(command, check=False)  # nosec B603
         if completed.returncode != 0:
             print(f"the assembly build of {package} failed", file=sys.stderr)
             return completed.returncode
 
-    # Cargo nests the artifacts under the triple as soon as `--target` is given.
-    prefix = f"{args.target}/" if args.target else ""
-    produced = sorted(target_dir.glob(f"{prefix}release/deps/zvidlib*.s"))
+    produced = emitted_assembly(target_dir, args.target)
     if not produced:
         print(
-            f"the build produced no assembly under "
-            f"{target_dir}/{prefix}release/deps",
+            f"the build produced no assembly under {target_dir}",
             file=sys.stderr,
         )
         return 2
 
     args.asm = [str(p) for p in produced]
     return check(args)
+
+
+def emitted_assembly(target_dir: pathlib.Path, target: str | None) -> list[pathlib.Path]:
+    """The zvidlib assembly files a release `--emit=asm` build left behind.
+
+    Cargo nests the artifacts under the triple as soon as `--target` is given.
+    Cargo up to 1.99 put them in `release/deps`; from 1.100 each unit has its
+    own `release/build/<package>/<hash>/out`, so both layouts are searched.
+    """
+    profile = target_dir / target / "release" if target else target_dir / "release"
+    return sorted(
+        [
+            *profile.glob("deps/zvidlib*.s"),
+            *profile.glob("build/*/*/out/zvidlib*.s"),
+        ]
+    )
 
 
 def main(argv=None) -> int:
