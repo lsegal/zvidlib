@@ -16,10 +16,8 @@
 //! ```
 //!
 //! the forward kernel here is `X[k] = sum_n x[n] * b(k, n)` over the *same*
-//! `b`, so a forward/inverse round trip is well defined by construction. The
-//! basis is held at the inverse kernels' own 2^14 fixed-point scale and is
-//! generated from the same `cos(j*pi/64)` and `sin(j*pi/9)` constants those
-//! kernels multiply by (`COSPI_64`, `SINPI_9`):
+//! ideal `b`, held at 2^14 fixed point and generated from `cos(j*pi/64)` and
+//! `sin(j*pi/9)` (`COSPI_64`, `SINPI_9`):
 //!
 //! ```text
 //! DCT,  N points:  b(k, n) = c(k) * cos(pi * (2n + 1) * k / (2N)),  c(0) = 1/sqrt(2), else 1
@@ -27,17 +25,20 @@
 //! ADST, N = 4:     b(k, n) = (2 * sqrt(2) / 3) * sin(pi * (2k + 1) * (n + 1) / 9)
 //! ```
 //!
+//! The inverse kernels are the specification's own butterflies in 12-bit
+//! fixed point (issue #738), so the reconstruction matches a decoder's
+//! exactly; the forward transform only has to be close to their transpose,
+//! since whatever it quantizes is reconstructed through them.
 //! `tests::basis_matches_the_inverse_kernels` asserts entry for entry that
-//! the generated tables are the inverse kernels' impulse responses (to within
-//! the one 2^14 LSB those kernels' per-stage rounding costs), and
+//! the tables are the inverse kernels' impulse responses to within the
+//! precision of the specification's 12-bit constants, and
 //! `tests::basis_matches_the_mathematical_transforms` asserts they are the
 //! rounded `f64` evaluation of the formulas above.
 //!
 //! # Rounding schedule and scale
 //!
-//! Each 1-D pass is one `dct_round_shift` per output, `(v + 2^13) >> 14`,
-//! exactly as in the inverse kernels. A 1-D forward followed by a 1-D inverse
-//! has gain `N / 2`, so a 2-D round trip has gain `(N / 2)^2` while the
+//! Each 1-D pass is one `(v + 2^13) >> 14` per output. A 1-D forward
+//! followed by a 1-D inverse has gain `N / 2`, so a 2-D round trip has gain `(N / 2)^2` while the
 //! inverse applies its own `>> transform_shift(N)`. The forward pass therefore
 //! carries the difference, `2^transform_shift(N) / (N / 2)^2`, as a left shift
 //! of the input (`pre_shift`) and a rounding right shift between the two
@@ -55,8 +56,8 @@
 
 use crate::av1_intra::{Av1TxType, Tx1d, identity_scale};
 
-/// `round(2^14 * cos(j * pi / 64))` for `j` in `0..=32`. Entries 1 through 31
-/// are the `COSPI_j_64` constants the inverse kernels use, unchanged.
+/// `round(2^14 * cos(j * pi / 64))` for `j` in `0..=32`. These are the
+/// 14-bit `COSPI_j_64` constants of the VP9 lineage.
 pub(crate) const COSPI_64: [i32; 33] = [
     16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623,
     13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756, 3981,
@@ -64,8 +65,8 @@ pub(crate) const COSPI_64: [i32; 33] = [
 ];
 
 /// `round(2^14 * (2 * sqrt(2) / 3) * sin(j * pi / 9))` for `j` in `0..=9`.
-/// Entries 1 through 4 are the `SINPI_j_9` constants of the inverse 4-point
-/// ADST, unchanged; the rest follow from `sin(pi - t) == sin(t)`.
+/// Entries 1 through 4 are the 14-bit `SINPI_j_9` constants of the VP9
+/// lineage; the rest follow from `sin(pi - t) == sin(t)`.
 pub(crate) const SINPI_9: [i32; 10] = [0, 5283, 9929, 13377, 15212, 15212, 13377, 9929, 5283, 0];
 
 /// `round(2^14 * cos(index * pi / 64))` for any integer `index`, using the
@@ -359,7 +360,7 @@ mod tests {
     /// The forward basis must be the transpose of the inverse kernels', or
     /// "forward/inverse round trip" means nothing. Feeding the inverse kernel
     /// an impulse recovers one basis column at a time; at 2^24 the kernel's
-    /// own rounding is four orders of magnitude below one 2^14 basis LSB.
+    /// per-stage rounding is negligible next to its constants' precision.
     #[test]
     fn basis_matches_the_inverse_kernels() {
         const IMPULSE: i64 = 1 << 24;
@@ -387,10 +388,12 @@ mod tests {
     }
 
     /// How far the inverse kernels' impulse response may sit from the ideal
-    /// basis. They round once per butterfly stage, so their effective matrix is
-    /// the transform's rounded to a fraction of a 2^14 LSB rather than to it
-    /// exactly; the forward tables hold the ideal value.
-    const BASIS_TOLERANCE: i64 = 1;
+    /// basis. The inverse kernels are the specification's own (issue #738),
+    /// which multiply by 12-bit `cos128`/`sinpi` constants: each constant is
+    /// already up to two 2^14 LSBs from the ideal value, and the butterfly
+    /// stages compound that, to at most five LSBs at 8 points and above. The
+    /// forward tables hold the ideal value.
+    const BASIS_TOLERANCE: i64 = 5;
 
     /// The tables must also be the transform they claim to be, not merely
     /// self-consistent with the inverse kernels: a direct double-precision
