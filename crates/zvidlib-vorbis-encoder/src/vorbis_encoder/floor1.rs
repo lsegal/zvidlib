@@ -92,8 +92,7 @@ impl LookFloor1 {
             let mut lx = 0;
             let mut hx = look.n;
             let currentx = info.postlist[i + 2];
-            for j in 0..i + 2 {
-                let x = info.postlist[j];
+            for (j, &x) in info.postlist[..i + 2].iter().enumerate() {
                 if x > lx && x < currentx {
                     lo = j;
                     lx = x;
@@ -415,8 +414,8 @@ impl LookFloor1 {
         let mut ly = post[0] * info.mult;
         let n = half_n as i32;
 
-        for j in 1..posts {
-            let current = self.forward_index[j] as usize;
+        for &current in &self.forward_index[1..posts] {
+            let current = current as usize;
             let mut hy = post[current] & 0x7fff;
             if hy == post[current] {
                 hy *= info.mult;

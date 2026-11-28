@@ -846,8 +846,8 @@ fn build_sao_boundaries(width: usize, height: usize, grid: &[ResolvedSao]) -> (S
         if resolved.components[0].sao_type_idx != 0 {
             samples += (w * h) as u64;
         }
-        for cidx in 1..3 {
-            if resolved.components[cidx].sao_type_idx != 0 {
+        for component in &resolved.components[1..3] {
+            if component.sao_type_idx != 0 {
                 samples += ((w / 2) * (h / 2)) as u64;
             }
         }

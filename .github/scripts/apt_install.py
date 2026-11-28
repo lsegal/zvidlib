@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
+# Runs only fixed apt-get argument lists, never a shell.
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
@@ -57,7 +58,8 @@ Runner = Callable[[Sequence[str]], int]
 
 
 def run(command: Sequence[str]) -> int:
-    return subprocess.run(command, check=False).returncode
+    # The commands are argument lists built in this script; no shell.
+    return subprocess.run(command, check=False).returncode  # nosec B603
 
 
 def limited(command: Sequence[str], seconds: int) -> list[str]:
