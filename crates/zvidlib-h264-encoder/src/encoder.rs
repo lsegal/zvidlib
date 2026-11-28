@@ -37,7 +37,9 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// sample's decode and presentation times are equal.
 ///
 /// It is a dependency-free, pure-Rust implementation: CAVLC entropy coding,
-/// IDR key frames of Intra16x16 macroblocks, and P frames predicted from the
+/// IDR key frames of intra macroblocks, each predicted as one 16x16 block or
+/// as sixteen 4x4 blocks in nine directions, whichever costs less in rate and
+/// distortion, and P frames predicted from the
 /// previous frame with skipped macroblocks, 16x16 partitions with
 /// quarter-sample motion compensation, and intra macroblocks where they are
 /// cheaper. The in-loop deblocking filter is turned off in the stream, so
