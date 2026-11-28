@@ -37,15 +37,14 @@ jobs:
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid release tag: $tag" >&2; exit 1; }
           echo "TAG=$tag" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: refs/tags/${{ env.TAG }}
+      # No build cache here: release artifacts are built from a clean
+      # `target/`, so a poisoned cache entry cannot reach them (#699).
       - name: Install Rust toolchain
         run: rustup show
-      - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Install native audio dependencies
