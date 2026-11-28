@@ -359,3 +359,43 @@ fn vp9_color_range(track: &Track, samples: &[EncodedVideoSample]) -> ColorRange 
         ColorRange::Limited
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(data: Vec<u8>) -> EncodedVideoSample {
+        EncodedVideoSample {
+            presentation_index: FrameIndex(0),
+            random_access: true,
+            data,
+        }
+    }
+
+    /// Issue #706: a VP9 track whose first frame names profile 2 opens as
+    /// profile 2 even when its configuration (such as a WebM track without
+    /// `CodecPrivate`) reads as profile 0, and keeps the configured profile
+    /// otherwise.
+    #[test]
+    fn a_vp9_track_opens_with_the_profile_its_first_frame_names() {
+        // frame_marker 2, then profile_low_bit and profile_high_bit.
+        let profile_2 = sample(vec![0b1001_0000, 0, 0]);
+        let profile_0 = sample(vec![0b1000_0000, 0, 0]);
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, std::slice::from_ref(&profile_2)),
+            CodecProfile::Vp9Profile2
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, std::slice::from_ref(&profile_0)),
+            CodecProfile::Vp9Profile0
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, &[]),
+            CodecProfile::Vp9Profile0
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, &[sample(vec![0xff])]),
+            CodecProfile::Vp9Profile0
+        );
+    }
+}
