@@ -91,7 +91,7 @@ pub(crate) fn source_planes(frame: &VideoFrame, orientation: Orientation) -> Res
 }
 
 /// BT.601 RGB to 4:2:0 over top-down rows of 4-byte pixels.
-fn rgb_to_yuv420(rows: &[&[u8]], width: usize, bgra: bool, full: bool) -> SourcePlanes {
+pub(crate) fn rgb_to_yuv420(rows: &[&[u8]], width: usize, bgra: bool, full: bool) -> SourcePlanes {
     let height = rows.len();
     let (mut luma, luma_offset, mut cb, mut cr) = if full {
         ([77, 150, 29], 0, [-43, -85, 128], [128, -107, -21])
