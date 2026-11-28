@@ -6,6 +6,7 @@
 //! which re-exports its public items under the paths documented there. Depend
 //! on `zvidlib` rather than on this crate directly.
 
+mod aac_config;
 pub mod codec_config;
 pub mod conformance;
 pub mod container;
