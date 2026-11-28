@@ -1,6 +1,6 @@
 //! NVIDIA NVDEC backend for Windows and Linux, loaded from the display driver at runtime.
 //!
-//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 for the
+//! It decodes H.264 for the H.264 factory, HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 for the
 //! VP9 factory. They share the driver loading, the worker thread that owns the CUDA context, and
 //! the parser callbacks; a `Bitstream` holds what differs between them.
 
@@ -13,18 +13,21 @@ use std::thread::{self, JoinHandle};
 
 use libloading::Library;
 
+use super::avc;
 use super::engine::hvcc::{HvccRecord, split_length_prefixed};
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
 };
 use super::readback;
 use crate::{
-    CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits,
-    PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
+    AvcConfigurationRecord, CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error,
+    ErrorKind, FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
+    VideoDimensions, VideoFrame,
 };
 use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames};
 
 const CUDA_SUCCESS: i32 = 0;
+const CUDA_VIDEO_CODEC_H264: u32 = 4;
 const CUDA_VIDEO_CODEC_HEVC: u32 = 8;
 const CUDA_VIDEO_CODEC_VP8: u32 = 9;
 const CUDA_VIDEO_CODEC_VP9: u32 = 10;
@@ -69,6 +72,11 @@ pub fn is_available(dimensions: VideoDimensions) -> bool {
     probe(CUDA_VIDEO_CODEC_HEVC, dimensions)
 }
 
+/// Whether NVDEC can decode 8-bit 4:2:0 H.264 at `dimensions` on this host.
+pub fn is_h264_available(dimensions: VideoDimensions) -> bool {
+    probe(CUDA_VIDEO_CODEC_H264, dimensions)
+}
+
 /// Whether NVDEC can decode VP8 at `dimensions` on this host.
 pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
     probe(CUDA_VIDEO_CODEC_VP8, dimensions)
@@ -111,6 +119,23 @@ pub fn create(
     .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
+/// Creates an NVDEC H.264 decoder configured from `record`'s parameter sets.
+pub fn create_h264(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    record: &AvcConfigurationRecord,
+) -> Result<Box<dyn VideoDecoder>> {
+    NvDecoder::spawn(
+        configuration.clone(),
+        *limits,
+        Bitstream::H264 {
+            nal_length_size: record.length_size,
+            parameter_sets: avc::annex_b_parameter_sets(record),
+        },
+    )
+    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
 /// Creates an NVDEC VP8 decoder whose pictures are converted by `convert`, so the hardware
 /// decoder's output goes through exactly the conversion the software decoder's does.
 pub fn create_vp8(
@@ -142,6 +167,13 @@ pub fn create_vp9(
 
 /// What differs between the codecs this backend decodes.
 enum Bitstream {
+    /// Length-prefixed H.264 access units, rewritten to Annex B with the parameter sets ahead of
+    /// every random-access sample. Like HEVC's, pictures are cropped to the configured dimensions
+    /// by the decoder and converted with [`nv12_to_rgba`].
+    H264 {
+        nal_length_size: usize,
+        parameter_sets: Vec<u8>,
+    },
     /// Length-prefixed HEVC access units, rewritten to Annex B with the parameter sets ahead of
     /// every random-access sample. Pictures are scaled to the configured dimensions by the
     /// decoder and converted with [`nv12_to_rgba`].
@@ -173,6 +205,7 @@ enum Bitstream {
 impl Bitstream {
     fn codec_type(&self) -> u32 {
         match self {
+            Self::H264 { .. } => CUDA_VIDEO_CODEC_H264,
             Self::Hevc { .. } => CUDA_VIDEO_CODEC_HEVC,
             Self::Vp8 { .. } => CUDA_VIDEO_CODEC_VP8,
             Self::Vp9 { .. } => CUDA_VIDEO_CODEC_VP9,
@@ -181,6 +214,7 @@ impl Bitstream {
 
     fn name(&self) -> &'static str {
         match self {
+            Self::H264 { .. } => "H.264",
             Self::Hevc { .. } => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
@@ -365,7 +399,7 @@ impl NvDecoderCore {
             decoder: ptr::null_mut(),
             codec_type: bitstream.codec_type(),
             codec_name: bitstream.name(),
-            crop_on_readback: !matches!(bitstream, Bitstream::Hevc { .. }),
+            crop_on_readback: !matches!(bitstream, Bitstream::H264 { .. } | Bitstream::Hevc { .. }),
             surface_height: 0,
             dimensions: configuration.coded_dimensions,
             max_allocation_bytes: limits.max_allocation_bytes,
@@ -400,6 +434,18 @@ impl NvDecoderCore {
             return self.take_frames();
         }
         let (data, displayed) = match &self.bitstream {
+            Bitstream::H264 {
+                nal_length_size,
+                parameter_sets,
+            } => (
+                avc::annex_b_sample(
+                    sample,
+                    *nal_length_size,
+                    parameter_sets,
+                    self.limits.max_allocation_bytes,
+                )?,
+                true,
+            ),
             Bitstream::Hevc {
                 nal_length_size,
                 parameter_sets,
@@ -597,7 +643,9 @@ impl NvDecoderCore {
             .into_iter()
             .map(|(presentation_index, raw)| {
                 let frame = match &self.bitstream {
-                    Bitstream::Hevc { .. } => nv12_to_rgba(raw, &self.configuration, &self.limits)?,
+                    Bitstream::H264 { .. } | Bitstream::Hevc { .. } => {
+                        nv12_to_rgba(raw, &self.configuration, &self.limits)?
+                    }
                     Bitstream::Vp8 { convert } => convert(
                         nv12_to_planar(
                             &raw.data,
@@ -669,6 +717,7 @@ impl NvRuntime {
 
     fn require_codec(&self, codec_type: u32, dimensions: VideoDimensions) -> Result<()> {
         let name = match codec_type {
+            CUDA_VIDEO_CODEC_H264 => "H.264",
             CUDA_VIDEO_CODEC_VP8 => "VP8",
             CUDA_VIDEO_CODEC_VP9 => "VP9 profile 0",
             _ => "HEVC Main",
@@ -840,7 +889,10 @@ struct RawNv12Frame {
 fn create_parser(api: &NvApi, state: &mut Box<CallbackState>) -> Result<*mut c_void> {
     let mut parser = ptr::null_mut();
     // VP8 and VP9 never reorder, so a frame is displayed by the packet that codes it.
-    let max_display_delay = if state.codec_type == CUDA_VIDEO_CODEC_HEVC {
+    let max_display_delay = if matches!(
+        state.codec_type,
+        CUDA_VIDEO_CODEC_H264 | CUDA_VIDEO_CODEC_HEVC
+    ) {
         4
     } else {
         0
@@ -1130,14 +1182,14 @@ fn nv12_to_rgba(
     }
     let stride = width
         .checked_mul(4)
-        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "HEVC RGBA stride overflows"))?;
+        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "NVDEC RGBA stride overflows"))?;
     let length = stride
         .checked_mul(height)
-        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "HEVC RGBA allocation overflows"))?;
+        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "NVDEC RGBA allocation overflows"))?;
     if length as u64 > limits.max_allocation_bytes {
         return Err(Error::new(
             ErrorKind::ResourceLimit,
-            "HEVC RGBA output exceeds the allocation limit",
+            "NVDEC RGBA output exceeds the allocation limit",
         ));
     }
     let color_convert = readback::Timer::start();

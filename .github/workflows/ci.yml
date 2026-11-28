@@ -19,8 +19,6 @@ on:
 
 permissions:
   contents: read
-  # Qlty coverage uploads authenticate with GitHub OIDC.
-  id-token: write
 
 # Superseded pull-request runs are canceled, because the scarce resource here
 # is the runner pool rather than the minutes: a run for a commit that has
@@ -100,7 +98,7 @@ jobs:
       - name: Match the changed files against each job's and package's inputs
         id: filter
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v4
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           predicate-quantifier: some-with-excludes
           filters: |
@@ -139,6 +137,7 @@ jobs:
               - '!src/native_audio.rs'
               - '!src/native_audio/**'
               - '!crates/zvidlib-hardware/src/annexb.rs'
+              - '!crates/zvidlib-hardware/src/avc.rs'
               - '!crates/zvidlib-hardware/src/nvdec.rs'
               - '!crates/zvidlib-hardware/src/planar.rs'
               - '!crates/zvidlib-hardware/src/readback.rs'
@@ -197,6 +196,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-decoder/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
               - 'crates/zvidlib-hevc-decoder/**'
@@ -269,6 +269,18 @@ jobs:
               - 'examples/media/**'
             zvidlib-core:
               - 'crates/zvidlib-core/**'
+            zvidlib-h264-decoder:
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-build/**'
+              - 'crates/zvidlib-color/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-decoder/**'
+              - 'crates/zvidlib-hardware/**'
+              - 'crates/zvidlib-hevc-syntax/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
+              - 'crates/zvidlib-vp9-syntax/**'
             zvidlib-hardware:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-build/**'
@@ -413,6 +425,7 @@ jobs:
             zvidlib-color
             zvidlib-container
             zvidlib-core
+            zvidlib-h264-decoder
             zvidlib-hardware
             zvidlib-hevc
             zvidlib-hevc-decoder
@@ -448,7 +461,9 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
       # This job rebuilt every dependency from a cold `target/` on every run
@@ -458,7 +473,7 @@ jobs:
       # `cache-on-failure` keeps a failed run's dependency build, since the
       # dependencies are not what failed.
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - name: Install native audio dependencies
@@ -480,10 +495,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
-          for feature in av1-decoder av1-encoder vp8-decoder vp8-encoder vp9-decoder vp9-encoder \
-            hevc-decoder hevc-encoder opus-decoder opus-encoder \
+          for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            av1 vp8 vp9 hevc opus vorbis aac all; do
+            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
               cargo clippy -p zvidlib --all-targets --no-default-features \
@@ -492,7 +507,7 @@ jobs:
             done
           done
           cargo clippy -p zvidlib-vp8 -p zvidlib-vp9-decoder -p zvidlib-vp9-encoder \
-            -p zvidlib-hevc-decoder -p zvidlib-hevc-encoder \
+            -p zvidlib-hevc-decoder -p zvidlib-hevc-encoder -p zvidlib-h264-decoder \
             --all-targets --no-default-features -- -D warnings
       # `criterion_baseline.py` is where a benchmark regression threshold is
       # justified from, and it runs in a job that takes two hours to reach it.
@@ -541,11 +556,13 @@ jobs:
     if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - name: Check WebAssembly target
@@ -555,10 +572,10 @@ jobs:
       - name: Check each codec feature on its own for WebAssembly
         run: |
           set -euo pipefail
-          for feature in "" av1-decoder av1-encoder vp8-decoder vp8-encoder vp9-decoder vp9-encoder \
-            hevc-decoder hevc-encoder opus-decoder opus-encoder \
+          for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            av1 vp8 vp9 hevc opus vorbis aac all; do
+            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
               --no-default-features --features "web $feature"
@@ -609,6 +626,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust_tests == 'true'
     runs-on: ubuntu-latest
+    # Qlty coverage uploads authenticate with GitHub OIDC, so only the jobs
+    # that upload coverage get an OIDC token (#699).
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -621,7 +643,9 @@ jobs:
       # job installs ffmpeg below and requires it.
       ZVIDLIB_REQUIRE_LIBVPX: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: |
           rustup show
@@ -629,7 +653,7 @@ jobs:
       # One cache per package, since each leg builds a different slice of the
       # workspace and a shared key would have the legs overwrite each other.
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.package }}
           cache-on-failure: true
@@ -652,7 +676,7 @@ jobs:
       # runner and its dependency tree on every run. cargo-llvm-cov records the
       # coverage that is uploaded to Qlty at the end of the job.
       - name: Install cargo-nextest and cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest,cargo-llvm-cov
       # The twelve official Opus decoder test vectors (RFC 8251) are 75 MB, so
@@ -662,7 +686,7 @@ jobs:
       - name: Cache the Opus RFC 8251 test vectors
         id: opus-test-vectors
         if: matrix.package == 'zvidlib-opus'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: opus_newvectors
           key: opus-testvectors-rfc8251-workspace
@@ -681,7 +705,7 @@ jobs:
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --workspace
           features=()
           if [ "$PACKAGE" = zvidlib ]; then
@@ -708,7 +732,7 @@ jobs:
       # ignored tests are measurement sweeps.
       - name: Cache the libvpx VP9 test vectors
         if: matrix.package == 'zvidlib-vp9-decoder'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: vp9-test-vectors
           key: libvpx-vp9-test-vectors-${{ hashFiles('crates/zvidlib-vp9-decoder/tests/fixtures/libvpx_vp9_test_vectors.txt') }}
@@ -729,7 +753,7 @@ jobs:
         env:
           ZVIDLIB_VP9_VECTORS: ${{ github.workspace }}/vp9-test-vectors
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo nextest run --profile ci -p zvidlib-vp9-decoder --lib \
             --run-ignored only -E 'test(=vp9_dec::tests::libvpx_test_vectors)'
 
@@ -737,12 +761,12 @@ jobs:
       # can affect, and Qlty carries forward the latest coverage of the others.
       - name: Write the coverage report
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov report --lcov --output-path lcov.info
       # Pull requests from forks get no OIDC token.
       - name: Upload coverage to Qlty
         if: github.event.pull_request.head.repo.fork != true
-        uses: qltysh/qlty-action/coverage@v2
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
         with:
           oidc: true
           files: lcov.info
@@ -781,7 +805,9 @@ jobs:
     # alone is slow even without timing anything.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
       # This job rebuilt every dependency from a cold `target/` on every run
@@ -791,7 +817,7 @@ jobs:
       # `cache-on-failure` keeps a failed run's dependency build, since the
       # dependencies are not what failed.
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - name: Install native audio dependencies
@@ -863,11 +889,13 @@ jobs:
           - { bench: vp8_encode, package: zvidlib-vp8 }
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - name: Install native audio dependencies
@@ -928,7 +956,7 @@ jobs:
             -exec cp --parents {} upload/ \;
 
       - name: Upload this target's criterion output
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: criterion-partial-${{ github.run_id }}-${{ matrix.bench }}
           path: upload/
@@ -955,14 +983,16 @@ jobs:
       actions: read
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # `merge-multiple` unpacks all fifteen artifacts into one tree. The criterion
       # paths cannot collide across targets - two bench targets sharing a group
       # name is what `tests/bench_group_names_are_unique.rs` forbids (#414) -
       # and the per-target log and host files carry the target in their names.
       - name: Download this run's per-target output
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: criterion-partial-${{ github.run_id }}-*
           merge-multiple: true
@@ -1039,11 +1069,13 @@ jobs:
           unzip -o -j previous.zip -d previous
 
       - name: Compare against the previous baseline
+        env:
+          THRESHOLD: ${{ inputs.threshold || 15 }}
         run: |
           python3 .github/scripts/criterion_baseline.py compare \
             --previous previous/criterion-baseline.json \
             --current baseline/criterion-baseline.json \
-            --threshold '${{ inputs.threshold || 15 }}' \
+            --threshold "$THRESHOLD" \
             --out delta.md
           cat delta.md >> "$GITHUB_STEP_SUMMARY"
 
@@ -1053,7 +1085,7 @@ jobs:
       # baseline the next `main` run is measured against.
       - name: Upload this run's baseline
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: criterion-baseline-main
           path: baseline/criterion-baseline.json
@@ -1065,7 +1097,7 @@ jobs:
       # be unrecoverable off the runner - which is exactly what refreshing the
       # committed table in `benches/README.md` needs from a dispatched run.
       - name: Upload the full benchmark log
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: criterion-report-${{ github.run_id }}
           path: |
@@ -1102,13 +1134,20 @@ jobs:
     name: Native tests (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.native_tests == 'true'
+    # Qlty coverage uploads authenticate with GitHub OIDC, so only the jobs
+    # that upload coverage get an OIDC token (#699).
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: |
           rustup show
@@ -1120,7 +1159,7 @@ jobs:
       # `cache-on-failure` keeps a failed run's dependency build, since the
       # dependencies are not what failed.
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       # The `cfg(windows)` half of the tree - `zvidlib-hardware`'s
@@ -1134,7 +1173,7 @@ jobs:
       - name: Lint native target
         run: cargo clippy --workspace --all-targets --features native -- -D warnings
       - name: Install cargo-nextest and cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest,cargo-llvm-cov
       # Instrumented for coverage as in `rust-tests`, on every run so the
@@ -1144,7 +1183,7 @@ jobs:
         env:
           PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --workspace
           packages=()
           targets() {
@@ -1163,6 +1202,7 @@ jobs:
           targets zvidlib-color
           targets zvidlib-container
           targets zvidlib-core
+          targets zvidlib-h264-decoder
           targets zvidlib-hardware
           targets zvidlib-hevc
           targets zvidlib-hevc-decoder
@@ -1186,11 +1226,11 @@ jobs:
         if: needs.changes.outputs.packages == 'all'
         shell: bash
         run: |
-          source <(cargo llvm-cov show-env --export-prefix)
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload coverage to Qlty
         if: needs.changes.outputs.packages == 'all' && github.event.pull_request.head.repo.fork != true
-        uses: qltysh/qlty-action/coverage@v2
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
         with:
           oidc: true
           files: lcov.info
@@ -1215,11 +1255,13 @@ jobs:
     if: needs.changes.outputs.macos_swift_rpath == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - name: Test the macOS Swift runtime rpath

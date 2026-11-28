@@ -33,7 +33,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType,
+    DomRectInit, EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType,
     VideoDecoder as JsVideoDecoder, VideoDecoderConfig as JsVideoDecoderConfig, VideoDecoderInit,
     VideoDecoderSupport, VideoFrame as JsVideoFrame, VideoFrameCopyToOptions, VideoPixelFormat,
 };
@@ -74,17 +74,18 @@ pub(crate) fn schedule_event_loop_tick(resolve: &js_sys::Function) {
 
 fn codec_description(codec: Codec, decoder_config: &[u8]) -> Result<&[u8]> {
     match codec {
+        Codec::H264 => box_payload(decoder_config, b"avcC"),
         Codec::Hevc => box_payload(decoder_config, b"hvcC"),
         Codec::Av1 => box_payload(decoder_config, b"av1C"),
         // WebCodecs' VP8 registration takes no description.
         Codec::Vp8 => Ok(&[]),
         // Nor does VP9's: its bitstream describes itself.
         Codec::Vp9 => Ok(&[]),
-        // Uncompressed video, H.264, the audio codecs, and any codec a later
+        // Uncompressed video, the audio codecs, and any codec a later
         // zvidlib-core adds.
         _ => Err(Error::new(
             ErrorKind::Unsupported,
-            "only HEVC, AV1, VP8 and VP9 have a WebCodecs decoder backend",
+            "only H.264, HEVC, AV1, VP8 and VP9 have a WebCodecs decoder backend",
         )),
     }
 }
@@ -816,13 +817,54 @@ impl WebCodecsDecoder {
             .map_err(|error| normalize_js_error(error, "decoding a video sample"))
     }
 
+    /// The region of an H.264 `frame` to copy when the browser returned it at the
+    /// macroblock-aligned coded size rather than cropped to the track's.
+    ///
+    /// An H.264 SPS codes whole 16x16 macroblocks and crops the picture to its
+    /// real size, which the track's sample entry declares and the decoder was
+    /// configured with. Chrome's decoder on Linux reports a 256x140 track's
+    /// frames as 256x144, the four padding rows included, so a frame whose
+    /// display size is the configured size rounded up within one macroblock
+    /// is cropped back to the configured size from its visible origin. Any
+    /// other size - a resolution change, or another codec - is left alone.
+    fn h264_crop(&self, frame: &JsVideoFrame) -> Option<(DomRectInit, u32, u32)> {
+        if !self.config.get_codec().starts_with("avc") {
+            return None;
+        }
+        let width = self.config.get_coded_width()?;
+        let height = self.config.get_coded_height()?;
+        let (display_width, display_height) = (frame.display_width(), frame.display_height());
+        let within_a_macroblock = |display: u32, configured: u32| {
+            display >= configured && display <= configured.next_multiple_of(16)
+        };
+        if (display_width, display_height) == (width, height)
+            || !within_a_macroblock(display_width, width)
+            || !within_a_macroblock(display_height, height)
+        {
+            return None;
+        }
+        let (x, y) = frame
+            .visible_rect()
+            .map_or((0.0, 0.0), |visible| (visible.x(), visible.y()));
+        let rect = DomRectInit::new();
+        rect.set_x(x);
+        rect.set_y(y);
+        rect.set_width(f64::from(width));
+        rect.set_height(f64::from(height));
+        Some((rect, width, height))
+    }
+
     async fn copy_frame_rgba(&self, frame: &JsVideoFrame) -> Result<(VideoDimensions, Vec<u8>)> {
         // Use the frame's own display dimensions, not the session's track-level
         // dimensions: they can diverge (container padding/cropping), and the
         // pixel buffer below is always laid out to match the frame's actual size.
-        let dimensions =
-            VideoDimensions::new(frame.display_width(), frame.display_height(), &self.limits)
-                .map_err(|error| Error::new(error.kind(), error.message()))?;
+        let crop = self.h264_crop(frame);
+        let (width, height) = match &crop {
+            Some((_, width, height)) => (*width, *height),
+            None => (frame.display_width(), frame.display_height()),
+        };
+        let dimensions = VideoDimensions::new(width, height, &self.limits)
+            .map_err(|error| Error::new(error.kind(), error.message()))?;
         let byte_length = (dimensions.width as usize)
             .checked_mul(dimensions.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -835,6 +877,9 @@ impl WebCodecsDecoder {
         let destination = js_sys::Uint8Array::new_with_length(byte_length as u32);
         let options = VideoFrameCopyToOptions::new();
         options.set_format(VideoPixelFormat::Rgba);
+        if let Some((rect, _, _)) = &crop {
+            options.set_rect(rect);
+        }
         JsFuture::from(js_to_promise(
             frame.copy_to_with_u8_array_and_options(&destination, &options),
         ))
@@ -1011,6 +1056,8 @@ mod tests {
 
     const SMALL_HEVC: &[u8] =
         include_bytes!("../crates/zvidlib-hevc-decoder/tests/fixtures/bbb_hevc_512x288_gop32.mp4");
+    const SMALL_H264: &[u8] =
+        include_bytes!("../crates/zvidlib-h264-decoder/tests/fixtures/bbb_h264_high_256x140.mp4");
 
     fn digest(dimensions: VideoDimensions, rgba: Vec<u8>) -> String {
         let limits = Limits::default();
@@ -1189,6 +1236,45 @@ mod tests {
             session.is_software(),
             !support.get_supported().unwrap_or(false)
         );
+    }
+
+    /// H.264 decodes through `WebCodecs` from the `avcC` record and its
+    /// `avc1.*` codec string, cropped to the track's 256x140 from the coded
+    /// 256x144, and `get(n)` returns the same frame however it is reached. A
+    /// browser without H.264 has no fallback to turn to (#708), so the
+    /// session is refused rather than opened.
+    #[wasm_bindgen_test(async)]
+    async fn h264_decodes_through_webcodecs_from_its_avcc_record() {
+        let limits = Limits::default();
+        let source = MemorySource::new(SMALL_H264.to_vec());
+        let track = parse_video_track(&source, 0, &limits).await.unwrap();
+        let derived = derive_codec_string(track.codec, &track.decoder_config).unwrap();
+        assert_eq!(derived.codec_string, "avc1.64000C");
+        let config = webcodecs_config(&track, &derived, track.dimensions.unwrap()).unwrap();
+        if !webcodecs_supports(&config).await.unwrap() {
+            let error = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
+                .await
+                .err()
+                .expect("no software H.264 decoder");
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            return;
+        }
+        let mut session = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
+            .await
+            .unwrap();
+        assert!(!session.is_software());
+        assert_eq!(session.frame_count(), 48);
+        let mut frames = Vec::new();
+        for frame in [0_u64, 47, 10, 30, 10] {
+            let (dimensions, rgba) = session
+                .get(FrameIndex(frame), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (256, 140));
+            frames.push(rgba);
+        }
+        assert_eq!(frames[2], frames[4], "frame 10 reached twice");
+        assert_ne!(frames[0], frames[1]);
     }
 
     /// A lossless monochrome AV1 track decodes through the fallback back to
@@ -1607,20 +1693,21 @@ mod tests {
 
     /// A track neither `WebCodecs` nor the software decoder can take is still
     /// reported `Unsupported`, naming why the fallback refused it. The software
-    /// AV1 decoder covers 8-bit streams, so a 10-bit Main track is refused.
+    /// AV1 decoder covers the Main profile, so a 4:4:4 High-profile track is
+    /// refused.
     #[wasm_bindgen_test(async)]
     async fn a_track_the_software_decoder_refuses_stays_unsupported() {
-        const MAIN_10_AV1: &[u8] =
-            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_main10_64x64.mp4");
+        const HIGH_444_AV1: &[u8] =
+            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_high444_64x64.mp4");
         let error = match WebVideoDecodeSession::open_with(
-            MAIN_10_AV1,
+            HIGH_444_AV1,
             0,
             &Limits::default(),
             BackendChoice::SoftwareOnly,
         )
         .await
         {
-            Ok(_) => panic!("the AV1 software decoder covers 8-bit streams only"),
+            Ok(_) => panic!("the AV1 software decoder covers the Main profile only"),
             Err(error) => error,
         };
         assert_eq!(error.kind(), ErrorKind::Unsupported);
@@ -1629,6 +1716,62 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// Issue #705: a 10-bit AV1 Main track decodes through the software
+    /// fallback, in reverse order and forwards, to exactly the frames the
+    /// native decoder produces from the same samples, whose 10-bit decode the
+    /// decoder crate checks against libdav1d's.
+    #[wasm_bindgen_test(async)]
+    async fn software_fallback_decodes_10_bit_av1() {
+        const MAIN_10_AV1: &[u8] =
+            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_main10_tools.mp4");
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        let source = MemorySource::new(MAIN_10_AV1.to_vec());
+        let track = parse_video_track(&source, 0, &limits).await.unwrap();
+        let samples = track
+            .to_encoded_video_samples(&source, &limits)
+            .await
+            .unwrap();
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Av1,
+            profile: CodecProfile::Av1Main,
+            coded_dimensions: track.dimensions.unwrap(),
+            output_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: track.decoder_config.clone(),
+        };
+        let mut decoder = crate::native_av1_video_decoder_factory()
+            .create(&configuration, &limits)
+            .unwrap();
+        let mut native = vec![String::new(); samples.len()];
+        for sample in &samples {
+            for output in decoder.submit(sample, &cancellation).unwrap() {
+                native[output.presentation_index.0 as usize] =
+                    crate::conformance::FrameDigest::from_frame(&output.frame)
+                        .unwrap()
+                        .to_hex();
+            }
+        }
+        assert_eq!(native.len(), 6);
+        assert!(native.iter().all(|digest| !digest.is_empty()));
+
+        let mut session =
+            WebVideoDecodeSession::open_with(MAIN_10_AV1, 0, &limits, BackendChoice::SoftwareOnly)
+                .await
+                .unwrap();
+        assert!(session.is_software());
+        for index in (0..6_u64).rev().chain(0..6) {
+            let (dimensions, rgba) = session.get(FrameIndex(index), &cancellation).await.unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (256, 144));
+            assert_eq!(
+                digest(dimensions, rgba),
+                native[index as usize],
+                "frame {index}"
+            );
+        }
     }
 
     const VP8_ALTREF: &[u8] =

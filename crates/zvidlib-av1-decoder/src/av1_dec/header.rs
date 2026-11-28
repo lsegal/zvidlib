@@ -1520,17 +1520,17 @@ fn read_global_param(
     Ok(())
 }
 
-/// Rejects bitstreams outside the 8-bit 4:2:0/monochrome Main profile this
-/// decoder implements.
+/// Rejects bitstreams outside the 8- and 10-bit 4:2:0/monochrome Main profile
+/// this decoder implements.
 pub(crate) fn check_supported(seq: &SequenceHeader) -> Result<()> {
     if seq.profile != 0 {
         return Err(unsupported(
             "native AV1 decoder supports the Main profile only",
         ));
     }
-    if seq.bit_depth != 8 {
+    if seq.bit_depth > 10 {
         return Err(unsupported(
-            "native AV1 decoder supports 8-bit streams only",
+            "native AV1 decoder supports 8- and 10-bit streams only",
         ));
     }
     Ok(())

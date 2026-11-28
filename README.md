@@ -8,7 +8,7 @@
 [docs.rs](https://docs.rs/zvidlib) ·
 [Releases](https://github.com/lsegal/zvidlib/releases/latest)
 
-zvidlib decodes, encodes and muxes video and audio: HEVC, AV1, VP8 and VP9 video and AAC, Opus and Vorbis audio, in MP4 and WebM. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
+zvidlib decodes, encodes and muxes video and audio: H.264 (decode), HEVC, AV1, VP8 and VP9 video and AAC, Opus and Vorbis audio, in MP4 and WebM. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
 
 It's built for apps that treat video as data: editors, compositors, recorders, timeline UIs, thumbnailers, and render pipelines that draw into a GL or WebGL canvas and need the file to match what was drawn.
 
@@ -34,8 +34,9 @@ Building something with zvidlib? Open a pull request to add it here.
 
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
+| **H.264 / AVC** | — | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | — | — | Decode: WebCodecs (`avc1.*`) |
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, intra-only | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
-| **AV1** | Main, 8-bit 4:2:0 and monochrome | — | Main, 8-bit monochrome, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit monochrome, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
@@ -53,7 +54,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | HEVC, AV1, VP9 (`vp09`) | AAC, Opus |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus |
 | **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
@@ -280,6 +281,7 @@ The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-b
 
 | Decode | Windows | macOS | Linux |
 | --- | --- | --- | --- |
+| H.264 Baseline, Main, High (`native_h264_video_decoder_factory`) | NVDEC (64-bit), then Media Foundation (D3D11) | VideoToolbox | NVDEC (64-bit) |
 | VP8 (`native_vp8_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | pure Rust | NVDEC (64-bit), then pure Rust |
 | VP9 profile 0 (`native_vp9_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | AV1 Main (`native_av1_video_decoder_factory`) | pure Rust | pure Rust | pure Rust |
@@ -349,6 +351,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 
 | Codec | Decoder | Encoder | Both |
 | --- | --- | --- | --- |
+| H.264 | `h264-decoder` | — | `h264` |
 | AV1 | `av1-decoder` | `av1-encoder` | `av1` |
 | VP8 | `vp8-decoder` | `vp8-encoder` | `vp8` |
 | VP9 | `vp9-decoder` | `vp9-encoder` | `vp9` |
@@ -369,6 +372,10 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   `VorbisConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
+- H.264 has no pure-Rust decoder yet, so it decodes only through the hardware
+  backends: without `hardware`, or with `HardwarePreference::Avoid`, or on a
+  host with no backend, it reports `HardwareUnavailable`. In a `web` build it
+  decodes through `WebCodecs` whenever the browser supports the track.
 - The AAC decoder runs on the operating system's decoder on macOS and Windows
   and on Symphonia's elsewhere; the AAC encoder needs macOS or Windows.
 - In a `web` build, a codec whose feature is off has no software fallback
