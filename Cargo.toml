@@ -33,6 +33,7 @@ zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.0",
 zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.0", default-features = false }
 zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.0" }
 zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.0", default-features = false }
+zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.0" }
 zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.0", default-features = false }
 zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.0", default-features = false }
 zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.0" }
@@ -227,8 +228,6 @@ aac = ["aac-decoder", "aac-encoder"]
 # directions (VP8, Opus), both features enable it. The containers, the shared
 # core and the codec syntax crates they write configuration records with are
 # built in every configuration.
-# H.264 decodes through the platform hardware decoders only (NVDEC, Media
-# Foundation, VideoToolbox), so without `hardware` it is reported unavailable.
 h264-decoder = ["dep:zvidlib-h264-decoder"]
 av1-decoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-decoder"]
 av1-encoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-encoder"]

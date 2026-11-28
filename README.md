@@ -34,13 +34,13 @@ Building something with zvidlib? Open a pull request to add it here.
 
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
-| **H.264 / AVC** | — | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | — | — | Decode: WebCodecs (`avc1.*`) |
+| **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0, frame-coded | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | — | — | Decode: WebCodecs (`avc1.*`), falling back to pure Rust |
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, intra-only | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit monochrome, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
-Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, and frame for frame against libdav1d for AV1. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
+Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every frame-coded 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
 
 ### Audio codecs
 
@@ -281,7 +281,7 @@ The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-b
 
 | Decode | Windows | macOS | Linux |
 | --- | --- | --- | --- |
-| H.264 Baseline, Main, High (`native_h264_video_decoder_factory`) | NVDEC (64-bit), then Media Foundation (D3D11) | VideoToolbox | NVDEC (64-bit) |
+| H.264 Baseline, Main, High (`native_h264_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | VP8 (`native_vp8_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | pure Rust | NVDEC (64-bit), then pure Rust |
 | VP9 profile 0 (`native_vp9_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | AV1 Main (`native_av1_video_decoder_factory`) | pure Rust | pure Rust | pure Rust |
@@ -372,10 +372,9 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   `VorbisConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
-- H.264 has no pure-Rust decoder yet, so it decodes only through the hardware
-  backends: without `hardware`, or with `HardwarePreference::Avoid`, or on a
-  host with no backend, it reports `HardwareUnavailable`. In a `web` build it
-  decodes through `WebCodecs` whenever the browser supports the track.
+- The pure-Rust H.264 decoder decodes frame-coded streams only: an interlaced
+  (field or MBAFF) stream, like a 4:2:2, 4:4:4 or high bit depth one, is
+  refused with `Unsupported` unless a hardware backend takes it.
 - The AAC decoder runs on the operating system's decoder on macOS and Windows
   and on Symphonia's elsewhere; the AAC encoder needs macOS or Windows.
 - In a `web` build, a codec whose feature is off has no software fallback

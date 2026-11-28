@@ -1241,8 +1241,7 @@ mod tests {
     /// H.264 decodes through `WebCodecs` from the `avcC` record and its
     /// `avc1.*` codec string, cropped to the track's 256x140 from the coded
     /// 256x144, and `get(n)` returns the same frame however it is reached. A
-    /// browser without H.264 has no fallback to turn to (#708), so the
-    /// session is refused rather than opened.
+    /// browser without H.264 falls back to the pure-Rust decoder (#708).
     #[wasm_bindgen_test(async)]
     async fn h264_decodes_through_webcodecs_from_its_avcc_record() {
         let limits = Limits::default();
@@ -1251,18 +1250,11 @@ mod tests {
         let derived = derive_codec_string(track.codec, &track.decoder_config).unwrap();
         assert_eq!(derived.codec_string, "avc1.64000C");
         let config = webcodecs_config(&track, &derived, track.dimensions.unwrap()).unwrap();
-        if !webcodecs_supports(&config).await.unwrap() {
-            let error = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
-                .await
-                .err()
-                .expect("no software H.264 decoder");
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
-            return;
-        }
+        let webcodecs = webcodecs_supports(&config).await.unwrap();
         let mut session = WebVideoDecodeSession::open(SMALL_H264, 0, &limits)
             .await
             .unwrap();
-        assert!(!session.is_software());
+        assert_eq!(session.is_software(), !webcodecs);
         assert_eq!(session.frame_count(), 48);
         let mut frames = Vec::new();
         for frame in [0_u64, 47, 10, 30, 10] {
@@ -1275,6 +1267,40 @@ mod tests {
         }
         assert_eq!(frames[2], frames[4], "frame 10 reached twice");
         assert_ne!(frames[0], frames[1]);
+    }
+
+    /// H.264 decodes through the pure-Rust fallback (#708) to the same frames
+    /// as FFmpeg's decode of the fixture, whichever order they are asked for.
+    #[wasm_bindgen_test(async)]
+    async fn software_fallback_decodes_h264_like_ffmpeg() {
+        let expected: Vec<&str> = include_str!(
+            "../crates/zvidlib-h264-decoder/tests/fixtures/bbb_h264_high_256x140_rgba.sha256"
+        )
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect();
+        let mut session = WebVideoDecodeSession::open_with(
+            SMALL_H264,
+            0,
+            &Limits::default(),
+            BackendChoice::SoftwareOnly,
+        )
+        .await
+        .unwrap();
+        assert!(session.is_software());
+        assert_eq!(session.frame_count(), 48);
+        for frame in [0_u64, 47, 10, 30, 10, 23, 24, 1] {
+            let (dimensions, rgba) = session
+                .get(FrameIndex(frame), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (256, 140));
+            assert_eq!(
+                digest(dimensions, rgba),
+                expected[frame as usize],
+                "frame {frame}"
+            );
+        }
     }
 
     /// A lossless monochrome AV1 track decodes through the fallback back to
