@@ -47,6 +47,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | Codec | Decode (native) | Encode (native) | Decode (browser) | Encode (browser) |
 | --- | --- | --- | --- | --- |
 | **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS) | WebCodecs | WebCodecs |
+| **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 
@@ -301,6 +302,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Audio decoder | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | AAC-LC (`NativeAacDecoder`) | **Platform**: Media Foundation AAC decoder MFT (mono or stereo) | **Platform**: AudioToolbox (mono or stereo) | **Software**: Symphonia's AAC decoder (mono or stereo) |
+| HE-AAC v1 and v2 (`NativeAacDecoder`) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) | **Platform**: AudioToolbox (mono or stereo; v2's mono core decodes to stereo) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) |
 | Opus (`NativeOpusDecoder`) | **Software**: `opus-pure` | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
 
@@ -376,8 +378,9 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   backends: without `hardware`, or with `HardwarePreference::Avoid`, or on a
   host with no backend, it reports `HardwareUnavailable`. In a `web` build it
   decodes through `WebCodecs` whenever the browser supports the track.
-- The AAC decoder runs on the operating system's decoder on macOS and Windows
-  and on Symphonia's elsewhere; the AAC encoder needs macOS or Windows.
+- The AAC decoder runs AAC-LC on the operating system's decoder on macOS and
+  Windows and on Symphonia's elsewhere, and HE-AAC on AudioToolbox on macOS
+  and `rusty_aac`'s elsewhere; the AAC encoder needs macOS or Windows.
 - In a `web` build, a codec whose feature is off has no software fallback
   behind `WebCodecs`.
 - `native` gates no library code. It only keeps the native-only examples out of
