@@ -13,5 +13,7 @@ mod params;
 mod predict;
 mod tables;
 mod transform;
+#[cfg(test)]
+mod tests;
 
 pub use encoder::native_h264_video_encoder_factory;

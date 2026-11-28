@@ -333,3 +333,6 @@ pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 #[cfg(all(feature = "hevc-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
 pub use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
+#[cfg(feature = "h264-encoder")]
+#[doc(inline)]
+pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;

@@ -34,6 +34,7 @@ zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.0",
 zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.0" }
 zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.0", default-features = false }
 zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.0", default-features = false }
+zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.0" }
 zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.0" }
 zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.0" }
 zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.0" }
@@ -161,6 +162,11 @@ path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "native_h264_encoder"
+path = "tests/native_h264_encoder.rs"
+required-features = ["h264-encoder", "opus-encoder"]
+
+[[test]]
 name = "native_aac_encoder"
 path = "tests/native_aac_encoder.rs"
 required-features = ["aac-decoder", "aac-encoder", "av1-encoder"]
@@ -209,13 +215,14 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac"]
+all = ["av1", "vp8", "vp9", "hevc", "h264", "opus", "vorbis", "aac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
 av1 = ["av1-decoder", "av1-encoder"]
 vp8 = ["vp8-decoder", "vp8-encoder"]
 vp9 = ["vp9-decoder", "vp9-encoder"]
 hevc = ["hevc-decoder", "hevc-encoder"]
+h264 = ["h264-encoder"]
 opus = ["opus-decoder", "opus-encoder"]
 vorbis = ["vorbis-decoder", "vorbis-encoder"]
 aac = ["aac-decoder", "aac-encoder"]
@@ -232,6 +239,9 @@ vp9-decoder = ["dep:zvidlib-vp9-decoder"]
 vp9-encoder = ["dep:zvidlib-vp9-encoder"]
 hevc-decoder = ["dep:zvidlib-hevc-decoder"]
 hevc-encoder = ["dep:zvidlib-hevc-encoder"]
+# H.264 has a pure-Rust Constrained Baseline encoder, which also builds for
+# WebAssembly.
+h264-encoder = ["dep:zvidlib-h264-encoder"]
 opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
@@ -286,6 +296,7 @@ zvidlib-vp9-decoder = { workspace = true, optional = true }
 zvidlib-vp9-encoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
+zvidlib-h264-encoder = { workspace = true, optional = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-opus = { workspace = true, optional = true }
 zvidlib-vorbis-syntax = { workspace = true }
