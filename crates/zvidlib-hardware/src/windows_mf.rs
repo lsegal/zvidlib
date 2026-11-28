@@ -1,7 +1,8 @@
 //! Windows Media Foundation decoding backed by the active D3D11 video device.
 //!
-//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 for the
-//! VP9 factory. They share the worker thread, the D3D11 device manager and the transform's input
+//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 and
+//! 10-bit profile 2 (read back from P010 surfaces) for the VP9 factory. D3D11 has no 12-bit VP9
+//! decoder profile. They share the worker thread, the D3D11 device manager and the transform's input
 //! and output loop; a `Bitstream` holds what differs between them.
 
 use std::borrow::Cow;
@@ -17,11 +18,14 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_VP8_VLD,
-    D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+    D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoDevice,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager,
     IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -34,7 +38,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP80, MFVideoFormat_VP90,
+    MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -43,6 +48,7 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, Interface};
 
 use super::engine::hvcc::{HvccRecord, split_length_prefixed};
+use super::p016::p016_to_planar;
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
 };
@@ -51,7 +57,7 @@ use crate::{
     CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits,
     PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
 };
-use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames};
+use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames, configured_bit_depth};
 
 pub fn is_available(dimensions: VideoDimensions) -> bool {
     probe(Format::Hevc, dimensions)
@@ -64,11 +70,12 @@ pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
     probe(Format::Vp8, dimensions)
 }
 
-/// Whether Media Foundation can decode VP9 profile 0 in hardware at `dimensions` on this host:
-/// the adapter exposes the D3D11 VP9 profile 0 decoder profile with NV12 output, and a
-/// D3D11-aware VP9 decoder transform is installed.
-pub fn is_vp9_available(dimensions: VideoDimensions) -> bool {
-    probe(Format::Vp9, dimensions)
+/// Whether Media Foundation can decode `bit_depth`-bit VP9 in hardware at `dimensions` on this
+/// host: the adapter exposes the D3D11 VP9 profile 0 decoder profile with NV12 output for 8 bits,
+/// or the 10-bit profile 2 one with P010 output for 10 bits, and a D3D11-aware VP9 decoder
+/// transform is installed. D3D11 has no 12-bit VP9 profile.
+pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
+    Format::vp9(bit_depth).is_some_and(|format| probe(format, dimensions))
 }
 
 fn probe(format: Format, dimensions: VideoDimensions) -> bool {
@@ -117,16 +124,30 @@ pub fn create_vp8(
         .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
-/// Creates a Media Foundation VP9 profile 0 decoder. Its pictures are converted by the software
-/// decoder's own conversion, with the color each frame's header names.
+/// Creates a Media Foundation VP9 decoder for profile 0, or for 10-bit profile 2 when the track's
+/// configuration names that bit depth. Its pictures are converted by the software decoder's own
+/// conversion, with the color and bit depth each frame's header names.
 pub fn create_vp9(
     configuration: &VideoDecoderConfig,
     limits: &Limits,
 ) -> Result<Box<dyn VideoDecoder>> {
+    let bit_depth = configured_bit_depth(configuration.profile, &configuration.configuration)
+        .ok_or_else(|| {
+            unsupported(
+                "Media Foundation decodes VP9 profile 2 only when the track's configuration names \
+                 its bit depth",
+            )
+        })?;
+    if Format::vp9(bit_depth).is_none() {
+        return Err(unsupported(format!(
+            "D3D11 has no {bit_depth}-bit VP9 decoder profile"
+        )));
+    }
     HardwareDecoder::spawn(
         configuration.clone(),
         *limits,
         Bitstream::Vp9 {
+            bit_depth,
             inspector: Box::default(),
             shapes: HashMap::new(),
         },
@@ -139,14 +160,25 @@ enum Format {
     Hevc,
     Vp8,
     Vp9,
+    /// 10-bit VP9 profile 2, output to P010 surfaces.
+    Vp9Profile2,
 }
 
 impl Format {
+    /// The format that decodes `bit_depth`-bit VP9, if D3D11 has a decoder profile for it.
+    fn vp9(bit_depth: u8) -> Option<Self> {
+        match bit_depth {
+            8 => Some(Self::Vp9),
+            10 => Some(Self::Vp9Profile2),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Hevc => "HEVC",
             Self::Vp8 => "VP8",
-            Self::Vp9 => "VP9",
+            Self::Vp9 | Self::Vp9Profile2 => "VP9",
         }
     }
 
@@ -154,7 +186,7 @@ impl Format {
         match self {
             Self::Hevc => MFVideoFormat_HEVC,
             Self::Vp8 => MFVideoFormat_VP80,
-            Self::Vp9 => MFVideoFormat_VP90,
+            Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
         }
     }
 
@@ -164,6 +196,18 @@ impl Format {
             Self::Hevc => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC Main"),
             Self::Vp8 => (D3D11_DECODER_PROFILE_VP8_VLD, "VP8"),
             Self::Vp9 => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9 profile 0"),
+            Self::Vp9Profile2 => (
+                D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2,
+                "VP9 profile 2 10-bit",
+            ),
+        }
+    }
+
+    /// The surface the decoder outputs: its DXGI format, Media Foundation subtype and name.
+    fn output(self) -> (DXGI_FORMAT, GUID, &'static str) {
+        match self {
+            Self::Vp9Profile2 => (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010"),
+            Self::Hevc | Self::Vp8 | Self::Vp9 => (DXGI_FORMAT_NV12, MFVideoFormat_NV12, "NV12"),
         }
     }
 }
@@ -182,8 +226,10 @@ enum Bitstream {
     /// One VP9 chunk per sample, passed through unchanged: the transform decodes a superframe's
     /// hidden frames on the way to the frame it shows. `inspector` reads each chunk's headers
     /// first, for the size and color of the frame it shows, which `shapes` holds under the
-    /// sample's timestamp until that frame is output.
+    /// sample's timestamp until that frame is output. The transform decodes `bit_depth`, which
+    /// every frame must have: 8 for profile 0, or 10 for profile 2, output to P010 surfaces.
     Vp9 {
+        bit_depth: u8,
         inspector: Box<ChunkInspector>,
         shapes: HashMap<i64, FrameShape>,
     },
@@ -194,7 +240,9 @@ impl Bitstream {
         match self {
             Self::Hevc { .. } => Format::Hevc,
             Self::Vp8 { .. } => Format::Vp8,
-            Self::Vp9 { .. } => Format::Vp9,
+            Self::Vp9 { bit_depth, .. } => {
+                Format::vp9(*bit_depth).expect("created for a bit depth D3D11 decodes")
+            }
         }
     }
 }
@@ -417,7 +465,7 @@ impl DecoderCore {
                 })?;
         }
         set_input_type(&transform, format, configuration.coded_dimensions)?;
-        set_nv12_output_type(&transform, format)?;
+        set_output_type(&transform, format)?;
         let stream_info = unsafe { transform.GetOutputStreamInfo(0) }.map_err(|error| {
             windows_error(&format!("could not query {name} output stream"), error)
         })?;
@@ -488,7 +536,11 @@ impl DecoderCore {
                 Cow::Borrowed(vp8_sample(sample, self.limits.max_allocation_bytes)?),
                 vp8_frame_is_shown(&sample.data),
             ),
-            Bitstream::Vp9 { inspector, shapes } => {
+            Bitstream::Vp9 {
+                bit_depth,
+                inspector,
+                shapes,
+            } => {
                 if sample.data.len() as u64 > self.limits.max_allocation_bytes {
                     return Err(Error::new(
                         ErrorKind::ResourceLimit,
@@ -502,7 +554,15 @@ impl DecoderCore {
                 // software decoder would refuse is refused here too, with the same error.
                 let mut last = None;
                 for frame in chunk_frames(&sample.data)? {
-                    last = Some(inspector.inspect_frame(frame)?);
+                    let info = inspector.inspect_frame(frame)?;
+                    if info.shape.bit_depth != *bit_depth {
+                        return Err(unsupported(format!(
+                            "VP9 frame is {}-bit, but the track's configuration and the Media \
+                             Foundation decoder are {bit_depth}-bit",
+                            info.shape.bit_depth
+                        )));
+                    }
+                    last = Some(info);
                 }
                 let last = last.expect("a chunk has a frame");
                 if !last.shown {
@@ -581,7 +641,10 @@ impl DecoderCore {
         self.identities.clear();
         self.hidden.clear();
         self.next_identity = 1;
-        if let Bitstream::Vp9 { inspector, shapes } = &mut self.bitstream {
+        if let Bitstream::Vp9 {
+            inspector, shapes, ..
+        } = &mut self.bitstream
+        {
             inspector.reset();
             shapes.clear();
         }
@@ -620,7 +683,7 @@ impl DecoderCore {
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(frames),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    set_nv12_output_type(&self.transform, self.bitstream.format())?;
+                    set_output_type(&self.transform, self.bitstream.format())?;
                 }
                 Err(error) => {
                     return Err(windows_error(
@@ -704,24 +767,26 @@ impl DecoderCore {
                 &self.limits,
             ),
             Bitstream::Vp8 { convert } => convert(
-                copy_nv12_to_planar(
+                copy_to_planar(
                     &self._device,
                     &self.context,
                     &source,
                     source_subresource,
                     self.configuration.coded_dimensions,
+                    8,
                 )?,
                 &self.configuration,
                 &self.limits,
             ),
             Bitstream::Vp9 { .. } => {
                 let shape = shape.ok_or_else(|| codec("decoded VP9 frame has no frame header"))?;
-                let planes = copy_nv12_to_planar(
+                let planes = copy_to_planar(
                     &self._device,
                     &self.context,
                     &source,
                     source_subresource,
                     vp9_dimensions(shape, &self.limits)?,
+                    shape.bit_depth,
                 )?;
                 vp9_frame(planes, shape, &self.limits)
             }
@@ -805,7 +870,8 @@ fn require_hardware(
             "D3D11 adapter does not support {profile_name} decode"
         )));
     }
-    let supported = unsafe { video.CheckVideoDecoderFormat(&decoder_profile, DXGI_FORMAT_NV12) }
+    let (output_format, _, output_name) = format.output();
+    let supported = unsafe { video.CheckVideoDecoderFormat(&decoder_profile, output_format) }
         .map_err(|error| {
             windows_error(
                 &format!("could not query D3D11 {} output support", format.name()),
@@ -814,7 +880,7 @@ fn require_hardware(
         })?;
     if !supported.as_bool() {
         return Err(unsupported(format!(
-            "D3D11 adapter cannot decode {profile_name} to NV12"
+            "D3D11 adapter cannot decode {profile_name} to {output_name}"
         )));
     }
     let pixels = u64::from(dimensions.width) * u64::from(dimensions.height);
@@ -837,7 +903,7 @@ fn create_transform(format: Format) -> Result<IMFTransform> {
             require_d3d_aware(&transform, format)?;
             Ok(transform)
         }
-        Format::Vp8 | Format::Vp9 => find_transform(format),
+        Format::Vp8 | Format::Vp9 | Format::Vp9Profile2 => find_transform(format),
     }
 }
 
@@ -936,21 +1002,23 @@ fn set_input_type(
     }
 }
 
-fn set_nv12_output_type(transform: &IMFTransform, format: Format) -> Result<()> {
+/// Selects the transform's D3D11 output type for `format`: NV12, or P010 for 10-bit VP9.
+fn set_output_type(transform: &IMFTransform, format: Format) -> Result<()> {
+    let (_, output_subtype, output_name) = format.output();
     for index in 0..64 {
         let media_type = match unsafe { transform.GetOutputAvailableType(0, index) } {
             Ok(media_type) => media_type,
             Err(_) => break,
         };
         let subtype = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) };
-        if subtype.is_ok_and(|subtype| subtype == MFVideoFormat_NV12)
+        if subtype.is_ok_and(|subtype| subtype == output_subtype)
             && unsafe { transform.SetOutputType(0, &media_type, 0) }.is_ok()
         {
             return Ok(());
         }
     }
     Err(unsupported(format!(
-        "Windows {} decoder does not expose D3D11 NV12 output",
+        "Windows {} decoder does not expose D3D11 {output_name} output",
         format.name()
     )))
 }
@@ -995,17 +1063,19 @@ fn make_input_sample(data: &[u8], timestamp: i64, name: &str) -> Result<IMFSampl
 }
 
 /// Reads a decoded VP8 or VP9 picture back as the three 4:2:0 planes the software decoder
-/// produces.
+/// produces: from an NV12 surface for 8 bits, or from a P010 one for 10-bit VP9, whose samples
+/// become two-byte little-endian ones.
 ///
-/// The whole decoded surface is copied, since an NV12 texture cannot have the odd dimensions a
-/// VP8 or VP9 frame can, and then cropped to `dimensions`: the surface is at least the frame's size
-/// rounded up to even, so it holds every row and column of the frame.
-fn copy_nv12_to_planar(
+/// The whole decoded surface is copied, since an NV12 or P010 texture cannot have the odd
+/// dimensions a VP8 or VP9 frame can, and then cropped to `dimensions`: the surface is at least
+/// the frame's size rounded up to even, so it holds every row and column of the frame.
+fn copy_to_planar(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     source: &ID3D11Texture2D,
     source_subresource: u32,
     dimensions: VideoDimensions,
+    bit_depth: u8,
 ) -> Result<[Vec<u8>; 3]> {
     let mut source_description = D3D11_TEXTURE2D_DESC::default();
     unsafe { source.GetDesc(&mut source_description) };
@@ -1014,7 +1084,11 @@ fn copy_nv12_to_planar(
         Height: source_description.Height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: if bit_depth > 8 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -1051,7 +1125,11 @@ fn copy_nv12_to_planar(
     // The interleaved chroma plane follows the luma plane's `surface_height` rows.
     let length = pitch * (surface_height + surface_height.div_ceil(2));
     let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) };
-    let planes = nv12_to_planar(data, pitch, surface_height, dimensions);
+    let planes = if bit_depth > 8 {
+        p016_to_planar(data, pitch, surface_height, dimensions, bit_depth)
+    } else {
+        nv12_to_planar(data, pitch, surface_height, dimensions)
+    };
     unsafe { context.Unmap(&staging, 0) };
     planes
 }

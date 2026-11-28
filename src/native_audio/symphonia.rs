@@ -1,4 +1,4 @@
-//! Symphonia AAC-LC backend for [`super::NativeAacDecoder`], on the native
+//! Symphonia AAC-LC backend for [`super::he_aac::Decoder`], on the native
 //! targets whose operating system has no AAC decoder of its own: everything
 //! but macOS and Windows.
 

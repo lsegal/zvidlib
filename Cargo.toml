@@ -157,6 +157,11 @@ path = "tests/native_aac_decoder.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "native_he_aac_decoder"
+path = "tests/native_he_aac_decoder.rs"
+required-features = ["aac-decoder"]
+
+[[test]]
 name = "on_demand_audio_packet_provider"
 path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
@@ -253,6 +258,7 @@ aac-decoder = [
     "dep:zvidlib-aac-encoder",
     "dep:symphonia-codec-aac",
     "dep:symphonia-core",
+    "dep:rusty_aac",
     "dep:windows",
 ]
 aac-encoder = ["dep:zvidlib-aac-encoder"]
@@ -385,6 +391,12 @@ cpal = "0.15.3"
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "macos", windows)))'.dependencies]
 symphonia-codec-aac = { version = "0.5.5", optional = true }
 symphonia-core = { workspace = true, optional = true }
+
+# HE-AAC decoding everywhere but macOS, whose AudioToolbox decodes it: Symphonia
+# has no SBR or parametric stereo, and Media Foundation's decoder cannot be
+# driven one access unit at a time (issue #702). Its SIMD kernels are left out.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "macos")))'.dependencies]
+rusty_aac = { version = "2.3.0", default-features = false, optional = true }
 
 # The AAC decoder's Media Foundation backend.
 [target.'cfg(windows)'.dependencies]
