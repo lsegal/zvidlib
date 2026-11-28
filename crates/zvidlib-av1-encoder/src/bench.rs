@@ -245,6 +245,7 @@ pub fn write_temporal_unit(
         mi_rows as u32,
         order_hint % (1 << ORDER_HINT_BITS),
         base_q_idx,
+        stream.monochrome,
     );
     frame.extend_from_slice(tile_data);
     assemble_temporal_unit(&sequence, &frame)
@@ -256,5 +257,5 @@ pub fn write_temporal_unit(
 fn bench_stream_configuration(width: u32, height: u32) -> Av1StillConfig {
     let level = headers::pick_level(width, height, 90_000, 3_000)
         .expect("benchmark dimensions are within level 6.0");
-    stream_configuration(ColorRange::Limited, level)
+    stream_configuration(ColorRange::Limited, level, true)
 }
