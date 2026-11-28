@@ -503,6 +503,7 @@ fn loop_filters_match_the_scalar_reference() {
                                 data,
                                 stride: width,
                                 isa,
+                                bit_depth: 8,
                             };
                             match taps {
                                 loopfilter::Taps::Four => {
