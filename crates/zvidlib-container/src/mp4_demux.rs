@@ -2518,10 +2518,11 @@ mod tests {
         let expected: Vec<_> = samples.iter().map(|sample| sample.data.clone()).collect();
         assert_eq!(data, expected);
 
-        // H.264 is passthrough only: there is no WebCodecs codec string for it.
-        let error = crate::codec_config::derive_codec_string(track.codec, &track.decoder_config)
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        // The `avcC` names the WebCodecs codec string and the profile.
+        let derived =
+            crate::codec_config::derive_codec_string(track.codec, &track.decoder_config).unwrap();
+        assert_eq!(derived.codec_string, "avc1.64001F");
+        assert_eq!(derived.profile, crate::CodecProfile::H264High);
 
         // `avc3` carries the same `avcC` and demuxes the same way.
         let at = bytes

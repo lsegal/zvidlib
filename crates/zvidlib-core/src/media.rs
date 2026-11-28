@@ -43,10 +43,11 @@ impl Container {
 #[non_exhaustive]
 pub enum Codec {
     UncompressedVideo,
-    /// H.264/AVC video. MP4 passthrough only: `crate::Mp4Demuxer` reads
-    /// `avc1`/`avc3` sample entries and `crate::mp4::Mp4Muxer` writes `avc1`,
-    /// with an `avcC` box as the decoder configuration. No encoder or decoder
-    /// factory accepts it.
+    /// H.264/AVC video. `crate::Mp4Demuxer` reads `avc1`/`avc3` sample
+    /// entries and `crate::mp4::Mp4Muxer` writes `avc1`, with an `avcC` box
+    /// (see [`crate::AvcConfigurationRecord`]) as the decoder configuration.
+    /// `crate::native_h264_video_decoder_factory` decodes it through the
+    /// platform's hardware decoder; no encoder factory accepts it.
     H264,
     Hevc,
     Av1,

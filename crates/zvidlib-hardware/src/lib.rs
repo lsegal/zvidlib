@@ -1,4 +1,4 @@
-//! The platform hardware video backends zvidlib's HEVC, H.264, VP8 and VP9 factories
+//! The platform hardware video backends zvidlib's H.264, HEVC, VP8 and VP9 factories
 //! select between: NVIDIA NVDEC on 64-bit Windows and Linux, Media Foundation
 //! on Windows, and VideoToolbox on macOS, with the readback and reframing they
 //! share.
@@ -11,6 +11,14 @@
 #[cfg(any(windows, target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 #[doc(hidden)]
 pub mod annexb;
+// Annex B reframing of H.264 access units for NVDEC and Media Foundation.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    all(test, not(target_arch = "wasm32"))
+))]
+#[doc(hidden)]
+pub mod avc;
 #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
 #[doc(hidden)]
 pub mod nvdec;

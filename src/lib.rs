@@ -205,7 +205,9 @@ pub use codec::{
     uncompressed_video_decoder_factory,
 };
 #[doc(no_inline)]
-pub use codec_config::{DerivedCodecString, Vp9CodecConfig, derive_codec_string};
+pub use codec_config::{
+    AvcConfigurationRecord, DerivedCodecString, Vp9CodecConfig, derive_codec_string,
+};
 #[doc(no_inline)]
 pub use conformance::{
     ExpectedVideoFrame, FrameDigest, VideoDecoderConformanceReport, VideoDecoderConformanceVector,
@@ -336,6 +338,9 @@ pub use vp8::native_vp8_video_encoder_factory;
 #[cfg(feature = "vp9-decoder")]
 #[doc(inline)]
 pub use vp9_decoder::native_vp9_video_decoder_factory;
+#[cfg(feature = "h264-decoder")]
+#[doc(inline)]
+pub use zvidlib_h264_decoder::native_h264_video_decoder_factory;
 #[cfg(feature = "hevc-decoder")]
 #[doc(inline)]
 pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
