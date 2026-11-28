@@ -735,9 +735,11 @@ impl NvRuntime {
         )?;
         let macroblocks =
             u64::from(dimensions.width.div_ceil(16)) * u64::from(dimensions.height.div_ceil(16));
+        // Drivers older than the mask report it as zero; the decoder's creation is then what
+        // finds out whether the surface format is supported.
         let output_format = output_format_for(bit_depth);
         if caps.is_supported == 0
-            || caps.output_format_mask & (1 << output_format) == 0
+            || (caps.output_format_mask != 0 && caps.output_format_mask & (1 << output_format) == 0)
             || dimensions.width < u32::from(caps.min_width)
             || dimensions.height < u32::from(caps.min_height)
             || dimensions.width > caps.max_width
