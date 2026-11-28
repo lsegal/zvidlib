@@ -199,6 +199,10 @@ impl Vp8DecoderFactory {
     }
 }
 
+// Each probe is compiled only on its own platforms, so whichever one comes last
+// on a given target is followed directly by `false`; that is a cfg-gated chain,
+// not a bool the `if` could return itself.
+#[allow(clippy::needless_bool)]
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
     #[cfg(all(
         feature = "hardware",

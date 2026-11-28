@@ -1352,8 +1352,8 @@ impl<'a> FrameEncoder<'a> {
         bsl: usize,
         snapshot: &BlockSnapshot,
     ) {
-        for plane in 0..3 {
-            self.load_pixels(plane, mi_row, mi_col, bsl, &snapshot.pixels[plane]);
+        for (plane, pixels) in snapshot.pixels.iter().enumerate() {
+            self.load_pixels(plane, mi_row, mi_col, bsl, pixels);
         }
         let span = self.partition_span(mi_col, bsl);
         let rows = mi_row..(mi_row + (1 << bsl)).min(self.geometry.mi_rows);
@@ -1368,8 +1368,8 @@ impl<'a> FrameEncoder<'a> {
     /// Puts a chosen block in place: its reconstruction, mode information
     /// and contexts.
     fn commit(&mut self, mi_row: usize, mi_col: usize, bsl: usize, choice: &BlockChoice) {
-        for plane in 0..3 {
-            self.load_pixels(plane, mi_row, mi_col, bsl, &choice.pixels[plane]);
+        for (plane, pixels) in choice.pixels.iter().enumerate() {
+            self.load_pixels(plane, mi_row, mi_col, bsl, pixels);
         }
         let size = 1 << bsl;
         for row in mi_row..mi_row + size {
@@ -3395,8 +3395,8 @@ fn write_mv<S: BoolSink>(sink: &mut S, context: &FrameContext, difference: Mv, u
         if class == 0 {
             sink.write(integer != 0, probs.class0);
         } else {
-            for bit in 0..class {
-                sink.write((integer >> bit) & 1 != 0, probs.bits[bit]);
+            for (bit, &probability) in probs.bits.iter().enumerate().take(class) {
+                sink.write((integer >> bit) & 1 != 0, probability);
             }
         }
         let fraction = ((offset >> 1) & 3) as u8;

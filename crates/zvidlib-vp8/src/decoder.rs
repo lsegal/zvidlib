@@ -798,8 +798,7 @@ pub(super) fn reconstruct(
     let x0 = mb_x * 16;
     let y0 = mb_y * 16;
     if macroblock.y_mode == SPLITMV {
-        for block in 0..16 {
-            let mv = macroblock.mvs[block];
+        for (block, mv) in macroblock.mvs.iter().enumerate().take(16) {
             predict_inter(
                 &reference.planes[0],
                 y_plane,

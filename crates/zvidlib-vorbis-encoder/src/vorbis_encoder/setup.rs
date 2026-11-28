@@ -179,8 +179,8 @@ impl Builder {
         let nbooks = self.ci.books.len() as i32;
         let mut maxclass = -1;
         let mut maxbook = -1;
-        for i in 0..f.partitions as usize {
-            maxclass = maxclass.max(f.partitionclass[i]);
+        for &class in f.partitionclass.iter().take(f.partitions as usize) {
+            maxclass = maxclass.max(class);
         }
         for i in 0..(maxclass + 1) as usize {
             maxbook = maxbook.max(f.class_book[i]);
@@ -364,12 +364,12 @@ impl Builder {
         }
         // impulse blocks may take a user specified bias to boost the
         // nominal/high noise encoding depth
-        for j in 0..3 {
-            let min = p.noiseoff[j][0] + 6.; // the lowest it can go
-            for i in 0..17 {
-                p.noiseoff[j][i] = (f64::from(p.noiseoff[j][i]) + userbias) as f32;
-                if p.noiseoff[j][i] < min {
-                    p.noiseoff[j][i] = min;
+        for offsets in p.noiseoff.iter_mut().take(3) {
+            let min = offsets[0] + 6.; // the lowest it can go
+            for offset in offsets.iter_mut().take(17) {
+                *offset = (f64::from(*offset) + userbias) as f32;
+                if *offset < min {
+                    *offset = min;
                 }
             }
         }
@@ -401,17 +401,17 @@ impl Builder {
         // fill in all the books
         let partitions = r.partitions as usize;
         for i in 0..partitions {
-            for k in 0..4 {
-                if res.books_base.books[i][k].is_some() {
+            for (k, book) in res.books_base.books[i].iter().enumerate().take(4) {
+                if book.is_some() {
                     r.secondstages[i] |= 1 << k;
                 }
             }
         }
         r.groupbook = book_dup_or_new(&mut self.ci.books, res.book_aux);
         let mut booklist = 0;
-        for i in 0..partitions {
-            for k in 0..4 {
-                if let Some(b) = res.books_base.books[i][k] {
+        for books in res.books_base.books.iter().take(partitions) {
+            for &book in books.iter().take(4) {
+                if let Some(b) = book {
                     let bookid = book_dup_or_new(&mut self.ci.books, b);
                     r.booklist[booklist] = bookid;
                     booklist += 1;
@@ -455,8 +455,8 @@ impl Builder {
                         break;
                     }
                     if mi.residuesubmap[j] as usize == number {
-                        for k in 0..self.ci.channels as usize {
-                            if mi.chmuxlist[k] as usize == j {
+                        for &submap in mi.chmuxlist.iter().take(self.ci.channels as usize) {
+                            if submap as usize == j {
                                 ch += 1;
                             }
                         }
@@ -493,8 +493,8 @@ impl Builder {
         for i in 0..modes {
             self.ci.modes.push(MODE_TEMPLATE[i]);
             self.ci.maps.push(map[i]);
-            for j in 0..map[i].submaps as usize {
-                let number = map[i].residuesubmap[j] as usize;
+            for &submap in map[i].residuesubmap.iter().take(map[i].submaps as usize) {
+                let number = submap as usize;
                 self.residue_setup(number, i, &res[number]);
             }
         }
