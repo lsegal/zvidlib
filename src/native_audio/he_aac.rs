@@ -20,10 +20,10 @@ use super::symphonia::Decoder as LcDecoder;
 use super::windows_mf::Decoder as LcDecoder;
 use crate::{AacTrackConfig, Error, ErrorKind, Result};
 
+// Both decoders hold their filter-bank state inline, Symphonia's alone some
+// 22 KB, so each is boxed to keep the enum small whichever one is used.
 pub(super) enum Decoder {
-    Lc(LcDecoder),
-    // `rusty_aac`'s decoder holds its filter-bank state inline, so it is boxed
-    // to keep the AAC-LC variant small.
+    Lc(Box<LcDecoder>),
     He(Box<HeAac>),
 }
 
@@ -32,7 +32,7 @@ impl Decoder {
         if config.has_sbr() {
             HeAac::new(config).map(|decoder| Self::He(Box::new(decoder)))
         } else {
-            LcDecoder::new(config).map(Self::Lc)
+            LcDecoder::new(config).map(|decoder| Self::Lc(Box::new(decoder)))
         }
     }
 
