@@ -468,6 +468,36 @@ impl<'a> InterFrameEncoder<'a> {
         sad
     }
 
+    /// [`Self::sad_whole`] over every `step`-th row and column only.
+    #[allow(clippy::too_many_arguments)]
+    fn sad_sampled(
+        &self,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        dx: i32,
+        dy: i32,
+        step: usize,
+        limit: i64,
+    ) -> i64 {
+        let reference = &self.reference.planes[0];
+        let (rw, rh) = (self.width as i32, self.height as i32);
+        let mut sad = 0i64;
+        for row in (0..bw).step_by(step) {
+            let ry = (y0 as i32 + row as i32 + dy).clamp(0, rh - 1) as usize;
+            let reference_row = &reference[ry * self.width..(ry + 1) * self.width];
+            for column in (0..bw).step_by(step) {
+                let rx = (x0 as i32 + column as i32 + dx).clamp(0, rw - 1) as usize;
+                let source = self.source_sample(0, x0 + column, y0 + row);
+                sad += i64::from((source - i32::from(reference_row[rx])).abs());
+            }
+            if sad >= limit {
+                break;
+            }
+        }
+        sad
+    }
+
     fn sad_prediction(&self, x0: usize, y0: usize, bw: usize, prediction: &[u8]) -> i64 {
         let mut sad = 0i64;
         for row in 0..bw {
@@ -515,6 +545,23 @@ impl<'a> InterFrameEncoder<'a> {
                     seeds.push(info.mv);
                 }
             }
+        }
+        // A coarse exhaustive search over a window around the zero vector on a subsampled grid,
+        // so periodic content cannot trap the diamond below in an aliased local minimum. Only
+        // the larger blocks run it; smaller ones start from their parent's vector.
+        if bw >= 32 {
+            let range = if bw == 64 { 16 } else { 8 };
+            let step = bw / 16;
+            let mut coarse = (i64::MAX, (0, 0));
+            for dy in (-range).max(min_dy)..=range.min(max_dy) {
+                for dx in (-range).max(min_dx)..=range.min(max_dx) {
+                    let sad = self.sad_sampled(x0, y0, bw, dx, dy, step, coarse.0);
+                    if sad < coarse.0 {
+                        coarse = (sad, (dx, dy));
+                    }
+                }
+            }
+            seeds.push([coarse.1.1 * 8, coarse.1.0 * 8]);
         }
         let mut best = (0, 0);
         let mut best_cost = i64::MAX;

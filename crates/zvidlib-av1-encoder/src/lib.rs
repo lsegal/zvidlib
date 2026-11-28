@@ -3881,7 +3881,7 @@ mod nonlossless_tests {
     }
 
     #[test]
-    fn the_configuration_surface_is_empty_or_one_byte() {
+    fn the_configuration_surface_is_empty_one_byte_or_three_bytes() {
         let settings = |base_q_idx, key_frame_interval| {
             Some(Settings {
                 base_q_idx,
@@ -3896,11 +3896,15 @@ mod nonlossless_tests {
         assert_eq!(parse_configuration(&[1, 2]), None);
         assert_eq!(parse_configuration(&[1, 2, 3, 4]), None);
         let factory = native_av1_video_encoder_factory();
-        let mut invalid = super::tests::configuration();
-        invalid.configuration = vec![1, 2, 3];
-        assert!(matches!(
-            factory.capability(&invalid),
-            CodecSupport::InvalidConfiguration { .. }
-        ));
+        let mut configuration = super::tests::configuration();
+        for invalid in [vec![1, 2], vec![1, 0, 0], vec![1, 2, 3, 4]] {
+            configuration.configuration = invalid;
+            assert!(matches!(
+                factory.capability(&configuration),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+        }
+        configuration.configuration = vec![1, 0, 30];
+        assert!(factory.capability(&configuration).is_supported());
     }
 }

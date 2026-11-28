@@ -595,4 +595,3 @@ fn inter_webm_round_trips_and_decodes_through_dav1d() {
     check_demuxed(&bytes, &demuxer.tracks[0], "WebM");
     check_dav1d_file(&bytes, "webm");
 }
-
