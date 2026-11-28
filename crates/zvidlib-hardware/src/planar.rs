@@ -91,8 +91,9 @@ pub fn vp9_dimensions(shape: FrameShape, limits: &Limits) -> Result<VideoDimensi
     VideoDimensions::new(shape.width as u32, shape.height as u32, limits)
 }
 
-/// Converts a VP9 picture, cropped to [`vp9_dimensions`], with the color its header named, as
-/// the software decoder converts its own pictures.
+/// Converts a VP9 picture, cropped to [`vp9_dimensions`], with the color and bit depth its header
+/// named, as the software decoder converts its own pictures. Above 8 bits each plane holds
+/// two-byte little-endian samples, as [`crate::p016::p016_to_planar`] writes them.
 pub fn vp9_frame(planes: [Vec<u8>; 3], shape: FrameShape, limits: &Limits) -> Result<VideoFrame> {
     let picture = DecodedPicture {
         width: shape.width,
@@ -100,7 +101,7 @@ pub fn vp9_frame(planes: [Vec<u8>; 3], shape: FrameShape, limits: &Limits) -> Re
         planes,
         color_space: shape.color_space,
         full_range: shape.full_range,
-        bit_depth: 8,
+        bit_depth: shape.bit_depth,
     };
     zvidlib_vp9_syntax::picture_to_rgba(&picture, limits)
 }

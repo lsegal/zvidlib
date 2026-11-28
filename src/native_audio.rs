@@ -1,12 +1,20 @@
-//! Native AAC-LC decoding and default-device PCM output.
+//! Native AAC decoding (AAC-LC, HE-AAC v1 and HE-AAC v2) and default-device
+//! PCM output.
 //!
 //! Where the operating system has an AAC decoder, zvidlib decodes through it,
 //! as it encodes (see [`crate::AudioEncoder`]): macOS through AudioToolbox and
 //! Windows through Media Foundation's AAC decoder MFT. Linux and the other
-//! native targets have none, and decode through Symphonia's.
+//! native targets have none, and decode AAC-LC through Symphonia's decoder.
+//! HE-AAC decodes through AudioToolbox on macOS and through the pure-Rust
+//! `rusty_aac` everywhere else: Media Foundation's decoder holds each access
+//! unit back until the next one arrives, which [`NativeAacDecoder`] can only
+//! undo by restarting it for every unit, and a restarted SBR decoder does not
+//! reproduce an in-order decode (see `he_aac`).
 
 #[cfg(all(feature = "aac-decoder", target_os = "macos"))]
 mod audiotoolbox;
+#[cfg(all(feature = "aac-decoder", not(target_os = "macos")))]
+mod he_aac;
 #[cfg(all(feature = "aac-decoder", not(any(target_os = "macos", windows))))]
 mod symphonia;
 #[cfg(all(feature = "aac-decoder", windows))]
@@ -25,16 +33,16 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(all(feature = "aac-decoder", target_os = "macos"))]
 use audiotoolbox::Decoder as Backend;
-#[cfg(all(feature = "aac-decoder", not(any(target_os = "macos", windows))))]
-use symphonia::Decoder as Backend;
-#[cfg(all(feature = "aac-decoder", windows))]
-use windows_mf::Decoder as Backend;
+#[cfg(all(feature = "aac-decoder", not(target_os = "macos")))]
+use he_aac::Decoder as Backend;
 
-/// AAC-LC access-unit decoder: AudioToolbox on macOS, Media Foundation on
-/// Windows, and Symphonia's decoder on the native targets with no platform AAC
-/// decoder, such as Linux.
+/// AAC access-unit decoder: AudioToolbox on macOS; elsewhere Media Foundation
+/// on Windows and Symphonia's decoder on the native targets with no platform
+/// AAC decoder, such as Linux, for AAC-LC, and `rusty_aac`'s for HE-AAC.
 ///
-/// Mono and stereo AAC-LC are accepted.
+/// Mono and stereo AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (SBR and parametric
+/// stereo, a mono core decoded to stereo) are accepted. HE-AAC decodes at its
+/// SBR output rate, 2048 frames per access unit.
 #[cfg(feature = "aac-decoder")]
 pub struct NativeAacDecoder {
     backend: Backend,
@@ -52,9 +60,10 @@ pub struct NativeAacDecoder {
 #[cfg(feature = "aac-decoder")]
 impl NativeAacDecoder {
     pub fn new(config: &AacTrackConfig, limits: Limits) -> Result<Self> {
-        if config.audio_object_type != 2 || !matches!(config.channels, 1 | 2) {
+        if !matches!(config.audio_object_type, 2 | 5 | 29) || !matches!(config.channels, 1 | 2) {
             return Err(unsupported(
-                "the native AAC backend supports AAC-LC mono and stereo streams",
+                "the native AAC backend supports AAC-LC, HE-AAC and HE-AAC v2 mono and stereo \
+                 streams",
             ));
         }
         Ok(Self {
