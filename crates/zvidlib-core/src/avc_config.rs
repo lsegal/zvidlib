@@ -337,10 +337,9 @@ mod tests {
         bits.push(true);
         let mut unit = vec![0x67];
         unit.extend(bits.chunks(8).map(|chunk| {
-            chunk
-                .iter()
-                .enumerate()
-                .fold(0u8, |byte, (index, &bit)| byte | (u8::from(bit) << (7 - index)))
+            chunk.iter().enumerate().fold(0u8, |byte, (index, &bit)| {
+                byte | (u8::from(bit) << (7 - index))
+            })
         }));
         unit
     }
@@ -386,14 +385,7 @@ mod tests {
     #[test]
     fn reads_high_10_and_4_4_4_formats_from_the_sps() {
         // High 10: chroma_format_idc 1, 10-bit luma and chroma.
-        let high10 = sps(&[
-            Bits(110, 8),
-            Bits(0, 16),
-            Ue(0),
-            Ue(1),
-            Ue(2),
-            Ue(2),
-        ]);
+        let high10 = sps(&[Bits(110, 8), Bits(0, 16), Ue(0), Ue(1), Ue(2), Ue(2)]);
         let parsed = AvcConfigurationRecord::parse(&record(110, &[&high10], &[PPS])).unwrap();
         assert_eq!(
             (

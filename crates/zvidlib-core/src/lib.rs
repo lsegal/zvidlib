@@ -23,6 +23,7 @@ pub use audio::{
     AacDecoder, AacSampleReader, AudioDecoder, AudioEdit, AudioSampleReader, AudioTrackTiming,
     EncodedAudioSample,
 };
+pub use avc_config::AvcConfigurationRecord;
 pub use codec::{
     AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, AudioEncoderFormat,
     AudioGapless, CancellationToken, CodecImplementation, CodecProfile, CodecSupport,
@@ -32,7 +33,6 @@ pub use codec::{
     VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
     uncompressed_video_decoder_factory,
 };
-pub use avc_config::AvcConfigurationRecord;
 pub use codec_config::Vp9CodecConfig;
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,

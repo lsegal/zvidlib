@@ -1,5 +1,5 @@
 //! Portable derivation of WebCodecs codec strings and [`CodecProfile`] values
-//! from raw MP4 `hvcC`/`av1C`/`vpcC` codec configuration boxes and for VP8,
+//! from raw MP4 `avcC`/`hvcC`/`av1C`/`vpcC` codec configuration boxes and for VP8,
 //! which has none, and the VP9 codec configuration record
 //! ([`Vp9CodecConfig`]).
 //!
@@ -24,12 +24,29 @@ pub struct DerivedCodecString {
 
 /// Derives a WebCodecs `codec` string and [`CodecProfile`] from a track's
 /// complete raw codec configuration box (including its size/fourcc header):
-/// `hvcC`, `av1C` or Opus's `dOps`. Vorbis has no MP4 box, so its
+/// `avcC`, `hvcC`, `av1C` or Opus's `dOps`. Vorbis has no MP4 box, so its
 /// configuration is the Xiph-laced `CodecPrivate` [`crate::VorbisConfig`]
 /// reads.
 pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<DerivedCodecString> {
     match codec {
         Codec::Hevc => derive_hevc(decoder_config),
+        // `avc1.PPCCLL` from the `avcC` record; only the profiles a decoder
+        // here can output are given a profile, so a High 10 or 4:4:4 track
+        // is refused here rather than on its first frame.
+        Codec::H264 => {
+            let record = zvidlib_core::AvcConfigurationRecord::parse(decoder_config)?;
+            let profile = record.codec_profile()?;
+            if !record.is_8bit_420() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "H.264 decoding supports 8-bit 4:2:0 streams only",
+                ));
+            }
+            Ok(DerivedCodecString {
+                codec_string: record.codec_string(),
+                profile,
+            })
+        }
         Codec::Av1 => derive_av1(decoder_config),
         // VP8 has one profile and no configuration record, so its WebCodecs
         // string is the bare codec name.
@@ -61,13 +78,13 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
                 profile: config.codec_profile()?,
             })
         }
-        Codec::UncompressedVideo | Codec::H264 | Codec::Aac => Err(Error::new(
+        Codec::UncompressedVideo | Codec::Aac => Err(Error::new(
             ErrorKind::Unsupported,
-            "codec string derivation only supports HEVC, AV1, VP8, VP9, Opus and Vorbis",
+            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus and Vorbis",
         )),
         _ => Err(Error::new(
             ErrorKind::Unsupported,
-            "codec string derivation only supports HEVC, AV1, VP8, VP9, Opus and Vorbis",
+            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus and Vorbis",
         )),
     }
 }
@@ -293,6 +310,50 @@ mod tests {
         let derived = derive_codec_string(Codec::Vp8, &[]).unwrap();
         assert_eq!(derived.codec_string, "vp8");
         assert_eq!(derived.profile, CodecProfile::Vp8);
+    }
+
+    /// An `avcC` box for `profile` whose SPS carries `sps_tail` after the
+    /// profile, flags and level bytes.
+    fn avcc(profile: u8, sps_tail: &[u8]) -> Vec<u8> {
+        let mut sps = vec![0x67, profile, 0x00, 0x1f];
+        sps.extend_from_slice(sps_tail);
+        let pps = [0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let mut record = vec![1, profile, 0x00, 0x1f, 0xff, 0xe1];
+        record.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        record.extend_from_slice(&sps);
+        record.push(1);
+        record.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        record.extend_from_slice(&pps);
+        boxed(b"avcC", &record)
+    }
+
+    #[test]
+    fn derives_the_h264_codec_string_and_profile_from_avcc() {
+        // High: seq_parameter_set_id 0, chroma_format_idc 1, 8-bit luma and
+        // chroma (`1 010 1 1`), then the rest of the SPS.
+        let high = avcc(100, &[0xac, 0xd9, 0x40, 0x50]);
+        let derived = derive_codec_string(Codec::H264, &high).unwrap();
+        assert_eq!(derived.codec_string, "avc1.64001F");
+        assert_eq!(derived.profile, CodecProfile::H264High);
+
+        // Main and Baseline carry no chroma format or bit depth.
+        let main = avcc(77, &[0x80]);
+        let derived = derive_codec_string(Codec::H264, &main).unwrap();
+        assert_eq!(derived.codec_string, "avc1.4D001F");
+        assert_eq!(derived.profile, CodecProfile::H264Main);
+        let derived = derive_codec_string(Codec::H264, &avcc(66, &[0x80])).unwrap();
+        assert_eq!(derived.profile, CodecProfile::H264Baseline);
+
+        // `1 011 1 1`: seq_parameter_set_id 0, chroma_format_idc 2 (4:2:2),
+        // 8-bit luma and chroma. The High 4:2:2 profile is refused for its
+        // profile, and a High-profile SPS with 4:2:2 chroma for its format.
+        let error = derive_codec_string(Codec::H264, &avcc(122, &[0xbe])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let error = derive_codec_string(Codec::H264, &avcc(100, &[0xbe])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+        let error = derive_codec_string(Codec::H264, &boxed(b"avcC", &[1])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     }
 
     #[test]
