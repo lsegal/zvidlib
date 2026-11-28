@@ -899,6 +899,8 @@ struct Snapshot {
     left_start: usize,
     left_level: Vec<u8>,
     left_dc: Vec<u8>,
+    /// The chroma planes' share, on a color frame.
+    chroma: Option<chroma::ChromaSnapshot>,
 }
 
 impl<'a> FrameEncoder<'a> {
@@ -1648,10 +1650,14 @@ impl<'a> FrameEncoder<'a> {
 
         if emit {
             // intra_frame_mode_info: skip=0 (ctx 0), y_mode=DC_PRED (ctx [0][0]), and on a color
-            // frame uv_mode=UV_DC_PRED. Monochrome streams have no UV mode syntax.
+            // frame uv_mode. Monochrome streams have no UV mode syntax. A block that searches CfL
+            // decides `uv_mode` from its luma reconstruction, so everything after this point is
+            // held back until `encode_chroma` has written `uv_mode` and its alphas.
             self.sym.encode_symbol(0, &cdf::SKIP[0]);
             self.sym.encode_symbol(0, &cdf::INTRA_FRAME_Y_MODE_DC_DC);
-            if let Some(uv_mode_cdf) = self.uv_mode_cdf(bw) {
+            if self.searches_cfl(bw) {
+                self.sym.defer();
+            } else if let Some(uv_mode_cdf) = self.uv_mode_cdf(bw) {
                 self.sym.encode_symbol(0, uv_mode_cdf);
             }
 
@@ -1695,8 +1701,7 @@ impl<'a> FrameEncoder<'a> {
             self.set_tx_ctx(r, c, n4, tx_width);
         }
         let cost = self.code_block_transforms(r, c, bw, tx_width, emit);
-        self.encode_chroma(r, c, bw, emit);
-        cost
+        cost + self.encode_chroma(r, c, bw, emit)
     }
 
     /// Picks the transform size for a `bw x bw` coding block by trial-coding every size
@@ -1828,6 +1833,16 @@ impl<'a> FrameEncoder<'a> {
             let cost = self.code_block_transforms(r, c, bw, tx_width, false);
             self.in_size_trial = false;
             let abandoned = self.trial_abandoned;
+            // A CfL block's chroma predicts from this trial's luma reconstruction, so its cost
+            // differs between sizes and is part of what they are ranked on. Abandoning on luma
+            // alone stays exact: chroma's cost is never negative, so a trial whose luma bound
+            // already reaches the incumbent's total cannot win with chroma added. Any other
+            // block's chroma reads only chroma state and costs the same at every size.
+            let chroma_cost = if !abandoned && self.searches_cfl(bw) {
+                self.encode_chroma(r, c, bw, false)
+            } else {
+                0
+            };
             self.trial_ceiling = i64::MAX;
             self.trial_credit = (0, 0);
             self.trial_abandoned = false;
@@ -1845,7 +1860,7 @@ impl<'a> FrameEncoder<'a> {
                 cost
             } else {
                 self.corrected_trial_cost(cost, tx_width)
-            };
+            } + chroma_cost;
             // Sizes are ranked by the same total order the type search uses: cost first, and an
             // exact tie broken towards the cheaper size to signal, which is the largest one -
             // its depth, and so its `read_tx_size` symbol, is the smallest. Deciding a tie by the
@@ -2832,6 +2847,7 @@ impl<'a> FrameEncoder<'a> {
             left_start: r,
             left_level: self.left_level[r..left_end].to_vec(),
             left_dc: self.left_dc[r..left_end].to_vec(),
+            chroma: self.chroma.as_ref().map(|chroma| chroma.snapshot(r, c, bw)),
         }
     }
 
@@ -2852,6 +2868,9 @@ impl<'a> FrameEncoder<'a> {
         self.left_level[left..left + snapshot.left_level.len()]
             .copy_from_slice(&snapshot.left_level);
         self.left_dc[left..left + snapshot.left_dc.len()].copy_from_slice(&snapshot.left_dc);
+        if let (Some(chroma), Some(saved)) = (self.chroma.as_mut(), snapshot.chroma) {
+            chroma.restore(saved);
+        }
     }
 }
 

@@ -1,13 +1,21 @@
 //! The two 4:2:0 chroma planes of a color frame.
 //!
-//! Every coding block on a color frame signals `uv_mode = UV_DC_PRED` and codes its U and then
-//! its V residual after its luma residual (§5.11.34 `residual`). Chroma uses the specification's
-//! derived transform rather than a searched one: the 4x4 WHT on a lossless frame, and otherwise a
-//! single `DCT_DCT` transform the size of the block's chroma extent, capped at 32x32
-//! (`get_tx_size`), which is what an intra `UV_DC_PRED` block's `compute_tx_type` yields. The
-//! partition, transform-size and luma transform-type searches stay luma-only; chroma is coded on
-//! the emitting pass once the block's luma decisions are final, so no speculative trial ever
-//! touches chroma state.
+//! Every coding block on a color frame codes its U and then its V residual after its luma
+//! residual (§5.11.34 `residual`). Chroma uses the specification's derived transform rather than
+//! a searched one: the 4x4 WHT on a lossless frame, and otherwise a single `DCT_DCT` transform
+//! the size of the block's chroma extent, capped at 32x32 (`get_tx_size`), which is what an intra
+//! `UV_DC_PRED` or `UV_CFL_PRED` block's `compute_tx_type` yields.
+//!
+//! A non-lossless block that `read_uv_mode` allows chroma-from-luma for (no larger than 32x32)
+//! chooses between `UV_DC_PRED` and `UV_CFL_PRED` with searched `cfl_alpha_u`/`cfl_alpha_v` by
+//! rate-distortion cost, once its luma reconstruction is final. `uv_mode` and the alphas precede
+//! the luma residual in the bitstream, so the emitting pass holds the block's luma symbols back
+//! ([`super::SymbolEncoder::defer`]) until the chroma decision is made. Every other block signals
+//! `UV_DC_PRED`.
+//!
+//! Chroma is coded on the speculative passes too, and its rate-distortion cost is part of the
+//! cost every partition and transform-size trial ranks on, so the trials snapshot and restore the
+//! chroma reconstruction and contexts along with luma's ([`ChromaSnapshot`]).
 
 use super::{
     FrameEncoder, MIN_CODED_BLOCK_BITS, ZERO_BLOCK_BITS, cdf, dc_prediction_in, dc_sign_ctx_of,
@@ -44,6 +52,120 @@ pub(super) struct Chroma<'a> {
     /// Non-lossless reconstruction (`coded_w x coded_h`) each prediction reads; empty on a
     /// lossless frame, whose prediction reads the source.
     recon: [Vec<u8>; 2],
+    /// Whether chroma takes part in the rate-distortion decisions: the CfL search, and chroma's
+    /// cost in the partition and transform-size trials. Only tests turn it off, to measure what
+    /// it buys against the luma-only, `UV_DC_PRED`-only coding it replaced.
+    rd: bool,
+}
+
+/// The chroma state a speculative trial of one coding block mutates: both planes'
+/// reconstruction under the block and their coefficient contexts along its edges.
+pub(super) struct ChromaSnapshot {
+    x0: usize,
+    y0: usize,
+    width: usize,
+    recon: [Vec<u8>; 2],
+    above_start: usize,
+    above: [(Vec<u8>, Vec<u8>); 2],
+    left_start: usize,
+    left: [(Vec<u8>, Vec<u8>); 2],
+}
+
+/// One chroma plane's transform block coded against a prediction, measured without touching
+/// any encoder state: its rate-distortion cost, quantized levels, and reconstructed residual.
+struct PlaneTrial {
+    cost: i64,
+    levels: Vec<i32>,
+    residual: Vec<i16>,
+}
+
+/// `CFL_SIGN_ZERO`, `CFL_SIGN_NEG` or `CFL_SIGN_POS` for an alpha.
+fn cfl_sign(alpha: i32) -> usize {
+    match alpha.signum() {
+        0 => 0,
+        -1 => 1,
+        _ => 2,
+    }
+}
+
+/// Whole bits a symbol coded under the static `cdf` costs, `-log2(p)` rounded.
+fn symbol_bits(symbol: usize, cdf: &[u16]) -> i64 {
+    let low = if symbol == 0 { 0 } else { cdf[symbol - 1] };
+    let p = f64::from(cdf[symbol] - low) / 32768.0;
+    (-p.log2()).round() as i64
+}
+
+/// Bits of `uv_mode = UV_CFL_PRED` and its `read_cfl_alphas` (§5.11.45) for `(alpha_u,
+/// alpha_v)`, which are not both zero.
+fn cfl_header_bits(alpha_u: i32, alpha_v: i32) -> i64 {
+    let (sign_u, sign_v) = (cfl_sign(alpha_u), cfl_sign(alpha_v));
+    let mut bits = symbol_bits(cdf::UV_CFL_PRED, &cdf::UV_MODE_CFL_ALLOWED_DC)
+        + symbol_bits(sign_u * 3 + sign_v - 1, &cdf::CFL_SIGN);
+    if sign_u != 0 {
+        bits += symbol_bits(
+            alpha_u.unsigned_abs() as usize - 1,
+            &cdf::CFL_ALPHA[(sign_u - 1) * 3 + sign_v],
+        );
+    }
+    if sign_v != 0 {
+        bits += symbol_bits(
+            alpha_v.unsigned_abs() as usize - 1,
+            &cdf::CFL_ALPHA[(sign_v - 1) * 3 + sign_u],
+        );
+    }
+    bits
+}
+
+/// `Round2Signed(x, n)` (§4.7).
+fn round2signed(x: i64, n: u32) -> i64 {
+    let half = 1i64 << (n - 1);
+    if x >= 0 {
+        (x + half) >> n
+    } else {
+        -((-x + half) >> n)
+    }
+}
+
+/// The CfL prediction (§7.11.5): `dc` plus `alpha` times the luma AC contribution, in 1/64ths.
+fn cfl_prediction(dc: u8, alpha: i32, luma_ac: &[i32]) -> Vec<u8> {
+    luma_ac
+        .iter()
+        .map(|&ac| {
+            let scaled = round2signed(i64::from(alpha) * i64::from(ac), 6);
+            (i64::from(dc) + scaled).clamp(0, 255) as u8
+        })
+        .collect()
+}
+
+/// The nonzero alpha whose CfL prediction is closest to `source` in squared error: the
+/// least-squares fit of the source's offset from `dc` onto the luma AC, then the exact error of
+/// the alphas around it. `None` when the luma carries no AC to scale.
+fn best_alpha(source: &[i32], dc: u8, luma_ac: &[i32]) -> Option<i32> {
+    let (mut cross, mut energy) = (0i64, 0i64);
+    for (&sample, &ac) in source.iter().zip(luma_ac) {
+        cross += (i64::from(sample) - i64::from(dc)) * i64::from(ac);
+        energy += i64::from(ac) * i64::from(ac);
+    }
+    if energy == 0 {
+        return None;
+    }
+    let fit = ((cross * 64) as f64 / energy as f64).round() as i64;
+    let center = fit.clamp(-16, 16) as i32;
+    let sse = |alpha: i32| -> i64 {
+        cfl_prediction(dc, alpha, luma_ac)
+            .iter()
+            .zip(source)
+            .map(|(&p, &s)| {
+                let e = i64::from(s) - i64::from(p);
+                e * e
+            })
+            .sum()
+    };
+    (center - 1..=center + 1)
+        .filter(|&alpha| alpha != 0 && (-16..=16).contains(&alpha))
+        .map(|alpha| (sse(alpha), alpha.unsigned_abs(), alpha))
+        .min()
+        .map(|(_, _, alpha)| alpha)
 }
 
 impl<'a> Chroma<'a> {
@@ -76,8 +198,73 @@ impl<'a> Chroma<'a> {
             left_level: [vec![0; rows4], vec![0; rows4]],
             left_dc: [vec![0; rows4], vec![0; rows4]],
             recon: [recon.clone(), recon],
+            rd: true,
         }
     }
+
+    /// Saves the chroma state a trial of the `bw x bw` coding block at MI `(r, c)` can change.
+    pub(super) fn snapshot(&self, r: usize, c: usize, bw: usize) -> ChromaSnapshot {
+        let (x0, y0) = (c * 2, r * 2);
+        let width = (bw / 2).min(self.coded_w.saturating_sub(x0));
+        let height = (bw / 2).min(self.coded_h.saturating_sub(y0));
+        let recon = std::array::from_fn(|plane| {
+            let mut saved = Vec::new();
+            if !self.recon[plane].is_empty() {
+                saved.reserve(width * height);
+                for row in 0..height {
+                    let start = (y0 + row) * self.coded_w + x0;
+                    saved.extend_from_slice(&self.recon[plane][start..start + width]);
+                }
+            }
+            saved
+        });
+        let units = (bw / 8).max(1);
+        let (above_start, left_start) = (c / 2, r / 2);
+        let above_end = (above_start + units).min(self.cols4);
+        let left_end = (left_start + units).min(self.rows4);
+        ChromaSnapshot {
+            x0,
+            y0,
+            width,
+            recon,
+            above_start,
+            above: std::array::from_fn(|plane| {
+                (
+                    self.above_level[plane][above_start..above_end].to_vec(),
+                    self.above_dc[plane][above_start..above_end].to_vec(),
+                )
+            }),
+            left_start,
+            left: std::array::from_fn(|plane| {
+                (
+                    self.left_level[plane][left_start..left_end].to_vec(),
+                    self.left_dc[plane][left_start..left_end].to_vec(),
+                )
+            }),
+        }
+    }
+
+    /// Rolls the chroma state back to `snapshot`.
+    pub(super) fn restore(&mut self, snapshot: ChromaSnapshot) {
+        for plane in 0..2 {
+            for (row, chunk) in snapshot.recon[plane]
+                .chunks(snapshot.width.max(1))
+                .enumerate()
+            {
+                let start = (snapshot.y0 + row) * self.coded_w + snapshot.x0;
+                self.recon[plane][start..start + chunk.len()].copy_from_slice(chunk);
+            }
+            let (level, dc) = &snapshot.above[plane];
+            let above = snapshot.above_start..snapshot.above_start + level.len();
+            self.above_level[plane][above.clone()].copy_from_slice(level);
+            self.above_dc[plane][above].copy_from_slice(dc);
+            let (level, dc) = &snapshot.left[plane];
+            let left = snapshot.left_start..snapshot.left_start + level.len();
+            self.left_level[plane][left.clone()].copy_from_slice(level);
+            self.left_dc[plane][left].copy_from_slice(dc);
+        }
+    }
+
 
     /// `clear_left_context` for both chroma planes, at the start of every superblock row.
     pub(super) fn clear_left_context(&mut self) {
@@ -158,6 +345,24 @@ impl<'a> FrameEncoder<'a> {
         self
     }
 
+    /// Codes chroma the way the encoder did before it searched CfL or priced chroma in its
+    /// trials: `UV_DC_PRED` everywhere, chosen by luma alone. The baseline the chroma
+    /// rate-distortion tests measure against.
+    #[cfg(test)]
+    pub(crate) fn without_chroma_rd(mut self) -> Self {
+        if let Some(chroma) = self.chroma.as_mut() {
+            chroma.rd = false;
+        }
+        self
+    }
+
+    /// Whether the `bw x bw` coding block chooses between `UV_DC_PRED` and `UV_CFL_PRED`. Only
+    /// non-lossless blocks no larger than 32x32 do: `read_uv_mode` allows CfL there, and a
+    /// lossless frame codes CfL-sized blocks only where the frame edge forces a split.
+    pub(super) fn searches_cfl(&self, bw: usize) -> bool {
+        self.qindex != 0 && bw <= 32 && self.chroma.as_ref().is_some_and(|chroma| chroma.rd)
+    }
+
     /// The `uv_mode` CDF a `bw x bw` coding block signals `UV_DC_PRED` under, or `None` on a
     /// monochrome frame. `read_uv_mode` allows CfL for a lossless block whose chroma extent is
     /// 4x4 and for a non-lossless block no larger than 32x32, and the two cases code under
@@ -172,25 +377,34 @@ impl<'a> FrameEncoder<'a> {
         })
     }
 
-    /// Codes the U and then the V residual of the `bw x bw` coding block at MI position
-    /// `(r, c)`. Only the emitting pass codes chroma, and a monochrome frame has none.
-    pub(super) fn encode_chroma(&mut self, r: usize, c: usize, bw: usize, emit: bool) {
-        let Some((coded_w, coded_h)) = self.chroma.as_ref().map(|ch| (ch.coded_w, ch.coded_h))
+    /// Codes (or, when `emit` is false, only measures and reconstructs) the U and then the V
+    /// residual of the `bw x bw` coding block at MI position `(r, c)`, returning their
+    /// rate-distortion cost including `uv_mode`'s. A monochrome frame has no chroma and a
+    /// lossless frame's cost is unused.
+    pub(super) fn encode_chroma(&mut self, r: usize, c: usize, bw: usize, emit: bool) -> i64 {
+        let Some((coded_w, coded_h, rd)) = self
+            .chroma
+            .as_ref()
+            .map(|ch| (ch.coded_w, ch.coded_h, ch.rd))
         else {
-            return;
+            return 0;
         };
-        if !emit {
-            return;
+        if !emit && (self.qindex == 0 || !rd) {
+            return 0;
         }
+        // The block's chroma origin: `(MiCol >> 1) * 4`, which is `MiCol * 2` for the even MI
+        // positions every coding block of at least 8x8 starts on.
+        let (x0, y0) = (c * 2, r * 2);
         let block_width = bw / 2;
+        if self.searches_cfl(bw) {
+            return self.chroma_mode_block((c * 4, r * 4), x0, y0, bw, emit);
+        }
         let size = if self.qindex == 0 {
             4
         } else {
             block_width.min(32)
         };
-        // The block's chroma origin: `(MiCol >> 1) * 4`, which is `MiCol * 2` for the even MI
-        // positions every coding block of at least 8x8 starts on.
-        let (x0, y0) = (c * 2, r * 2);
+        let mut cost = 0;
         for plane in 1..3 {
             for ty in (0..block_width).step_by(size) {
                 for tx in (0..block_width).step_by(size) {
@@ -201,11 +415,15 @@ impl<'a> FrameEncoder<'a> {
                     if self.qindex == 0 {
                         self.chroma_lossless_block(plane, x, y, block_width);
                     } else {
-                        self.chroma_transform_block(plane, x, y, block_width, size);
+                        cost += self.chroma_transform_block(plane, x, y, block_width, size, emit);
                     }
                 }
             }
         }
+        if let Some(uv_mode_cdf) = self.uv_mode_cdf(bw) {
+            cost += self.lambda * symbol_bits(0, uv_mode_cdf);
+        }
+        cost
     }
 
     /// A lossless 4x4 chroma transform block: the WHT of the source residual against a DC
@@ -234,27 +452,24 @@ impl<'a> FrameEncoder<'a> {
         );
     }
 
-    /// A non-lossless chroma transform block: DC prediction from the chroma reconstruction, then
-    /// a `DCT_DCT` transform, or nothing at all when coding no coefficient is the cheaper of the
-    /// two under the frame's rate-distortion cost.
-    fn chroma_transform_block(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        block_width: usize,
-        size: usize,
-    ) {
-        let index = plane - 1;
+    /// The source samples of the `size x size` chroma transform block of `plane` at `(x, y)`.
+    fn chroma_source(&self, plane: usize, x: usize, y: usize, size: usize) -> Vec<i32> {
         let chroma = self.chroma.as_ref().expect("a color frame");
-        let prediction = dc_prediction_in(&chroma.recon[index], chroma.coded_w, x, y, size);
-        let mut residual = vec![0i32; size * size];
-        for row in 0..size {
-            for column in 0..size {
-                residual[row * size + column] =
-                    chroma.sample(index, x + column, y + row) - i32::from(prediction);
-            }
-        }
+        let index = plane - 1;
+        (0..size * size)
+            .map(|i| chroma.sample(index, x + i % size, y + i / size))
+            .collect()
+    }
+
+    /// Codes `source` against `prediction` with a `DCT_DCT` transform, or with no coefficient at
+    /// all when that is the cheaper of the two under the frame's rate-distortion cost, without
+    /// changing any state.
+    fn chroma_plane_trial(&self, size: usize, source: &[i32], prediction: &[u8]) -> PlaneTrial {
+        let residual: Vec<i32> = source
+            .iter()
+            .zip(prediction)
+            .map(|(&sample, &predicted)| sample - i32::from(predicted))
+            .collect();
         let scan = cdf::up_right_diagonal_scan(size);
         let coefficients = forward_transform(&residual, size, Av1TxType::DctDct);
         let mut levels = self.quantize(&coefficients, size);
@@ -279,30 +494,222 @@ impl<'a> FrameEncoder<'a> {
             .sum();
         let coded =
             distortion + self.lambda * estimate_rate(&levels, &scan).max(MIN_CODED_BLOCK_BITS);
-        if energy + self.lambda * ZERO_BLOCK_BITS <= coded {
+        let zero = energy + self.lambda * ZERO_BLOCK_BITS;
+        let cost = if zero <= coded {
             levels.fill(0);
             reconstructed.fill(0);
+            zero
+        } else {
+            coded
+        };
+        PlaneTrial {
+            cost,
+            levels,
+            residual: reconstructed,
         }
+    }
 
+    /// Writes `trial`'s reconstruction over `prediction` into `plane` and codes its
+    /// coefficients (only updating the contexts when `emit` is false).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_chroma_plane(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        block_width: usize,
+        size: usize,
+        prediction: &[u8],
+        trial: &PlaneTrial,
+        emit: bool,
+    ) {
         let chroma = self.chroma.as_mut().expect("a color frame");
         let stride = chroma.coded_w;
         for row in 0..size {
             let start = (y + row) * stride + x;
-            let destination = &mut chroma.recon[index][start..start + size];
-            destination.fill(prediction);
-            add_residual_row(&reconstructed[row * size..(row + 1) * size], destination);
+            let destination = &mut chroma.recon[plane - 1][start..start + size];
+            destination.copy_from_slice(&prediction[row * size..(row + 1) * size]);
+            add_residual_row(&trial.residual[row * size..(row + 1) * size], destination);
         }
         // An intra chroma block's transform type is derived, never signaled.
+        let scan = cdf::up_right_diagonal_scan(size);
         self.code_coefficients(
             plane,
             x >> 2,
             y >> 2,
             block_width,
             size,
-            &levels,
+            &trial.levels,
             &scan,
             None,
-            true,
+            emit,
         );
+    }
+
+    /// A non-lossless chroma transform block under `UV_DC_PRED`: DC prediction from the chroma
+    /// reconstruction, then a `DCT_DCT` transform or nothing. Returns its cost.
+    fn chroma_transform_block(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        block_width: usize,
+        size: usize,
+        emit: bool,
+    ) -> i64 {
+        let chroma = self.chroma.as_ref().expect("a color frame");
+        let dc = dc_prediction_in(&chroma.recon[plane - 1], chroma.coded_w, x, y, size);
+        let prediction = vec![dc; size * size];
+        let source = self.chroma_source(plane, x, y, size);
+        let trial = self.chroma_plane_trial(size, &source, &prediction);
+        self.commit_chroma_plane(plane, x, y, block_width, size, &prediction, &trial, emit);
+        trial.cost
+    }
+
+    /// CfL's luma contribution (§7.11.5) for the `size x size` chroma transform block at chroma
+    /// `(x, y)` of a `bw x bw` coding block whose luma starts at `(luma_x0, luma_y0)`: each
+    /// chroma position's 2x2 luma reconstruction sum, in eighths, less its block average.
+    fn cfl_luma_ac(&self, (luma_x0, luma_y0): (usize, usize), x: usize, y: usize, bw: usize) -> Vec<i32> {
+        let size = bw / 2;
+        // `MaxLumaW`/`MaxLumaH`: the end of the block's last luma transform block. Every
+        // non-lossless coding block lies inside the coded frame, so that is the block's edge.
+        let max_x = (luma_x0 + bw).min(self.coded_w) - 2;
+        let max_y = (luma_y0 + bw).min(self.coded_h) - 2;
+        let stride = self.coded_w;
+        let mut values = Vec::with_capacity(size * size);
+        let mut sum = 0i64;
+        for i in 0..size {
+            let ly = ((y + i) * 2).min(max_y);
+            for j in 0..size {
+                let lx = ((x + j) * 2).min(max_x);
+                let top = &self.recon[ly * stride + lx..ly * stride + lx + 2];
+                let bottom = &self.recon[(ly + 1) * stride + lx..(ly + 1) * stride + lx + 2];
+                let value = (i32::from(top[0])
+                    + i32::from(top[1])
+                    + i32::from(bottom[0])
+                    + i32::from(bottom[1]))
+                    << 1;
+                sum += i64::from(value);
+                values.push(value);
+            }
+        }
+        let shift = 2 * size.trailing_zeros();
+        let average = ((sum + (1 << (shift - 1))) >> shift) as i32;
+        values.iter_mut().for_each(|value| *value -= average);
+        values
+    }
+
+    /// A non-lossless coding block small enough for CfL, whose chroma is a single transform
+    /// block per plane: codes it under whichever of `UV_DC_PRED` and `UV_CFL_PRED` (with each
+    /// plane's best alpha, or zero) costs least, and returns that cost. On the emitting pass this
+    /// writes `uv_mode` and the alphas and then the luma symbols [`Self::encode_block`] held back.
+    fn chroma_mode_block(
+        &mut self,
+        luma_origin: (usize, usize),
+        x: usize,
+        y: usize,
+        bw: usize,
+        emit: bool,
+    ) -> i64 {
+        let size = bw / 2;
+        let chroma = self.chroma.as_ref().expect("a color frame");
+        let stride = chroma.coded_w;
+        let dc = [
+            dc_prediction_in(&chroma.recon[0], stride, x, y, size),
+            dc_prediction_in(&chroma.recon[1], stride, x, y, size),
+        ];
+        let source = [
+            self.chroma_source(1, x, y, size),
+            self.chroma_source(2, x, y, size),
+        ];
+        let luma_ac = self.cfl_luma_ac(luma_origin, x, y, bw);
+        let dc_prediction = dc.map(|value| vec![value; size * size]);
+        let dc_trial: [PlaneTrial; 2] = std::array::from_fn(|index| {
+            self.chroma_plane_trial(size, &source[index], &dc_prediction[index])
+        });
+        let cfl: [Option<(i32, Vec<u8>, PlaneTrial)>; 2] = std::array::from_fn(|index| {
+            let alpha = best_alpha(&source[index], dc[index], &luma_ac)?;
+            let prediction = cfl_prediction(dc[index], alpha, &luma_ac);
+            let trial = self.chroma_plane_trial(size, &source[index], &prediction);
+            Some((alpha, prediction, trial))
+        });
+
+        // `(alpha_u, alpha_v)` and cost; `(0, 0)` is `UV_DC_PRED`.
+        let mut best = (
+            (0, 0),
+            dc_trial[0].cost
+                + dc_trial[1].cost
+                + self.lambda * symbol_bits(0, &cdf::UV_MODE_CFL_ALLOWED_DC),
+        );
+        let alpha_of = |index: usize| cfl[index].as_ref().map_or(0, |(alpha, _, _)| *alpha);
+        let plane_cost = |index: usize, use_cfl: bool| {
+            if use_cfl {
+                cfl[index].as_ref().map_or(i64::MAX / 4, |(_, _, trial)| trial.cost)
+            } else {
+                dc_trial[index].cost
+            }
+        };
+        for (use_u, use_v) in [(true, false), (false, true), (true, true)] {
+            let alpha_u = if use_u { alpha_of(0) } else { 0 };
+            let alpha_v = if use_v { alpha_of(1) } else { 0 };
+            if (use_u && alpha_u == 0) || (use_v && alpha_v == 0) {
+                continue;
+            }
+            let cost = plane_cost(0, use_u)
+                + plane_cost(1, use_v)
+                + self.lambda * cfl_header_bits(alpha_u, alpha_v);
+            if cost < best.1 {
+                best = ((alpha_u, alpha_v), cost);
+            }
+        }
+        let (alpha_u, alpha_v) = best.0;
+
+        if emit {
+            let luma = self.sym.take_deferred();
+            if (alpha_u, alpha_v) == (0, 0) {
+                self.sym.encode_symbol(0, &cdf::UV_MODE_CFL_ALLOWED_DC);
+            } else {
+                self.write_cfl_alphas(alpha_u, alpha_v);
+            }
+            self.sym.replay(&luma);
+        }
+        let [dc_u, dc_v] = dc_trial;
+        let [cfl_u, cfl_v] = cfl;
+        for (plane, alpha, dc_plane, dc_pred, cfl_plane) in [
+            (1, alpha_u, dc_u, &dc_prediction[0], cfl_u),
+            (2, alpha_v, dc_v, &dc_prediction[1], cfl_v),
+        ] {
+            match (alpha, cfl_plane) {
+                (0, _) | (_, None) => {
+                    self.commit_chroma_plane(plane, x, y, size, size, dc_pred, &dc_plane, emit);
+                }
+                (_, Some((_, prediction, trial))) => {
+                    self.commit_chroma_plane(plane, x, y, size, size, &prediction, &trial, emit);
+                }
+            }
+        }
+        best.1
+    }
+
+    /// Writes `uv_mode = UV_CFL_PRED` and `read_cfl_alphas` (§5.11.45) for `(alpha_u,
+    /// alpha_v)`, which are not both zero.
+    fn write_cfl_alphas(&mut self, alpha_u: i32, alpha_v: i32) {
+        let (sign_u, sign_v) = (cfl_sign(alpha_u), cfl_sign(alpha_v));
+        self.sym
+            .encode_symbol(cdf::UV_CFL_PRED, &cdf::UV_MODE_CFL_ALLOWED_DC);
+        self.sym
+            .encode_symbol(sign_u * 3 + sign_v - 1, &cdf::CFL_SIGN);
+        if sign_u != 0 {
+            self.sym.encode_symbol(
+                alpha_u.unsigned_abs() as usize - 1,
+                &cdf::CFL_ALPHA[(sign_u - 1) * 3 + sign_v],
+            );
+        }
+        if sign_v != 0 {
+            self.sym.encode_symbol(
+                alpha_v.unsigned_abs() as usize - 1,
+                &cdf::CFL_ALPHA[(sign_v - 1) * 3 + sign_u],
+            );
+        }
     }
 }
