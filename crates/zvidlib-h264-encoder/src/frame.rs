@@ -663,50 +663,57 @@ impl PictureCoder<'_> {
         let mut best = (Shape::P16x16, [mv16; 16], cost + type_cost(Shape::P16x16));
         let finish =
             |current: &[Option<Mv>; 16]| current.map(|mv| mv.expect("every block searched"));
+        if budget < 2 {
+            return best;
+        }
         let seeds = [mv16, skip_mv, (0, 0)];
-        if budget >= 2 {
-            for shape in [Shape::P16x8, Shape::P8x16] {
-                let mut current = [None; 16];
-                let mut cost = type_cost(shape);
-                for p in shape.partitions() {
-                    cost += self.search_partition(
-                        mbx,
-                        mby,
-                        source,
-                        &mut current,
-                        p,
-                        &seeds,
-                        &[16, 8, 4],
-                    );
-                }
-                if cost < best.2 {
-                    best = (shape, finish(&current), cost);
-                }
+        // Four 8x8 sub-macroblocks first. Where they do not beat 16x16 the
+        // motion is uniform enough that no other split is tried; where they
+        // do, their vectors seed the 16x8, 8x16 and sub-8x8 searches.
+        let eighths = if budget >= 4 {
+            let mut current = [None; 16];
+            let mut cost = type_cost(Shape::P8x8([SubMbType::P8x8; 4]));
+            for index in 0..4 {
+                let p = sub_partitions(index, SubMbType::P8x8)
+                    .next()
+                    .expect("one partition");
+                cost += lambda * ue_bits(SubMbType::P8x8 as u32);
+                cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, &[8, 4]);
+            }
+            if cost >= best.2 {
+                return best;
+            }
+            best = (Shape::P8x8([SubMbType::P8x8; 4]), finish(&current), cost);
+            Some(best.1)
+        } else {
+            None
+        };
+        let eighth = |index: usize| eighths.map(|e| e[(index / 2) * 8 + (index % 2) * 2]);
+        for (shape, halves) in [
+            (Shape::P16x8, [[0, 1], [2, 3]]),
+            (Shape::P8x16, [[0, 2], [1, 3]]),
+        ] {
+            let mut current = [None; 16];
+            let mut cost = type_cost(shape);
+            for (p, half) in shape.partitions().into_iter().zip(halves) {
+                let (seeds, steps): (Vec<Mv>, &[i32]) = match (eighth(half[0]), eighth(half[1])) {
+                    (Some(first), Some(second)) => (vec![first, second, mv16], &[4]),
+                    _ => (seeds.to_vec(), &[16, 8, 4]),
+                };
+                cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, steps);
+            }
+            if cost < best.2 {
+                best = (shape, finish(&current), cost);
             }
         }
-        if budget < 4 {
+        let Some(eighths) = eighths else {
             return best;
-        }
-        // 8x8 sub-macroblocks first, then smaller sub-macroblock partitions
-        // when 8x8 beats 16x16.
-        let mut current = [None; 16];
-        let mut cost = type_cost(Shape::P8x8([SubMbType::P8x8; 4]));
-        for index in 0..4 {
-            let p = sub_partitions(index, SubMbType::P8x8)
-                .next()
-                .expect("one partition");
-            cost += lambda * ue_bits(SubMbType::P8x8 as u32);
-            cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, &[16, 8, 4]);
-        }
-        let eighths = finish(&current);
-        if cost < best.2 {
-            best = (Shape::P8x8([SubMbType::P8x8; 4]), eighths, cost);
-        } else {
-            return best;
-        }
+        };
         if budget == 4 {
             return best;
         }
+        // Smaller sub-macroblock partitions, one sub-macroblock at a time.
+        // 4x4 is tried only where 8x4 or 4x8 beats 8x8.
         let mut current = [None; 16];
         let mut types = [SubMbType::P8x8; 4];
         let mut cost = type_cost(Shape::P8x8(types));
@@ -717,14 +724,16 @@ impl PictureCoder<'_> {
             let mut choice: Option<(SubMbType, [Option<Mv>; 16], u32)> = None;
             let seeds = [eighths[(index / 2) * 8 + (index % 2) * 2], mv16];
             for sub in SubMbType::ALL {
-                if sub.count() > room {
+                if sub.count() > room
+                    || (sub == SubMbType::P4x4 && choice.is_some_and(|c| c.0 == SubMbType::P8x8))
+                {
                     continue;
                 }
                 let mut trial = current;
                 let mut sub_cost = lambda * ue_bits(sub as u32);
                 for p in sub_partitions(index, sub) {
                     sub_cost +=
-                        self.search_partition(mbx, mby, source, &mut trial, p, &seeds, &[8, 4]);
+                        self.search_partition(mbx, mby, source, &mut trial, p, &seeds, &[4]);
                 }
                 if choice.is_none_or(|c| sub_cost < c.2) {
                     choice = Some((sub, trial, sub_cost));
