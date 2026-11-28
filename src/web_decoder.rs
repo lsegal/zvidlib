@@ -33,7 +33,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType,
+    DomRectInit, EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType,
     VideoDecoder as JsVideoDecoder, VideoDecoderConfig as JsVideoDecoderConfig, VideoDecoderInit,
     VideoDecoderSupport, VideoFrame as JsVideoFrame, VideoFrameCopyToOptions, VideoPixelFormat,
 };
@@ -817,13 +817,54 @@ impl WebCodecsDecoder {
             .map_err(|error| normalize_js_error(error, "decoding a video sample"))
     }
 
+    /// The region of an H.264 `frame` to copy when the browser returned it at the
+    /// macroblock-aligned coded size rather than cropped to the track's.
+    ///
+    /// An H.264 SPS codes whole 16x16 macroblocks and crops the picture to its
+    /// real size, which the track's sample entry declares and the decoder was
+    /// configured with. Chrome's decoder on Linux reports a 256x140 track's
+    /// frames as 256x144, the four padding rows included, so a frame whose
+    /// display size is the configured size rounded up within one macroblock
+    /// is cropped back to the configured size from its visible origin. Any
+    /// other size - a resolution change, or another codec - is left alone.
+    fn h264_crop(&self, frame: &JsVideoFrame) -> Option<(DomRectInit, u32, u32)> {
+        if !self.config.get_codec().starts_with("avc") {
+            return None;
+        }
+        let width = self.config.get_coded_width()?;
+        let height = self.config.get_coded_height()?;
+        let (display_width, display_height) = (frame.display_width(), frame.display_height());
+        let within_a_macroblock = |display: u32, configured: u32| {
+            display >= configured && display <= configured.next_multiple_of(16)
+        };
+        if (display_width, display_height) == (width, height)
+            || !within_a_macroblock(display_width, width)
+            || !within_a_macroblock(display_height, height)
+        {
+            return None;
+        }
+        let (x, y) = frame
+            .visible_rect()
+            .map_or((0.0, 0.0), |visible| (visible.x(), visible.y()));
+        let rect = DomRectInit::new();
+        rect.set_x(x);
+        rect.set_y(y);
+        rect.set_width(f64::from(width));
+        rect.set_height(f64::from(height));
+        Some((rect, width, height))
+    }
+
     async fn copy_frame_rgba(&self, frame: &JsVideoFrame) -> Result<(VideoDimensions, Vec<u8>)> {
         // Use the frame's own display dimensions, not the session's track-level
         // dimensions: they can diverge (container padding/cropping), and the
         // pixel buffer below is always laid out to match the frame's actual size.
-        let dimensions =
-            VideoDimensions::new(frame.display_width(), frame.display_height(), &self.limits)
-                .map_err(|error| Error::new(error.kind(), error.message()))?;
+        let crop = self.h264_crop(frame);
+        let (width, height) = match &crop {
+            Some((_, width, height)) => (*width, *height),
+            None => (frame.display_width(), frame.display_height()),
+        };
+        let dimensions = VideoDimensions::new(width, height, &self.limits)
+            .map_err(|error| Error::new(error.kind(), error.message()))?;
         let byte_length = (dimensions.width as usize)
             .checked_mul(dimensions.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -836,6 +877,9 @@ impl WebCodecsDecoder {
         let destination = js_sys::Uint8Array::new_with_length(byte_length as u32);
         let options = VideoFrameCopyToOptions::new();
         options.set_format(VideoPixelFormat::Rgba);
+        if let Some((rect, _, _)) = &crop {
+            options.set_rect(rect);
+        }
         JsFuture::from(js_to_promise(
             frame.copy_to_with_u8_array_and_options(&destination, &options),
         ))

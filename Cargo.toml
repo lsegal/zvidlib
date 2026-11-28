@@ -331,6 +331,10 @@ web-sys = { version = "0.3.104", optional = true, features = [
     "AudioScheduledSourceNode",
     "BaseAudioContext",
     "Blob",
+    # Cropping a WebCodecs H.264 frame its decoder returned at the
+    # macroblock-aligned size (issue #709).
+    "DomRectInit",
+    "DomRectReadOnly",
     "EncodedAudioChunk",
     "EncodedAudioChunkInit",
     "EncodedAudioChunkMetadata",
