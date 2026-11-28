@@ -101,7 +101,9 @@ pub struct WebmDemuxer {
     /// [`Track::timescale`] is derived from the segment's
     /// `TimestampScale`. A V_AV1 track's `decoder_config` is its
     /// `CodecPrivate` wrapped in an `av1C` box, and an A_OPUS track's is its
-    /// `OpusHead` rewritten as a `dOps` box, as an MP4 track's are. A V_VP9
+    /// `OpusHead` rewritten as a `dOps` box, as an MP4 track's are, and a
+    /// V_MPEG4/ISO/AVC track's is its `CodecPrivate` wrapped in an `avcC`
+    /// box. A V_VP9
     /// track's is the `vpcC` box its `CodecPrivate` describes (see
     /// [`crate::Vp9CodecConfig`]), a V_VP8 track has none, and an A_VORBIS
     /// track's is its Xiph-laced `CodecPrivate`.
@@ -1094,6 +1096,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
 fn video_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "V_AV1" => Some(Codec::Av1),
+        "V_MPEG4/ISO/AVC" => Some(Codec::H264),
         "V_VP8" => Some(Codec::Vp8),
         "V_VP9" => Some(Codec::Vp9),
         _ => None,
@@ -1129,6 +1132,26 @@ fn decoder_config(
             let mut config = Vec::with_capacity(size as usize);
             config.extend_from_slice(&size.to_be_bytes());
             config.extend_from_slice(b"av1C");
+            config.extend_from_slice(record);
+            Ok(config)
+        }
+        // An H.264 track's `CodecPrivate` is the `AVCDecoderConfigurationRecord`
+        // an MP4 `avcC` box holds, and its blocks are the same
+        // length-prefixed NAL units an MP4 sample is.
+        Codec::H264 => {
+            let record = codec_private.ok_or_else(|| {
+                malformed("V_MPEG4/ISO/AVC track has no CodecPrivate avcC record")
+            })?;
+            if record.len() < 7 || record[0] != 1 {
+                return Err(malformed(
+                    "V_MPEG4/ISO/AVC CodecPrivate is not an AVCDecoderConfigurationRecord",
+                ));
+            }
+            let size = u32::try_from(record.len() + 8)
+                .map_err(|_| limit("V_MPEG4/ISO/AVC CodecPrivate is too large"))?;
+            let mut config = Vec::with_capacity(size as usize);
+            config.extend_from_slice(&size.to_be_bytes());
+            config.extend_from_slice(b"avcC");
             config.extend_from_slice(record);
             Ok(config)
         }
@@ -1319,27 +1342,59 @@ pub(crate) fn build_track(
             following = Some(block.timestamp);
         }
     }
+    let block_pts = track
+        .blocks
+        .iter()
+        .map(|block| clock.to_ticks(block.timestamp))
+        .collect::<Result<Vec<_>>>()?;
+    // Matroska stores presentation timestamps in decode order, so a codec
+    // with B-frames has its decode timestamps rebuilt from them, as an MP4
+    // track carries them; see [`decode_timestamps`].
+    let block_dts = reorders_frames(track.codec).then(|| decode_timestamps(&block_pts));
+    let last_pts = block_pts.iter().copied().max();
     let mut samples = Vec::with_capacity(track.frames.len());
     let mut shown = Vec::with_capacity(track.frames.len());
     let mut previous_frame_duration = None;
     let mut dts = 0_u64;
     for (index, block) in track.blocks.iter().enumerate() {
-        let pts = clock.to_ticks(block.timestamp)?;
+        let pts = block_pts[index];
         let next = next_shown[index]
             .map(|raw| clock.to_ticks(raw))
             .transpose()?;
+        // A frame lasts until the next shown block's timestamp. With rebuilt
+        // decode timestamps it lasts until the next block's decode timestamp,
+        // as an MP4 sample does, and the last block until whatever follows
+        // the latest presented frame.
+        let (until_next, until_end) = match &block_dts {
+            Some(block_dts) => (
+                match block_dts.get(index + 1) {
+                    Some(&next_dts) => next_dts.checked_sub(block_dts[index]),
+                    None => next
+                        .zip(last_pts)
+                        .and_then(|(next, last)| next.checked_sub(last)),
+                },
+                segment_end
+                    .zip(last_pts)
+                    .and_then(|(end, last)| end.checked_sub(last)),
+            ),
+            None => (
+                next.and_then(|next| next.checked_sub(pts)),
+                segment_end.and_then(|end| end.checked_sub(pts)),
+            ),
+        };
         let frames = u64::from(block.frames);
         let duration = block
             .duration
             .map(|duration| duration.saturating_mul(ticks_per_raw))
             .or_else(|| {
-                next.and_then(|next| u64::try_from(next.checked_sub(pts)?).ok())
+                until_next
+                    .and_then(|delta| u64::try_from(delta).ok())
                     .filter(|&delta| delta > 0)
             })
             .or_else(|| default_duration.map(|duration| duration.saturating_mul(frames)))
             .or_else(|| {
-                segment_end
-                    .and_then(|end| u64::try_from(end.checked_sub(pts)?).ok())
+                until_end
+                    .and_then(|delta| u64::try_from(delta).ok())
                     .filter(|&delta| delta > 0)
             })
             .or_else(|| previous_frame_duration.map(|duration: u64| duration * frames))
@@ -1361,7 +1416,11 @@ pub(crate) fn build_track(
             } else {
                 frame_duration
             };
-            dts = dts.max(u64::try_from(frame_pts.max(0)).expect("nonnegative"));
+            let frame_dts = match &block_dts {
+                Some(block_dts) => block_dts[index].saturating_add(frame_pts - pts),
+                None => frame_pts,
+            };
+            dts = dts.max(u64::try_from(frame_dts.max(0)).expect("nonnegative"));
             samples.push(TrackSample {
                 offset,
                 size,
@@ -1443,6 +1502,36 @@ pub(crate) fn build_track(
         vorbis_packet_heads: track.vorbis_packet_heads,
     };
     Ok((track, trim))
+}
+
+/// Whether a `codec` stream may store frames out of presentation order, so
+/// its blocks' timestamps are not its decode timestamps.
+fn reorders_frames(codec: Codec) -> bool {
+    matches!(codec, Codec::H264)
+}
+
+/// Decode timestamps for blocks stored in decode order with presentation
+/// timestamps `pts`: the presentation timestamps sorted, so each block is
+/// decoded in the slot the next presented frame takes. They are delayed by
+/// the stream's reorder depth so no frame is decoded after it is presented,
+/// as an MP4 muxer writes a version 0 `ctts`, unless that would put the first
+/// decode before zero, which an MP4 muxer writing negative composition
+/// offsets avoids the same way.
+fn decode_timestamps(pts: &[i64]) -> Vec<i64> {
+    let mut sorted = pts.to_vec();
+    sorted.sort_unstable();
+    let depth = sorted
+        .iter()
+        .zip(pts)
+        .map(|(&decode, &presentation)| decode.saturating_sub(presentation))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let delay = depth.min(sorted.first().copied().unwrap_or(0).max(0));
+    sorted
+        .into_iter()
+        .map(|time| time.saturating_sub(delay))
+        .collect()
 }
 
 fn frame_size(size: u64) -> Result<u32> {
@@ -2081,6 +2170,192 @@ mod tests {
         ] {
             assert_eq!(limited(options), ErrorKind::ResourceLimit);
         }
+    }
+
+    /// An `AVCDecoderConfigurationRecord`: High profile, level 3.1, 4-byte
+    /// NAL lengths, one SPS and one PPS.
+    fn avcc_record() -> Vec<u8> {
+        let sps = [
+            0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10,
+        ];
+        let pps = [0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let mut record = vec![1, 0x64, 0x00, 0x1f, 0xff, 0xe1];
+        record.extend_from_slice(&u16::try_from(sps.len()).unwrap().to_be_bytes());
+        record.extend_from_slice(&sps);
+        record.push(1);
+        record.extend_from_slice(&u16::try_from(pps.len()).unwrap().to_be_bytes());
+        record.extend_from_slice(&pps);
+        record
+    }
+
+    fn h264_entry(codec_private: Option<&[u8]>) -> Vec<u8> {
+        let mut entry = Vec::new();
+        write_uint(&mut entry, ebml::TRACK_NUMBER, 1);
+        write_uint(&mut entry, ebml::TRACK_TYPE, 1);
+        write_string(&mut entry, ebml::CODEC_ID, "V_MPEG4/ISO/AVC");
+        if let Some(private) = codec_private {
+            write_element(&mut entry, ebml::CODEC_PRIVATE, private);
+        }
+        write_uint(&mut entry, ebml::DEFAULT_DURATION, 33_000_000);
+        let mut video = Vec::new();
+        write_uint(&mut video, ebml::PIXEL_WIDTH, 640);
+        write_uint(&mut video, ebml::PIXEL_HEIGHT, 360);
+        write_element(&mut entry, ebml::VIDEO, &video);
+        let mut output = Vec::new();
+        write_element(&mut output, ebml::TRACK_ENTRY, &entry);
+        output
+    }
+
+    /// A length-prefixed IDR or non-IDR slice NAL unit, distinct per frame.
+    fn avc_sample(index: u8, idr: bool) -> Vec<u8> {
+        let nal = [if idr { 0x65 } else { 0x41 }, 0x88, index, index ^ 0x5a];
+        let mut sample = u32::try_from(nal.len()).unwrap().to_be_bytes().to_vec();
+        sample.extend_from_slice(&nal);
+        sample
+    }
+
+    #[test]
+    fn h264_tracks_demux_like_the_same_stream_in_mp4() {
+        use crate::io::MemorySink;
+        use crate::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
+        use crate::{EncodedSample, EncoderConfig, Mp4Demuxer, Mp4DemuxerOptions};
+
+        // Two IBBP groups in decode order, timed in milliseconds. One stream
+        // starts presenting at zero, as a remux with negative composition
+        // offsets stores it, and one a frame later, as a remux delaying
+        // decode by the reorder depth stores it; both decode from zero.
+        let frames = [0_i64, 3, 1, 2, 6, 4, 5];
+        for presentation_start in [0, 33] {
+            let samples: Vec<EncodedSample> = frames
+                .iter()
+                .enumerate()
+                .map(|(index, &frame)| {
+                    let sync = index == 0 || index == 4;
+                    EncodedSample {
+                        data: avc_sample(index as u8, sync),
+                        dts: index as i64 * 33,
+                        pts: presentation_start + frame * 33,
+                        duration: 33,
+                        is_sync: sync,
+                        dependency: if sync {
+                            SampleDependency::INDEPENDENT
+                        } else {
+                            SampleDependency::DEPENDENT
+                        },
+                    }
+                })
+                .collect();
+
+            let mp4 = block_on(async {
+                let mut avcc = u32::try_from(avcc_record().len() + 8)
+                    .unwrap()
+                    .to_be_bytes()
+                    .to_vec();
+                avcc.extend_from_slice(b"avcC");
+                avcc.extend_from_slice(&avcc_record());
+                let mut muxer = Mp4Muxer::new(
+                    MemorySink::new(),
+                    vec![Mp4TrackConfig {
+                        encoder: EncoderConfig {
+                            codec: Codec::H264,
+                            timescale: 1_000,
+                            decoder_config: avcc,
+                        },
+                        format: Mp4TrackFormat::Video(VideoDimensions {
+                            width: 640,
+                            height: 360,
+                        }),
+                    }],
+                    16,
+                )
+                .await
+                .unwrap();
+                for sample in &samples {
+                    muxer.write_sample(0, sample.clone()).await.unwrap();
+                }
+                muxer.finish().await.unwrap().into_inner()
+            });
+            let blocks: Vec<Vec<u8>> = samples
+                .iter()
+                .map(|sample| {
+                    let relative = i16::try_from(sample.pts).unwrap();
+                    simple_block(1, relative, sample.is_sync, &sample.data)
+                })
+                .collect();
+            let mkv = file(
+                "matroska",
+                &[
+                    info(None, None),
+                    tracks(&[h264_entry(Some(&avcc_record()))]),
+                    cluster(0, &blocks, true),
+                ],
+                true,
+            );
+
+            let mp4_source = MemorySource::new(mp4);
+            let mkv_source = MemorySource::new(mkv);
+            let mp4 =
+                block_on(Mp4Demuxer::open(&mp4_source, Mp4DemuxerOptions::default())).unwrap();
+            let mkv = block_on(WebmDemuxer::open(
+                &mkv_source,
+                WebmDemuxerOptions::default(),
+            ))
+            .unwrap();
+            let (from_mp4, from_mkv) = (&mp4.tracks[0], &mkv.tracks[0]);
+            assert_eq!(from_mkv.codec, Codec::H264);
+            assert_eq!(from_mkv.kind, from_mp4.kind);
+            assert_eq!(from_mkv.timescale, from_mp4.timescale);
+            assert_eq!(from_mkv.duration, from_mp4.duration);
+            assert_eq!(from_mkv.dimensions, from_mp4.dimensions);
+            assert_eq!(from_mkv.decoder_config, from_mp4.decoder_config);
+            assert_eq!(from_mkv.presentation_order, from_mp4.presentation_order);
+            let timing = |track: &Track| -> Vec<_> {
+                track
+                    .samples
+                    .iter()
+                    .map(|sample| {
+                        (
+                            sample.dts,
+                            sample.pts,
+                            sample.duration,
+                            sample.is_sync,
+                            sample.dependency,
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(timing(from_mkv), timing(from_mp4));
+            let limits = Limits::default();
+            let packets = |track: &Track, source: &MemorySource| -> Vec<Vec<u8>> {
+                block_on(track.to_encoded_video_samples(source, &limits))
+                    .unwrap()
+                    .into_iter()
+                    .map(|sample| sample.data)
+                    .collect()
+            };
+            let expected: Vec<_> = samples.iter().map(|sample| sample.data.clone()).collect();
+            assert_eq!(packets(from_mp4, &mp4_source), expected);
+            assert_eq!(packets(from_mkv, &mkv_source), expected);
+        }
+    }
+
+    #[test]
+    fn h264_tracks_require_an_avc_configuration_record() {
+        let open_with = |private: Option<&[u8]>| {
+            open(file(
+                "matroska",
+                &[info(None, None), tracks(&[h264_entry(private)])],
+                true,
+            ))
+            .unwrap_err()
+            .kind()
+        };
+        assert_eq!(open_with(None), ErrorKind::MalformedMedia);
+        assert_eq!(
+            open_with(Some(&[0, 0x64, 0, 0x1f, 0xff, 0xe0, 0])),
+            ErrorKind::MalformedMedia
+        );
+        assert_eq!(open_with(Some(&[1, 0x64])), ErrorKind::MalformedMedia);
     }
 
     #[test]
