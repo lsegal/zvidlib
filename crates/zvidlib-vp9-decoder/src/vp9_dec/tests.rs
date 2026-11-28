@@ -614,6 +614,7 @@ fn profile_2_fixtures_decode_bit_exactly_against_libvpx() {
         let expected = sha256_lines(expected);
         assert_eq!(chunks.len(), expected.len());
         let mut decoder = Decoder::new(Limits::default());
+        let mut inspector = ChunkInspector::default();
         let mut superframes_with_hidden_frames = 0;
         for (index, chunk) in chunks.iter().enumerate() {
             if superframe_index(chunk)
@@ -622,7 +623,14 @@ fn profile_2_fixtures_decode_bit_exactly_against_libvpx() {
             {
                 superframes_with_hidden_frames += 1;
             }
+            let shape = inspector.inspect(chunk).unwrap();
             let picture = decoder.decode_chunk(chunk).unwrap().unwrap();
+            // The hardware backends read the same shape from the headers.
+            assert_eq!(
+                shape,
+                Some(shape_of(&picture)),
+                "{bit_depth}-bit frame {index}"
+            );
             assert_eq!((picture.width, picture.height), (160, 90));
             assert_eq!(picture.bit_depth, bit_depth);
             assert_eq!(picture.planes[0].len(), 160 * 90 * 2);
@@ -677,4 +685,62 @@ fn a_frame_referencing_another_bit_depth_is_refused() {
             .bit_depth,
         10
     );
+}
+
+/// The inspector the hardware backends read headers with refuses a frame
+/// referencing another bit depth, as the decoder does. A 10-bit key frame
+/// fills every slot, a hand-written profile 0 intra-only frame then refreshes
+/// slot 0 alone and makes the stream 8-bit, and an 8-bit inter frame naming
+/// one of the 10-bit slots is refused.
+#[test]
+fn the_inspector_refuses_a_frame_referencing_another_bit_depth() {
+    fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut used = 0;
+        for &(value, bits) in fields {
+            for bit in (0..bits).rev() {
+                if used % 8 == 0 {
+                    bytes.push(0);
+                }
+                if value >> bit & 1 != 0 {
+                    *bytes.last_mut().unwrap() |= 0x80 >> (used % 8);
+                }
+                used += 1;
+            }
+        }
+        bytes
+    }
+    let high = mp4_samples(BBB_160X90_10BIT);
+    let low = mp4_samples(BBB_256X144);
+    let intra_only = pack(&[
+        (2, 2), // frame_marker
+        (0, 2), // profile 0
+        (0, 1), // show_existing_frame
+        (1, 1), // frame_type: not a key frame
+        (0, 1), // show_frame
+        (0, 1), // error_resilient_mode
+        (1, 1), // intra_only
+        (0, 2), // reset_frame_context
+        (0x49_83_42, 24),
+        (0x01, 8), // refresh_frame_flags: slot 0
+        (255, 16), // frame_width_minus_1
+        (143, 16), // frame_height_minus_1
+        (0, 1),    // render_and_frame_size_different
+    ]);
+
+    let mut inspector = ChunkInspector::default();
+    let key = inspector.inspect(&high[0].data).unwrap().unwrap();
+    assert_eq!(key.bit_depth, 10);
+    assert_eq!(inspector.inspect(&intra_only).unwrap(), None);
+    assert_eq!(inspector.inspect(&[0x88]).unwrap().unwrap().bit_depth, 8);
+    assert_eq!(inspector.inspect(&[0x89]).unwrap(), Some(key));
+    let error = inspector.inspect(&low[1].data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    assert!(error.message().contains("bit depth"), "{error:?}");
+
+    // Profiles 1 and 3 are refused as the decoder refuses them.
+    for marker in [0xa0u8, 0xb0] {
+        let error = inspector.inspect(&[marker, 0, 0]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{marker:#x}");
+    }
 }

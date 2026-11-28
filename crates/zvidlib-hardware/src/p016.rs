@@ -96,7 +96,10 @@ mod tests {
     }
 
     fn le(samples: &[u16]) -> Vec<u8> {
-        samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
+        samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
     }
 
     #[test]
@@ -117,10 +120,7 @@ mod tests {
 
         let [luma, u, v] = p016_to_planar(&data, 12, 4, dimensions, 10).unwrap();
 
-        assert_eq!(
-            luma,
-            le(&[700, 701, 702, 800, 801, 802, 900, 901, 902])
-        );
+        assert_eq!(luma, le(&[700, 701, 702, 800, 801, 802, 900, 901, 902]));
         assert_eq!(u, le(&[1000, 1001, 1002, 1003]));
         assert_eq!(v, le(&[1020, 1021, 1022, 1023]));
     }

@@ -30,11 +30,11 @@ use apple_cf::cm::{CMBlockBuffer, CMFormatDescription, CMSampleBuffer};
 use apple_cf::raw;
 use videotoolbox::DecompressionSession;
 
+use crate::p016::{append_chroma_row, append_row};
 use crate::{
     CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, Limits, Result,
     VideoDecoder, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
 };
-use crate::p016::{append_chroma_row, append_row};
 use zvidlib_vp9_syntax::{ChunkInspector, DecodedPicture, chunk_frames, configured_bit_depth};
 
 const CODEC_TYPE_VP9: videotoolbox::ffi::CMVideoCodecType = u32::from_be_bytes(*b"vp09");
