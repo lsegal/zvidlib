@@ -1470,6 +1470,31 @@ impl<'a> FrameEncoder<'a> {
         (self.sym.finish(), emitted)
     }
 
+    /// [`Self::encode`] plus the reconstructed picture, which is what the decoder holds after the
+    /// frame and what the next inter frame predicts from. A lossless frame reconstructs its source
+    /// exactly.
+    pub(crate) fn encode_with_reconstruction(mut self) -> (Vec<u8>, crate::inter::Picture) {
+        self.encode_superblocks();
+        let picture = if self.qindex == 0 {
+            let mut planes = vec![self.plane[..self.width * self.height].to_vec()];
+            if let Some(chroma) = self.chroma.as_ref() {
+                planes.extend(chroma.source_planes());
+            }
+            crate::inter::Picture {
+                width: self.width,
+                height: self.height,
+                planes,
+            }
+        } else {
+            let mut coded = vec![std::mem::take(&mut self.recon)];
+            if let Some(chroma) = self.chroma.as_mut() {
+                coded.extend(chroma.take_reconstruction());
+            }
+            crate::inter::Picture::crop(self.width, self.height, &coded, self.coded_w)
+        };
+        (self.sym.finish(), picture)
+    }
+
     fn encode_superblocks(&mut self) {
         let mut r = 0;
         while r < self.mi_rows {
@@ -2750,7 +2775,7 @@ impl<'a> FrameEncoder<'a> {
 
 /// `getDcSignCtx` (§8.3.2) over the DC sign categories of the above and left 4x4 units a
 /// transform block covers, shared by every plane.
-fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
+pub(crate) fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
     let mut s = 0i32;
     for &cat in above.iter().chain(left.iter()) {
         if cat == 1 {
@@ -2855,7 +2880,7 @@ fn coefficient_bits(level: u32) -> i64 {
 /// coded, the end-of-block position and [`coefficient_bits`] per coefficient up to it. Only the
 /// relative ordering of candidates matters, so this stays a closed form over the quantized levels
 /// rather than a trial arithmetic encode.
-fn estimate_rate(levels: &[i32], scan: &[usize]) -> i64 {
+pub(crate) fn estimate_rate(levels: &[i32], scan: &[usize]) -> i64 {
     let mut eob = 0usize;
     for (index, &position) in scan.iter().enumerate() {
         if levels[position] != 0 {
@@ -2882,7 +2907,7 @@ fn bit_length(value: u32) -> u32 {
 }
 
 /// Selects the partition CDF by `bsl` (`Mi_Width_Log2`); M0 never uses 128×128 superblocks.
-fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
+pub(crate) fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
     match bsl {
         1 => &cdf::PARTITION_W8[ctx],
         2 => &cdf::PARTITION_W16[ctx],
@@ -2893,7 +2918,7 @@ fn partition_cdf(bsl: usize, ctx: usize) -> &'static [u16] {
 
 /// Derives the 2-symbol `split_or_horz` CDF from the partition CDF (§8.3.2): the vertical-ish
 /// partition probabilities are folded into the "split" outcome.
-fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
+pub(crate) fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
     let psum = (p[2] - p[1])
         + (p[3] - p[2])
         + (p[4] - p[3])
@@ -2904,7 +2929,7 @@ fn split_or_horz_cdf(p: &[u16]) -> [u16; 2] {
 }
 
 /// Derives the 2-symbol `split_or_vert` CDF from the partition CDF (§8.3.2).
-fn split_or_vert_cdf(p: &[u16]) -> [u16; 2] {
+pub(crate) fn split_or_vert_cdf(p: &[u16]) -> [u16; 2] {
     let psum = (p[1] - p[0])
         + (p[3] - p[2])
         + (p[4] - p[3])
