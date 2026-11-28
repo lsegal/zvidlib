@@ -290,6 +290,122 @@ fn flipped_adst_reverses_the_unflipped_block() {
 }
 
 // ---------------------------------------------------------------------
+// Specification-exact inverse transform (issue #740)
+// ---------------------------------------------------------------------
+
+/// The public entry point, which dequantizes and dispatches to the vector
+/// kernel, must produce the same residual under every instruction set for
+/// every size and type the encoder and decoders use.
+#[test]
+fn inverse_transforms_match_the_scalar_reference_at_every_size_and_type() {
+    let mut rng = Lcg(0x5eed_0740_0000_0001);
+    for (tx_type, sizes) in TX_TYPES {
+        for &size in sizes {
+            for (span, dc_quant, ac_quant) in [(40, 20, 14), (600, 300, 240), (4000, 1400, 1800)] {
+                let coefficients: Vec<i32> =
+                    (0..size * size).map(|_| rng.in_range(span)).collect();
+                let results = for_each_isa(|_| {
+                    inverse_transform(&coefficients, size, tx_type, dc_quant, ac_quant)
+                });
+                assert_all_match(
+                    &results,
+                    &format!("inverse {tx_type:?} {size}x{size} (span {span}) residual"),
+                );
+            }
+        }
+    }
+}
+
+/// Dequantized coefficients at the dequantizer's `-2^15` / `2^15 - 1` clamp,
+/// in a sign pattern chosen by `pattern`: the inputs that drive the `i32`
+/// lanes closest to their range.
+fn clamped_block(size: usize, pattern: usize, rng: &mut Lcg) -> Vec<i32> {
+    let (low, high) = (-(1 << 15), (1 << 15) - 1);
+    (0..size * size)
+        .map(|index| {
+            let (row, column) = (index / size, index % size);
+            let positive = match pattern {
+                0 => true,
+                1 => false,
+                2 => (row + column) % 2 == 0,
+                3 => row % 2 == 0,
+                4 => column % 2 == 0,
+                5 => column < size / 2,
+                6 => row < size / 2,
+                7 => (column / 2) % 2 == 0,
+                _ => rng.next() & 1 == 0,
+            };
+            if pattern >= 12 {
+                // A random mix of full-range and clamped values.
+                if rng.next() % 3 == 0 {
+                    rng.in_range(high)
+                } else if positive {
+                    high
+                } else {
+                    low
+                }
+            } else if positive {
+                high
+            } else {
+                low
+            }
+        })
+        .collect()
+}
+
+/// The vector kernels against the scalar reference directly, for every size,
+/// every pair of 1-D kernels (a superset of the transform types: a 32- or
+/// 64-point ADST runs the DCT on both paths), and coefficients at the
+/// dequantizer's clamp, for every instruction set the host offers.
+#[test]
+fn inverse_transform_kernels_stay_bit_exact_at_the_dequantizer_clamp() {
+    let kinds = [Tx1d::Dct, Tx1d::Adst, Tx1d::Identity];
+    let mut rng = Lcg(0x5eed_0740_0000_0002);
+    for size in [4usize, 8, 16, 32, 64] {
+        for pattern in 0..20 {
+            let dequantized = clamped_block(size, pattern, &mut rng);
+            for column in kinds {
+                for row in kinds {
+                    let mut expected = vec![0i32; size * size];
+                    crate::av1_intra::inverse_2d_scalar(
+                        &dequantized,
+                        size,
+                        column,
+                        row,
+                        &mut expected,
+                    );
+                    for isa in available_isas() {
+                        let mut residual = vec![i32::MIN; size * size];
+                        let vectorized = super::inverse_transform(
+                            isa,
+                            &dequantized,
+                            size,
+                            column,
+                            row,
+                            &mut residual,
+                        );
+                        assert_eq!(
+                            vectorized,
+                            lanes(isa) != 0,
+                            "{}: unexpected inverse-transform dispatch",
+                            isa.name()
+                        );
+                        if vectorized {
+                            assert_eq!(
+                                residual,
+                                expected,
+                                "{} {size}x{size} {column:?}/{row:?} pattern {pattern}",
+                                isa.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // In-loop filters
 // ---------------------------------------------------------------------
 
