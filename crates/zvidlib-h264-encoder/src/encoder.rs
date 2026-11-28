@@ -690,6 +690,9 @@ mod tests {
         let mut c = configuration(64, 48, vec![]);
         c.codec = Codec::Hevc;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedCodec);
+        let mut main = configuration(64, 48, vec![]);
+        main.profile = CodecProfile::H264Main;
+        assert_eq!(factory.capability(&main), supported);
         let mut c = configuration(64, 48, vec![]);
         c.profile = CodecProfile::H264High;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
@@ -750,6 +753,69 @@ mod tests {
             .filter_map(|(i, s)| s.is_sync.then_some(i))
             .collect();
         assert_eq!(keys, [0, 7, 14]);
+    }
+
+    #[test]
+    fn main_samples_come_in_decoding_order_with_b_pictures_between_anchors() {
+        // Key frames every 8 frames, 19 frames: each GOP's last frame and the
+        // stream's last two have no anchor after them within their GOP.
+        let mut interval = 400_000u32.to_be_bytes().to_vec();
+        interval.extend_from_slice(&8u32.to_be_bytes());
+        let mut config = configuration(48, 32, interval);
+        config.profile = CodecProfile::H264Main;
+        let decoder_config = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap()
+            .config()
+            .decoder_config
+            .clone();
+        assert_eq!(&decoder_config[8..11], &[1, 77, 0x40], "Main profile");
+        let samples = encode_all(&config, 19, false, false);
+        let order: Vec<i64> = samples.iter().map(|s| s.pts).collect();
+        assert_eq!(
+            order,
+            [0, 3, 1, 2, 6, 4, 5, 7, 8, 11, 9, 10, 14, 12, 13, 15, 16, 18, 17]
+        );
+        for (position, sample) in samples.iter().enumerate() {
+            let pts = sample.pts;
+            assert_eq!(sample.dts, position as i64, "decode times count samples");
+            assert_eq!(sample.duration, 1);
+            let length = u32::from_be_bytes(sample.data[..4].try_into().unwrap()) as usize;
+            assert_eq!(length + 4, sample.data.len(), "one NAL unit per sample");
+            let header = sample.data[4];
+            let key = pts % 8 == 0;
+            assert_eq!(sample.is_sync, key, "frame {pts}");
+            assert_eq!(header & 0x1F, if key { 5 } else { 1 }, "frame {pts}");
+            // B pictures are the frames shown before the sample decoded
+            // ahead of them; they are not references.
+            let b = samples[..position].iter().any(|s| s.pts > pts);
+            assert_eq!(header >> 5 == 0, b, "frame {pts}: nal_ref_idc");
+            assert_eq!(sample.dependency.is_depended_on == 2, b, "frame {pts}");
+        }
+    }
+
+    #[test]
+    fn main_encoders_return_waiting_frames_on_finish() {
+        let mut config = configuration(32, 32, vec![]);
+        config.profile = CodecProfile::H264Main;
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let mut returned = Vec::new();
+        for index in 0..3 {
+            let frame = frame(32, 32, index, false, false);
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            });
+            let samples = block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap();
+            returned.push(samples.len());
+        }
+        assert_eq!(returned, [1, 0, 0], "frames 1 and 2 wait for an anchor");
+        let rest = block_on(encoder.finish()).unwrap();
+        let pts: Vec<i64> = rest.iter().map(|s| s.pts).collect();
+        assert_eq!(pts, [2, 1]);
+        assert!(block_on(encoder.finish()).unwrap().is_empty());
     }
 
     #[test]

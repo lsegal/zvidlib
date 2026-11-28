@@ -113,32 +113,83 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     stream
 }
 
+/// Input frame indexes in coding order with how each is coded: every
+/// `keyframe_interval` frames an IDR picture, and in Main `b_pictures` B
+/// pictures before each anchor, as the encoder schedules them.
+pub(crate) fn coding_order(
+    frames: usize,
+    keyframe_interval: usize,
+    b_pictures: usize,
+) -> Vec<(usize, PictureType)> {
+    let mut order = Vec::new();
+    let mut pending = Vec::new();
+    let flush = |pending: &mut Vec<usize>, order: &mut Vec<(usize, PictureType)>| {
+        if let Some(anchor) = pending.pop() {
+            order.push((anchor, PictureType::P));
+            order.extend(pending.drain(..).map(|index| (index, PictureType::B)));
+        }
+    };
+    for index in 0..frames {
+        if index % keyframe_interval == 0 {
+            flush(&mut pending, &mut order);
+            order.push((index, PictureType::Idr));
+        } else {
+            pending.push(index);
+            if pending.len() > b_pictures {
+                flush(&mut pending, &mut order);
+            }
+        }
+    }
+    flush(&mut pending, &mut order);
+    order
+}
+
+/// Encodes `frames` moving pictures, returning the stream's NAL units in
+/// decoding order and every picture's reconstruction in output order, with
+/// the bits each picture took.
+pub(crate) fn encode_pictures(
+    width: usize,
+    height: usize,
+    frames: usize,
+    keyframe_interval: usize,
+    b_pictures: usize,
+    qp: impl Fn(PictureType) -> u8,
+) -> (Vec<Vec<u8>>, Vec<Picture>) {
+    let main = b_pictures > 0;
+    let parameters = StreamParameters {
+        width: width as u32,
+        height: height as u32,
+        level_idc: 40,
+        main,
+    };
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), main);
+    let mut units = vec![parameters.sps(), parameters.pps()];
+    let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
+    for (index, kind) in coding_order(frames, keyframe_interval, b_pictures) {
+        let source = moving_picture(width, height, index);
+        let (nal, coded) = encoder.encode(&source, kind, index as u64, qp(kind));
+        assert_eq!(coded, kind, "frame {index}");
+        units.push(nal);
+        reconstructions[index] = encoder.reconstruction().cloned();
+    }
+    let reconstructions = reconstructions.into_iter().map(Option::unwrap).collect();
+    (units, reconstructions)
+}
+
 fn encode_and_compare(
     width: usize,
     height: usize,
     frames: usize,
     keyframe_interval: usize,
+    b_pictures: usize,
     qp: u8,
 ) {
-    let parameters = StreamParameters {
-        width: width as u32,
-        height: height as u32,
-        level_idc: 40,
-        main: false,
-    };
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), false);
-    let mut units = vec![parameters.sps(), parameters.pps()];
-    let mut expected = Vec::new();
-    for index in 0..frames {
-        let source = moving_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, if index % keyframe_interval == 0 { PictureType::Idr } else { PictureType::P }, index as u64, qp);
-        units.push(nal);
-        expected.push(cropped(
-            encoder.reconstruction().expect("reconstruction"),
-            width,
-            height,
-        ));
-    }
+    let (units, reconstructions) =
+        encode_pictures(width, height, frames, keyframe_interval, b_pictures, |_| qp);
+    let expected: Vec<_> = reconstructions
+        .iter()
+        .map(|picture| cropped(picture, width, height))
+        .collect();
     let decoded = ffmpeg_decode(&annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -153,8 +204,9 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp}: frame {index} differs from the reconstruction first \
-                 at sample {first} (luma row {}, column {})",
+                "{width}x{height} qp {qp}, {b_pictures} B pictures: output frame {index} \
+                 differs from the reconstruction first at sample {first} (luma row {}, \
+                 column {})",
                 first / width,
                 first % width
             );
@@ -170,9 +222,82 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
     }
     // Whole macroblocks, then a cropped size; key frames only, then long
     // runs of P frames; fine to coarse quantizers.
-    encode_and_compare(64, 48, 3, 1, 26);
+    encode_and_compare(64, 48, 3, 1, 0, 26);
     for qp in [0, 12, 26, 40, 51] {
-        encode_and_compare(64, 48, 8, 100, qp);
+        encode_and_compare(64, 48, 8, 100, 0, qp);
     }
-    encode_and_compare(70, 38, 10, 4, 22);
+    encode_and_compare(70, 38, 10, 4, 0, 22);
+}
+
+#[test]
+fn ffmpeg_reproduces_b_pictures_in_output_order_exactly() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // Two B pictures between anchors, across fine to coarse quantizers; a
+    // short GOP whose last frames end it early; a stream that ends with one
+    // waiting frame; one and three B pictures; and a cropped size.
+    for qp in [0, 12, 26, 40, 51] {
+        encode_and_compare(64, 48, 13, 100, 2, qp);
+    }
+    encode_and_compare(64, 48, 17, 8, 2, 24);
+    encode_and_compare(80, 64, 11, 100, 2, 30);
+    encode_and_compare(64, 48, 9, 100, 1, 26);
+    encode_and_compare(64, 48, 12, 100, 3, 26);
+    encode_and_compare(70, 38, 14, 6, 2, 22);
+}
+
+/// Luma PSNR, in decibels, of `picture` against `source` over the cropped
+/// area.
+fn luma_psnr(picture: &Picture, source: &Picture, width: usize, height: usize) -> f64 {
+    let mut error = 0.0;
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * picture.y.width + x;
+            let diff = f64::from(picture.y.data[at]) - f64::from(source.y.data[at]);
+            error += diff * diff;
+        }
+    }
+    10.0 * (255.0 * 255.0 / (error / (width * height) as f64).max(1e-9)).log10()
+}
+
+/// Total bits and mean luma PSNR of a stream of moving pictures.
+fn rate_and_quality(b_pictures: usize, qp: u8) -> (f64, f64) {
+    let (width, height, frames) = (96, 64, 31);
+    let (units, reconstructions) = encode_pictures(width, height, frames, 30, b_pictures, |kind| {
+        if kind == PictureType::B { qp + 2 } else { qp }
+    });
+    // The parameter sets are the same size either way.
+    let bits = units[2..].iter().map(|unit| unit.len() * 8).sum::<usize>() as f64;
+    let psnr = reconstructions
+        .iter()
+        .enumerate()
+        .map(|(index, picture)| {
+            luma_psnr(picture, &moving_picture(width, height, index), width, height)
+        })
+        .sum::<f64>()
+        / frames as f64;
+    (bits, psnr)
+}
+
+#[test]
+fn b_pictures_improve_quality_at_equal_bitrate() {
+    // P-only quality as a function of rate, from a sweep of quantizers, and
+    // the quality B pictures reach at the rates they spend.
+    let anchors: Vec<_> = (16..=40).step_by(2).map(|qp| rate_and_quality(0, qp)).collect();
+    for qp in [20, 26, 30] {
+        let (bits, psnr) = rate_and_quality(2, qp);
+        let at = anchors
+            .windows(2)
+            .find(|pair| pair[1].0 <= bits && bits <= pair[0].0)
+            .unwrap_or_else(|| panic!("{bits} bits is outside the P-only sweep {anchors:?}"));
+        let ((high_bits, high_psnr), (low_bits, low_psnr)) = (at[0], at[1]);
+        let p_only = low_psnr + (high_psnr - low_psnr) * (bits - low_bits) / (high_bits - low_bits);
+        eprintln!("qp {qp}: {bits} bits, {psnr:.2} dB with B pictures, {p_only:.2} dB without");
+        assert!(
+            psnr > p_only + 0.3,
+            "qp {qp}: B pictures reach {psnr:.2} dB at {bits} bits, P pictures alone {p_only:.2} dB"
+        );
+    }
 }
