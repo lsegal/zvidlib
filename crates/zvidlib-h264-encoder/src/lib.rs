@@ -9,6 +9,7 @@ mod bitstream;
 mod cavlc;
 mod encoder;
 mod frame;
+mod inter;
 mod params;
 mod predict;
 mod tables;

@@ -243,7 +243,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             limits: *limits,
             next_index: 0,
             finished: false,
-            frames: FrameEncoder::new(mb_width as usize, mb_height as usize),
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, parameters.level_idc),
             rate,
             keyframe_interval: u64::from(keyframe_interval),
         }))

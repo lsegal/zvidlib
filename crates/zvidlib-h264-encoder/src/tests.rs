@@ -125,7 +125,7 @@ fn encode_and_compare(
         height: height as u32,
         level_idc: 40,
     };
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), parameters.level_idc);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
