@@ -14,10 +14,12 @@
 //! Every kernel here is a lane-by-lane transliteration of the scalar routine it
 //! replaces, so the two produce identical output rather than merely similar
 //! output. Where the scalar reference accumulates in `i64`, the vector kernel
-//! either proves the `i32` range is sufficient for 8-bit input (the filters) or
-//! range-checks its input and defers to the scalar path when the check fails
-//! (the transforms; see `transforms::WHT_INPUT_LIMIT` and
-//! `transforms::input_limit`). Positions whose taps would need edge
+//! either proves the `i32` range is sufficient for 8-bit input (the filters and
+//! the specification-exact inverse transform in `itx`, whose input the
+//! dequantizer clamps to 16 bits) or range-checks its input and defers to the
+//! scalar path when the check fails (the WHT and the forward transforms; see
+//! `transforms::WHT_INPUT_LIMIT` and `av1_encoder::transform::input_limit`).
+//! Positions whose taps would need edge
 //! clamping stay on the scalar path as well, so the vector kernels never read
 //! outside a plane. `tests/av1_simd.rs` asserts equality against the scalar
 //! path for every instruction set the host supports.
@@ -44,6 +46,7 @@ use crate::av1_intra::Tx1d;
 #[doc(hidden)]
 pub mod coeff;
 pub(crate) mod filters;
+pub(crate) mod itx;
 pub(crate) mod transforms;
 pub(crate) use crate::simd::vector;
 
@@ -147,6 +150,16 @@ simd_entry_points! {
 simd_entry_points! {
     fn [fwht4x4_sse41, fwht4x4_avx2, fwht4x4_neon](residual: &[i32; 16]) -> [i32; 16]
         = transforms::fwht4x4, avx2 = Sse4;
+}
+simd_entry_points! {
+    fn [itx_narrow_sse41, itx_narrow_avx2, itx_narrow_neon](
+        dequantized: &[i32], size: usize, column: Tx1d, row: Tx1d, residual: &mut [i32]
+    ) -> bool = itx::inverse_2d, avx2 = Sse4;
+}
+simd_entry_points! {
+    fn [itx_wide_sse41, itx_wide_avx2, itx_wide_neon](
+        dequantized: &[i32], size: usize, column: Tx1d, row: Tx1d, residual: &mut [i32]
+    ) -> bool = itx::inverse_2d, avx2 = Avx2;
 }
 simd_entry_points! {
     #[allow(clippy::fn_params_excessive_bools)]
@@ -440,6 +453,56 @@ pub(crate) fn fwht4x4(isa: SimdIsa, residual: &[i32; 16]) -> Option<[i32; 16]> {
         return None
     );
     Some(coefficients)
+}
+
+/// Vectorized specification-exact non-lossless inverse transform
+/// (`crate::av1_itx::inverse_2d`) for one `size x size` block of dequantized
+/// coefficients, already clamped to the dequantizer's 16-bit range, into the
+/// row-major `residual` before any flip.
+///
+/// Returns `false`, leaving `residual` untouched, when `isa` has no vector
+/// kernel in this build or `size` is not 4, 8, 16, 32 or 64; the caller then
+/// runs the scalar reference. A 4x4 block is one SSE4.1 vector per row, so
+/// AVX2 hosts run it through the SSE4.1 kernel instead of leaving half of
+/// every register idle.
+pub(crate) fn inverse_transform(
+    isa: SimdIsa,
+    dequantized: &[i32],
+    size: usize,
+    column: Tx1d,
+    row: Tx1d,
+    residual: &mut [i32],
+) -> bool {
+    debug_assert!(
+        dequantized
+            .iter()
+            .all(|&value| (-(1 << 15)..1 << 15).contains(&value))
+    );
+    match size {
+        4 => dispatch!(
+            isa,
+            [itx_narrow_sse41, itx_narrow_avx2, itx_narrow_neon](
+                dequantized,
+                size,
+                column,
+                row,
+                residual
+            ),
+            false
+        ),
+        8 | 16 | 32 | 64 => dispatch!(
+            isa,
+            [itx_wide_sse41, itx_wide_avx2, itx_wide_neon](
+                dequantized,
+                size,
+                column,
+                row,
+                residual
+            ),
+            false
+        ),
+        _ => false,
+    }
 }
 
 /// Vectorized non-lossless forward transform for one `size x size` block.
