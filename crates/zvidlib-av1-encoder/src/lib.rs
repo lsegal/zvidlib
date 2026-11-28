@@ -964,6 +964,172 @@ mod nonlossless_tests {
         }
     }
 
+    /// Encodes one 4:2:0 frame from tightly packed Y, U and V planes and returns its access unit.
+    fn encode_color(width: u32, height: u32, qindex: u8, planes: &[Vec<u8>; 3]) -> Vec<u8> {
+        let limits = Limits::default();
+        let dimensions = VideoDimensions::new(width, height, &limits).unwrap();
+        let configuration = VideoEncoderConfig {
+            coded_dimensions: dimensions,
+            input_format: PixelFormat::Yuv420p8,
+            configuration: vec![qindex],
+            ..super::tests::configuration()
+        };
+        let mut encoder = native_av1_video_encoder_factory()
+            .create(&configuration, &limits)
+            .unwrap();
+        let strides = [
+            width as usize,
+            width.div_ceil(2) as usize,
+            width.div_ceil(2) as usize,
+        ];
+        let frame = VideoFrame::new(
+            dimensions,
+            PixelFormat::Yuv420p8,
+            ColorRange::Full,
+            planes
+                .iter()
+                .zip(strides)
+                .map(|(data, stride)| Plane {
+                    data: data.clone(),
+                    stride,
+                })
+                .collect(),
+            &limits,
+        )
+        .unwrap();
+        block_on(encoder.encode(
+            FrameIndex(0),
+            FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            }),
+        ))
+        .unwrap()
+        .remove(0)
+        .data
+    }
+
+    /// Decodes one access unit through ffmpeg's libdav1d into raw `pix_fmt` frames, or `None`
+    /// when this host's ffmpeg has no libdav1d decoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dav1d(access_unit: &[u8], width: u32, height: u32, pix_fmt: &str) -> Option<Vec<u8>> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let decoders = Command::new("ffmpeg")
+            .args(["-hide_banner", "-decoders"])
+            .output()
+            .ok()?;
+        if !String::from_utf8_lossy(&decoders.stdout)
+            .split_whitespace()
+            .any(|word| word == "libdav1d")
+        {
+            return None;
+        }
+        // A one-frame IVF file.
+        let mut ivf = Vec::new();
+        ivf.extend_from_slice(b"DKIF");
+        ivf.extend_from_slice(&0_u16.to_le_bytes());
+        ivf.extend_from_slice(&32_u16.to_le_bytes());
+        ivf.extend_from_slice(b"AV01");
+        ivf.extend_from_slice(&(width as u16).to_le_bytes());
+        ivf.extend_from_slice(&(height as u16).to_le_bytes());
+        ivf.extend_from_slice(&30_u32.to_le_bytes());
+        ivf.extend_from_slice(&1_u32.to_le_bytes());
+        ivf.extend_from_slice(&1_u32.to_le_bytes());
+        ivf.extend_from_slice(&0_u32.to_le_bytes());
+        ivf.extend_from_slice(&(access_unit.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&0_u64.to_le_bytes());
+        ivf.extend_from_slice(access_unit);
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-c:v", "libdav1d", "-f", "ivf", "-i", "-"])
+            .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&ivf).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "dav1d could not decode the stream: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(output.stdout)
+    }
+
+    /// The first `width x height` samples of a plane stored `stride` samples wide.
+    fn crop(plane: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
+        (0..height)
+            .flat_map(|row| plane[row * stride..][..width].to_vec())
+            .collect()
+    }
+
+    /// The encoder's reconstruction must also be exactly what libdav1d rebuilds, for monochrome
+    /// and 4:2:0 color streams alike, so the chroma transform blocks are covered as well as the
+    /// luma ones (issue #738). Skips itself where ffmpeg has no libdav1d decoder.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_reconstruction_is_what_dav1d_rebuilds() {
+        for (width, height) in [(96_u32, 64_u32), (160, 96)] {
+            let (w, h) = (width as usize, height as usize);
+            let (chroma_w, chroma_h) = (w.div_ceil(2), h.div_ceil(2));
+            let mut frames = content_frames(width, height);
+            frames.push(("test_pattern", test_pattern(width, height)));
+            // Chroma planes with their own high-energy content: two other frames of the set,
+            // subsampled.
+            let subsample = |plane: &[u8]| -> Vec<u8> {
+                (0..chroma_h)
+                    .flat_map(|y| (0..chroma_w).map(move |x| plane[2 * y * w + 2 * x]))
+                    .collect()
+            };
+            for (index, (name, luma)) in frames.iter().enumerate() {
+                let u = subsample(&frames[(index + 1) % frames.len()].1);
+                let v = subsample(&frames[(index + 3) % frames.len()].1);
+                for qindex in [20_u8, 120, 255] {
+                    let context = format!("{name} {width}x{height} q{qindex}");
+                    let access_unit = encode(width, height, qindex, luma);
+                    let report = tile::FrameEncoder::new(luma, w, h, qindex).encode_with_report();
+                    assert!(access_unit.ends_with(&report.tile), "{context}");
+                    let Some(decoded) = dav1d(&access_unit, width, height, "gray") else {
+                        eprintln!("skipping the dav1d decode because ffmpeg has no libdav1d");
+                        return;
+                    };
+                    assert!(
+                        decoded == crop(&report.reconstruction, report.coded_width, w, h),
+                        "{context}: monochrome reconstruction differs from dav1d's output"
+                    );
+
+                    let planes = [luma.clone(), u.clone(), v.clone()];
+                    let access_unit = encode_color(width, height, qindex, &planes);
+                    let report = tile::FrameEncoder::new(luma, w, h, qindex)
+                        .with_chroma(tile::ChromaSource { u: &u, v: &v })
+                        .encode_with_report();
+                    assert!(access_unit.ends_with(&report.tile), "{context} color");
+                    let decoded = dav1d(&access_unit, width, height, "yuv420p").unwrap();
+                    let chroma = report.chroma_reconstruction.as_ref().unwrap();
+                    let chroma_stride = report.coded_width / 2;
+                    let expected = [
+                        crop(&report.reconstruction, report.coded_width, w, h),
+                        crop(&chroma[0], chroma_stride, chroma_w, chroma_h),
+                        crop(&chroma[1], chroma_stride, chroma_w, chroma_h),
+                    ];
+                    let (y_plane, rest) = decoded.split_at(w * h);
+                    let (u_plane, v_plane) = rest.split_at(chroma_w * chroma_h);
+                    for (plane, (got, want)) in ["Y", "U", "V"]
+                        .into_iter()
+                        .zip([y_plane, u_plane, v_plane].into_iter().zip(&expected))
+                    {
+                        assert!(
+                            got == want.as_slice(),
+                            "{context}: color {plane} reconstruction differs from dav1d's output"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The quantizers the determinism tests sweep. The same six the round-trip bound uses, so
     /// the reproducibility assertions cover exactly the operating points that test measures.
     const DETERMINISM_QINDEXES: [u8; 6] = [1, 8, 32, 80, 160, 200];

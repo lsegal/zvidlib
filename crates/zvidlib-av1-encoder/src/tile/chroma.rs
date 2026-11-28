@@ -47,6 +47,12 @@ pub(super) struct Chroma<'a> {
 }
 
 impl<'a> Chroma<'a> {
+    /// Hands over the U and V reconstruction, for [`FrameEncoder::encode_with_report`].
+    #[cfg(test)]
+    pub(super) fn take_recon(&mut self) -> [Vec<u8>; 2] {
+        std::mem::take(&mut self.recon)
+    }
+
     fn new(source: ChromaSource<'a>, luma: &FrameEncoder<'_>) -> Self {
         let width = luma.width.div_ceil(2);
         let height = luma.height.div_ceil(2);
