@@ -920,6 +920,50 @@ mod nonlossless_tests {
             .collect()
     }
 
+    /// Every later block predicts from the encoder's own reconstruction, so that reconstruction
+    /// has to be exactly what a decoder rebuilds from the same access unit, or the error a single
+    /// block makes spreads to its neighbors. Busy, high-energy content is where a transform that
+    /// is merely close to the specification's gives itself away (issue #738), so this sweeps
+    /// `test_pattern`'s busy half and every content frame across several quantizers and asserts
+    /// the encoder's reconstruction equals the native decoder's output sample for sample.
+    #[test]
+    fn the_reconstruction_is_what_the_decoder_rebuilds() {
+        for (width, height) in [(96_u32, 64_u32), (160, 96)] {
+            let mut frames = content_frames(width, height);
+            frames.push(("test_pattern", test_pattern(width, height)));
+            for (name, pixels) in &frames {
+                for qindex in [20_u8, 60, 120, 200, 255] {
+                    let access_unit = encode(width, height, qindex, pixels);
+                    let report =
+                        tile::FrameEncoder::new(pixels, width as usize, height as usize, qindex)
+                            .encode_with_report();
+                    assert!(
+                        access_unit.ends_with(&report.tile),
+                        "{name} {width}x{height} q{qindex}: the reported tile is not the one \
+                         the encoder emitted"
+                    );
+                    let decoded = decode_luma(&access_unit, width, height);
+                    let reconstruction: Vec<u8> = (0..height as usize)
+                        .flat_map(|row| {
+                            report.reconstruction[row * report.coded_width..][..width as usize]
+                                .to_vec()
+                        })
+                        .collect();
+                    let mismatches = reconstruction
+                        .iter()
+                        .zip(&decoded)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(
+                        mismatches, 0,
+                        "{name} {width}x{height} q{qindex}: {mismatches} reconstructed samples \
+                         differ from the decoder's output"
+                    );
+                }
+            }
+        }
+    }
+
     /// The quantizers the determinism tests sweep. The same six the round-trip bound uses, so
     /// the reproducibility assertions cover exactly the operating points that test measures.
     const DETERMINISM_QINDEXES: [u8; 6] = [1, 8, 32, 80, 160, 200];

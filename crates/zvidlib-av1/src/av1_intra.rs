@@ -572,7 +572,11 @@ pub fn inverse_transform(
     let mut output = vec![0i16; size * size];
     for (index, &value) in residual.iter().enumerate() {
         let (row_index, column_index) = (index / size, index % size);
-        let target_row = if ud_flip { size - 1 - row_index } else { row_index };
+        let target_row = if ud_flip {
+            size - 1 - row_index
+        } else {
+            row_index
+        };
         let target_column = if lr_flip {
             size - 1 - column_index
         } else {
