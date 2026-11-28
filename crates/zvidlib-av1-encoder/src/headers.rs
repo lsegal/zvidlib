@@ -168,6 +168,12 @@ pub(crate) fn sequence_header_payload(cfg: &Av1StillConfig, width: u32, height: 
     w.put_bits(u32::from(cfg.transfer_characteristics), 8);
     w.put_bits(u32::from(cfg.matrix_coefficients), 8);
     w.put_bit(u8::from(cfg.full_range)); // color_range
+    if !cfg.monochrome {
+        // seq_profile 0 implies 4:2:0, so subsampling_x/y are not coded; both being 1 is what
+        // makes chroma_sample_position present.
+        w.put_bits(u32::from(cfg.chroma_sample_position), 2); // chroma_sample_position
+        w.put_bit(0); // separate_uv_delta_q = 0
+    }
 
     w.put_bit(0); // film_grain_params_present
 
@@ -200,6 +206,7 @@ pub(crate) fn frame_header_payload(
     mi_rows: u32,
     order_hint: u32,
     base_q_idx: u8,
+    monochrome: bool,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bit(0); // show_existing_frame = 0
@@ -235,6 +242,11 @@ pub(crate) fn frame_header_payload(
     // quantization_params(): base_q_idx == 0 ⇒ CodedLossless.
     w.put_bits(u32::from(base_q_idx), 8); // base_q_idx
     w.put_bit(0); // DeltaQYDc: delta_coded = 0
+    if !monochrome {
+        // separate_uv_delta_q = 0, so no diff_uv_delta bit and V shares U's deltas.
+        w.put_bit(0); // DeltaQUDc: delta_coded = 0
+        w.put_bit(0); // DeltaQUAc: delta_coded = 0
+    }
     w.put_bit(0); // using_qmatrix = 0
 
     w.put_bit(0); // segmentation_enabled = 0
