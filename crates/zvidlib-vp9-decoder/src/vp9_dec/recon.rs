@@ -321,7 +321,7 @@ fn round_power_of_two_wrapping(value: i32, bits: u32) -> i32 {
 /// [`inverse_transform_add_scalar`] for samples of `bit_depth` bits: the
 /// kernels libvpx's `vp9_highbd_iht*_add` and `vp9_highbd_idct*_add` choose
 /// for the end-of-block position, the same choices the 8-bit decoder makes,
-/// with the transforms of [`highbd_idct1d`].
+/// with the transforms of `vp9_dec::highbd_idct1d`.
 #[allow(clippy::too_many_arguments)]
 pub fn inverse_transform_add_high(
     coefficients: &[i32],
