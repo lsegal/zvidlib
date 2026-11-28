@@ -1,9 +1,9 @@
 //! Windows Media Foundation decoding backed by the active D3D11 video device.
 //!
-//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 and
-//! 10-bit profile 2 (read back from P010 surfaces) for the VP9 factory. D3D11 has no 12-bit VP9
-//! decoder profile. They share the worker thread, the D3D11 device manager and the transform's input
-//! and output loop; a `Bitstream` holds what differs between them.
+//! It decodes H.264 for the H.264 factory, HEVC Main for the HEVC factory, VP8 for the VP8
+//! factory and VP9 profile 0 and 10-bit profile 2 (read back from P010 surfaces) for the VP9
+//! factory. D3D11 has no 12-bit VP9 decoder profile. They share the worker thread, the D3D11
+//! device manager and the transform's input and output loop; a `Bitstream` holds what differs between them.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
     D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_VP8_VLD,
     D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -27,19 +28,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager,
-    IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMFActivate, IMFAttributes, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP80, MFVideoFormat_VP90,
-    MFVideoInterlace_Progressive,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP80,
+    MFVideoFormat_VP90, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -47,6 +48,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use super::avc;
 use super::engine::hvcc::{HvccRecord, split_length_prefixed};
 use super::p016::p016_to_planar;
 use super::planar::{
@@ -54,13 +56,20 @@ use super::planar::{
 };
 use super::readback;
 use crate::{
-    CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits,
-    PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
+    AvcConfigurationRecord, CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error,
+    ErrorKind, FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
+    VideoDimensions, VideoFrame,
 };
 use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames, configured_bit_depth};
 
 pub fn is_available(dimensions: VideoDimensions) -> bool {
     probe(Format::Hevc, dimensions)
+}
+
+/// Whether Media Foundation can decode 8-bit 4:2:0 H.264 in hardware at `dimensions` on this
+/// host.
+pub fn is_h264_available(dimensions: VideoDimensions) -> bool {
+    probe(Format::H264, dimensions)
 }
 
 /// Whether Media Foundation can decode VP8 in hardware at `dimensions` on this host: the
@@ -113,6 +122,23 @@ pub fn create(
     .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
+/// Creates a Media Foundation H.264 decoder configured from `record`'s parameter sets.
+pub fn create_h264(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    record: &AvcConfigurationRecord,
+) -> Result<Box<dyn VideoDecoder>> {
+    HardwareDecoder::spawn(
+        configuration.clone(),
+        *limits,
+        Bitstream::H264 {
+            nal_length_size: record.length_size,
+            parameter_sets: avc::annex_b_parameter_sets(record),
+        },
+    )
+    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
 /// Creates a Media Foundation VP8 decoder whose pictures are converted by `convert`, so the
 /// hardware decoder's output goes through exactly the conversion the software decoder's does.
 pub fn create_vp8(
@@ -157,6 +183,7 @@ pub fn create_vp9(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
+    H264,
     Hevc,
     Vp8,
     Vp9,
@@ -176,6 +203,7 @@ impl Format {
 
     fn name(self) -> &'static str {
         match self {
+            Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Vp8 => "VP8",
             Self::Vp9 | Self::Vp9Profile2 => "VP9",
@@ -184,6 +212,7 @@ impl Format {
 
     fn subtype(self) -> GUID {
         match self {
+            Self::H264 => MFVideoFormat_H264,
             Self::Hevc => MFVideoFormat_HEVC,
             Self::Vp8 => MFVideoFormat_VP80,
             Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
@@ -193,6 +222,7 @@ impl Format {
     /// The D3D11 decoder profile the adapter must expose, and its name.
     fn decoder_profile(self) -> (GUID, &'static str) {
         match self {
+            Self::H264 => (D3D11_DECODER_PROFILE_H264_VLD_NOFGT, "H.264"),
             Self::Hevc => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC Main"),
             Self::Vp8 => (D3D11_DECODER_PROFILE_VP8_VLD, "VP8"),
             Self::Vp9 => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9 profile 0"),
@@ -207,13 +237,21 @@ impl Format {
     fn output(self) -> (DXGI_FORMAT, GUID, &'static str) {
         match self {
             Self::Vp9Profile2 => (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010"),
-            Self::Hevc | Self::Vp8 | Self::Vp9 => (DXGI_FORMAT_NV12, MFVideoFormat_NV12, "NV12"),
+            Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 => {
+                (DXGI_FORMAT_NV12, MFVideoFormat_NV12, "NV12")
+            }
         }
     }
 }
 
 /// What differs between the codecs this backend decodes.
 enum Bitstream {
+    /// Length-prefixed H.264 access units, rewritten to Annex B with the parameter sets ahead of
+    /// every random-access sample. Pictures are converted with [`copy_nv12_to_rgba`].
+    H264 {
+        nal_length_size: usize,
+        parameter_sets: Vec<u8>,
+    },
     /// Length-prefixed HEVC access units, rewritten to Annex B with the parameter sets ahead of
     /// every random-access sample. Pictures are converted with [`copy_nv12_to_rgba`].
     Hevc {
@@ -238,6 +276,7 @@ enum Bitstream {
 impl Bitstream {
     fn format(&self) -> Format {
         match self {
+            Self::H264 { .. } => Format::H264,
             Self::Hevc { .. } => Format::Hevc,
             Self::Vp8 { .. } => Format::Vp8,
             Self::Vp9 { bit_depth, .. } => {
@@ -436,7 +475,7 @@ impl DecoderCore {
         let (device, context) = create_d3d_device()?;
         require_hardware(&device, format, configuration.coded_dimensions)?;
         let transform = create_transform(format)?;
-        if format != Format::Hevc {
+        if !matches!(format, Format::H264 | Format::Hevc) {
             // VP8 and VP9 never reorder, so a decoder that held frames back would return a shown frame
             // from a later sample than the one that coded it. A decoder that does not know the
             // attribute ignores it.
@@ -514,6 +553,18 @@ impl DecoderCore {
         check_canceled(cancellation)?;
         let name = self.name();
         let (data, shown) = match &mut self.bitstream {
+            Bitstream::H264 {
+                nal_length_size,
+                parameter_sets,
+            } => (
+                Cow::Owned(avc::annex_b_sample(
+                    sample,
+                    *nal_length_size,
+                    parameter_sets,
+                    self.limits.max_allocation_bytes,
+                )?),
+                true,
+            ),
             Bitstream::Hevc {
                 nal_length_size,
                 parameter_sets,
@@ -758,7 +809,7 @@ impl DecoderCore {
         let source_subresource = unsafe { dxgi.GetSubresourceIndex() }
             .map_err(|error| windows_error("could not query decoded texture index", error))?;
         match &self.bitstream {
-            Bitstream::Hevc { .. } => copy_nv12_to_rgba(
+            Bitstream::H264 { .. } | Bitstream::Hevc { .. } => copy_nv12_to_rgba(
                 &self._device,
                 &self.context,
                 &source,
@@ -896,10 +947,19 @@ fn require_hardware(
 /// Creates the decoder transform for `format`, which must be synchronous and D3D11-aware.
 fn create_transform(format: Format) -> Result<IMFTransform> {
     match format {
-        Format::Hevc => {
-            let transform =
-                unsafe { CoCreateInstance(&CLSID_MSH265DecoderMFT, None, CLSCTX_INPROC_SERVER) }
-                    .map_err(|error| windows_error("Windows HEVC decoder is unavailable", error))?;
+        Format::H264 | Format::Hevc => {
+            let clsid = if format == Format::H264 {
+                CLSID_MSH264DecoderMFT
+            } else {
+                CLSID_MSH265DecoderMFT
+            };
+            let transform = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|error| {
+                    windows_error(
+                        &format!("Windows {} decoder is unavailable", format.name()),
+                        error,
+                    )
+                })?;
             require_d3d_aware(&transform, format)?;
             Ok(transform)
         }
@@ -1179,21 +1239,41 @@ fn copy_nv12_to_rgba(
     unsafe {
         device
             .CreateTexture2D(&description, None, Some(&mut staging))
-            .map_err(|error| windows_error("could not allocate HEVC readback texture", error))?;
+            .map_err(|error| windows_error("could not allocate readback texture", error))?;
     }
-    let staging = staging.ok_or_else(|| codec("HEVC readback texture was not returned"))?;
+    let staging = staging.ok_or_else(|| codec("readback texture was not returned"))?;
     unsafe {
-        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, source, source_subresource, None);
+        // The decoder's surface is the coded size, rounded up to whole macroblocks or coding
+        // tree blocks (1088 rows for a 1080-row H.264 stream), so only the displayed region is
+        // copied: a whole-surface copy into the smaller staging texture would not fit.
+        let region = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: dimensions.width,
+            bottom: dimensions.height,
+            back: 1,
+        };
+        context.CopySubresourceRegion(
+            &staging,
+            0,
+            0,
+            0,
+            0,
+            source,
+            source_subresource,
+            Some(&region),
+        );
     }
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
         context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|error| windows_error("could not map HEVC readback texture", error))?;
+            .map_err(|error| windows_error("could not map readback texture", error))?;
     }
     if mapped.pData.is_null() {
         unsafe { context.Unmap(&staging, 0) };
-        return Err(codec("mapped HEVC readback texture was null"));
+        return Err(codec("mapped readback texture was null"));
     }
     surface_copy.record(readback::Phase::SurfaceCopy);
     let color_convert = readback::Timer::start();

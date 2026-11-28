@@ -1,0 +1,261 @@
+use super::*;
+use zvidlib_container::{FrameDigest, Mp4DemuxerOptions, VideoDecoderConformanceVector};
+use zvidlib_core::io::MemorySource;
+
+const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/bbb_h264_high_256x140.mp4");
+const FIXTURE_DIGESTS: &str = include_str!("../tests/fixtures/bbb_h264_high_256x140_rgba.sha256");
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    let mut context = Context::from_waker(Waker::noop());
+    let mut future = Box::pin(future);
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+    }
+}
+
+/// The 48-frame High-profile fixture (two 24-frame GOPs with B-frames and B-pyramid) and the
+/// RGBA digest of each of its frames as FFmpeg decodes it.
+fn fixture_vector(hardware: HardwarePreference) -> VideoDecoderConformanceVector {
+    let expected = FIXTURE_DIGESTS
+        .lines()
+        .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
+        .collect::<Vec<_>>();
+    let limits = Limits::default();
+    block_on(VideoDecoderConformanceVector::from_mp4(
+        "H.264 High 256x140 with B-frames",
+        &MemorySource::new(FIXTURE.to_vec()),
+        Mp4DemuxerOptions::default(),
+        1,
+        VideoDecoderConfig {
+            codec: Codec::H264,
+            profile: CodecProfile::H264High,
+            coded_dimensions: VideoDimensions::new(256, 140, &limits).unwrap(),
+            output_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware,
+            configuration: Vec::new(),
+        },
+        &expected,
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_fixture_reorders_its_b_frames() {
+    let vector = fixture_vector(HardwarePreference::Prefer);
+    assert_eq!(vector.samples.len(), 48);
+    assert_eq!(vector.expected_frames.len(), 48);
+    // Decode order differs from presentation order, which is what makes `get(n)` on this track
+    // a test of the backends' reordering rather than of a straight walk.
+    assert!(
+        vector
+            .samples
+            .iter()
+            .enumerate()
+            .any(|(index, sample)| sample.presentation_index.0 != index as u64)
+    );
+    let random_access = vector
+        .samples
+        .iter()
+        .filter(|sample| sample.random_access)
+        .count();
+    assert_eq!(random_access, 2);
+}
+
+#[test]
+fn capability_classifies_codec_profile_and_configuration() {
+    let factory = native_h264_video_decoder_factory();
+    let base = fixture_vector(HardwarePreference::Prefer).configuration;
+
+    let mut other = base.clone();
+    other.codec = Codec::Hevc;
+    other.profile = CodecProfile::HevcMain;
+    assert_eq!(factory.capability(&other), CodecSupport::UnsupportedCodec);
+
+    let mut other = base.clone();
+    other.profile = CodecProfile::HevcMain;
+    assert_eq!(factory.capability(&other), CodecSupport::UnsupportedProfile);
+
+    let invalid = |configuration: &VideoDecoderConfig| {
+        matches!(
+            factory.capability(configuration),
+            CodecSupport::InvalidConfiguration { .. }
+        )
+    };
+    let mut other = base.clone();
+    other.output_format = PixelFormat::Gray8;
+    assert!(invalid(&other));
+    let mut other = base.clone();
+    other.color_range = ColorRange::Full;
+    assert!(invalid(&other));
+    let mut other = base.clone();
+    other.configuration = vec![0, 0, 0, 8, b'a', b'v', b'c', b'C'];
+    assert!(invalid(&other));
+    // A High stream is not decodable by a decoder opened for Main.
+    let mut other = base.clone();
+    other.profile = CodecProfile::H264Main;
+    assert!(invalid(&other));
+
+    // There is no software decoder to avoid hardware with.
+    let mut avoid = base.clone();
+    avoid.hardware = HardwarePreference::Avoid;
+    assert_eq!(
+        factory.capability(&avoid),
+        CodecSupport::HardwareUnavailable
+    );
+    let error = factory
+        .create(&avoid, &Limits::default())
+        .err()
+        .expect("H.264 has no software decoder");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+    // Whatever the host, `Prefer` and `Require` agree with what `create` does.
+    for hardware in [HardwarePreference::Prefer, HardwarePreference::Require] {
+        let mut configuration = base.clone();
+        configuration.hardware = hardware;
+        let created = factory.create(&configuration, &Limits::default());
+        match factory.capability(&configuration) {
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware,
+            } => assert!(created.is_ok(), "{hardware:?}: {:?}", created.err()),
+            CodecSupport::HardwareUnavailable => {
+                assert_eq!(
+                    created.err().expect("no backend").kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+            other => panic!("{hardware:?}: unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn create_refuses_what_capability_refuses() {
+    let factory = native_h264_video_decoder_factory();
+    let base = fixture_vector(HardwarePreference::Prefer).configuration;
+    let limits = Limits::default();
+
+    let mut other = base.clone();
+    other.codec = Codec::Vp9;
+    assert_eq!(
+        factory.create(&other, &limits).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    let mut other = base.clone();
+    other.profile = CodecProfile::Av1Main;
+    assert_eq!(
+        factory.create(&other, &limits).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    let mut other = base.clone();
+    other.color_range = ColorRange::Full;
+    assert_eq!(
+        factory.create(&other, &limits).err().unwrap().kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut other = base.clone();
+    other.configuration.truncate(12);
+    assert_eq!(
+        factory.create(&other, &limits).err().unwrap().kind(),
+        ErrorKind::MalformedMedia
+    );
+    let tight = Limits {
+        max_allocation_bytes: 8,
+        ..Limits::default()
+    };
+    assert_eq!(
+        factory.create(&base, &tight).err().unwrap().kind(),
+        ErrorKind::ResourceLimit
+    );
+}
+
+/// Every hardware backend this host has must return FFmpeg's pictures for every frame of the
+/// fixture, through `ExactFrameReader`'s sequential, reverse and alternating walks, and from a
+/// fresh reader for each frame. The reference digests are FFmpeg's bit-exact `yuv420p` decode,
+/// converted with the fixed BT.601 integer conversion every backend uses, so a backend must
+/// match them exactly. A backend the host lacks is skipped with the reason.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    target_os = "macos"
+))]
+#[test]
+fn each_hardware_backend_matches_ffmpeg_and_seeks_exactly() {
+    use crate::{CancellationToken, ExactFrameReader, FrameIndex};
+    use zvidlib_container::verify_video_decoder_conformance;
+
+    type Create =
+        fn(&VideoDecoderConfig, &Limits, &AvcConfigurationRecord) -> Result<Box<dyn VideoDecoder>>;
+
+    struct Backend(Create);
+
+    impl VideoDecoderFactory for Backend {
+        fn capability(&self, _configuration: &VideoDecoderConfig) -> CodecSupport {
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware,
+            }
+        }
+
+        fn create(
+            &self,
+            configuration: &VideoDecoderConfig,
+            limits: &Limits,
+        ) -> Result<Box<dyn VideoDecoder>> {
+            let record = AvcConfigurationRecord::parse(&configuration.configuration)?;
+            (self.0)(configuration, limits, &record)
+        }
+    }
+
+    let backends: [(&str, Create); _] = [
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        ("NVDEC", zvidlib_hardware::nvdec::create_h264),
+        #[cfg(all(feature = "hardware", windows))]
+        (
+            "Media Foundation",
+            zvidlib_hardware::windows_mf::create_h264,
+        ),
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        ("VideoToolbox", zvidlib_hardware::videotoolbox::create_h264),
+    ];
+
+    let limits = Limits::default();
+    let vector = fixture_vector(HardwarePreference::Require);
+    let cancellation = CancellationToken::new();
+    for (name, create) in backends {
+        let factory = Backend(create);
+        if let Err(error) = factory.create(&vector.configuration, &limits) {
+            eprintln!("skipping {name}: hardware H.264 decoding unavailable: {error}");
+            continue;
+        }
+        let report = verify_video_decoder_conformance(&factory, &vector, limits)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(report.frames_verified, 3 * 48, "{name}");
+        for expected in &vector.expected_frames {
+            let mut reader = ExactFrameReader::new(
+                &factory,
+                vector.configuration.clone(),
+                vector.samples.clone(),
+                limits,
+            )
+            .unwrap();
+            let index = expected.presentation_index;
+            let frame = reader
+                .get(FrameIndex(index.0), &cancellation)
+                .unwrap_or_else(|error| panic!("{name} frame {}: {error}", index.0));
+            assert_eq!(
+                FrameDigest::from_frame(&frame).unwrap(),
+                expected.digest,
+                "{name} frame {} from a fresh reader",
+                index.0
+            );
+        }
+        eprintln!("{name}: every H.264 frame matches FFmpeg");
+    }
+}

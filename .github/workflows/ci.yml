@@ -137,6 +137,7 @@ jobs:
               - '!src/native_audio.rs'
               - '!src/native_audio/**'
               - '!crates/zvidlib-hardware/src/annexb.rs'
+              - '!crates/zvidlib-hardware/src/avc.rs'
               - '!crates/zvidlib-hardware/src/nvdec.rs'
               - '!crates/zvidlib-hardware/src/planar.rs'
               - '!crates/zvidlib-hardware/src/readback.rs'
@@ -195,6 +196,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-decoder/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
               - 'crates/zvidlib-hevc-decoder/**'
@@ -267,6 +269,18 @@ jobs:
               - 'examples/media/**'
             zvidlib-core:
               - 'crates/zvidlib-core/**'
+            zvidlib-h264-decoder:
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-build/**'
+              - 'crates/zvidlib-color/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-decoder/**'
+              - 'crates/zvidlib-hardware/**'
+              - 'crates/zvidlib-hevc-syntax/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
+              - 'crates/zvidlib-vp9-syntax/**'
             zvidlib-hardware:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-build/**'
@@ -411,6 +425,7 @@ jobs:
             zvidlib-color
             zvidlib-container
             zvidlib-core
+            zvidlib-h264-decoder
             zvidlib-hardware
             zvidlib-hevc
             zvidlib-hevc-decoder
@@ -480,10 +495,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
-          for feature in av1-decoder av1-encoder vp8-decoder vp8-encoder vp9-decoder vp9-encoder \
-            hevc-decoder hevc-encoder opus-decoder opus-encoder \
+          for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            av1 vp8 vp9 hevc opus vorbis aac all; do
+            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
               cargo clippy -p zvidlib --all-targets --no-default-features \
@@ -492,7 +507,7 @@ jobs:
             done
           done
           cargo clippy -p zvidlib-vp8 -p zvidlib-vp9-decoder -p zvidlib-vp9-encoder \
-            -p zvidlib-hevc-decoder -p zvidlib-hevc-encoder \
+            -p zvidlib-hevc-decoder -p zvidlib-hevc-encoder -p zvidlib-h264-decoder \
             --all-targets --no-default-features -- -D warnings
       # `criterion_baseline.py` is where a benchmark regression threshold is
       # justified from, and it runs in a job that takes two hours to reach it.
@@ -557,10 +572,10 @@ jobs:
       - name: Check each codec feature on its own for WebAssembly
         run: |
           set -euo pipefail
-          for feature in "" av1-decoder av1-encoder vp8-decoder vp8-encoder vp9-decoder vp9-encoder \
-            hevc-decoder hevc-encoder opus-decoder opus-encoder \
+          for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
+            vp9-decoder vp9-encoder hevc-decoder hevc-encoder opus-decoder opus-encoder \
             vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            av1 vp8 vp9 hevc opus vorbis aac all; do
+            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
               --no-default-features --features "web $feature"
@@ -1208,6 +1223,7 @@ jobs:
           targets zvidlib-color
           targets zvidlib-container
           targets zvidlib-core
+          targets zvidlib-h264-decoder
           targets zvidlib-hardware
           targets zvidlib-hevc
           targets zvidlib-hevc-decoder
