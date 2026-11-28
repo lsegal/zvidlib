@@ -14,10 +14,12 @@
 //! Every kernel here is a lane-by-lane transliteration of the scalar routine it
 //! replaces, so the two produce identical output rather than merely similar
 //! output. Where the scalar reference accumulates in `i64`, the vector kernel
-//! either proves the `i32` range is sufficient for 8-bit input (the filters) or
-//! range-checks its input and defers to the scalar path when the check fails
-//! (the transforms; see `transforms::WHT_INPUT_LIMIT` and
-//! `transforms::input_limit`). Positions whose taps would need edge
+//! either proves the `i32` range is sufficient for 8-bit input (the filters and
+//! the specification-exact inverse transform in `itx`, whose input the
+//! dequantizer clamps to 16 bits) or range-checks its input and defers to the
+//! scalar path when the check fails (the WHT and the forward transforms; see
+//! `transforms::WHT_INPUT_LIMIT` and `av1_encoder::transform::input_limit`).
+//! Positions whose taps would need edge
 //! clamping stay on the scalar path as well, so the vector kernels never read
 //! outside a plane. `tests/av1_simd.rs` asserts equality against the scalar
 //! path for every instruction set the host supports.
