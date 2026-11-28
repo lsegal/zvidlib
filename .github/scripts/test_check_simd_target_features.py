@@ -12,6 +12,8 @@ for, in a form that runs on every CI host rather than only the x86_64 one.
 from __future__ import annotations
 
 import io
+import pathlib
+import tempfile
 import unittest
 
 import check_simd_target_features as checker
@@ -214,9 +216,6 @@ class CheckTest(unittest.TestCase):
     """`check`'s exit statuses, which are what CI acts on."""
 
     def _run(self, body: str) -> int:
-        import pathlib
-        import tempfile
-
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "crate.s"
             path.write_text(body, encoding="utf-8")
@@ -233,6 +232,47 @@ class CheckTest(unittest.TestCase):
 
     def test_a_missing_file_is_an_error(self):
         self.assertEqual(checker.main(["check", "--asm", "/nonexistent/crate.s"]), 2)
+
+
+class EmittedAssemblyTest(unittest.TestCase):
+    def _touch(self, root, relative):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+        return path
+
+    def test_finds_assembly_in_the_flat_deps_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            emitted = self._touch(root, "release/deps/zvidlib_color-0123.s")
+            self.assertEqual(checker.emitted_assembly(root, None), [emitted])
+
+    def test_finds_assembly_in_the_per_unit_build_layout(self):
+        # Cargo 1.100 writes each unit's output under build/<package>/<hash>/out.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            emitted = self._touch(
+                root, "release/build/zvidlib-color/0123/out/zvidlib_color-0123.s"
+            )
+            self.assertEqual(checker.emitted_assembly(root, None), [emitted])
+
+    def test_looks_under_the_target_triple(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self._touch(root, "release/deps/zvidlib_color-0123.s")
+            emitted = self._touch(
+                root,
+                "x86_64-unknown-linux-gnu/release/build/zvidlib-vp8/4567/out/zvidlib_vp8-4567.s",
+            )
+            self.assertEqual(
+                checker.emitted_assembly(root, "x86_64-unknown-linux-gnu"), [emitted]
+            )
+
+    def test_ignores_assembly_from_other_crates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self._touch(root, "release/build/cfg-if/89ab/out/cfg_if-89ab.s")
+            self.assertEqual(checker.emitted_assembly(root, None), [])
 
 
 if __name__ == "__main__":

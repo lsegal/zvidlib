@@ -172,23 +172,22 @@ fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
     if _configuration.profile != CodecProfile::Vp9Profile0 {
         return false;
     }
-    #[cfg(all(
-        feature = "hardware",
-        any(windows, target_os = "linux"),
-        target_pointer_width = "64"
-    ))]
-    if zvidlib_hardware::nvdec::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", windows))]
-    if zvidlib_hardware::windows_mf::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", target_os = "macos"))]
-    if zvidlib_hardware::videotoolbox_vp9::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    false
+    // The probes for the backends this target builds, in preference order.
+    let backends: &[fn(VideoDimensions) -> bool] = &[
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        zvidlib_hardware::nvdec::is_vp9_available,
+        #[cfg(all(feature = "hardware", windows))]
+        zvidlib_hardware::windows_mf::is_vp9_available,
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        zvidlib_hardware::videotoolbox_vp9::is_vp9_available,
+    ];
+    backends
+        .iter()
+        .any(|is_available| is_available(_configuration.coded_dimensions))
 }
 
 /// Creates the first hardware decoder that accepts the configuration, in the

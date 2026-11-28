@@ -52,9 +52,9 @@ fn floor1_pack(info: &InfoFloor1, opb: &mut OggPackBuffer) {
     let maxposit = info.postlist[1];
     let mut maxclass = -1;
     opb.write(info.partitions as u32, 5);
-    for j in 0..info.partitions as usize {
-        opb.write(info.partitionclass[j] as u32, 4);
-        maxclass = maxclass.max(info.partitionclass[j]);
+    for &class in &info.partitionclass[..info.partitions as usize] {
+        opb.write(class as u32, 4);
+        maxclass = maxclass.max(class);
     }
     for j in 0..(maxclass + 1) as usize {
         opb.write((info.class_dim[j] - 1) as u32, 3);
@@ -62,8 +62,8 @@ fn floor1_pack(info: &InfoFloor1, opb: &mut OggPackBuffer) {
         if info.class_subs[j] != 0 {
             opb.write(info.class_book[j] as u32, 8);
         }
-        for k in 0..(1usize << info.class_subs[j]) {
-            opb.write((info.class_subbook[j][k] + 1) as u32, 8);
+        for &book in &info.class_subbook[j][..1usize << info.class_subs[j]] {
+            opb.write((book + 1) as u32, 8);
         }
     }
     opb.write((info.mult - 1) as u32, 2);
@@ -88,8 +88,8 @@ fn res0_pack(info: &InfoResidue0, opb: &mut OggPackBuffer) {
     opb.write((info.grouping - 1) as u32, 24);
     opb.write((info.partitions - 1) as u32, 6);
     opb.write(info.groupbook as u32, 8);
-    for j in 0..info.partitions as usize {
-        let ss = info.secondstages[j] as u32;
+    for &stages in &info.secondstages[..info.partitions as usize] {
+        let ss = stages as u32;
         if ilog(ss) > 3 {
             opb.write(ss, 3);
             opb.write(1, 1);
@@ -99,8 +99,8 @@ fn res0_pack(info: &InfoResidue0, opb: &mut OggPackBuffer) {
         }
         acc += ss.count_ones() as usize;
     }
-    for j in 0..acc {
-        opb.write(info.booklist[j] as u32, 8);
+    for &book in &info.booklist[..acc] {
+        opb.write(book as u32, 8);
     }
 }
 
@@ -125,8 +125,8 @@ fn mapping0_pack(channels: i32, info: &InfoMapping0, opb: &mut OggPackBuffer) {
     }
     opb.write(0, 2);
     if info.submaps > 1 {
-        for i in 0..channels as usize {
-            opb.write(info.chmuxlist[i] as u32, 4);
+        for &mux in &info.chmuxlist[..channels as usize] {
+            opb.write(mux as u32, 4);
         }
     }
     for i in 0..info.submaps as usize {
