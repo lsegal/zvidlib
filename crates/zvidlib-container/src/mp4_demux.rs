@@ -34,12 +34,63 @@ impl Default for Mp4DemuxerOptions {
 }
 
 /// Decoder configuration extracted from an AAC `mp4a` / `esds` description.
+///
+/// AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (SBR and parametric stereo) are
+/// accepted. For HE-AAC, `sample_rate` and `channels` are the decoded output's:
+/// SBR doubles the core's sample rate, and parametric stereo turns its mono
+/// core into stereo.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AacTrackConfig {
+    /// The audio object type the stream is identified by, as in its
+    /// `mp4a.40.N` codec string: 2 for AAC-LC, 5 for HE-AAC v1 and 29 for
+    /// HE-AAC v2.
     pub audio_object_type: u8,
+    /// The decoded sample rate.
     pub sample_rate: u32,
+    /// The decoded channel count.
     pub channels: u16,
+    /// The `AudioSpecificConfig` to configure a decoder with. An implicitly
+    /// signaled HE-AAC stream's is made explicit, so it names SBR and PS.
     pub audio_specific_config: Vec<u8>,
+}
+
+impl AacTrackConfig {
+    /// Whether the stream carries spectral band replication: HE-AAC v1 or v2.
+    pub fn has_sbr(&self) -> bool {
+        matches!(self.audio_object_type, 5 | 29)
+    }
+
+    /// Whether the stream carries parametric stereo: HE-AAC v2.
+    pub fn has_ps(&self) -> bool {
+        self.audio_object_type == 29
+    }
+
+    /// The PCM frames each access unit decodes to: 1024 for AAC-LC, and 2048
+    /// for HE-AAC, whose SBR doubles the core's sample rate (1024 again for
+    /// the rare downsampled SBR, which does not).
+    pub fn frame_length(&self) -> u32 {
+        if self.sample_rate == self.core_sample_rate().saturating_mul(2) {
+            2048
+        } else {
+            1024
+        }
+    }
+
+    /// The AAC-LC core's sample rate: `sample_rate`, or half of it for
+    /// HE-AAC, whose SBR doubles it.
+    pub fn core_sample_rate(&self) -> u32 {
+        if !self.has_sbr() {
+            return self.sample_rate;
+        }
+        AudioSpecificConfig::parse(&self.audio_specific_config)
+            .map_or(self.sample_rate, |config| config.core_sample_rate)
+    }
+
+    /// The AAC-LC core's channel count: `channels`, or one for HE-AAC v2,
+    /// whose parametric stereo turns a mono core into stereo.
+    pub fn core_channels(&self) -> u16 {
+        if self.has_ps() { 1 } else { self.channels }
+    }
 }
 
 /// Parsed MP4 movie metadata and indexes.

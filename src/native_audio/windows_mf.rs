@@ -1,4 +1,5 @@
-//! Windows Media Foundation AAC-LC backend for [`super::NativeAacDecoder`].
+//! Windows Media Foundation AAC backend for [`super::NativeAacDecoder`]: AAC-LC,
+//! HE-AAC v1 and HE-AAC v2.
 //!
 //! Decodes through Microsoft's AAC decoder MFT, a synchronous transform that
 //! takes raw AAC access units (`MF_MT_AAC_PAYLOAD_TYPE` 0) configured from the
@@ -28,9 +29,9 @@ use crate::{AacTrackConfig, Error, ErrorKind, Result};
 /// `AudioSpecificConfig` in the user data is what describes the stream.
 const PROFILE_LEVEL_UNSPECIFIED: u16 = 0xfe;
 
-/// The output buffer to offer when the MFT names no size: a 1024-frame stereo
-/// access unit of `f32` is 8 KiB, and this leaves room for twice that.
-const MIN_OUTPUT_BYTES: u32 = 16_384;
+/// The output buffer to offer when the MFT names no size: a 2048-frame stereo
+/// HE-AAC access unit of `f32` is 16 KiB, and this leaves room for twice that.
+const MIN_OUTPUT_BYTES: u32 = 32_768;
 
 pub(super) struct Decoder {
     transform: IMFTransform,
@@ -233,6 +234,9 @@ fn find_transform() -> Result<IMFTransform> {
     }
 }
 
+/// The MFT's AAC input type. For HE-AAC it gives the AAC-LC core's sample
+/// rate and channel count, before SBR doubles the one and parametric stereo
+/// the other, and the `AudioSpecificConfig` names the extensions.
 fn aac_type(config: &AacTrackConfig) -> Result<IMFMediaType> {
     let user_data = heaac_user_data(&config.audio_specific_config);
     unsafe {
@@ -242,10 +246,10 @@ fn aac_type(config: &AacTrackConfig) -> Result<IMFMediaType> {
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
             .and_then(|()| media_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC))
             .and_then(|()| {
-                media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, config.sample_rate)
+                media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, config.core_sample_rate())
             })
             .and_then(|()| {
-                media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(config.channels))
+                media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(config.core_channels()))
             })
             // Payload type 0 is raw access units, which is what an MP4 sample
             // carries.

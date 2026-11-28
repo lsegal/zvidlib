@@ -243,6 +243,7 @@ aac-decoder = [
     "dep:zvidlib-aac-encoder",
     "dep:symphonia-codec-aac",
     "dep:symphonia-core",
+    "dep:rusty_aac",
     "dep:windows",
 ]
 aac-encoder = ["dep:zvidlib-aac-encoder"]
@@ -371,7 +372,10 @@ cpal = "0.15.3"
 # Native AAC decoding where the operating system has no AAC decoder of its own:
 # macOS decodes through AudioToolbox and Windows through Media Foundation, so
 # only Linux and the other native targets carry Symphonia's (issue #561).
+# Symphonia has no SBR or parametric stereo, so HE-AAC decodes through
+# `rusty_aac` there (issue #702); its SIMD kernels are left out.
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "macos", windows)))'.dependencies]
+rusty_aac = { version = "2.3.0", default-features = false, optional = true }
 symphonia-codec-aac = { version = "0.5.5", optional = true }
 symphonia-core = { workspace = true, optional = true }
 
