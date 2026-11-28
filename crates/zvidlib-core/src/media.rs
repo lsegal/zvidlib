@@ -47,8 +47,8 @@ pub enum Codec {
     /// entries and `crate::mp4::Mp4Muxer` writes `avc1`, with an `avcC` box
     /// (see [`crate::AvcConfigurationRecord`]) as the decoder configuration.
     /// `crate::native_h264_video_decoder_factory` decodes it through the
-    /// platform's hardware decoder or in pure Rust; no encoder factory accepts
-    /// it.
+    /// platform's hardware decoder or in pure Rust, and
+    /// `crate::native_h264_video_encoder_factory` encodes it.
     H264,
     Hevc,
     Av1,

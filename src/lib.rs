@@ -341,6 +341,11 @@ pub use vp9_decoder::native_vp9_video_decoder_factory;
 #[cfg(feature = "h264-decoder")]
 #[doc(inline)]
 pub use zvidlib_h264_decoder::native_h264_video_decoder_factory;
+// The browser build has no platform encoders, so its H.264 encoder factory is
+// the pure-Rust one alone.
+#[cfg(all(feature = "h264-encoder", target_arch = "wasm32"))]
+#[doc(inline)]
+pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;
 #[cfg(feature = "hevc-decoder")]
 #[doc(inline)]
 pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;

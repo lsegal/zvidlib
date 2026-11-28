@@ -1,0 +1,210 @@
+//! The 4x4 integer transform, its Hadamard DC transforms, quantization, and
+//! the normative scaling and inverse transform (H.264 section 8.5.12) the
+//! encoder reconstructs with, so its reference pictures are the decoder's.
+
+use crate::tables::{DEQUANT_V, QUANT_MF, coefficient_class};
+
+/// The largest magnitude a coefficient level is clamped to: the largest CAVLC
+/// can code with `level_prefix` at most 15, as Baseline requires.
+pub(crate) const MAX_LEVEL: i32 = 2063;
+
+/// Forward core transform `Cf X Cf^T` of a 4x4 residual in raster order.
+pub(crate) fn forward_4x4(block: &mut [i32; 16]) {
+    for row in block.chunks_exact_mut(4) {
+        let (s03, d03) = (row[0] + row[3], row[0] - row[3]);
+        let (s12, d12) = (row[1] + row[2], row[1] - row[2]);
+        row[0] = s03 + s12;
+        row[1] = 2 * d03 + d12;
+        row[2] = s03 - s12;
+        row[3] = d03 - 2 * d12;
+    }
+    for x in 0..4 {
+        let (a, b, c, d) = (block[x], block[4 + x], block[8 + x], block[12 + x]);
+        let (s03, d03) = (a + d, a - d);
+        let (s12, d12) = (b + c, b - c);
+        block[x] = s03 + s12;
+        block[4 + x] = 2 * d03 + d12;
+        block[8 + x] = s03 - s12;
+        block[12 + x] = d03 - 2 * d12;
+    }
+}
+
+/// The 4x4 Walsh-Hadamard transform, unnormalized; it is its own inverse up
+/// to a factor of 16.
+pub(crate) fn hadamard_4x4(block: &mut [i32; 16]) {
+    for row in block.chunks_exact_mut(4) {
+        let (s01, d01) = (row[0] + row[1], row[0] - row[1]);
+        let (s23, d23) = (row[2] + row[3], row[2] - row[3]);
+        row[0] = s01 + s23;
+        row[1] = s01 - s23;
+        row[2] = d01 - d23;
+        row[3] = d01 + d23;
+    }
+    for x in 0..4 {
+        let (a, b, c, d) = (block[x], block[4 + x], block[8 + x], block[12 + x]);
+        let (s01, d01) = (a + b, a - b);
+        let (s23, d23) = (c + d, c - d);
+        block[x] = s01 + s23;
+        block[4 + x] = s01 - s23;
+        block[8 + x] = d01 - d23;
+        block[12 + x] = d01 + d23;
+    }
+}
+
+/// The 2x2 Hadamard transform of chroma DC, `[c0 c1; c2 c3]` in raster order.
+pub(crate) fn hadamard_2x2(block: &mut [i32; 4]) {
+    let [a, b, c, d] = *block;
+    *block = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d];
+}
+
+/// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed.
+fn quantize(value: i32, mf: i32, offset: i32, shift: u32) -> i32 {
+    let magnitude =
+        ((i64::from(value.unsigned_abs()) * i64::from(mf) + i64::from(offset)) >> shift) as i32;
+    let magnitude = magnitude.min(MAX_LEVEL);
+    if value < 0 { -magnitude } else { magnitude }
+}
+
+/// The rounding offset as a fraction of the quantizer step: a third for intra
+/// blocks, a sixth for inter blocks, as the reference encoder uses.
+pub(crate) fn rounding(qbits: u32, intra: bool) -> i32 {
+    let step = 1i32 << qbits;
+    if intra { step / 3 } else { step / 6 }
+}
+
+/// Quantizes the coefficients of a transformed 4x4 block in place, skipping
+/// the DC coefficient when `skip_dc` (it is coded separately).
+pub(crate) fn quantize_4x4(block: &mut [i32; 16], qp: u8, intra: bool, skip_dc: bool) {
+    let qbits = 15 + u32::from(qp / 6);
+    let offset = rounding(qbits, intra);
+    let mf = &QUANT_MF[usize::from(qp % 6)];
+    for (raster, value) in block.iter_mut().enumerate() {
+        if skip_dc && raster == 0 {
+            continue;
+        }
+        *value = quantize(*value, mf[coefficient_class(raster)], offset, qbits);
+    }
+}
+
+/// Quantizes a Hadamard-transformed luma or chroma DC array, whose step is
+/// twice the AC one.
+pub(crate) fn quantize_dc(values: &mut [i32], qp: u8, intra: bool) {
+    let qbits = 15 + u32::from(qp / 6);
+    let offset = rounding(qbits, intra) * 2;
+    let mf = QUANT_MF[usize::from(qp % 6)][0];
+    for value in values {
+        *value = quantize(*value, mf, offset, qbits + 1);
+    }
+}
+
+/// Scales coefficient levels back (section 8.5.12.1) with flat scaling
+/// lists, leaving the DC coefficient untouched when `skip_dc`.
+pub(crate) fn dequantize_4x4(block: &mut [i32; 16], qp: u8, skip_dc: bool) {
+    let shift = u32::from(qp / 6);
+    let v = &DEQUANT_V[usize::from(qp % 6)];
+    for (raster, value) in block.iter_mut().enumerate() {
+        if skip_dc && raster == 0 {
+            continue;
+        }
+        *value = (*value * v[coefficient_class(raster)]) << shift;
+    }
+}
+
+/// Inverse transform and scaling of Intra16x16 luma DC levels (section
+/// 8.5.10), in spatial raster order of the macroblock's 4x4 blocks.
+pub(crate) fn dequantize_luma_dc(levels: &mut [i32; 16], qp: u8) {
+    hadamard_4x4(levels);
+    let scale = 16 * DEQUANT_V[usize::from(qp % 6)][0];
+    let q6 = u32::from(qp / 6);
+    for value in levels.iter_mut() {
+        *value = if q6 >= 6 {
+            (*value * scale) << (q6 - 6)
+        } else {
+            (*value * scale + (1 << (5 - q6))) >> (6 - q6)
+        };
+    }
+}
+
+/// Inverse transform and scaling of 4:2:0 chroma DC levels (section 8.5.11).
+pub(crate) fn dequantize_chroma_dc(levels: &mut [i32; 4], qp: u8) {
+    hadamard_2x2(levels);
+    let scale = 16 * DEQUANT_V[usize::from(qp % 6)][0];
+    let q6 = u32::from(qp / 6);
+    for value in levels.iter_mut() {
+        *value = ((*value * scale) << q6) >> 5;
+    }
+}
+
+/// The normative inverse transform (section 8.5.12.2), returning the residual
+/// `(h + 32) >> 6`.
+pub(crate) fn inverse_4x4(block: &mut [i32; 16]) {
+    for row in block.chunks_exact_mut(4) {
+        let e0 = row[0] + row[2];
+        let e1 = row[0] - row[2];
+        let e2 = (row[1] >> 1) - row[3];
+        let e3 = row[1] + (row[3] >> 1);
+        row[0] = e0 + e3;
+        row[1] = e1 + e2;
+        row[2] = e1 - e2;
+        row[3] = e0 - e3;
+    }
+    for x in 0..4 {
+        let (a, b, c, d) = (block[x], block[4 + x], block[8 + x], block[12 + x]);
+        let e0 = a + c;
+        let e1 = a - c;
+        let e2 = (b >> 1) - d;
+        let e3 = b + (d >> 1);
+        block[x] = (e0 + e3 + 32) >> 6;
+        block[4 + x] = (e1 + e2 + 32) >> 6;
+        block[8 + x] = (e1 - e2 + 32) >> 6;
+        block[12 + x] = (e0 - e3 + 32) >> 6;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantization_round_trips_a_residual_within_the_step() {
+        let mut residual = [0i32; 16];
+        for (i, value) in residual.iter_mut().enumerate() {
+            *value = (i as i32 * 7 % 23) - 11;
+        }
+        for qp in [0u8, 10, 20, 28] {
+            let mut block = residual;
+            forward_4x4(&mut block);
+            quantize_4x4(&mut block, qp, true, false);
+            dequantize_4x4(&mut block, qp, false);
+            inverse_4x4(&mut block);
+            let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+            for (a, b) in block.iter().zip(&residual) {
+                assert!(
+                    f64::from((a - b).abs()) <= step.max(1.0) * 1.5,
+                    "qp {qp}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hadamard_is_its_own_inverse_up_to_sixteen() {
+        let original: [i32; 16] = std::array::from_fn(|i| i as i32 * 3 - 20);
+        let mut block = original;
+        hadamard_4x4(&mut block);
+        hadamard_4x4(&mut block);
+        for (a, b) in block.iter().zip(&original) {
+            assert_eq!(*a, b * 16);
+        }
+    }
+
+    #[test]
+    fn levels_are_clamped_to_what_cavlc_can_code() {
+        let mut block = [0i32; 16];
+        block[0] = 1 << 24;
+        block[1] = -(1 << 24);
+        quantize_4x4(&mut block, 0, true, false);
+        assert_eq!(block[0], MAX_LEVEL);
+        assert_eq!(block[1], -MAX_LEVEL);
+    }
+}
