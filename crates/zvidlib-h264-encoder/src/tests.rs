@@ -174,4 +174,108 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
         encode_and_compare(64, 48, 8, 100, qp);
     }
     encode_and_compare(70, 38, 10, 4, 22);
+    // Deblocking strengths in every range: key frames, then P frames, at
+    // quantizers where the filter is off (below 16), weak and strong.
+    for qp in [15, 20, 30, 36, 45] {
+        encode_and_compare(96, 64, 3, 1, qp);
+        encode_and_compare(96, 64, 6, 6, qp);
+    }
+}
+
+#[test]
+fn deblocking_changes_the_reference() {
+    let (width, height) = (64, 48);
+    let mut on = FrameEncoder::new(4, 3);
+    let mut off = FrameEncoder::new(4, 3).without_deblocking();
+    for index in 0..3 {
+        let source = moving_picture(width, height, index);
+        let (filtered, _) = on.encode(&source, index == 0, 36);
+        let (unfiltered, _) = off.encode(&source, index == 0, 36);
+        if index == 0 {
+            // The filter runs after intra prediction, so a key frame codes
+            // the same macroblocks either way; only the slice header differs.
+            assert_ne!(filtered, unfiltered);
+        }
+        assert_ne!(
+            on.reference().unwrap().y.data,
+            off.reference().unwrap().y.data,
+            "frame {index}"
+        );
+    }
+}
+
+/// Bits and mean luma PSNR against the source of `frames` pictures coded
+/// with one key frame at `qp`, with or without deblocking.
+fn rate_and_psnr(
+    width: usize,
+    height: usize,
+    frames: usize,
+    qp: u8,
+    deblocking: bool,
+) -> (f64, f64) {
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    if !deblocking {
+        encoder = encoder.without_deblocking();
+    }
+    let (mut bits, mut psnr) = (0usize, 0.0);
+    for index in 0..frames {
+        let source = moving_picture(width, height, index);
+        let (nal, _) = encoder.encode(&source, index == 0, qp);
+        bits += nal.len() * 8;
+        let recon = encoder.reference().expect("reconstruction");
+        let error: f64 = source
+            .y
+            .data
+            .iter()
+            .zip(&recon.y.data)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / source.y.data.len() as f64;
+        psnr += 10.0 * (255.0f64 * 255.0 / error.max(1e-3)).log10();
+    }
+    (bits as f64, psnr / frames as f64)
+}
+
+/// PSNR at `bits` on the rate-distortion curve through `points` (sorted by
+/// rate), interpolating linearly in the logarithm of the rate.
+fn psnr_at(points: &[(f64, f64)], bits: f64) -> f64 {
+    let pair = points
+        .windows(2)
+        .find(|pair| pair[0].0 <= bits && bits <= pair[1].0)
+        .expect("the rate lies on the curve");
+    let ((r0, p0), (r1, p1)) = (pair[0], pair[1]);
+    let t = (bits.ln() - r0.ln()) / (r1.ln() - r0.ln());
+    p0 + t * (p1 - p0)
+}
+
+#[test]
+fn deblocking_raises_psnr_at_equal_bitrate() {
+    let curve = |deblocking: bool| -> Vec<(f64, f64)> {
+        let mut points: Vec<(f64, f64)> = (20..=50)
+            .step_by(3)
+            .map(|qp| rate_and_psnr(128, 96, 12, qp, deblocking))
+            .collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        points
+    };
+    let (on, off) = (curve(true), curve(false));
+    let low = on[0].0.max(off[0].0);
+    let high = on[on.len() - 1].0.min(off[off.len() - 1].0);
+    let mut gains = Vec::new();
+    for step in 0..=10 {
+        let bits = low * (high / low).powf(f64::from(step) / 10.0);
+        let gain = psnr_at(&on, bits) - psnr_at(&off, bits);
+        assert!(
+            gain > -0.05,
+            "deblocking lost {:.2} dB at {bits:.0} bits",
+            -gain
+        );
+        gains.push(gain);
+    }
+    // Blocking is worst, and the filter helps most, at the lowest rates.
+    assert!(
+        gains[0] > 0.5,
+        "only {:.2} dB gained at the lowest rate",
+        gains[0]
+    );
 }
