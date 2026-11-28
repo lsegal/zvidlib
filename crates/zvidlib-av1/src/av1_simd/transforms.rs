@@ -3,9 +3,9 @@
 //! Covers the lossless 4x4 Walsh-Hadamard transform in both directions
 //! ([`crate::av1_encoder`]) and the encoder's non-lossless forward transform
 //! set, in every vertical/horizontal combination including the flipped-ADST
-//! input reversals. The non-lossless *inverse* transform is not vectorized:
-//! it has to be bit-exact to the specification (issue #738), and runs as the
-//! scalar transcription in `crate::av1_itx`.
+//! input reversals. The non-lossless *inverse* transform, which has to be
+//! bit-exact to the specification (issue #738), is vectorized separately in
+//! `super::itx` against the scalar transcription in `crate::av1_itx`.
 //!
 //! The scalar references compute in `i64`. These kernels compute in `i32`
 //! lanes, which is only bit-exact while no intermediate overflows, so each

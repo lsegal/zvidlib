@@ -17,7 +17,7 @@ fn round2(x: i64, n: u32) -> i64 {
 }
 
 /// `brev(numBits, x)` (§7.13.2.1): `x` with its low `num_bits` bits reversed.
-fn brev(num_bits: u32, x: usize) -> usize {
+pub(crate) fn brev(num_bits: u32, x: usize) -> usize {
     (0..num_bits).fold(0, |reversed, bit| {
         reversed | (((x >> bit) & 1) << (num_bits - 1 - bit))
     })
@@ -34,7 +34,7 @@ const COS128_LOOKUP: [i64; 65] = [
 
 /// `cos128(angle)` (§7.13.2.1).
 #[inline(always)]
-fn cos128(angle: i32) -> i64 {
+pub(crate) fn cos128(angle: i32) -> i64 {
     let angle = (angle & 255) as usize;
     match angle {
         0..=64 => COS128_LOOKUP[angle],
@@ -46,7 +46,7 @@ fn cos128(angle: i32) -> i64 {
 
 /// `sin128(angle)` (§7.13.2.1).
 #[inline(always)]
-fn sin128(angle: i32) -> i64 {
+pub(crate) fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn inverse_1d(kind: Tx1d, values: &[i64]) -> Vec<i64> {
 }
 
 /// `Transform_Row_Shift` (§7.13.3) for the square sizes.
-fn row_shift(size: usize) -> u32 {
+pub(crate) fn row_shift(size: usize) -> u32 {
     match size {
         4 => 0,
         8 => 1,
