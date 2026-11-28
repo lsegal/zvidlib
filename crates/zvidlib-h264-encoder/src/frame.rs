@@ -1,0 +1,802 @@
+//! Macroblock decisions, reconstruction and slice coding for one picture.
+//!
+//! Every picture is one slice. Key frames are IDR pictures of Intra16x16
+//! macroblocks; other frames are P pictures predicted from the previous
+//! picture, whose macroblocks are skipped, coded as one 16x16 partition with
+//! a quarter-sample motion vector, or intra coded where that is cheaper. The
+//! deblocking filter is disabled in the slice header, so the reconstruction
+//! here is exactly the decoder's output and the next picture's reference.
+
+use crate::bitstream::{BitWriter, NalType, nal_unit};
+use crate::cavlc::write_block;
+use crate::params::LOG2_MAX_FRAME_NUM;
+use crate::predict::{
+    ChromaMode, Intra16Mode, Neighbors, Plane, chroma_mc, intra_chroma, intra16, luma_mc,
+};
+use crate::tables::{INTER_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, chroma_qp};
+use crate::transform::{
+    dequantize_4x4, dequantize_chroma_dc, dequantize_luma_dc, forward_4x4, hadamard_2x2,
+    hadamard_4x4, inverse_4x4, quantize_4x4, quantize_dc,
+};
+
+/// A 4:2:0 picture whose dimensions are whole macroblocks.
+#[derive(Clone, Debug)]
+pub(crate) struct Picture {
+    pub(crate) y: Plane,
+    pub(crate) cb: Plane,
+    pub(crate) cr: Plane,
+}
+
+impl Picture {
+    pub(crate) fn new(mb_width: usize, mb_height: usize) -> Self {
+        Self {
+            y: Plane::new(mb_width * 16, mb_height * 16),
+            cb: Plane::new(mb_width * 8, mb_height * 8),
+            cr: Plane::new(mb_width * 8, mb_height * 8),
+        }
+    }
+}
+
+/// The largest motion vector component searched, in quarter samples: 64
+/// samples either way, inside every level's vertical range.
+const MV_LIMIT: i32 = 255;
+
+/// What later macroblocks need to know about a coded one.
+#[derive(Clone, Copy, Debug, Default)]
+struct MbState {
+    intra: bool,
+    /// Quarter-sample luma motion vector of an inter macroblock.
+    mv: (i32, i32),
+    /// `TotalCoeff` of each 4x4 luma block, in raster order of the blocks.
+    luma: [u8; 16],
+    /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order.
+    chroma: [[u8; 4]; 2],
+}
+
+/// Quantized luma residual of a macroblock and its reconstruction.
+struct LumaResidual {
+    /// Levels of each 4x4 block in raster order of the blocks, coefficients
+    /// in raster order. Intra16x16 blocks leave their DC at zero.
+    blocks: [[i32; 16]; 16],
+    /// Intra16x16 DC levels in raster order of the blocks.
+    dc: [i32; 16],
+    /// Coded block pattern: one bit per 8x8 for inter macroblocks, 0 or 15
+    /// for Intra16x16.
+    cbp: u8,
+    recon: [u8; 256],
+}
+
+/// Quantized chroma residual of a macroblock and its reconstruction.
+struct ChromaResidual {
+    dc: [[i32; 4]; 2],
+    ac: [[[i32; 16]; 4]; 2],
+    cbp: u8,
+    recon: [[u8; 64]; 2],
+}
+
+/// How a macroblock is coded.
+enum MbChoice {
+    Skip,
+    Inter { mv: (i32, i32) },
+    Intra { mode: Intra16Mode },
+}
+
+/// Encodes a sequence of pictures, holding the reference between them.
+pub(crate) struct FrameEncoder {
+    mb_width: usize,
+    mb_height: usize,
+    reference: Option<Picture>,
+    frame_num: u32,
+    idr_pic_id: u32,
+}
+
+impl FrameEncoder {
+    pub(crate) fn new(mb_width: usize, mb_height: usize) -> Self {
+        Self {
+            mb_width,
+            mb_height,
+            reference: None,
+            frame_num: 0,
+            idr_pic_id: 0,
+        }
+    }
+
+    /// The last reconstructed picture, which the next P picture predicts from.
+    #[cfg(test)]
+    pub(crate) fn reference(&self) -> Option<&Picture> {
+        self.reference.as_ref()
+    }
+
+    /// Codes `source` as one slice NAL unit at quantizer `qp`: an IDR picture
+    /// when `idr` or when there is no reference yet, otherwise a P picture.
+    pub(crate) fn encode(&mut self, source: &Picture, idr: bool, qp: u8) -> (Vec<u8>, bool) {
+        let idr = idr || self.reference.is_none();
+        if idr {
+            self.frame_num = 0;
+        }
+        let mut picture = PictureCoder {
+            source,
+            reference: if idr { None } else { self.reference.as_ref() },
+            recon: Picture::new(self.mb_width, self.mb_height),
+            states: vec![MbState::default(); self.mb_width * self.mb_height],
+            mb_width: self.mb_width,
+            mb_height: self.mb_height,
+            qp,
+            lambda: lambda(qp),
+            writer: BitWriter::new(),
+        };
+        picture.slice_header(idr, self.frame_num, self.idr_pic_id);
+        picture.slice_data();
+        let PictureCoder { recon, writer, .. } = picture;
+        let nal_type = if idr {
+            NalType::IdrSlice
+        } else {
+            NalType::NonIdrSlice
+        };
+        let nal = nal_unit(nal_type, 3, &writer.finish_rbsp());
+        if idr {
+            self.idr_pic_id = (self.idr_pic_id + 1) % 2;
+        }
+        self.frame_num = (self.frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
+        self.reference = Some(recon);
+        (nal, idr)
+    }
+}
+
+/// The rate-distortion multiplier for SATD costs at `qp`.
+fn lambda(qp: u8) -> u32 {
+    (2f64.powf((f64::from(qp) - 12.0) / 6.0)).round().max(1.0) as u32
+}
+
+/// Bits of `se(v)` for `value`.
+fn se_bits(value: i32) -> u32 {
+    let code = if value > 0 {
+        value as u32 * 2 - 1
+    } else {
+        value.unsigned_abs() * 2
+    };
+    2 * (32 - (code + 1).leading_zeros() - 1) + 1
+}
+
+/// Sum of absolute Hadamard-transformed differences over 4x4 blocks.
+fn satd(source: &[u8], prediction: &[u8], width: usize) -> u32 {
+    let height = source.len() / width;
+    let mut total = 0;
+    for by in (0..height).step_by(4) {
+        for bx in (0..width).step_by(4) {
+            let mut block = [0i32; 16];
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = (by + y) * width + bx + x;
+                    block[y * 4 + x] = i32::from(source[at]) - i32::from(prediction[at]);
+                }
+            }
+            hadamard_4x4(&mut block);
+            total += block.iter().map(|v| v.unsigned_abs()).sum::<u32>() / 2;
+        }
+    }
+    total
+}
+
+fn sad(source: &[u8], prediction: &[u8]) -> u32 {
+    source
+        .iter()
+        .zip(prediction)
+        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+        .sum()
+}
+
+fn read_block<const N: usize, const S: usize>(plane: &Plane, x0: usize, y0: usize) -> [u8; S] {
+    let mut out = [0u8; S];
+    for y in 0..N {
+        let start = (y0 + y) * plane.width + x0;
+        out[y * N..y * N + N].copy_from_slice(&plane.data[start..start + N]);
+    }
+    out
+}
+
+fn write_block_samples<const N: usize>(plane: &mut Plane, x0: usize, y0: usize, block: &[u8]) {
+    for y in 0..N {
+        let start = (y0 + y) * plane.width + x0;
+        plane.data[start..start + N].copy_from_slice(&block[y * N..y * N + N]);
+    }
+}
+
+/// The residual of the 4x4 block at `(bx, by)` (in 4-sample units) of an
+/// `N`-wide block.
+fn residual_4x4(source: &[u8], prediction: &[u8], width: usize, bx: usize, by: usize) -> [i32; 16] {
+    std::array::from_fn(|i| {
+        let at = (by * 4 + i / 4) * width + bx * 4 + i % 4;
+        i32::from(source[at]) - i32::from(prediction[at])
+    })
+}
+
+/// Adds the inverse-transformed `block` to the prediction of the 4x4 block at
+/// `(bx, by)`, storing the clipped result in `recon`.
+fn reconstruct_4x4(
+    block: &mut [i32; 16],
+    prediction: &[u8],
+    recon: &mut [u8],
+    width: usize,
+    bx: usize,
+    by: usize,
+) {
+    inverse_4x4(block);
+    for i in 0..16 {
+        let at = (by * 4 + i / 4) * width + bx * 4 + i % 4;
+        recon[at] = (i32::from(prediction[at]) + block[i]).clamp(0, 255) as u8;
+    }
+}
+
+fn code_luma_inter(source: &[u8; 256], prediction: &[u8; 256], qp: u8) -> LumaResidual {
+    let mut result = LumaResidual {
+        blocks: [[0; 16]; 16],
+        dc: [0; 16],
+        cbp: 0,
+        recon: [0; 256],
+    };
+    for (raster, levels) in result.blocks.iter_mut().enumerate() {
+        let (bx, by) = (raster % 4, raster / 4);
+        let mut block = residual_4x4(source, prediction, 16, bx, by);
+        forward_4x4(&mut block);
+        quantize_4x4(&mut block, qp, false, false);
+        if block.iter().any(|&v| v != 0) {
+            result.cbp |= 1 << ((by / 2) * 2 + bx / 2);
+        }
+        *levels = block;
+    }
+    for (raster, levels) in result.blocks.iter().enumerate() {
+        let (bx, by) = (raster % 4, raster / 4);
+        let mut block = *levels;
+        dequantize_4x4(&mut block, qp, false);
+        reconstruct_4x4(&mut block, prediction, &mut result.recon, 16, bx, by);
+    }
+    result
+}
+
+fn code_luma_intra16(source: &[u8; 256], prediction: &[u8; 256], qp: u8) -> LumaResidual {
+    let mut result = LumaResidual {
+        blocks: [[0; 16]; 16],
+        dc: [0; 16],
+        cbp: 0,
+        recon: [0; 256],
+    };
+    let mut dc = [0i32; 16];
+    for (raster, levels) in result.blocks.iter_mut().enumerate() {
+        let (bx, by) = (raster % 4, raster / 4);
+        let mut block = residual_4x4(source, prediction, 16, bx, by);
+        forward_4x4(&mut block);
+        dc[raster] = block[0];
+        quantize_4x4(&mut block, qp, true, true);
+        block[0] = 0;
+        if block.iter().any(|&v| v != 0) {
+            result.cbp = 15;
+        }
+        *levels = block;
+    }
+    hadamard_4x4(&mut dc);
+    for value in &mut dc {
+        *value >>= 1;
+    }
+    quantize_dc(&mut dc, qp, true);
+    result.dc = dc;
+    let mut scaled_dc = dc;
+    dequantize_luma_dc(&mut scaled_dc, qp);
+    for (raster, levels) in result.blocks.iter().enumerate() {
+        let (bx, by) = (raster % 4, raster / 4);
+        let mut block = *levels;
+        dequantize_4x4(&mut block, qp, true);
+        block[0] = scaled_dc[raster];
+        reconstruct_4x4(&mut block, prediction, &mut result.recon, 16, bx, by);
+    }
+    result
+}
+
+fn code_chroma(
+    source: [&[u8; 64]; 2],
+    prediction: [&[u8; 64]; 2],
+    qp: u8,
+    intra: bool,
+) -> ChromaResidual {
+    let qpc = chroma_qp(qp);
+    let mut result = ChromaResidual {
+        dc: [[0; 4]; 2],
+        ac: [[[0; 16]; 4]; 2],
+        cbp: 0,
+        recon: [[0; 64]; 2],
+    };
+    for component in 0..2 {
+        let mut dc = [0i32; 4];
+        for (index, levels) in result.ac[component].iter_mut().enumerate() {
+            let mut block =
+                residual_4x4(source[component], prediction[component], 8, index % 2, index / 2);
+            forward_4x4(&mut block);
+            dc[index] = block[0];
+            quantize_4x4(&mut block, qpc, intra, true);
+            block[0] = 0;
+            if block.iter().any(|&v| v != 0) {
+                result.cbp = 2;
+            }
+            *levels = block;
+        }
+        hadamard_2x2(&mut dc);
+        quantize_dc(&mut dc, qpc, intra);
+        if result.cbp == 0 && dc.iter().any(|&v| v != 0) {
+            result.cbp = 1;
+        }
+        result.dc[component] = dc;
+    }
+    for component in 0..2 {
+        let mut scaled_dc = result.dc[component];
+        dequantize_chroma_dc(&mut scaled_dc, qpc);
+        for index in 0..4 {
+            let mut block = result.ac[component][index];
+            dequantize_4x4(&mut block, qpc, true);
+            block[0] = scaled_dc[index];
+            reconstruct_4x4(
+                &mut block,
+                prediction[component],
+                &mut result.recon[component],
+                8,
+                index % 2,
+                index / 2,
+            );
+        }
+    }
+    result
+}
+
+/// The coding state of one picture.
+struct PictureCoder<'a> {
+    source: &'a Picture,
+    reference: Option<&'a Picture>,
+    recon: Picture,
+    states: Vec<MbState>,
+    mb_width: usize,
+    mb_height: usize,
+    qp: u8,
+    lambda: u32,
+    writer: BitWriter,
+}
+
+impl PictureCoder<'_> {
+    fn slice_header(&mut self, idr: bool, frame_num: u32, idr_pic_id: u32) {
+        let w = &mut self.writer;
+        w.ue(0); // first_mb_in_slice
+        w.ue(if idr { 7 } else { 5 }); // slice_type: I or P, every slice alike
+        w.ue(0); // pic_parameter_set_id
+        w.bits(LOG2_MAX_FRAME_NUM, frame_num);
+        if idr {
+            w.ue(idr_pic_id);
+        } else {
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+        }
+        if idr {
+            w.flag(false); // no_output_of_prior_pics_flag
+            w.flag(false); // long_term_reference_flag
+        } else {
+            w.flag(false); // adaptive_ref_pic_marking_mode_flag: sliding window
+        }
+        w.se(i32::from(self.qp) - 26); // slice_qp_delta
+        w.ue(1); // disable_deblocking_filter_idc
+    }
+
+    fn state(&self, mbx: isize, mby: isize) -> Option<&MbState> {
+        if mbx < 0 || mby < 0 || mbx >= self.mb_width as isize || mby >= self.mb_height as isize {
+            return None;
+        }
+        // Only macroblocks before the current one in raster order are
+        // reached, and all of those are coded.
+        Some(&self.states[mby as usize * self.mb_width + mbx as usize])
+    }
+
+    /// The motion vector predictor of a 16x16 partition (section 8.4.1.3).
+    fn mv_predictor(&self, mbx: usize, mby: usize) -> (i32, i32) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let a = self.state(x - 1, y);
+        let b = self.state(x, y - 1);
+        let c = self.state(x + 1, y - 1).or_else(|| self.state(x - 1, y - 1));
+        let info = |n: Option<&MbState>| match n {
+            Some(s) if !s.intra => (true, s.mv),
+            _ => (false, (0, 0)),
+        };
+        let (mut ia, mut ib, mut ic) = (info(a), info(b), info(c));
+        if b.is_none() && c.is_none() && a.is_some() {
+            ib = ia;
+            ic = ia;
+        }
+        let matching = [ia, ib, ic].iter().filter(|(refers, _)| *refers).count();
+        if matching == 1 {
+            for candidate in [&mut ia, &mut ib, &mut ic] {
+                if candidate.0 {
+                    return candidate.1;
+                }
+            }
+        }
+        let median = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+        (
+            median(ia.1.0, ib.1.0, ic.1.0),
+            median(ia.1.1, ib.1.1, ic.1.1),
+        )
+    }
+
+    /// The motion vector of a P_Skip macroblock (section 8.4.1.1).
+    fn skip_mv(&self, mbx: usize, mby: usize) -> (i32, i32) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let (Some(a), Some(b)) = (self.state(x - 1, y), self.state(x, y - 1)) else {
+            return (0, 0);
+        };
+        if (!a.intra && a.mv == (0, 0)) || (!b.intra && b.mv == (0, 0)) {
+            return (0, 0);
+        }
+        self.mv_predictor(mbx, mby)
+    }
+
+    fn slice_data(&mut self) {
+        let mut skip_run = 0;
+        for mby in 0..self.mb_height {
+            for mbx in 0..self.mb_width {
+                if self.reference.is_none() {
+                    self.code_intra_mb(mbx, mby, false);
+                    continue;
+                }
+                match self.choose(mbx, mby) {
+                    MbChoice::Skip => {
+                        self.code_skip_mb(mbx, mby);
+                        skip_run += 1;
+                    }
+                    choice => {
+                        self.writer.ue(skip_run);
+                        skip_run = 0;
+                        match choice {
+                            MbChoice::Inter { mv } => self.code_inter_mb(mbx, mby, mv),
+                            MbChoice::Intra { mode } => {
+                                self.code_intra_mb_with(mbx, mby, mode, true);
+                            }
+                            MbChoice::Skip => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        if skip_run > 0 {
+            self.writer.ue(skip_run);
+        }
+    }
+
+    fn source_luma(&self, mbx: usize, mby: usize) -> [u8; 256] {
+        read_block::<16, 256>(&self.source.y, mbx * 16, mby * 16)
+    }
+
+    fn source_chroma(&self, mbx: usize, mby: usize) -> [[u8; 64]; 2] {
+        [
+            read_block::<8, 64>(&self.source.cb, mbx * 8, mby * 8),
+            read_block::<8, 64>(&self.source.cr, mbx * 8, mby * 8),
+        ]
+    }
+
+    fn inter_prediction(&self, mbx: usize, mby: usize, mv: (i32, i32)) -> ([u8; 256], [[u8; 64]; 2]) {
+        let reference = self.reference.expect("inter prediction needs a reference");
+        let mut luma = [0u8; 256];
+        luma_mc(&reference.y, mbx * 16, mby * 16, mv, &mut luma);
+        let mut chroma = [[0u8; 64]; 2];
+        chroma_mc(&reference.cb, mbx * 8, mby * 8, mv, &mut chroma[0]);
+        chroma_mc(&reference.cr, mbx * 8, mby * 8, mv, &mut chroma[1]);
+        (luma, chroma)
+    }
+
+    /// The cheapest available Intra16x16 mode and its SATD.
+    fn best_intra16(&self, mbx: usize, mby: usize, source: &[u8; 256]) -> (Intra16Mode, u32) {
+        let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
+        let mut best = (Intra16Mode::Dc, u32::MAX);
+        let mut prediction = [0u8; 256];
+        for mode in Intra16Mode::ALL {
+            if !mode.available(&neighbors) {
+                continue;
+            }
+            intra16(mode, &neighbors, &mut prediction);
+            let cost = satd(source, &prediction, 16);
+            if cost < best.1 {
+                best = (mode, cost);
+            }
+        }
+        best
+    }
+
+    fn choose(&self, mbx: usize, mby: usize) -> MbChoice {
+        let source = self.source_luma(mbx, mby);
+        let source_chroma = self.source_chroma(mbx, mby);
+        let skip_mv = self.skip_mv(mbx, mby);
+        let (luma, chroma) = self.inter_prediction(mbx, mby, skip_mv);
+        let skip_luma = code_luma_inter(&source, &luma, self.qp);
+        if skip_luma.cbp == 0 {
+            let skip_chroma = code_chroma(
+                [&source_chroma[0], &source_chroma[1]],
+                [&chroma[0], &chroma[1]],
+                self.qp,
+                false,
+            );
+            if skip_chroma.cbp == 0 {
+                return MbChoice::Skip;
+            }
+        }
+        let predictor = self.mv_predictor(mbx, mby);
+        let (mv, inter_cost) = self.motion_search(mbx, mby, &source, predictor, skip_mv);
+        let (mode, intra_satd) = self.best_intra16(mbx, mby, &source);
+        let intra_cost = intra_satd + self.lambda * 8;
+        if intra_cost < inter_cost {
+            MbChoice::Intra { mode }
+        } else {
+            MbChoice::Inter { mv }
+        }
+    }
+
+    /// Finds the motion vector minimizing SATD plus the predicted cost of its
+    /// difference from `predictor`, returning it with that cost.
+    fn motion_search(
+        &self,
+        mbx: usize,
+        mby: usize,
+        source: &[u8; 256],
+        predictor: (i32, i32),
+        skip_mv: (i32, i32),
+    ) -> ((i32, i32), u32) {
+        let reference = self.reference.expect("motion search needs a reference");
+        let lambda = self.lambda;
+        let mut prediction = [0u8; 256];
+        let rate = |mv: (i32, i32)| {
+            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
+        };
+        let clamp = |mv: (i32, i32)| (mv.0.clamp(-MV_LIMIT, MV_LIMIT), mv.1.clamp(-MV_LIMIT, MV_LIMIT));
+        let integer_cost = |mv: (i32, i32), prediction: &mut [u8; 256]| {
+            luma_mc(&reference.y, mbx * 16, mby * 16, mv, prediction);
+            sad(source, prediction) + rate(mv)
+        };
+        let round = |v: i32| ((v + 2) >> 2) << 2;
+        let (x, y) = (mbx as isize, mby as isize);
+        let mut candidates = vec![(0, 0), skip_mv, predictor];
+        for neighbor in [self.state(x - 1, y), self.state(x, y - 1), self.state(x + 1, y - 1)]
+            .into_iter()
+            .flatten()
+        {
+            if !neighbor.intra {
+                candidates.push(neighbor.mv);
+            }
+        }
+        let mut best = ((0, 0), u32::MAX);
+        for candidate in candidates {
+            let mv = clamp((round(candidate.0), round(candidate.1)));
+            let mv = (mv.0 & !3, mv.1 & !3);
+            let cost = integer_cost(mv, &mut prediction);
+            if cost < best.1 {
+                best = (mv, cost);
+            }
+        }
+        // A diamond search at shrinking integer steps.
+        for step in [32, 16, 8, 4] {
+            for _ in 0..16 {
+                let center = best.0;
+                for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
+                    let mv = clamp((center.0 + dx, center.1 + dy));
+                    let mv = (mv.0 & !3, mv.1 & !3);
+                    let cost = integer_cost(mv, &mut prediction);
+                    if cost < best.1 {
+                        best = (mv, cost);
+                    }
+                }
+                if best.0 == center {
+                    break;
+                }
+            }
+        }
+        // Half- then quarter-sample refinement, judged by SATD.
+        let subpel_cost = |mv: (i32, i32), prediction: &mut [u8; 256]| {
+            luma_mc(&reference.y, mbx * 16, mby * 16, mv, prediction);
+            satd(source, prediction, 16) + rate(mv)
+        };
+        let mut best = (best.0, subpel_cost(best.0, &mut prediction));
+        for step in [2, 1] {
+            let center = best.0;
+            for dy in [-step, 0, step] {
+                for dx in [-step, 0, step] {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let mv = clamp((center.0 + dx, center.1 + dy));
+                    let cost = subpel_cost(mv, &mut prediction);
+                    if cost < best.1 {
+                        best = (mv, cost);
+                    }
+                }
+            }
+        }
+        (best.0, best.1 + lambda)
+    }
+
+    fn store(&mut self, mbx: usize, mby: usize, luma: &[u8; 256], chroma: &[[u8; 64]; 2], state: MbState) {
+        write_block_samples::<16>(&mut self.recon.y, mbx * 16, mby * 16, luma);
+        write_block_samples::<8>(&mut self.recon.cb, mbx * 8, mby * 8, &chroma[0]);
+        write_block_samples::<8>(&mut self.recon.cr, mbx * 8, mby * 8, &chroma[1]);
+        self.states[mby * self.mb_width + mbx] = state;
+    }
+
+    fn code_skip_mb(&mut self, mbx: usize, mby: usize) {
+        let mv = self.skip_mv(mbx, mby);
+        let (luma, chroma) = self.inter_prediction(mbx, mby, mv);
+        let state = MbState {
+            intra: false,
+            mv,
+            ..MbState::default()
+        };
+        self.store(mbx, mby, &luma, &chroma, state);
+    }
+
+    /// The predicted `TotalCoeff` of the luma block at `(bx, by)`.
+    fn luma_nc(&self, current: &MbState, mbx: usize, mby: usize, bx: usize, by: usize) -> u32 {
+        let (x, y) = (mbx as isize, mby as isize);
+        let left = if bx > 0 {
+            Some(current.luma[by * 4 + bx - 1])
+        } else {
+            self.state(x - 1, y).map(|s| s.luma[by * 4 + 3])
+        };
+        let top = if by > 0 {
+            Some(current.luma[(by - 1) * 4 + bx])
+        } else {
+            self.state(x, y - 1).map(|s| s.luma[12 + bx])
+        };
+        combine_nc(left, top)
+    }
+
+    fn chroma_nc(
+        &self,
+        current: &MbState,
+        component: usize,
+        mbx: usize,
+        mby: usize,
+        bx: usize,
+        by: usize,
+    ) -> u32 {
+        let (x, y) = (mbx as isize, mby as isize);
+        let left = if bx > 0 {
+            Some(current.chroma[component][by * 2])
+        } else {
+            self.state(x - 1, y).map(|s| s.chroma[component][by * 2 + 1])
+        };
+        let top = if by > 0 {
+            Some(current.chroma[component][bx])
+        } else {
+            self.state(x, y - 1).map(|s| s.chroma[component][2 + bx])
+        };
+        combine_nc(left, top)
+    }
+
+    fn write_chroma(&mut self, residual: &ChromaResidual, state: &mut MbState, mbx: usize, mby: usize) {
+        if residual.cbp == 0 {
+            return;
+        }
+        for dc in &residual.dc {
+            write_block(&mut self.writer, dc, None);
+        }
+        if residual.cbp == 2 {
+            for component in 0..2 {
+                for index in 0..4 {
+                    let nc = self.chroma_nc(state, component, mbx, mby, index % 2, index / 2);
+                    let block = &residual.ac[component][index];
+                    let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
+                    state.chroma[component][index] = write_block(&mut self.writer, &scan, Some(nc));
+                }
+            }
+        }
+    }
+
+    fn code_intra_mb(&mut self, mbx: usize, mby: usize, in_p_slice: bool) {
+        let source = self.source_luma(mbx, mby);
+        let (mode, _) = self.best_intra16(mbx, mby, &source);
+        self.code_intra_mb_with(mbx, mby, mode, in_p_slice);
+    }
+
+    fn code_intra_mb_with(&mut self, mbx: usize, mby: usize, mode: Intra16Mode, in_p_slice: bool) {
+        let source = self.source_luma(mbx, mby);
+        let source_chroma = self.source_chroma(mbx, mby);
+        let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
+        let mut prediction = [0u8; 256];
+        intra16(mode, &neighbors, &mut prediction);
+        let luma = code_luma_intra16(&source, &prediction, self.qp);
+
+        let cb_neighbors = Neighbors::<8>::gather(&self.recon.cb, mbx * 8, mby * 8);
+        let cr_neighbors = Neighbors::<8>::gather(&self.recon.cr, mbx * 8, mby * 8);
+        let mut best = (ChromaMode::Dc, u32::MAX, [[0u8; 64]; 2]);
+        for chroma_mode in ChromaMode::ALL {
+            if !chroma_mode.available(&cb_neighbors) {
+                continue;
+            }
+            let mut predictions = [[0u8; 64]; 2];
+            intra_chroma(chroma_mode, &cb_neighbors, &mut predictions[0]);
+            intra_chroma(chroma_mode, &cr_neighbors, &mut predictions[1]);
+            let cost = satd(&source_chroma[0], &predictions[0], 8)
+                + satd(&source_chroma[1], &predictions[1], 8);
+            if cost < best.1 {
+                best = (chroma_mode, cost, predictions);
+            }
+        }
+        let (chroma_mode, _, chroma_prediction) = best;
+        let chroma = code_chroma(
+            [&source_chroma[0], &source_chroma[1]],
+            [&chroma_prediction[0], &chroma_prediction[1]],
+            self.qp,
+            true,
+        );
+
+        let mb_type = 1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
+        self.writer.ue(mb_type + if in_p_slice { 5 } else { 0 });
+        self.writer.ue(chroma_mode as u32);
+        self.writer.se(0); // mb_qp_delta
+        let mut state = MbState {
+            intra: true,
+            ..MbState::default()
+        };
+        // The DC block predicts its count from block 0's neighbors, and its
+        // own count is not one any neighbor predicts from.
+        let nc = self.luma_nc(&state, mbx, mby, 0, 0);
+        let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
+        write_block(&mut self.writer, &scan, Some(nc));
+        if luma.cbp != 0 {
+            for &(bx, by) in &LUMA_BLOCK_XY {
+                let nc = self.luma_nc(&state, mbx, mby, bx, by);
+                let block = &luma.blocks[by * 4 + bx];
+                let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
+                state.luma[by * 4 + bx] = write_block(&mut self.writer, &scan, Some(nc));
+            }
+        }
+        self.write_chroma(&chroma, &mut state, mbx, mby);
+        self.store(mbx, mby, &luma.recon, &chroma.recon, state);
+    }
+
+    fn code_inter_mb(&mut self, mbx: usize, mby: usize, mv: (i32, i32)) {
+        let source = self.source_luma(mbx, mby);
+        let source_chroma = self.source_chroma(mbx, mby);
+        let (prediction, chroma_prediction) = self.inter_prediction(mbx, mby, mv);
+        let luma = code_luma_inter(&source, &prediction, self.qp);
+        let chroma = code_chroma(
+            [&source_chroma[0], &source_chroma[1]],
+            [&chroma_prediction[0], &chroma_prediction[1]],
+            self.qp,
+            false,
+        );
+        let predictor = self.mv_predictor(mbx, mby);
+        self.writer.ue(0); // mb_type: P_L0_16x16
+        self.writer.se(mv.0 - predictor.0);
+        self.writer.se(mv.1 - predictor.1);
+        let cbp = luma.cbp | (chroma.cbp << 4);
+        self.writer.ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
+        if cbp != 0 {
+            self.writer.se(0); // mb_qp_delta
+        }
+        let mut state = MbState {
+            intra: false,
+            mv,
+            ..MbState::default()
+        };
+        for &(bx, by) in &LUMA_BLOCK_XY {
+            if luma.cbp & (1 << ((by / 2) * 2 + bx / 2)) == 0 {
+                continue;
+            }
+            let nc = self.luma_nc(&state, mbx, mby, bx, by);
+            let block = &luma.blocks[by * 4 + bx];
+            let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
+            state.luma[by * 4 + bx] = write_block(&mut self.writer, &scan, Some(nc));
+        }
+        self.write_chroma(&chroma, &mut state, mbx, mby);
+        self.store(mbx, mby, &luma.recon, &chroma.recon, state);
+    }
+}
+
+/// `nC` from the counts of the left and top neighbors (section 9.2.1).
+fn combine_nc(left: Option<u8>, top: Option<u8>) -> u32 {
+    match (left, top) {
+        (Some(a), Some(b)) => (u32::from(a) + u32::from(b) + 1) >> 1,
+        (Some(n), None) | (None, Some(n)) => u32::from(n),
+        (None, None) => 0,
+    }
+}
