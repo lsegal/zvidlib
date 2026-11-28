@@ -6,15 +6,15 @@
 //! `vp9_detokenize.c`), including the context and counting side effects
 //! later blocks and the backward adaptation depend on.
 
-use std::sync::Arc;
-
 use super::loopfilter::{self, LoopFilterMask, MaskBlock};
+use super::pixel::Pixel;
 use super::probs::*;
 use super::recon::{self, IntraEdges};
 use super::tables::*;
 use super::{
-    COMPOUND_REFERENCE, Frame, FrameHeader, REFERENCE_MODE_SELECT, SEG_LVL_ALT_LF, SEG_LVL_ALT_Q,
-    SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SWITCHABLE, Scale, Segmentation, TX_MODE_SELECT, malformed,
+    COMPOUND_REFERENCE, Frame, FrameHeader, REFERENCE_MODE_SELECT, References, SEG_LVL_ALT_LF,
+    SEG_LVL_ALT_Q, SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SWITCHABLE, Scale, Segmentation,
+    TX_MODE_SELECT, malformed,
 };
 use crate::Result;
 use zvidlib_vp9_syntax::bits::BoolDecoder;
@@ -163,15 +163,17 @@ struct BlockContext {
 }
 
 /// Decodes the tiles of one frame into its buffer.
-pub struct FrameDecoder<'a> {
+pub struct FrameDecoder<'a, P: Pixel = u8> {
     header: &'a FrameHeader,
     fc: &'a FrameContext,
     seg: &'a Segmentation,
-    refs: &'a [Option<(Arc<Frame>, Scale)>; 3],
+    refs: &'a References<P>,
     prev_mvs: Option<&'a [MvRef]>,
     last_seg_map: &'a [u8],
     cur_seg_map: &'a mut Vec<u8>,
-    frame: &'a mut Frame,
+    frame: &'a mut Frame<P>,
+    /// The frame's sample bit depth: 8, 10 or 12.
+    bit_depth: u8,
     mi_rows: usize,
     mi_cols: usize,
     pub counts: Option<Box<FrameCounts>>,
@@ -187,12 +189,12 @@ pub struct FrameDecoder<'a> {
     /// `token_cache` of `decode_coefs`. Coefficient contexts only read the
     /// entries of positions earlier in the scan, so it is never cleared.
     token_cache: Vec<u8>,
-    mc_buffer: Vec<u8>,
+    mc_buffer: Vec<P>,
     /// The horizontal pass of the two-dimensional convolution.
-    convolve_temp: Box<[u8; 64 * 135]>,
+    convolve_temp: Box<[P; 64 * 135]>,
 }
 
-impl<'a> FrameDecoder<'a> {
+impl<'a, P: Pixel> FrameDecoder<'a, P> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         header: &'a FrameHeader,
@@ -201,11 +203,11 @@ impl<'a> FrameDecoder<'a> {
         lf_mode_ref_delta_enabled: bool,
         lf_ref_deltas: [i8; 4],
         lf_mode_deltas: [i8; 2],
-        refs: &'a [Option<(Arc<Frame>, Scale)>; 3],
+        refs: &'a References<P>,
         prev_mvs: Option<&'a [MvRef]>,
         last_seg_map: &'a [u8],
         cur_seg_map: &'a mut Vec<u8>,
-        frame: &'a mut Frame,
+        frame: &'a mut Frame<P>,
         mi_rows: usize,
         mi_cols: usize,
         counting: bool,
@@ -214,6 +216,13 @@ impl<'a> FrameDecoder<'a> {
         let sb_rows = mi_rows.div_ceil(8);
         let sb_cols = mi_cols.div_ceil(8);
 
+        let bit_depth = frame.bit_depth;
+        // vp9_dc_quant/vp9_ac_quant: one table per bit depth.
+        let (dc_lookup, ac_lookup) = match bit_depth {
+            8 => (&DC_QLOOKUP, &AC_QLOOKUP),
+            10 => (&DC_QLOOKUP_10, &AC_QLOOKUP_10),
+            _ => (&DC_QLOOKUP_12, &AC_QLOOKUP_12),
+        };
         let mut y_dequant = [[0i32; 2]; 8];
         let mut uv_dequant = [[0i32; 2]; 8];
         for segment in 0..8u8 {
@@ -225,8 +234,8 @@ impl<'a> FrameDecoder<'a> {
             } else {
                 base
             };
-            let dc = |delta: i32| i32::from(DC_QLOOKUP[(qindex + delta).clamp(0, 255) as usize]);
-            let ac = |delta: i32| i32::from(AC_QLOOKUP[(qindex + delta).clamp(0, 255) as usize]);
+            let dc = |delta: i32| i32::from(dc_lookup[(qindex + delta).clamp(0, 255) as usize]);
+            let ac = |delta: i32| i32::from(ac_lookup[(qindex + delta).clamp(0, 255) as usize]);
             y_dequant[usize::from(segment)] = [dc(header.y_dc_delta_q), ac(0)];
             uv_dequant[usize::from(segment)] = [dc(header.uv_dc_delta_q), ac(header.uv_ac_delta_q)];
         }
@@ -252,6 +261,7 @@ impl<'a> FrameDecoder<'a> {
             last_seg_map,
             cur_seg_map,
             frame,
+            bit_depth,
             mi_rows,
             mi_cols,
             counts: counting.then(Box::default),
@@ -270,7 +280,7 @@ impl<'a> FrameDecoder<'a> {
             coefficients: vec![0; 32 * 32],
             token_cache: vec![0; 32 * 32],
             mc_buffer: Vec::new(),
-            convolve_temp: Box::new([0; 64 * 135]),
+            convolve_temp: Box::new([P::default(); 64 * 135]),
         })
     }
 
@@ -358,12 +368,13 @@ impl<'a> FrameDecoder<'a> {
                     origin: v.origin,
                 },
             ];
-            loopfilter::filter_frame(
+            loopfilter::filter_frame_at_depth(
                 &mut planes,
                 &mut self.masks,
                 self.mi_rows,
                 self.mi_cols,
                 self.header.sharpness,
+                self.bit_depth,
             );
         }
 
@@ -1594,6 +1605,14 @@ impl<'a> FrameDecoder<'a> {
             &COEFBAND_TRANS_8X8PLUS
         };
         let dq_shift = u32::from(tx_size == 3);
+        // The cat6 extra bits: 14 at 8 bits, 16 at 10 and 18 at 12, the
+        // longer runs starting at `vp9_cat6_prob_high12` (two or four 255s
+        // ahead of the 8-bit probabilities).
+        let cat6_probs: &[u8] = match self.bit_depth {
+            8 => &CAT6_PROB,
+            10 => &CAT6_PROB_HIGH12[2..],
+            _ => &CAT6_PROB_HIGH12,
+        };
         let probs = &self.fc.coef[tx][plane_type][reference];
         let mut counts = self.counts.as_deref_mut();
         let token_cache = &mut self.token_cache[..];
@@ -1636,7 +1655,7 @@ impl<'a> FrameDecoder<'a> {
                         token_cache[scan.scan[c] as usize] = 5;
                         if bd.read(p[5]) {
                             if bd.read(p[7]) {
-                                67 + read_coeff(bd, &CAT6_PROB)
+                                67 + read_coeff(bd, cat6_probs)
                             } else {
                                 35 + read_coeff(bd, &[180, 157, 141, 134, 130])
                             }
@@ -1653,7 +1672,8 @@ impl<'a> FrameDecoder<'a> {
                             5 + read_coeff(bd, &[159])
                         }
                     };
-                    (val * dqv) >> dq_shift
+                    // `val` may use 18 bits at 12-bit depth.
+                    ((i64::from(val) * i64::from(dqv)) >> dq_shift) as i32
                 } else if bd.read(p[1]) {
                     token_cache[scan.scan[c] as usize] = 3;
                     ((3 + i32::from(bd.read(p[2]))) * dqv) >> dq_shift
@@ -1721,10 +1741,11 @@ impl<'a> FrameDecoder<'a> {
             have_top,
             have_left,
             have_right,
+            self.bit_depth,
         );
         let stride = plane_buffer.stride;
         let dest_start = plane_buffer.index(x, y);
-        recon::predict_intra(
+        P::predict_intra(
             &mut plane_buffer.data[dest_start..],
             stride,
             bs,
@@ -1732,6 +1753,7 @@ impl<'a> FrameDecoder<'a> {
             &edges,
             have_left,
             have_top,
+            self.bit_depth,
         );
 
         if !mi.skip {
@@ -1745,7 +1767,7 @@ impl<'a> FrameDecoder<'a> {
             let eob = self.decode_block_tokens(tile, ctx, mi, plane, scan, col, row, tx_size);
             if eob > 0 {
                 let plane_buffer = &mut self.frame.planes[plane];
-                recon::inverse_transform_add(
+                P::inverse_transform_add(
                     &self.coefficients,
                     &mut plane_buffer.data[dest_start..],
                     stride,
@@ -1753,6 +1775,7 @@ impl<'a> FrameDecoder<'a> {
                     tx_type,
                     eob,
                     lossless,
+                    self.bit_depth,
                 );
                 self.clear_coefficients(scan, eob);
             }
@@ -1782,7 +1805,7 @@ impl<'a> FrameDecoder<'a> {
             let plane_buffer = &mut self.frame.planes[plane];
             let stride = plane_buffer.stride;
             let start = plane_buffer.index(x, y);
-            recon::inverse_transform_add(
+            P::inverse_transform_add(
                 &self.coefficients,
                 &mut plane_buffer.data[start..],
                 stride,
@@ -1790,6 +1813,7 @@ impl<'a> FrameDecoder<'a> {
                 recon::DCT_DCT,
                 eob,
                 self.header.lossless,
+                self.bit_depth,
             );
             self.clear_coefficients(scan, eob);
         }
@@ -1882,7 +1906,7 @@ impl<'a> FrameDecoder<'a> {
         kernel: &recon::Kernel,
         scale: &Scale,
         mv: Mv,
-        ref_frame: &Frame,
+        ref_frame: &Frame<P>,
         is_scaled: bool,
         reference: usize,
     ) {
@@ -1972,7 +1996,7 @@ impl<'a> FrameDecoder<'a> {
                 let b_h = (y1 - fy0 + 1) as usize;
                 let window_w = b_w + 16;
                 let window_h = b_h + 16;
-                self.mc_buffer.resize(window_w * window_h, 0);
+                self.mc_buffer.resize(window_w * window_h, P::default());
                 for wy in 0..window_h {
                     let sy = (fy0 + wy as i32 - 8).clamp(0, frame_height - 1) as usize;
                     let row_start = reference_plane.index(0, sy);
@@ -1983,7 +2007,7 @@ impl<'a> FrameDecoder<'a> {
                 }
                 let origin = (8 + 3 * y_pad) * window_w + 8 + 3 * x_pad;
                 let dest = &mut self.frame.planes[plane].data[dest_start..];
-                recon::convolve(
+                P::convolve(
                     &self.mc_buffer,
                     origin,
                     window_w,
@@ -1998,6 +2022,7 @@ impl<'a> FrameDecoder<'a> {
                     ys,
                     average,
                     &mut self.convolve_temp,
+                    self.bit_depth,
                 );
                 return;
             }
@@ -2006,7 +2031,7 @@ impl<'a> FrameDecoder<'a> {
             + y0 as isize * reference_plane.stride as isize
             + x0 as isize) as usize;
         let dest = &mut self.frame.planes[plane].data[dest_start..];
-        recon::convolve(
+        P::convolve(
             &reference_plane.data,
             origin,
             reference_plane.stride,
@@ -2021,6 +2046,7 @@ impl<'a> FrameDecoder<'a> {
             ys,
             average,
             &mut self.convolve_temp,
+            self.bit_depth,
         );
     }
 }
@@ -2515,12 +2541,13 @@ const EXTEND_MODES: [u8; 10] = [
     NEED_LEFT | NEED_ABOVE,
 ];
 
-/// The edge gathering of `build_intra_predictors`: pixels past the frame's
-/// 8-aligned edge repeat the last one inside it, and missing edges are 127
-/// (above) or 129 (left).
+/// The edge gathering of `build_intra_predictors` and
+/// `build_intra_predictors_high`: pixels past the frame's 8-aligned edge
+/// repeat the last one inside it, and missing edges are 127 (above) or 129
+/// (left) at 8 bits, one below or above `128 << (bit_depth - 8)` at more.
 #[allow(clippy::too_many_arguments)]
-fn build_intra_edges(
-    plane: &super::Plane,
+fn build_intra_edges<P: Pixel>(
+    plane: &super::Plane<P>,
     x0: usize,
     y0: usize,
     bs: usize,
@@ -2528,10 +2555,14 @@ fn build_intra_edges(
     have_top: bool,
     have_left: bool,
     have_right: bool,
-) -> IntraEdges {
+    bit_depth: u8,
+) -> IntraEdges<P> {
+    let base = 128 << (bit_depth - 8);
+    let below_base = P::from_i32(base - 1);
+    let above_base = P::from_i32(base + 1);
     let mut edges = IntraEdges {
-        above: [0; 65],
-        left: [0; 32],
+        above: [P::default(); 65],
+        left: [P::default(); 32],
     };
     let extend = EXTEND_MODES[usize::from(mode)];
     if extend & NEED_LEFT != 0 {
@@ -2542,7 +2573,7 @@ fn build_intra_edges(
                 edges.left[i] = plane.data[plane.index(x0, row) - 1];
             }
         } else {
-            edges.left[..bs].fill(129);
+            edges.left[..bs].fill(above_base);
         }
     }
     let above_count = if extend & NEED_ABOVERIGHT != 0 {
@@ -2567,10 +2598,10 @@ fn build_intra_edges(
             edges.above[0] = if have_left {
                 plane.data[row_start - 1]
             } else {
-                129
+                above_base
             };
         } else {
-            edges.above[..=total].fill(127);
+            edges.above[..=total].fill(below_base);
         }
     }
     edges
