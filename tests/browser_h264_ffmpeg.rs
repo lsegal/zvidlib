@@ -59,13 +59,18 @@ fn ffmpeg_decodes_the_browser_h264_output_within_a_psnr_bound() {
     // The browser encodes at its default bitrate, which leaves about 31 dB
     // here. A frame decoded in the wrong place moves the bar and costs ~14 dB,
     // so 25 dB still pins every frame.
-    assert!(psnr > 25.0, "FFmpeg decodes the browser's H.264 at {psnr:.1} dB PSNR");
+    assert!(
+        psnr > 25.0,
+        "FFmpeg decodes the browser's H.264 at {psnr:.1} dB PSNR"
+    );
 
     // The Opus track decodes too: one second of a 0.5-amplitude tone.
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(&path)
-        .args(["-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "48000", "-"])
+        .args([
+            "-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "48000", "-",
+        ])
         .output()
         .expect("ffmpeg must decode the audio track");
     assert!(
@@ -79,6 +84,8 @@ fn ffmpeg_decodes_the_browser_h264_output_within_a_psnr_bound() {
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
     assert!(samples.len() >= 47_000, "{} audio samples", samples.len());
-    let peak = samples.iter().fold(0_f32, |peak, sample| peak.max(sample.abs()));
+    let peak = samples
+        .iter()
+        .fold(0_f32, |peak, sample| peak.max(sample.abs()));
     assert!(peak > 0.3, "the decoded tone peaks at {peak}");
 }

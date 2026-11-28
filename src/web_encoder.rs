@@ -915,10 +915,14 @@ fn config_box_from_metadata(
 /// dictionary member is set directly.
 fn set_avc_bitstream_format(config: &JsVideoEncoderConfig) -> Result<()> {
     let avc = js_sys::Object::new();
-    js_sys::Reflect::set(&avc, &JsValue::from_str("format"), &JsValue::from_str("avc"))
-        .and_then(|_| js_sys::Reflect::set(config, &JsValue::from_str("avc"), &avc))
-        .map(|_| ())
-        .map_err(|error| normalize_js_error(error, "setting the H.264 bitstream format"))
+    js_sys::Reflect::set(
+        &avc,
+        &JsValue::from_str("format"),
+        &JsValue::from_str("avc"),
+    )
+    .and_then(|_| js_sys::Reflect::set(config, &JsValue::from_str("avc"), &avc))
+    .map(|_| ())
+    .map_err(|error| normalize_js_error(error, "setting the H.264 bitstream format"))
 }
 
 /// Scans a raw "low overhead bitstream format" OBU stream (AV1 §5.2) for its

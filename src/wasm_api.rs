@@ -3712,17 +3712,25 @@ mod tests {
             nal_types.push(first[offset] & 0b1_1111);
             offset += length;
         }
-        assert_eq!(offset, first.len(), "the NAL unit lengths frame the sample exactly");
-        assert!(nal_types.contains(&5), "the first sample holds an IDR slice: {nal_types:?}");
+        assert_eq!(
+            offset,
+            first.len(),
+            "the NAL unit lengths frame the sample exactly"
+        );
+        assert!(
+            nal_types.contains(&5),
+            "the first sample holds an IDR slice: {nal_types:?}"
+        );
 
         // The browser's own H.264 decoder plays the track back.
         let codec_string = format!("avc1.{:02x}{:02x}{:02x}", record[1], record[2], record[3]);
         let decoded = Rc::new(RefCell::new(Vec::<web_sys::VideoFrame>::new()));
         let decode_error = Rc::new(RefCell::new(None::<String>));
         let sink = Rc::clone(&decoded);
-        let on_output = Closure::<dyn FnMut(web_sys::VideoFrame)>::new(
-            move |frame: web_sys::VideoFrame| sink.borrow_mut().push(frame),
-        );
+        let on_output =
+            Closure::<dyn FnMut(web_sys::VideoFrame)>::new(move |frame: web_sys::VideoFrame| {
+                sink.borrow_mut().push(frame)
+            });
         let error_sink = Rc::clone(&decode_error);
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |error: JsValue| {
             *error_sink.borrow_mut() = Some(format!("{error:?}"));
@@ -3746,8 +3754,11 @@ mod tests {
             } else {
                 web_sys::EncodedVideoChunkType::Delta
             };
-            let init =
-                web_sys::EncodedVideoChunkInit::new_with_u8_array(&Uint8Array::from(&data[..]), 0, kind);
+            let init = web_sys::EncodedVideoChunkInit::new_with_u8_array(
+                &Uint8Array::from(&data[..]),
+                0,
+                kind,
+            );
             init.set_timestamp_f64(sample.pts as f64);
             decoder
                 .decode(&web_sys::EncodedVideoChunk::new(&init).unwrap())
@@ -3788,7 +3799,10 @@ mod tests {
         // The encoder runs at the browser's default bitrate, which leaves
         // about 31 dB here. A frame decoded in the wrong place moves the bar
         // and costs ~14 dB, so 25 dB still pins every frame.
-        assert!(psnr > 25.0, "the browser decodes the H.264 track at {psnr:.1} dB PSNR");
+        assert!(
+            psnr > 25.0,
+            "the browser decodes the H.264 track at {psnr:.1} dB PSNR"
+        );
 
         // ...and its own media stack decodes the Opus track from the same file.
         let context =
@@ -3804,7 +3818,11 @@ mod tests {
         .await
         .expect("the browser must decode the H.264 MP4's audio")
         .unchecked_into();
-        assert!(decoded_audio.length() >= 47_000, "{} frames", decoded_audio.length());
+        assert!(
+            decoded_audio.length() >= 47_000,
+            "{} frames",
+            decoded_audio.length()
+        );
         let peak = decoded_audio
             .get_channel_data(0)
             .unwrap()
