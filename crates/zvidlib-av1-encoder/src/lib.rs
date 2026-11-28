@@ -485,8 +485,18 @@ mod tests {
         let factory = native_av1_video_encoder_factory();
         assert!(factory.capability(&configuration()).is_supported());
 
+        for color in [
+            PixelFormat::Yuv420p8,
+            PixelFormat::Rgba8,
+            PixelFormat::Bgra8,
+        ] {
+            let mut color_configuration = configuration();
+            color_configuration.input_format = color;
+            assert!(factory.capability(&color_configuration).is_supported());
+        }
+
         let mut invalid = configuration();
-        invalid.input_format = PixelFormat::Rgba8;
+        invalid.input_format = PixelFormat::Rgb8;
         assert!(matches!(
             factory.capability(&invalid),
             CodecSupport::InvalidConfiguration { .. }

@@ -139,3 +139,65 @@ fn rgb_to_yuv420(rows: &[&[u8]], width: usize, bgra: bool, full: bool) -> Source
         chroma: Some([u_plane, v_plane]),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColorRange, Limits, Plane, VideoDimensions};
+
+    fn rgba(width: u32, height: u32, rows: Vec<u8>, format: PixelFormat) -> VideoFrame {
+        VideoFrame::new(
+            VideoDimensions::new(width, height, &Limits::default()).unwrap(),
+            format,
+            ColorRange::Limited,
+            vec![Plane {
+                data: rows,
+                stride: width as usize * 4,
+            }],
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rgb_converts_with_bt601_and_bottom_up_frames_are_flipped() {
+        // 3x3: odd in both directions, so the last chroma column and row
+        // average the frame's edge with itself.
+        let pixels: Vec<u8> = (0..9_u8)
+            .flat_map(|index| [index * 28, 255 - index * 20, index * 9, 255])
+            .collect();
+        let top_down = source_planes(
+            &rgba(3, 3, pixels.clone(), PixelFormat::Rgba8),
+            Orientation::TopLeft,
+        )
+        .unwrap();
+        let flipped: Vec<u8> = pixels.chunks_exact(12).rev().flatten().copied().collect();
+        let bottom_up = source_planes(
+            &rgba(3, 3, flipped, PixelFormat::Rgba8),
+            Orientation::BottomLeft,
+        )
+        .unwrap();
+        assert_eq!(top_down.luma, bottom_up.luma);
+        assert_eq!(top_down.chroma, bottom_up.chroma);
+
+        let bgra: Vec<u8> = pixels
+            .chunks_exact(4)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+        let from_bgra =
+            source_planes(&rgba(3, 3, bgra, PixelFormat::Bgra8), Orientation::TopLeft).unwrap();
+        assert_eq!(top_down.luma, from_bgra.luma);
+        assert_eq!(top_down.chroma, from_bgra.chroma);
+
+        // Limited-range BT.601 luma of the first pixel, (0, 255, 0).
+        assert_eq!(i32::from(top_down.luma[0]), ((129 * 255 + 128) >> 8) + 16);
+        let [u, v] = top_down.chroma.unwrap();
+        assert_eq!((u.len(), v.len()), (4, 4));
+        // The last chroma sample covers only the bottom-right pixel.
+        let last: [i32; 3] = [8 * 28, 255 - 8 * 20, 8 * 9];
+        assert_eq!(
+            i32::from(u[3]),
+            ((-38 * last[0] - 74 * last[1] + 112 * last[2] + 128) >> 8) + 128
+        );
+    }
+}
