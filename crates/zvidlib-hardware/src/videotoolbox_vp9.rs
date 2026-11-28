@@ -269,6 +269,7 @@ impl VideoDecoder for Vp9Decoder {
             planes: crop(&picture, shape.width, shape.height),
             color_space: shape.color_space,
             full_range: shape.full_range,
+            bit_depth: 8,
         };
         Ok(vec![DecodedVideoFrame {
             presentation_index: sample.presentation_index,
