@@ -1,15 +1,19 @@
 //! Macroblock decisions, reconstruction and slice coding for one picture.
 //!
 //! Every picture is one slice. Key frames are IDR pictures of Intra16x16
-//! macroblocks; other frames are P pictures predicted from the previous
-//! picture, whose macroblocks are skipped, coded as one 16x16 partition with
-//! a quarter-sample motion vector, or intra coded where that is cheaper. The
-//! deblocking filter is disabled in the slice header, so the reconstruction
-//! here is exactly the decoder's output and the next picture's reference.
+//! macroblocks; anchor pictures after them are P pictures predicted from the
+//! previous anchor, whose macroblocks are skipped, coded as one 16x16
+//! partition with a quarter-sample motion vector, or intra coded where that is
+//! cheaper. In a Main stream, B pictures between two anchors predict from
+//! both: their macroblocks are skipped or coded with spatial direct
+//! prediction, as one 16x16 partition from either anchor or the average of
+//! both, or intra. B pictures are not references. The deblocking filter is
+//! disabled in the slice header, so the reconstruction here is exactly the
+//! decoder's output and what later pictures predict from.
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cavlc::write_block;
-use crate::params::LOG2_MAX_FRAME_NUM;
+use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
 use crate::predict::{
     ChromaMode, Intra16Mode, LumaReference, Neighbors, Plane, chroma_mc, intra_chroma, intra16,
 };
@@ -41,12 +45,13 @@ impl Picture {
 /// samples either way, inside every level's vertical range.
 const MV_LIMIT: i32 = 255;
 
-/// What later macroblocks need to know about a coded one.
+/// What later macroblocks, and the B pictures that take this picture as
+/// their colocated one, need to know about a coded macroblock.
 #[derive(Clone, Copy, Debug, Default)]
 struct MbState {
     intra: bool,
-    /// Quarter-sample luma motion vector of an inter macroblock.
-    mv: (i32, i32),
+    /// The inter prediction of a macroblock that is not intra.
+    motion: Motion,
     /// `TotalCoeff` of each 4x4 luma block, in raster order of the blocks.
     luma: [u8; 16],
     /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order.
@@ -74,52 +79,127 @@ struct ChromaResidual {
     recon: [[u8; 64]; 2],
 }
 
+/// Which lists an inter macroblock predicts from, list 0 (the previous
+/// anchor) and list 1 (the next anchor, in B pictures only), and the
+/// quarter-sample luma motion vector for each.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Motion {
+    uses: [bool; 2],
+    mv: [(i32, i32); 2],
+}
+
+impl Motion {
+    fn list0(mv: (i32, i32)) -> Self {
+        Self {
+            uses: [true, false],
+            mv: [mv, (0, 0)],
+        }
+    }
+}
+
 /// How a macroblock is coded.
 enum MbChoice {
-    Skip,
-    Inter { mv: (i32, i32) },
+    /// P_Skip or B_Skip, with the motion the decoder infers.
+    Skip(Motion),
+    /// An inter macroblock with residual: `mb_type` 0 is P_L0_16x16 in a P
+    /// slice; in a B slice 0 is B_Direct_16x16 and 1 to 3 are B_L0_16x16,
+    /// B_L1_16x16 and B_Bi_16x16.
+    Inter { mb_type: u32, motion: Motion },
     Intra { mode: Intra16Mode },
 }
 
-/// Encodes a sequence of pictures, holding the reference between them.
+/// How a picture is coded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PictureType {
+    Idr,
+    /// An anchor predicted from the previous anchor.
+    P,
+    /// A non-reference picture predicted from the anchors either side of it.
+    B,
+}
+
+/// A coded reference picture: its reconstruction, interpolated luma, and
+/// the macroblock states a B picture's direct prediction reads.
+struct Anchor {
+    picture: Picture,
+    luma: LumaReference,
+    states: Vec<MbState>,
+}
+
+/// Encodes a sequence of pictures, holding the references between them.
 pub(crate) struct FrameEncoder {
     mb_width: usize,
     mb_height: usize,
-    reference: Option<Picture>,
+    /// Whether the stream is Main, whose slices carry their output order and
+    /// whose B pictures predict from the two latest anchors.
+    main: bool,
+    /// The anchor before `latest`, kept for B pictures.
+    previous: Option<Anchor>,
+    latest: Option<Anchor>,
     frame_num: u32,
     idr_pic_id: u32,
+    /// The input index of the last IDR picture, where output order restarts.
+    idr_index: u64,
+    #[cfg(test)]
+    reconstruction: Option<Picture>,
 }
 
 impl FrameEncoder {
-    pub(crate) fn new(mb_width: usize, mb_height: usize) -> Self {
+    pub(crate) fn new(mb_width: usize, mb_height: usize, main: bool) -> Self {
         Self {
             mb_width,
             mb_height,
-            reference: None,
+            main,
+            previous: None,
+            latest: None,
             frame_num: 0,
             idr_pic_id: 0,
+            idr_index: 0,
+            #[cfg(test)]
+            reconstruction: None,
         }
     }
 
-    /// The last reconstructed picture, which the next P picture predicts from.
+    /// The last coded picture as the decoder reconstructs it.
     #[cfg(test)]
-    pub(crate) fn reference(&self) -> Option<&Picture> {
-        self.reference.as_ref()
+    pub(crate) fn reconstruction(&self) -> Option<&Picture> {
+        self.reconstruction.as_ref()
     }
 
-    /// Codes `source` as one slice NAL unit at quantizer `qp`: an IDR picture
-    /// when `idr` or when there is no reference yet, otherwise a P picture.
-    pub(crate) fn encode(&mut self, source: &Picture, idr: bool, qp: u8) -> (Vec<u8>, bool) {
-        let idr = idr || self.reference.is_none();
-        if idr {
+    /// Codes `source`, input frame `index`, as one slice NAL unit at quantizer
+    /// `qp`, returning the unit and the type it was coded as: `kind`, except
+    /// that a picture with no anchor to predict from is an IDR picture, and a
+    /// B picture with only one anchor a P picture. B pictures are for Main
+    /// streams only.
+    pub(crate) fn encode(
+        &mut self,
+        source: &Picture,
+        kind: PictureType,
+        index: u64,
+        qp: u8,
+    ) -> (Vec<u8>, PictureType) {
+        let kind = match kind {
+            _ if self.latest.is_none() => PictureType::Idr,
+            PictureType::B if self.previous.is_none() || !self.main => PictureType::P,
+            kind => kind,
+        };
+        if kind == PictureType::Idr {
             self.frame_num = 0;
+            self.idr_index = index;
+            self.previous = None;
+            self.latest = None;
         }
-        let reference = if idr { None } else { self.reference.as_ref() };
-        let luma_reference = reference.map(|picture| LumaReference::new(&picture.y));
+        let (list0, list1) = match kind {
+            PictureType::Idr => (None, None),
+            PictureType::P => (self.latest.as_ref(), None),
+            PictureType::B => (self.previous.as_ref(), self.latest.as_ref()),
+        };
         let mut picture = PictureCoder {
             source,
-            reference,
-            luma_reference: luma_reference.as_ref(),
+            kind,
+            references: [list0.map(|a| &a.picture), list1.map(|a| &a.picture)],
+            luma_references: [list0.map(|a| &a.luma), list1.map(|a| &a.luma)],
+            colocated: list1.map(|a| a.states.as_slice()),
             recon: Picture::new(self.mb_width, self.mb_height),
             states: vec![MbState::default(); self.mb_width * self.mb_height],
             mb_width: self.mb_width,
@@ -128,21 +208,44 @@ impl FrameEncoder {
             lambda: lambda(qp),
             writer: BitWriter::new(),
         };
-        picture.slice_header(idr, self.frame_num, self.idr_pic_id);
+        let poc_lsb = self.main.then(|| {
+            let order = 2 * (index - self.idr_index);
+            (order % (1 << LOG2_MAX_POC_LSB)) as u32
+        });
+        picture.slice_header(self.frame_num, self.idr_pic_id, poc_lsb);
         picture.slice_data();
-        let PictureCoder { recon, writer, .. } = picture;
-        let nal_type = if idr {
-            NalType::IdrSlice
-        } else {
-            NalType::NonIdrSlice
+        let PictureCoder {
+            recon,
+            states,
+            writer,
+            ..
+        } = picture;
+        let (nal_type, ref_idc) = match kind {
+            PictureType::Idr => (NalType::IdrSlice, 3),
+            PictureType::P => (NalType::NonIdrSlice, 3),
+            PictureType::B => (NalType::NonIdrSlice, 0),
         };
-        let nal = nal_unit(nal_type, 3, &writer.finish_rbsp());
-        if idr {
+        let nal = nal_unit(nal_type, ref_idc, &writer.finish_rbsp());
+        #[cfg(test)]
+        {
+            self.reconstruction = Some(recon.clone());
+        }
+        if kind == PictureType::Idr {
             self.idr_pic_id = (self.idr_pic_id + 1) % 2;
         }
-        self.frame_num = (self.frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
-        self.reference = Some(recon);
-        (nal, idr)
+        if kind != PictureType::B {
+            // Reference pictures advance frame_num; B pictures share the
+            // value of the anchor after them.
+            self.frame_num = (self.frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
+            let anchor = Anchor {
+                luma: LumaReference::new(&recon.y),
+                picture: recon,
+                states,
+            };
+            let latest = self.latest.replace(anchor);
+            self.previous = if self.main { latest } else { None };
+        }
+        (nal, kind)
     }
 }
 
@@ -349,9 +452,13 @@ fn code_chroma(
 /// The coding state of one picture.
 struct PictureCoder<'a> {
     source: &'a Picture,
-    reference: Option<&'a Picture>,
-    /// The reference's interpolated luma, for motion search and compensation.
-    luma_reference: Option<&'a LumaReference>,
+    kind: PictureType,
+    /// The reference of list 0 and of list 1.
+    references: [Option<&'a Picture>; 2],
+    /// The references' interpolated luma, for motion search and compensation.
+    luma_references: [Option<&'a LumaReference>; 2],
+    /// The macroblocks of list 1's picture, for direct prediction.
+    colocated: Option<&'a [MbState]>,
     recon: Picture,
     states: Vec<MbState>,
     mb_width: usize,
@@ -362,23 +469,46 @@ struct PictureCoder<'a> {
 }
 
 impl PictureCoder<'_> {
-    fn slice_header(&mut self, idr: bool, frame_num: u32, idr_pic_id: u32) {
+    /// Writes the slice header; `poc_lsb` is `pic_order_cnt_lsb` in a Main
+    /// stream and `None` in a Constrained Baseline one.
+    fn slice_header(&mut self, frame_num: u32, idr_pic_id: u32, poc_lsb: Option<u32>) {
+        let kind = self.kind;
         let w = &mut self.writer;
         w.ue(0); // first_mb_in_slice
-        w.ue(if idr { 7 } else { 5 }); // slice_type: I or P, every slice alike
+        // slice_type: I, P or B, every slice alike.
+        w.ue(match kind {
+            PictureType::Idr => 7,
+            PictureType::P => 5,
+            PictureType::B => 6,
+        });
         w.ue(0); // pic_parameter_set_id
         w.bits(LOG2_MAX_FRAME_NUM, frame_num);
-        if idr {
+        if kind == PictureType::Idr {
             w.ue(idr_pic_id);
-        } else {
+        }
+        if let Some(lsb) = poc_lsb {
+            w.bits(LOG2_MAX_POC_LSB, lsb);
+        }
+        if kind == PictureType::B {
+            w.flag(true); // direct_spatial_mv_pred_flag
+        }
+        if kind != PictureType::Idr {
             w.flag(false); // num_ref_idx_active_override_flag
             w.flag(false); // ref_pic_list_modification_flag_l0
         }
-        if idr {
-            w.flag(false); // no_output_of_prior_pics_flag
-            w.flag(false); // long_term_reference_flag
-        } else {
-            w.flag(false); // adaptive_ref_pic_marking_mode_flag: sliding window
+        if kind == PictureType::B {
+            w.flag(false); // ref_pic_list_modification_flag_l1
+        }
+        match kind {
+            PictureType::Idr => {
+                w.flag(false); // no_output_of_prior_pics_flag
+                w.flag(false); // long_term_reference_flag
+            }
+            PictureType::P => {
+                w.flag(false); // adaptive_ref_pic_marking_mode_flag: sliding window
+            }
+            // A non-reference picture has no dec_ref_pic_marking.
+            PictureType::B => {}
         }
         w.se(i32::from(self.qp) - 26); // slice_qp_delta
         w.ue(1); // disable_deblocking_filter_idc
@@ -393,8 +523,10 @@ impl PictureCoder<'_> {
         Some(&self.states[mby as usize * self.mb_width + mbx as usize])
     }
 
-    /// The motion vector predictor of a 16x16 partition (section 8.4.1.3).
-    fn mv_predictor(&self, mbx: usize, mby: usize) -> (i32, i32) {
+    /// The motion vector predictor of a 16x16 partition predicting from
+    /// `list` (section 8.4.1.3). Every list holds one reference, so a
+    /// neighbor refers to the same picture whenever it uses the list.
+    fn mv_predictor(&self, mbx: usize, mby: usize, list: usize) -> (i32, i32) {
         let (x, y) = (mbx as isize, mby as isize);
         let a = self.state(x - 1, y);
         let b = self.state(x, y - 1);
@@ -402,7 +534,7 @@ impl PictureCoder<'_> {
             .state(x + 1, y - 1)
             .or_else(|| self.state(x - 1, y - 1));
         let info = |n: Option<&MbState>| match n {
-            Some(s) if !s.intra => (true, s.mv),
+            Some(s) if !s.intra && s.motion.uses[list] => (true, s.motion.mv[list]),
             _ => (false, (0, 0)),
         };
         let (mut ia, mut ib, mut ic) = (info(a), info(b), info(c));
@@ -431,34 +563,85 @@ impl PictureCoder<'_> {
         let (Some(a), Some(b)) = (self.state(x - 1, y), self.state(x, y - 1)) else {
             return (0, 0);
         };
-        if (!a.intra && a.mv == (0, 0)) || (!b.intra && b.mv == (0, 0)) {
+        let zero = |s: &MbState| !s.intra && s.motion.mv[0] == (0, 0);
+        if zero(a) || zero(b) {
             return (0, 0);
         }
-        self.mv_predictor(mbx, mby)
+        self.mv_predictor(mbx, mby, 0)
+    }
+
+    /// The motion of a B_Skip or B_Direct_16x16 macroblock under spatial
+    /// direct prediction (section 8.4.1.2.2). Every macroblock of both
+    /// pictures moves as one 16x16 block, so the prediction is the same for
+    /// each 8x8 quarter and is one 16x16 motion.
+    fn direct_motion(&self, mbx: usize, mby: usize) -> Motion {
+        let (x, y) = (mbx as isize, mby as isize);
+        let a = self.state(x - 1, y);
+        let b = self.state(x, y - 1);
+        let c = self
+            .state(x + 1, y - 1)
+            .or_else(|| self.state(x - 1, y - 1));
+        // With one reference a list, the smallest nonnegative reference
+        // index among the neighbors is 0 whenever any of them uses the list.
+        let refers = |list: usize| {
+            [a, b, c]
+                .into_iter()
+                .flatten()
+                .any(|s| !s.intra && s.motion.uses[list])
+        };
+        let uses = [refers(0), refers(1)];
+        if !uses[0] && !uses[1] {
+            return Motion {
+                uses: [true, true],
+                mv: [(0, 0); 2],
+            };
+        }
+        // colZeroFlag: the colocated macroblock of list 1's picture, an
+        // anchor whose inter macroblocks use list 0 at index 0, barely moves.
+        let colocated = self.colocated.expect("B pictures have a colocated picture")
+            [mby * self.mb_width + mbx];
+        let (cx, cy) = colocated.motion.mv[0];
+        let col_zero = !colocated.intra
+            && colocated.motion.uses[0]
+            && (-1..=1).contains(&cx)
+            && (-1..=1).contains(&cy);
+        let mv = |list: usize| {
+            if uses[list] && !col_zero {
+                self.mv_predictor(mbx, mby, list)
+            } else {
+                (0, 0)
+            }
+        };
+        Motion {
+            uses,
+            mv: [mv(0), mv(1)],
+        }
     }
 
     fn slice_data(&mut self) {
         let mut skip_run = 0;
         for mby in 0..self.mb_height {
             for mbx in 0..self.mb_width {
-                if self.reference.is_none() {
-                    self.code_intra_mb(mbx, mby, false);
+                if self.kind == PictureType::Idr {
+                    self.code_intra_mb(mbx, mby);
                     continue;
                 }
                 match self.choose(mbx, mby) {
-                    MbChoice::Skip => {
-                        self.code_skip_mb(mbx, mby);
+                    MbChoice::Skip(motion) => {
+                        self.code_skip_mb(mbx, mby, motion);
                         skip_run += 1;
                     }
                     choice => {
                         self.writer.ue(skip_run);
                         skip_run = 0;
                         match choice {
-                            MbChoice::Inter { mv } => self.code_inter_mb(mbx, mby, mv),
-                            MbChoice::Intra { mode } => {
-                                self.code_intra_mb_with(mbx, mby, mode, true);
+                            MbChoice::Inter { mb_type, motion } => {
+                                self.code_inter_mb(mbx, mby, mb_type, motion);
                             }
-                            MbChoice::Skip => unreachable!(),
+                            MbChoice::Intra { mode } => {
+                                self.code_intra_mb_with(mbx, mby, mode);
+                            }
+                            MbChoice::Skip(_) => unreachable!(),
                         }
                     }
                 }
@@ -480,21 +663,64 @@ impl PictureCoder<'_> {
         ]
     }
 
-    fn inter_prediction(
+    /// The prediction from one list's reference.
+    fn list_prediction(
         &self,
         mbx: usize,
         mby: usize,
+        list: usize,
         mv: (i32, i32),
     ) -> ([u8; 256], [[u8; 64]; 2]) {
-        let reference = self.reference.expect("inter prediction needs a reference");
+        let reference = self.references[list].expect("inter prediction needs a reference");
         let mut luma = [0u8; 256];
-        self.luma_reference
+        self.luma_references[list]
             .expect("a reference has interpolated luma")
             .predict(mbx * 16, mby * 16, mv, &mut luma);
         let mut chroma = [[0u8; 64]; 2];
         chroma_mc(&reference.cb, mbx * 8, mby * 8, mv, &mut chroma[0]);
         chroma_mc(&reference.cr, mbx * 8, mby * 8, mv, &mut chroma[1]);
         (luma, chroma)
+    }
+
+    /// The prediction of `motion`: one list's, or the rounded average of both
+    /// (default weighted prediction, section 8.4.2.3.1).
+    fn inter_prediction(
+        &self,
+        mbx: usize,
+        mby: usize,
+        motion: Motion,
+    ) -> ([u8; 256], [[u8; 64]; 2]) {
+        match motion.uses {
+            [true, true] => {
+                let (mut luma, mut chroma) = self.list_prediction(mbx, mby, 0, motion.mv[0]);
+                let (luma1, chroma1) = self.list_prediction(mbx, mby, 1, motion.mv[1]);
+                average(&mut luma, &luma1);
+                average(&mut chroma[0], &chroma1[0]);
+                average(&mut chroma[1], &chroma1[1]);
+                (luma, chroma)
+            }
+            [false, true] => self.list_prediction(mbx, mby, 1, motion.mv[1]),
+            _ => self.list_prediction(mbx, mby, 0, motion.mv[0]),
+        }
+    }
+
+    /// Whether `motion` predicts the macroblock well enough that neither its
+    /// luma nor its chroma residual has a nonzero level.
+    fn predicts_without_residual(&self, mbx: usize, mby: usize, motion: Motion) -> bool {
+        let source = self.source_luma(mbx, mby);
+        let (luma, chroma) = self.inter_prediction(mbx, mby, motion);
+        if code_luma_inter(&source, &luma, self.qp).cbp != 0 {
+            return false;
+        }
+        let source_chroma = self.source_chroma(mbx, mby);
+        code_chroma(
+            [&source_chroma[0], &source_chroma[1]],
+            [&chroma[0], &chroma[1]],
+            self.qp,
+            false,
+        )
+        .cbp
+            == 0
     }
 
     /// The cheapest available Intra16x16 mode and its SATD.
@@ -516,46 +742,112 @@ impl PictureCoder<'_> {
     }
 
     fn choose(&self, mbx: usize, mby: usize) -> MbChoice {
-        let source = self.source_luma(mbx, mby);
-        let source_chroma = self.source_chroma(mbx, mby);
-        let skip_mv = self.skip_mv(mbx, mby);
-        let (luma, chroma) = self.inter_prediction(mbx, mby, skip_mv);
-        let skip_luma = code_luma_inter(&source, &luma, self.qp);
-        if skip_luma.cbp == 0 {
-            let skip_chroma = code_chroma(
-                [&source_chroma[0], &source_chroma[1]],
-                [&chroma[0], &chroma[1]],
-                self.qp,
-                false,
-            );
-            if skip_chroma.cbp == 0 {
-                return MbChoice::Skip;
-            }
+        if self.kind == PictureType::B {
+            return self.choose_b(mbx, mby);
         }
-        let predictor = self.mv_predictor(mbx, mby);
-        let (mv, inter_cost) = self.motion_search(mbx, mby, &source, predictor, skip_mv);
+        let source = self.source_luma(mbx, mby);
+        let skip_mv = self.skip_mv(mbx, mby);
+        if self.predicts_without_residual(mbx, mby, Motion::list0(skip_mv)) {
+            return MbChoice::Skip(Motion::list0(skip_mv));
+        }
+        let (mv, inter_cost) = self.motion_search(mbx, mby, &source, 0, skip_mv);
         let (mode, intra_satd) = self.best_intra16(mbx, mby, &source);
         let intra_cost = intra_satd + self.lambda * 8;
         if intra_cost < inter_cost {
             MbChoice::Intra { mode }
         } else {
-            MbChoice::Inter { mv }
+            MbChoice::Inter {
+                mb_type: 0,
+                motion: Motion::list0(mv),
+            }
         }
     }
 
-    /// Finds the motion vector minimizing SATD plus the predicted cost of its
-    /// difference from `predictor`, returning it with that cost.
+    /// Chooses between B_Skip, B_Direct_16x16, the three 16x16 partitions and
+    /// intra by SATD plus the bits of the macroblock type and motion vector
+    /// differences.
+    fn choose_b(&self, mbx: usize, mby: usize) -> MbChoice {
+        let source = self.source_luma(mbx, mby);
+        let direct = self.direct_motion(mbx, mby);
+        if self.predicts_without_residual(mbx, mby, direct) {
+            return MbChoice::Skip(direct);
+        }
+        let lambda = self.lambda;
+        let (direct_luma, _) = self.inter_prediction(mbx, mby, direct);
+        let mut best = (
+            satd(&source, &direct_luma, 16) + lambda,
+            MbChoice::Inter {
+                mb_type: 0,
+                motion: direct,
+            },
+        );
+        // Each search's cost includes one bit of macroblock type; B_L0_16x16
+        // and B_L1_16x16 take three, B_Bi_16x16 five.
+        let (mv0, cost0) = self.motion_search(mbx, mby, &source, 0, direct.mv[0]);
+        let (mv1, cost1) = self.motion_search(mbx, mby, &source, 1, direct.mv[1]);
+        let bi = Motion {
+            uses: [true, true],
+            mv: [mv0, mv1],
+        };
+        let (bi_luma, _) = self.inter_prediction(mbx, mby, bi);
+        let rate = |list: usize, mv: (i32, i32)| {
+            let predictor = self.mv_predictor(mbx, mby, list);
+            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
+        };
+        let bi_cost = satd(&source, &bi_luma, 16) + rate(0, mv0) + rate(1, mv1) + lambda * 5;
+        let uni = |list: usize, mv: (i32, i32)| {
+            let mut motion = Motion::default();
+            motion.uses[list] = true;
+            motion.mv[list] = mv;
+            motion
+        };
+        for (cost, choice) in [
+            (
+                cost0 + lambda * 2,
+                MbChoice::Inter {
+                    mb_type: 1,
+                    motion: uni(0, mv0),
+                },
+            ),
+            (
+                cost1 + lambda * 2,
+                MbChoice::Inter {
+                    mb_type: 2,
+                    motion: uni(1, mv1),
+                },
+            ),
+            (
+                bi_cost,
+                MbChoice::Inter {
+                    mb_type: 3,
+                    motion: bi,
+                },
+            ),
+        ] {
+            if cost < best.0 {
+                best = (cost, choice);
+            }
+        }
+        let (mode, intra_satd) = self.best_intra16(mbx, mby, &source);
+        if intra_satd + lambda * 10 < best.0 {
+            return MbChoice::Intra { mode };
+        }
+        best.1
+    }
+
+    /// Finds the motion vector into `list`'s reference minimizing SATD plus
+    /// the predicted cost of its difference from the predictor, starting from
+    /// the neighbors' vectors and `hint`, returning it with that cost.
     fn motion_search(
         &self,
         mbx: usize,
         mby: usize,
         source: &[u8; 256],
-        predictor: (i32, i32),
-        skip_mv: (i32, i32),
+        list: usize,
+        hint: (i32, i32),
     ) -> ((i32, i32), u32) {
-        let reference = self
-            .luma_reference
-            .expect("motion search needs a reference");
+        let predictor = self.mv_predictor(mbx, mby, list);
+        let reference = self.luma_references[list].expect("motion search needs a reference");
         let lambda = self.lambda;
         let mut prediction = [0u8; 256];
         let rate =
@@ -570,7 +862,7 @@ impl PictureCoder<'_> {
             |mv: (i32, i32)| reference.integer_sad(mbx * 16, mby * 16, mv, source) + rate(mv);
         let round = |v: i32| ((v + 2) >> 2) << 2;
         let (x, y) = (mbx as isize, mby as isize);
-        let mut candidates = vec![(0, 0), skip_mv, predictor];
+        let mut candidates = vec![(0, 0), hint, predictor];
         for neighbor in [
             self.state(x - 1, y),
             self.state(x, y - 1),
@@ -579,8 +871,8 @@ impl PictureCoder<'_> {
         .into_iter()
         .flatten()
         {
-            if !neighbor.intra {
-                candidates.push(neighbor.mv);
+            if !neighbor.intra && neighbor.motion.uses[list] {
+                candidates.push(neighbor.motion.mv[list]);
             }
         }
         let mut best = ((0, 0), u32::MAX);
@@ -647,12 +939,11 @@ impl PictureCoder<'_> {
         self.states[mby * self.mb_width + mbx] = state;
     }
 
-    fn code_skip_mb(&mut self, mbx: usize, mby: usize) {
-        let mv = self.skip_mv(mbx, mby);
-        let (luma, chroma) = self.inter_prediction(mbx, mby, mv);
+    fn code_skip_mb(&mut self, mbx: usize, mby: usize, motion: Motion) {
+        let (luma, chroma) = self.inter_prediction(mbx, mby, motion);
         let state = MbState {
             intra: false,
-            mv,
+            motion,
             ..MbState::default()
         };
         self.store(mbx, mby, &luma, &chroma, state);
@@ -723,13 +1014,13 @@ impl PictureCoder<'_> {
         }
     }
 
-    fn code_intra_mb(&mut self, mbx: usize, mby: usize, in_p_slice: bool) {
+    fn code_intra_mb(&mut self, mbx: usize, mby: usize) {
         let source = self.source_luma(mbx, mby);
         let (mode, _) = self.best_intra16(mbx, mby, &source);
-        self.code_intra_mb_with(mbx, mby, mode, in_p_slice);
+        self.code_intra_mb_with(mbx, mby, mode);
     }
 
-    fn code_intra_mb_with(&mut self, mbx: usize, mby: usize, mode: Intra16Mode, in_p_slice: bool) {
+    fn code_intra_mb_with(&mut self, mbx: usize, mby: usize, mode: Intra16Mode) {
         let source = self.source_luma(mbx, mby);
         let source_chroma = self.source_chroma(mbx, mby);
         let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
@@ -763,7 +1054,16 @@ impl PictureCoder<'_> {
 
         let mb_type =
             1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
-        self.writer.ue(mb_type + if in_p_slice { 5 } else { 0 });
+        // Intra types follow the 5 inter types of a P slice and the 23 of a B
+        // slice.
+        self.writer.ue(
+            mb_type
+                + match self.kind {
+                    PictureType::Idr => 0,
+                    PictureType::P => 5,
+                    PictureType::B => 23,
+                },
+        );
         self.writer.ue(chroma_mode as u32);
         self.writer.se(0); // mb_qp_delta
         let mut state = MbState {
@@ -787,10 +1087,10 @@ impl PictureCoder<'_> {
         self.store(mbx, mby, &luma.recon, &chroma.recon, state);
     }
 
-    fn code_inter_mb(&mut self, mbx: usize, mby: usize, mv: (i32, i32)) {
+    fn code_inter_mb(&mut self, mbx: usize, mby: usize, mb_type: u32, motion: Motion) {
         let source = self.source_luma(mbx, mby);
         let source_chroma = self.source_chroma(mbx, mby);
-        let (prediction, chroma_prediction) = self.inter_prediction(mbx, mby, mv);
+        let (prediction, chroma_prediction) = self.inter_prediction(mbx, mby, motion);
         let luma = code_luma_inter(&source, &prediction, self.qp);
         let chroma = code_chroma(
             [&source_chroma[0], &source_chroma[1]],
@@ -798,10 +1098,19 @@ impl PictureCoder<'_> {
             self.qp,
             false,
         );
-        let predictor = self.mv_predictor(mbx, mby);
-        self.writer.ue(0); // mb_type: P_L0_16x16
-        self.writer.se(mv.0 - predictor.0);
-        self.writer.se(mv.1 - predictor.1);
+        self.writer.ue(mb_type);
+        // B_Direct_16x16 infers its motion; the others send each list's
+        // vector difference, list 0 first.
+        let direct = self.kind == PictureType::B && mb_type == 0;
+        if !direct {
+            for list in 0..2 {
+                if motion.uses[list] {
+                    let predictor = self.mv_predictor(mbx, mby, list);
+                    self.writer.se(motion.mv[list].0 - predictor.0);
+                    self.writer.se(motion.mv[list].1 - predictor.1);
+                }
+            }
+        }
         let cbp = luma.cbp | (chroma.cbp << 4);
         self.writer
             .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
@@ -810,7 +1119,7 @@ impl PictureCoder<'_> {
         }
         let mut state = MbState {
             intra: false,
-            mv,
+            motion,
             ..MbState::default()
         };
         for &(bx, by) in &LUMA_BLOCK_XY {
@@ -824,6 +1133,13 @@ impl PictureCoder<'_> {
         }
         self.write_chroma(&chroma, &mut state, mbx, mby);
         self.store(mbx, mby, &luma.recon, &chroma.recon, state);
+    }
+}
+
+/// Replaces each sample of `a` with its rounded average with `b`'s.
+fn average(a: &mut [u8], b: &[u8]) {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = ((u16::from(*a) + u16::from(*b) + 1) >> 1) as u8;
     }
 }
 

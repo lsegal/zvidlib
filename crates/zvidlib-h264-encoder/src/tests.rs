@@ -2,7 +2,7 @@
 //! decoder must reproduce the encoder's reconstruction exactly, because the
 //! encoder predicts every later picture from it.
 
-use crate::frame::{FrameEncoder, Picture};
+use crate::frame::{FrameEncoder, Picture, PictureType};
 use crate::params::StreamParameters;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -124,16 +124,17 @@ fn encode_and_compare(
         width: width as u32,
         height: height as u32,
         level_idc: 40,
+        main: false,
     };
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), false);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
         let source = moving_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, index % keyframe_interval == 0, qp);
+        let (nal, _) = encoder.encode(&source, if index % keyframe_interval == 0 { PictureType::Idr } else { PictureType::P }, index as u64, qp);
         units.push(nal);
         expected.push(cropped(
-            encoder.reference().expect("reconstruction"),
+            encoder.reconstruction().expect("reconstruction"),
             width,
             height,
         ));
