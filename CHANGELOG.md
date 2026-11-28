@@ -6,6 +6,8 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder now writes Main profile streams with CABAC entropy coding (issue #746). `native_h264_video_encoder_factory` takes `CodecProfile::H264Main` in its software fallback and, for it, codes the same pictures as for `H264Baseline` with CABAC instead of CAVLC, so the stream is 14 to 20% smaller at the same quality. `H264Baseline` still writes Constrained Baseline with CAVLC. Under `HardwarePreference::Avoid`, Windows now encodes Main with the pure-Rust encoder rather than Media Foundation's software encoder, which it still uses for High.
 
+## 0.5.8 - 2026-11-28
+
 ## 0.5.7 - 2026-11-28
 
 ## 0.5.6 - 2026-11-28
