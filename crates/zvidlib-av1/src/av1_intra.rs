@@ -491,7 +491,7 @@ impl Av1TxType {
 }
 
 /// One separable 1-D inverse pass of `values.len()` points, the
-/// specification's own kernel (see [`crate::av1_itx`]) with its intermediate
+/// specification's own kernel (see `crate::av1_itx`) with its intermediate
 /// clamps set wide enough never to bind. There is no 32- or 64-point ADST, so
 /// [`Tx1d::Adst`] runs the DCT at those sizes, as [`inverse_transform`] does.
 #[cfg(test)]
@@ -535,7 +535,7 @@ pub(crate) fn transform_shift(size: usize) -> u32 {
 /// This is bit-exact to the specification, so the residual is exactly the one
 /// any conforming decoder adds to the prediction for the same coefficients: the
 /// encoder's reconstruction, which every later prediction reads, never drifts
-/// from the decoder's (issue #738). See [`crate::av1_itx`].
+/// from the decoder's (issue #738). See `crate::av1_itx`.
 ///
 /// `size` must be 4, 8, 16, 32, or 64. The ADST kernels are only defined for
 /// 4, 8, and 16 points, so a 32- or 64-point block runs the DCT in place of
