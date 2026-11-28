@@ -6,8 +6,8 @@
 //! (`vp9_filter_block_plane_ss00`/`_ss11`). The order matters because
 //! neighboring edges' filters overlap, so it is kept exactly.
 
-use super::tables::UV_TXSIZE_LOOKUP;
 use super::pixel::{FilterTaps, Pixel};
+use super::tables::UV_TXSIZE_LOOKUP;
 use crate::vp9_simd::{self, SimdIsa};
 
 /// The edge masks of one 64x64 superblock (`LOOP_FILTER_MASK`): one bit per

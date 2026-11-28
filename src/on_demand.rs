@@ -282,7 +282,10 @@ pub(crate) fn crate_video_decoder(
             CodecProfile::Av1Main,
             av1_color_range(track, samples, limits),
         ),
-        Codec::Vp9 => (vp9_profile(profile, samples), vp9_color_range(track, samples)),
+        Codec::Vp9 => (
+            vp9_profile(profile, samples),
+            vp9_color_range(track, samples),
+        ),
         _ => (profile, ColorRange::Limited),
     };
     // The decoders validate the configuration record itself, so a stream

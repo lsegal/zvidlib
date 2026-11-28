@@ -161,6 +161,10 @@ impl<P: Pixel> Frame<P> {
     }
 }
 
+/// The reference frames an inter frame uses, with their scales, for
+/// `LAST_FRAME`, `GOLDEN_FRAME` and `ALTREF_FRAME`.
+pub type References<P> = [Option<(Arc<Frame<P>>, Scale)>; 3];
+
 /// A reference slot's frame, at the bit depth it was decoded at.
 #[derive(Clone, Debug)]
 pub enum RefFrame {
@@ -757,10 +761,12 @@ impl Decoder {
             self.full_range,
             self.bit_depth,
         );
-        let mut references: [Option<(Arc<Frame<P>>, Scale)>; 3] = [None, None, None];
+        let mut references: References<P> = [None, None, None];
         for i in 0..3 {
             if let Some(scale) = scales[i] {
-                let reference = self.refs[header.ref_frame_idx[i]].as_ref().expect("checked");
+                let reference = self.refs[header.ref_frame_idx[i]]
+                    .as_ref()
+                    .expect("checked");
                 let reference = P::unwrap(reference).ok_or_else(|| {
                     malformed("VP9 frame references a frame of another bit depth")
                 })?;

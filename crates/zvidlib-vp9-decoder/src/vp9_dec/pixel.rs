@@ -230,7 +230,9 @@ impl Pixel for u16 {
         have_above: bool,
         bit_depth: u8,
     ) {
-        recon::predict_intra_generic(dest, stride, bs, mode, edges, have_left, have_above, bit_depth);
+        recon::predict_intra_generic(
+            dest, stride, bs, mode, edges, have_left, have_above, bit_depth,
+        );
     }
 
     #[inline]

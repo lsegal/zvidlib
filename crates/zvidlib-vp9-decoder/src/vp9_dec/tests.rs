@@ -576,12 +576,13 @@ fn webm_vp9_track_decodes_like_its_mp4_original() {
     }
 }
 
-
 /// The SHA-256 of a picture's Y, U and V planes as libvpx writes them out
 /// (two little-endian bytes a sample above 8 bits), the digest the
 /// `*_yuv.sha256` lines of the profile 2 fixtures hold.
 fn planes_sha256(picture: &DecodedPicture) -> String {
-    hex(&zvidlib_container::conformance::sha256(&picture.planes.concat()))
+    hex(&zvidlib_container::conformance::sha256(
+        &picture.planes.concat(),
+    ))
 }
 
 fn sha256_lines(text: &str) -> Vec<&str> {
@@ -601,7 +602,9 @@ fn profile_2_fixtures_decode_bit_exactly_against_libvpx() {
     let webm = webm_frames(BBB_160X90_12BIT);
     for (chunks, expected, bit_depth) in [
         (
-            mp4.iter().map(|sample| sample.data.as_slice()).collect::<Vec<_>>(),
+            mp4.iter()
+                .map(|sample| sample.data.as_slice())
+                .collect::<Vec<_>>(),
             include_str!("../../tests/fixtures/vp9_bbb_160x90_10bit_yuv.sha256"),
             10,
         ),
@@ -652,7 +655,11 @@ fn a_frame_referencing_another_bit_depth_is_refused() {
     low_decoder.decode_chunk(&low[0].data).unwrap();
     let mut decoder = Decoder::new(Limits::default());
     assert_eq!(
-        decoder.decode_chunk(&high[0].data).unwrap().unwrap().bit_depth,
+        decoder
+            .decode_chunk(&high[0].data)
+            .unwrap()
+            .unwrap()
+            .bit_depth,
         10
     );
     decoder.refs = low_decoder.refs.clone();
@@ -666,7 +673,11 @@ fn a_frame_referencing_another_bit_depth_is_refused() {
     assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     assert!(error.message().contains("bit depth"), "{error:?}");
     assert_eq!(
-        decoder.decode_chunk(&high[0].data).unwrap().unwrap().bit_depth,
+        decoder
+            .decode_chunk(&high[0].data)
+            .unwrap()
+            .unwrap()
+            .bit_depth,
         10
     );
 }

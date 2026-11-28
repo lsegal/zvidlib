@@ -6,8 +6,8 @@
 //! shortcuts its decoder takes on the end-of-block position, so that every
 //! intermediate value rounds the way the reference decoder's does.
 
-use super::idct1d::{iadst4, iadst8, iadst16, idct4, idct8, idct16, idct32};
 use super::highbd_idct1d;
+use super::idct1d::{iadst4, iadst8, iadst16, idct4, idct8, idct16, idct32};
 use super::pixel::Pixel;
 use crate::vp9_simd;
 
@@ -1041,7 +1041,11 @@ mod tests {
                         }
                         for _ in 0..20 {
                             let mut coefficients = vec![0i32; n * n];
-                            for value in coefficients.iter_mut().take(if eob == 1 { 1 } else { n * n }) {
+                            for value in
+                                coefficients
+                                    .iter_mut()
+                                    .take(if eob == 1 { 1 } else { n * n })
+                            {
                                 *value = (next() % 129) as i32 - 64;
                             }
                             // A row of zeros exercises the 32x32 row skip.
@@ -1088,12 +1092,26 @@ mod tests {
     #[test]
     fn high_bit_depth_transforms_clip_to_the_bit_depth() {
         // An 8x8 DC of 8000 adds 125: 8000 * 11585^2 / 2^28, rounded, over 32.
-        for (bit_depth, start, dc, expected) in [(10u8, 500, 8000, 625), (12, 1000, 1 << 20, 4095)] {
+        for (bit_depth, start, dc, expected) in [(10u8, 500, 8000, 625), (12, 1000, 1 << 20, 4095)]
+        {
             let mut coefficients = vec![0i32; 64];
             coefficients[0] = dc;
             let mut dest = vec![start; 64];
-            inverse_transform_add_high(&coefficients, &mut dest, 8, 1, DCT_DCT, 1, false, bit_depth);
-            assert!(dest.iter().all(|&p| p == expected), "{bit_depth}: {:?}", &dest[..4]);
+            inverse_transform_add_high(
+                &coefficients,
+                &mut dest,
+                8,
+                1,
+                DCT_DCT,
+                1,
+                false,
+                bit_depth,
+            );
+            assert!(
+                dest.iter().all(|&p| p == expected),
+                "{bit_depth}: {:?}",
+                &dest[..4]
+            );
         }
     }
 

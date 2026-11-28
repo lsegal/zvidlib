@@ -901,4 +901,3 @@ pub fn idct32(input: &[i32], output: &mut [i32]) {
     output[30] = (wrap32(step1[1] - step1[30])) as i32;
     output[31] = (wrap32(step1[0] - step1[31])) as i32;
 }
-

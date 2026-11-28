@@ -6,16 +6,15 @@
 //! `vp9_detokenize.c`), including the context and counting side effects
 //! later blocks and the backward adaptation depend on.
 
-use std::sync::Arc;
-
 use super::loopfilter::{self, LoopFilterMask, MaskBlock};
-use super::probs::*;
 use super::pixel::Pixel;
+use super::probs::*;
 use super::recon::{self, IntraEdges};
 use super::tables::*;
 use super::{
-    COMPOUND_REFERENCE, Frame, FrameHeader, REFERENCE_MODE_SELECT, SEG_LVL_ALT_LF, SEG_LVL_ALT_Q,
-    SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SWITCHABLE, Scale, Segmentation, TX_MODE_SELECT, malformed,
+    COMPOUND_REFERENCE, Frame, FrameHeader, REFERENCE_MODE_SELECT, References, SEG_LVL_ALT_LF,
+    SEG_LVL_ALT_Q, SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SWITCHABLE, Scale, Segmentation,
+    TX_MODE_SELECT, malformed,
 };
 use crate::Result;
 use zvidlib_vp9_syntax::bits::BoolDecoder;
@@ -168,7 +167,7 @@ pub struct FrameDecoder<'a, P: Pixel = u8> {
     header: &'a FrameHeader,
     fc: &'a FrameContext,
     seg: &'a Segmentation,
-    refs: &'a [Option<(Arc<Frame<P>>, Scale)>; 3],
+    refs: &'a References<P>,
     prev_mvs: Option<&'a [MvRef]>,
     last_seg_map: &'a [u8],
     cur_seg_map: &'a mut Vec<u8>,
@@ -204,7 +203,7 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         lf_mode_ref_delta_enabled: bool,
         lf_ref_deltas: [i8; 4],
         lf_mode_deltas: [i8; 2],
-        refs: &'a [Option<(Arc<Frame<P>>, Scale)>; 3],
+        refs: &'a References<P>,
         prev_mvs: Option<&'a [MvRef]>,
         last_seg_map: &'a [u8],
         cur_seg_map: &'a mut Vec<u8>,
