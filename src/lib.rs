@@ -95,6 +95,10 @@ pub use zvidlib_hevc_decoder::readback as hevc_hardware_readback;
 #[doc(hidden)]
 pub use vp9_encoder::bench as vp9_encoder_bench;
 
+// The browser H.264 encoder's level table, unit tested natively.
+#[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
+mod avc_level;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
