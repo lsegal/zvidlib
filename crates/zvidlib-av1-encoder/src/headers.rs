@@ -1,5 +1,5 @@
-//! AV1 OBU framing (§5.3, Annex B), the non-reduced sequence header (§5.5), and the lossless
-//! intra-keyframe uncompressed frame header (§5.9.2), specialized to the M0 config.
+//! AV1 OBU framing (§5.3, Annex B), the non-reduced sequence header (§5.5), and the key frame and
+//! inter frame uncompressed headers (§5.9.2), specialized to the M0 config.
 //!
 //! The sequence header is non-reduced with `enable_order_hint = 1` and every other optional tool
 //! disabled, matching the bounded subset [`crate::av1_inter_decoder::Av1InterDecoder`] accepts
@@ -17,9 +17,10 @@ use crate::{Error, ErrorKind, Result};
 const OBU_SEQUENCE_HEADER: u8 = 1;
 /// `OBU_FRAME` (frame header + tile group in one OBU).
 pub(crate) const OBU_FRAME: u8 = 6;
-/// `order_hint_bits_minus_1 + 1`: enough range for any reasonable seek distance while every
-/// frame stays an independent key frame (`refresh_frame_flags` is always implied `0xff`, so the
-/// actual order-hint value never affects reference selection).
+/// `order_hint_bits_minus_1 + 1`. Every inter frame references only the frame before it, and no
+/// tool that compares order hints (`enable_jnt_comp`, skip mode, reference frame motion vectors)
+/// is enabled, so a few bits are enough: the value only has to give that one reference a
+/// backward relative distance, which any nonzero step modulo `2^ORDER_HINT_BITS` does.
 pub(crate) const ORDER_HINT_BITS: u32 = 3;
 
 /// The sequence-header field values that `gamut-avif` must mirror into `av1C` and `colr`
@@ -224,8 +225,31 @@ pub(crate) fn frame_header_payload(
     w.put_bit(0); // render_and_frame_size_different = 0
     // disable_frame_end_update_cdf is implied 1 because disable_cdf_update = 1.
 
-    // tile_info(): single tile. Emit increment-stop bits only where the level/size permit > 0 tiles.
     let _ = (width, height);
+    write_tile_to_tx_mode(&mut w, mi_cols, mi_rows, base_q_idx, monochrome, true);
+    // CodedLossless ⇒ loop_filter / tx_mode emit nothing at all.
+    // frame_reference_mode / skip_mode_params (intra) ⇒ no bits. allow_warped_motion=0.
+    w.put_bit(1); // reduced_tx_set = 1
+    // global_motion_params / film_grain_params (intra, not present) ⇒ no bits.
+
+    w.byte_align();
+    w.into_bytes()
+}
+
+/// The frame header fields from `tile_info()` through `read_tx_mode()` (AV1 §5.9.2), which key
+/// and inter frames write identically except for the transform mode: a single tile, the
+/// quantizer with no deltas or quantizer matrix, no segmentation or delta-Q, and the loop filter
+/// signaled off. `CodedLossless` (`base_q_idx == 0`) suppresses both `loop_filter_params` and
+/// `read_tx_mode`.
+fn write_tile_to_tx_mode(
+    w: &mut BitWriter,
+    mi_cols: u32,
+    mi_rows: u32,
+    base_q_idx: u8,
+    monochrome: bool,
+    tx_mode_select: bool,
+) {
+    // tile_info(): single tile. Emit increment-stop bits only where the level/size permit > 0 tiles.
     let sb_cols = (mi_cols + 15) >> 4;
     let sb_rows = (mi_rows + 15) >> 4;
     let max_log2_tile_cols = tile_log2(1, sb_cols.min(64));
@@ -267,13 +291,62 @@ pub(crate) fn frame_header_payload(
         w.put_bits(0, 6); // loop_filter_level[1]
         w.put_bits(0, 3); // loop_filter_sharpness
         w.put_bit(0); // loop_filter_delta_enabled = 0
-        w.put_bit(1); // tx_mode_select = 1 (TX_MODE_SELECT)
+        // tx_mode_select: TX_MODE_SELECT (1) or TX_MODE_LARGEST (0).
+        w.put_bit(u8::from(tx_mode_select));
     }
-    // CodedLossless ⇒ loop_filter / tx_mode emit nothing at all.
-    // frame_reference_mode / skip_mode_params (intra) ⇒ no bits. allow_warped_motion=0.
-    w.put_bit(1); // reduced_tx_set = 1
-    // global_motion_params / film_grain_params (intra, not present) ⇒ no bits.
+}
 
+/// Builds the uncompressed frame header of a shown inter frame (AV1 §5.9.2), byte-aligned like
+/// [`frame_header_payload`]'s.
+///
+/// The frame refreshes reference slot 0, which every key frame and every inter frame before it
+/// refreshed too, and points all seven references at it, so `LAST_FRAME` is always the previous
+/// frame. It codes with the default CDFs and no adaptation (`primary_ref_frame =
+/// PRIMARY_REF_NONE`, `disable_cdf_update = 1`), so it decodes from the reference picture alone,
+/// with quarter-sample motion vectors (`allow_high_precision_mv = 0`) through the fixed
+/// `EIGHTTAP` filter, simple translation only, single-reference prediction, `TX_MODE_LARGEST`,
+/// the reduced transform set and identity global motion.
+pub(crate) fn inter_frame_header_payload(
+    mi_cols: u32,
+    mi_rows: u32,
+    order_hint: u32,
+    base_q_idx: u8,
+    monochrome: bool,
+) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.put_bit(0); // show_existing_frame = 0
+    w.put_bits(1, 2); // frame_type = INTER_FRAME
+    w.put_bit(1); // show_frame = 1 (showable_frame is then implied)
+    w.put_bit(0); // error_resilient_mode = 0
+    w.put_bit(1); // disable_cdf_update = 1
+    // allow_screen_content_tools is implied 0 (seq_force_screen_content_tools = 0), so
+    // force_integer_mv is implied 0 with no bit.
+    w.put_bit(0); // frame_size_override_flag = 0
+    w.put_bits(order_hint, ORDER_HINT_BITS); // order_hint
+    w.put_bits(7, 3); // primary_ref_frame = PRIMARY_REF_NONE
+    w.put_bits(1, 8); // refresh_frame_flags: slot 0
+    // error_resilient_mode = 0 ⇒ no ref_order_hint[]. enable_order_hint = 1:
+    w.put_bit(0); // frame_refs_short_signaling = 0
+    for _ in 0..7 {
+        w.put_bits(0, 3); // ref_frame_idx[i] = 0
+    }
+    // frame_size_override_flag = 0 ⇒ frame_size() from the sequence header (no superres bits),
+    // then render_size():
+    w.put_bit(0); // render_and_frame_size_different = 0
+    w.put_bit(0); // allow_high_precision_mv = 0
+    w.put_bit(0); // is_filter_switchable = 0
+    w.put_bits(0, 2); // interpolation_filter = EIGHTTAP
+    w.put_bit(0); // is_motion_mode_switchable = 0
+    // enable_ref_frame_mvs = 0 ⇒ use_ref_frame_mvs = 0 with no bit; disable_cdf_update = 1 ⇒
+    // disable_frame_end_update_cdf is implied 1.
+    write_tile_to_tx_mode(&mut w, mi_cols, mi_rows, base_q_idx, monochrome, false);
+    w.put_bit(0); // reference_select = 0 (so skip_mode_present is implied 0)
+    // enable_warped_motion = 0 ⇒ allow_warped_motion = 0 with no bit.
+    w.put_bit(1); // reduced_tx_set = 1
+    for _ in 0..7 {
+        w.put_bit(0); // is_global[LAST_FRAME..=ALTREF_FRAME] = 0 (identity)
+    }
+    // film_grain_params_present = 0 ⇒ no film grain bits.
     w.byte_align();
     w.into_bytes()
 }
