@@ -159,68 +159,27 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     stream
 }
 
-/// How a comparison stream is made.
-#[derive(Clone, Copy)]
-struct Stream {
+/// Encodes `frames` moving pictures, returning the NAL units, parameter sets
+/// first, and the encoder's reconstruction of each picture.
+fn encode(
     width: usize,
     height: usize,
     frames: usize,
     keyframe_interval: usize,
     qp: u8,
-    level_idc: u8,
-    content: fn(usize, usize, usize) -> Picture,
-}
-
-impl Stream {
-    fn new(width: usize, height: usize, frames: usize, keyframe_interval: usize, qp: u8) -> Self {
-        Self {
-            width,
-            height,
-            frames,
-            keyframe_interval,
-            qp,
-            level_idc: 40,
-            content: moving_picture,
-        }
-    }
-}
-
-fn encode_and_compare(
-    width: usize,
-    height: usize,
-    frames: usize,
-    keyframe_interval: usize,
-    qp: u8,
-) {
-    compare(Stream::new(width, height, frames, keyframe_interval, qp));
-}
-
-/// Encodes `stream`, checks FFmpeg decodes exactly the reconstruction, and
-/// returns which partition shapes the encoder used.
-fn compare(stream: Stream) -> ShapeCounts {
-    let Stream {
-        width,
-        height,
-        frames,
-        keyframe_interval,
-        qp,
-        level_idc,
-        content,
-    } = stream;
+    cabac: bool,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
-        level_idc,
+        level_idc: 40,
+        cabac,
     };
-    let mut encoder = FrameEncoder::new(
-        width.div_ceil(16),
-        height.div_ceil(16),
-        parameters.level_idc,
-    );
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), cabac, 40);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
-        let source = content(width, height, index);
+        let source = moving_picture(width, height, index);
         let (nal, _) = encoder.encode(&source, index % keyframe_interval == 0, qp);
         units.push(nal);
         expected.push(cropped(
@@ -229,6 +188,18 @@ fn compare(stream: Stream) -> ShapeCounts {
             height,
         ));
     }
+    (units, expected)
+}
+
+fn encode_and_compare(
+    width: usize,
+    height: usize,
+    frames: usize,
+    keyframe_interval: usize,
+    qp: u8,
+    cabac: bool,
+) {
+    let (units, expected) = encode(width, height, frames, keyframe_interval, qp, cabac);
     let decoded = ffmpeg_decode(&annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -243,14 +214,13 @@ fn compare(stream: Stream) -> ShapeCounts {
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp}: frame {index} differs from the reconstruction first \
-                 at sample {first} (luma row {}, column {})",
+                "{width}x{height} qp {qp} (CABAC {cabac}): frame {index} differs from the \
+                 reconstruction first at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );
         }
     }
-    encoder.shape_counts
 }
 
 #[test]
@@ -260,25 +230,41 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
         return;
     }
     // Whole macroblocks, then a cropped size; key frames only, then long
-    // runs of P frames; fine to coarse quantizers.
-    encode_and_compare(64, 48, 3, 1, 26);
-    for qp in [0, 12, 26, 40, 51] {
-        encode_and_compare(64, 48, 8, 100, qp);
+    // runs of P frames; fine to coarse quantizers; CAVLC, then CABAC.
+    for cabac in [false, true] {
+        encode_and_compare(64, 48, 3, 1, 26, cabac);
+        for qp in [0, 12, 26, 40, 51] {
+            encode_and_compare(64, 48, 8, 100, qp, cabac);
+        }
+        encode_and_compare(70, 38, 10, 4, 22, cabac);
+        // Deblocking strengths in every range: key frames, then P frames, at
+        // quantizers where the filter is off (below 16), weak and strong.
+        for qp in [15, 20, 30, 36, 45] {
+            encode_and_compare(96, 64, 3, 1, qp, cabac);
+            encode_and_compare(96, 64, 6, 6, qp, cabac);
+        }
     }
-    encode_and_compare(70, 38, 10, 4, 22);
-    // Deblocking strengths in every range: key frames, then P frames, at
-    // quantizers where the filter is off (below 16), weak and strong.
-    for qp in [15, 20, 30, 36, 45] {
-        encode_and_compare(96, 64, 3, 1, qp);
-        encode_and_compare(96, 64, 6, 6, qp);
+}
+
+/// CABAC codes the same pictures, reconstructed identically, in fewer bits
+/// than CAVLC at every quantizer.
+#[test]
+fn cabac_is_smaller_than_cavlc_for_the_same_pictures() {
+    for qp in [12, 26, 40] {
+        let (cavlc, cavlc_recon) = encode(96, 64, 12, 6, qp, false);
+        let (cabac, cabac_recon) = encode(96, 64, 12, 6, qp, true);
+        assert_eq!(cavlc_recon, cabac_recon, "QP {qp} reconstructions differ");
+        let bytes = |units: &[Vec<u8>]| units[2..].iter().map(Vec::len).sum::<usize>();
+        let (cavlc, cabac) = (bytes(&cavlc), bytes(&cabac));
+        assert!(cabac < cavlc, "QP {qp}: CABAC {cabac} bytes, CAVLC {cavlc}");
     }
 }
 
 #[test]
 fn deblocking_changes_the_reference() {
     let (width, height) = (64, 48);
-    let mut on = FrameEncoder::new(4, 3, 40);
-    let mut off = FrameEncoder::new(4, 3, 40).without_deblocking();
+    let mut on = FrameEncoder::new(4, 3, false, 40);
+    let mut off = FrameEncoder::new(4, 3, false, 40).without_deblocking();
     for index in 0..3 {
         let source = moving_picture(width, height, index);
         let (filtered, _) = on.encode(&source, index == 0, 36);
@@ -305,7 +291,7 @@ fn rate_and_psnr(
     qp: u8,
     deblocking: bool,
 ) -> (f64, f64) {
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), 40);
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), false, 40);
     if !deblocking {
         encoder = encoder.without_deblocking();
     }
@@ -372,6 +358,43 @@ fn deblocking_raises_psnr_at_equal_bitrate() {
     );
 }
 
+/// Encodes `frames` pictures with uneven motion after one key frame at
+/// `level_idc`, checks FFmpeg decodes exactly the reconstruction, and returns
+/// which partition shapes the encoder used.
+fn compare_split_motion(
+    (width, height): (usize, usize),
+    frames: usize,
+    qp: u8,
+    level_idc: u8,
+    cabac: bool,
+) -> ShapeCounts {
+    let parameters = StreamParameters {
+        width: width as u32,
+        height: height as u32,
+        level_idc,
+        cabac,
+    };
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), cabac, level_idc);
+    let mut units = vec![parameters.sps(), parameters.pps()];
+    let mut expected = Vec::new();
+    for index in 0..frames {
+        let source = split_motion_picture(width, height, index);
+        let (nal, _) = encoder.encode(&source, index == 0, qp);
+        units.push(nal);
+        expected.push(cropped(
+            encoder.reference().expect("reconstruction"),
+            width,
+            height,
+        ));
+    }
+    let decoded = ffmpeg_decode(&annex_b(&units), width, height);
+    assert_eq!(
+        decoded, expected,
+        "{width}x{height} qp {qp} level {level_idc} (CABAC {cabac})"
+    );
+    encoder.shape_counts
+}
+
 #[test]
 fn ffmpeg_reproduces_every_partition_shape_exactly() {
     if !ffmpeg_available() {
@@ -380,36 +403,34 @@ fn ffmpeg_reproduces_every_partition_shape_exactly() {
     }
     // Level 3 sets no limit on motion vectors per macroblock pair that
     // partitions reach; level 4 allows 16 per pair.
-    for level_idc in [30, 40] {
-        for (width, height, qp) in [(96, 64, 22), (88, 54, 30)] {
-            let counts = compare(Stream {
-                level_idc,
-                content: split_motion_picture,
-                ..Stream::new(width, height, 6, 100, qp)
-            });
-            assert!(
-                counts.mb_types.iter().all(|&n| n > 0)
-                    && counts.sub_mb_types.iter().all(|&n| n > 0),
-                "level {level_idc} {width}x{height} qp {qp}: a shape went unused: {counts:?}"
-            );
+    for cabac in [false, true] {
+        for level_idc in [30, 40] {
+            for (size, qp) in [((96, 64), 22), ((88, 54), 30)] {
+                let counts = compare_split_motion(size, 6, qp, level_idc, cabac);
+                assert!(
+                    counts.mb_types.iter().all(|&n| n > 0)
+                        && counts.sub_mb_types.iter().all(|&n| n > 0),
+                    "level {level_idc} {size:?} qp {qp} (CABAC {cabac}): a shape went unused: \
+                     {counts:?}"
+                );
+            }
         }
     }
 }
 
-/// Bits and luma PSNR of `frames` pictures of `content` coded at `qp`, with
-/// or without partitions smaller than 16x16.
+/// Bits and luma PSNR of `frames` pictures with uneven motion coded at `qp`,
+/// with or without partitions smaller than 16x16.
 fn partition_rate_and_psnr(
-    content: fn(usize, usize, usize) -> Picture,
     (width, height): (usize, usize),
     frames: usize,
     qp: u8,
     partitions: bool,
 ) -> (f64, f64) {
-    let mut encoder = FrameEncoder::new(width / 16, height / 16, 40);
+    let mut encoder = FrameEncoder::new(width / 16, height / 16, false, 40);
     encoder.set_partitions(partitions);
     let (mut bits, mut squared) = (0usize, 0f64);
     for index in 0..frames {
-        let source = content(width, height, index);
+        let source = split_motion_picture(width, height, index);
         let (nal, _) = encoder.encode(&source, index == 0, qp);
         bits += nal.len() * 8;
         let recon = encoder.reference().expect("reconstruction");
@@ -429,24 +450,14 @@ fn partition_rate_and_psnr(
 fn partitions_improve_quality_at_equal_bitrate_under_uneven_motion() {
     let size = (128, 96);
     let frames = 8;
-    // The 16x16-only rate-distortion curve, from coarse to fine.
-    let curve: Vec<(f64, f64)> = (18..=42)
-        .rev()
+    let mut curve: Vec<(f64, f64)> = (18..=42)
         .step_by(2)
-        .map(|qp| partition_rate_and_psnr(split_motion_picture, size, frames, qp, false))
+        .map(|qp| partition_rate_and_psnr(size, frames, qp, false))
         .collect();
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
     for qp in [24, 30, 36] {
-        let (bits, psnr) = partition_rate_and_psnr(split_motion_picture, size, frames, qp, true);
-        // The 16x16-only PSNR at the same bit count, interpolated linearly in
-        // log rate between the neighboring points of its curve.
-        let upper = curve
-            .iter()
-            .position(|&(b, _)| b >= bits)
-            .expect("the 16x16 curve reaches the rate");
-        assert!(upper > 0, "qp {qp}: rate {bits} below the 16x16 curve");
-        let ((b0, p0), (b1, p1)) = (curve[upper - 1], curve[upper]);
-        let at = (bits.ln() - b0.ln()) / (b1.ln() - b0.ln());
-        let reference = p0 + (p1 - p0) * at;
+        let (bits, psnr) = partition_rate_and_psnr(size, frames, qp, true);
+        let reference = psnr_at(&curve, bits);
         assert!(
             psnr > reference + 0.5,
             "qp {qp}: {psnr:.2} dB with partitions, {reference:.2} dB without at {bits} bits"

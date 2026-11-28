@@ -86,14 +86,28 @@ impl BitWriter {
         self.bytes.len() * 8 + self.filled as usize
     }
 
-    /// `rbsp_trailing_bits()`: a one bit, then zeros to the byte boundary.
-    pub(crate) fn finish_rbsp(mut self) -> Vec<u8> {
-        self.bits(1, 1);
+    /// `cabac_alignment_one_bit`s up to the next byte boundary.
+    pub(crate) fn align_with_ones(&mut self) {
+        if self.filled > 0 {
+            let pad = 8 - self.filled;
+            self.bits(pad, (1 << pad) - 1);
+        }
+    }
+
+    /// The bytes written, zero-padded to a byte boundary: CABAC slice data,
+    /// whose flush already wrote the `rbsp_stop_one_bit`.
+    pub(crate) fn finish_aligned(mut self) -> Vec<u8> {
         if self.filled > 0 {
             let pad = 8 - self.filled;
             self.bits(pad, 0);
         }
         self.bytes
+    }
+
+    /// `rbsp_trailing_bits()`: a one bit, then zeros to the byte boundary.
+    pub(crate) fn finish_rbsp(mut self) -> Vec<u8> {
+        self.bits(1, 1);
+        self.finish_aligned()
     }
 }
 

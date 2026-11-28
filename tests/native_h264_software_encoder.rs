@@ -1,6 +1,6 @@
 //! `put(n)` through the native H.264 encoder under `HardwarePreference::Avoid`
-//! writes an MP4 that FFmpeg plays: a Constrained Baseline `avc1` track that
-//! decodes close to the source frames, with the Opus audio beside it covering
+//! writes an MP4 that FFmpeg plays: a Constrained Baseline (CAVLC) or Main
+//! (CABAC) `avc1` track that decodes close to the source frames, with the Opus audio beside it covering
 //! the same span.
 
 use std::future::Future;
@@ -118,7 +118,7 @@ fn source_rgba(index: u64) -> Vec<u8> {
         .collect()
 }
 
-fn record(configuration: Vec<u8>) -> Vec<u8> {
+fn record(profile: CodecProfile, configuration: Vec<u8>) -> Vec<u8> {
     block_on(async {
         let limits = Limits::default();
         let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap();
@@ -127,7 +127,7 @@ fn record(configuration: Vec<u8>) -> Vec<u8> {
             .create(
                 &VideoEncoderConfig {
                     codec: Codec::H264,
-                    profile: CodecProfile::H264Baseline,
+                    profile,
                     coded_dimensions: dimensions,
                     input_format: PixelFormat::Rgba8,
                     color_range: ColorRange::Limited,
@@ -273,21 +273,27 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     // The default quality, then a fine fixed QP, each with its own bound. RGB
     // PSNR tops out near 39 dB even at fine quantizers, because 4:2:0 halves
     // the chroma resolution.
-    for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
-        let path = write_temp(&record(configuration.clone()), "h264.mp4");
-        let video = ffprobe(&path, "v:0", "codec_name,profile,width,height,nb_frames");
-        assert_eq!(
-            video,
-            ["h264", "Constrained Baseline", "100", "58", "45"],
-            "{configuration:?}"
-        );
-        let psnr = decoded_psnr(&path);
-        let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            worst >= bound,
-            "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
-        );
-        std::fs::remove_file(&path).unwrap();
+    // Baseline streams are CAVLC coded and Main streams CABAC coded.
+    for (profile, name) in [
+        (CodecProfile::H264Baseline, "Constrained Baseline"),
+        (CodecProfile::H264Main, "Main"),
+    ] {
+        for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
+            let path = write_temp(&record(profile, configuration.clone()), "h264.mp4");
+            let video = ffprobe(&path, "v:0", "codec_name,profile,width,height,nb_frames");
+            assert_eq!(
+                video,
+                ["h264", name, "100", "58", "45"],
+                "{profile:?} {configuration:?}"
+            );
+            let psnr = decoded_psnr(&path);
+            let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(
+                worst >= bound,
+                "{profile:?} {configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
 
@@ -297,7 +303,10 @@ fn audio_and_video_cover_the_same_span() {
         eprintln!("skipping the H.264 MP4 check because ffmpeg is unavailable");
         return;
     }
-    let path = write_temp(&record(Vec::new()), "h264-av.mp4");
+    let path = write_temp(
+        &record(CodecProfile::H264Baseline, Vec::new()),
+        "h264-av.mp4",
+    );
     let video = ffprobe(&path, "v:0", "start_time,duration");
     let audio = ffprobe(&path, "a:0", "codec_name,start_time,duration");
     std::fs::remove_file(&path).unwrap();
