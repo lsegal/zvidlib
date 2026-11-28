@@ -543,6 +543,7 @@ impl SliceDecoder<'_> {
                 }
                 intra::predict16x16(&mut self.frame.planes[0], stride, x0, y0, *mode, avail);
                 let mut dc = self.coeffs.luma_dc;
+                if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 2 { eprintln!("mb {} mode {} qp {} dc {:?} ac_nz {:x} pred00 {}", self.mb_addr, mode, qp, dc, self.coeffs.luma_nz, self.frame.planes[0][y0*stride+x0]); }
                 if self.coeffs.luma_dc_nz {
                     luma_dc(&mut dc, &self.scale4[0], qp);
                 }
@@ -614,13 +615,16 @@ impl SliceDecoder<'_> {
                     };
                     let raster = by * 4 + bx;
                     let mode = self.mbs[self.mb_addr].intra_modes[raster];
+                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("blk {k} mode {mode} qp {qp} coeffs {:?}", self.coeffs.luma[raster]); }
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
                     intra::predict4x4(&mut self.frame.planes[0], stride, x, y, mode, avail);
+                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("  pred row0 {:?}", &self.frame.planes[0][y*stride+x..y*stride+x+4]); }
                     if self.coeffs.luma_nz & (1 << raster) != 0 {
                         scale4(&mut self.coeffs.luma[raster], scale, qp, false);
                         idct4_add(&self.coeffs.luma[raster], &mut self.frame.planes[0][y * stride + x..], stride);
                     }
+                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("  out row0 {:?} scaled {:?}", &self.frame.planes[0][y*stride+x..y*stride+x+4], self.coeffs.luma[raster]); }
                 }
             }
         }

@@ -38,7 +38,8 @@ pub(crate) const BLK_XY: [(u8, u8); 16] = [
 /// indexed `[y * 4 + x]`.
 pub(crate) const BLK_INDEX: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
 
-/// `normAdjust4x4` (8-315): `v[m][class]`.
+/// `normAdjust4x4` (8-315): `v[m][class]`, with class 0 for both
+/// coordinates even, 1 for one odd and 2 for both odd.
 pub(crate) const NORM_ADJUST4: [[i32; 3]; 6] = [
     [10, 13, 16],
     [11, 14, 18],
@@ -60,12 +61,10 @@ pub(crate) const NORM_ADJUST8: [[i32; 6]; 6] = [
 
 pub(crate) fn norm_adjust4(m: usize, pos: usize) -> i32 {
     let (i, j) = (pos / 4, pos % 4);
-    let class = if i % 2 == 0 && j % 2 == 0 {
-        0
-    } else if i % 2 == 1 && j % 2 == 1 {
-        1
-    } else {
-        2
+    let class = match (i % 2, j % 2) {
+        (0, 0) => 0,
+        (1, 1) => 2,
+        _ => 1,
     };
     NORM_ADJUST4[m][class]
 }

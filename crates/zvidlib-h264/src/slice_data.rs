@@ -497,6 +497,7 @@ impl<'a> SliceDecoder<'a> {
 
     fn macroblock(&mut self, entropy: &mut Entropy<'_>) -> Res<()> {
         let mut mb_type = self.read_mb_type(entropy)?;
+        if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 3 { eprintln!("mb {} type {:?}", self.mb_addr, mb_type); }
         if let MbType::IPcm = mb_type {
             return self.pcm(entropy);
         }

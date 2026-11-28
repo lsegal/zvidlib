@@ -77,6 +77,11 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
     if !((p0 - q0).abs() < e.alpha && (p1 - p0).abs() < e.beta && (q1 - q0).abs() < e.beta) {
         return;
     }
+    let (p2, q2, p3, q3) = if chroma {
+        (0, 0, 0, 0)
+    } else {
+        (at(plane, -3), at(plane, 2), at(plane, -4), at(plane, 3))
+    };
     let mut set = |k: isize, value: i32| {
         plane[(base as isize + k * step as isize) as usize] = value.clamp(0, 255) as u8;
     };
@@ -92,8 +97,6 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
         }
         return;
     }
-    let p2 = at(plane, -3);
-    let q2 = at(plane, 2);
     let ap = (p2 - p0).abs();
     let aq = (q2 - q0).abs();
     if bs < 4 {
@@ -109,8 +112,6 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
             set(1, q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0));
         }
     } else {
-        let p3 = at(plane, -4);
-        let q3 = at(plane, 3);
         let strong = (p0 - q0).abs() < ((e.alpha >> 2) + 2);
         if ap < e.beta && strong {
             set(-1, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
