@@ -217,23 +217,22 @@ impl HevcDecoderFactory {
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
-    #[cfg(all(
-        feature = "hardware",
-        any(windows, target_os = "linux"),
-        target_pointer_width = "64"
-    ))]
-    if nvdec::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", windows))]
-    if windows_mf::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", target_os = "macos"))]
-    if videotoolbox::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    false
+    // The probes for the backends this target builds, in preference order.
+    let backends: &[fn(VideoDimensions) -> bool] = &[
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        nvdec::is_available,
+        #[cfg(all(feature = "hardware", windows))]
+        windows_mf::is_available,
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        videotoolbox::is_available,
+    ];
+    backends
+        .iter()
+        .any(|is_available| is_available(_configuration.coded_dimensions))
 }
 
 fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
