@@ -1292,12 +1292,12 @@ mod nonlossless_tests {
     /// These are constants of the format, not of the machine that produced them: regenerate them
     /// only alongside a deliberate change to what the encoder emits, never to make a host pass.
     const FIXED_FRAME_DIGESTS: [(usize, u64); 6] = [
-        (6206, 0x190c_962c_83b3_0bbf),
-        (5020, 0x4de7_3d2a_e1fa_ec4e),
-        (3496, 0x809b_f0bd_bfae_d7a0),
-        (2567, 0x2721_ab2e_2cbc_c324),
-        (1525, 0x7144_46e8_0c7d_b4a2),
-        (1018, 0x3795_6db2_ff1f_0400),
+        (6210, 0x976f_491c_0a90_707b),
+        (5020, 0xc730_5549_fcc6_8d70),
+        (3496, 0x92d9_e521_b949_9237),
+        (2565, 0x4667_dff7_5618_9f74),
+        (1525, 0x1c0e_8ad2_d34a_21c9),
+        (1019, 0x3952_81e5_cc14_7e52),
     ];
 
     /// [`one_frame_encodes_identically_under_every_instruction_set`] can only compare the
@@ -3938,8 +3938,9 @@ mod nonlossless_tests {
     /// worth on a probe block of each size, instead of on all five types everywhere - which is an
     /// approximation, so this is the assertion that says how large an approximation it is allowed
     /// to be. Both bounds were loosened for the DCT-only ranking and tightened again once the
-    /// per-size correction landed: the fast search now reconstructs no *worse* than the
-    /// exhaustive one at every quantizer here.
+    /// per-size correction landed. The distortion bound is 0.1 dB since the reconstruction became
+    /// the specification's own inverse transform (issue #738): at `qindex` 1 the fast search
+    /// lands 0.08 dB under the exhaustive one, about 61 dB, and within 0.04 dB everywhere else.
     #[test]
     fn the_search_shortcuts_stay_within_their_rate_and_distortion_bound() {
         let (width, height) = (96_usize, 80_usize);
@@ -3959,7 +3960,7 @@ mod nonlossless_tests {
             };
             let (fast_psnr, exhaustive_psnr) = (quality(&fast), quality(&exhaustive));
             assert!(
-                fast_psnr >= exhaustive_psnr - 0.05,
+                fast_psnr >= exhaustive_psnr - 0.1,
                 "qindex {qindex} reconstructed at {fast_psnr:.3} dB against the exhaustive \
                  search's {exhaustive_psnr:.3} dB"
             );

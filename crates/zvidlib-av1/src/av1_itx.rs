@@ -275,9 +275,9 @@ impl Tx<'_> {
         let len = 1usize << n;
         let mut copy = [0i64; 16];
         copy[..len].copy_from_slice(&self.t[..len]);
-        for i in 0..len {
+        for (i, value) in self.t[..len].iter_mut().enumerate() {
             let index = if i & 1 != 0 { i - 1 } else { len - i - 1 };
-            self.t[i] = copy[index];
+            *value = copy[index];
         }
     }
 
@@ -285,13 +285,13 @@ impl Tx<'_> {
         let len = 1usize << n;
         let mut copy = [0i64; 16];
         copy[..len].copy_from_slice(&self.t[..len]);
-        for i in 0..len {
+        for (i, value) in self.t[..len].iter_mut().enumerate() {
             let a = (i >> 3) & 1;
             let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
             let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
             let d = (i & 1) ^ ((i >> 1) & 1);
             let index = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-            self.t[i] = if i & 1 != 0 {
+            *value = if i & 1 != 0 {
                 -copy[index]
             } else {
                 copy[index]
