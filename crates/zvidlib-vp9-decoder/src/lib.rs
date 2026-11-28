@@ -18,9 +18,12 @@
 //! frames of each size. A 10- or 12-bit picture is rounded to 8 bits before
 //! that conversion.
 //!
-//! Profile 2 is decoded in software only: `Prefer` decodes it with the
-//! software decoder, and `Require` reports that no hardware backend is
-//! available for it.
+//! Profile 2 is decoded in hardware where a backend decodes its bit depth,
+//! which the track's `vpcC` box or WebM `CodecPrivate` must name: NVDEC
+//! decodes 10- and 12-bit streams, and Media Foundation and VideoToolbox
+//! 10-bit ones. A profile 2 track without a configuration, or whose bit depth
+//! no backend on the host decodes, is decoded in software by `Prefer`, and
+//! `Require` reports that no hardware backend is available for it.
 //!
 //! The hardware backends decode the same chunks. A chunk's headers are read
 //! before it reaches the platform decoder, so each sample still shows exactly
@@ -53,15 +56,16 @@ use zvidlib_container::*;
 /// 12-bit 4:2:0) decoder backend.
 ///
 /// `Prefer` and `Require` select a hardware decoder where the host has one
-/// that decodes VP9 profile 0 at the configured size: NVIDIA NVDEC on 64-bit
-/// Windows and Linux, then Media Foundation on Windows adapters that expose the
-/// D3D11 VP9 profile 0 decoder, and VideoToolbox on Macs whose media engine
-/// decodes VP9.
+/// that decodes the stream's profile and bit depth at the configured size:
+/// NVIDIA NVDEC on 64-bit Windows and Linux (8-bit profile 0, and 10- and
+/// 12-bit profile 2), then Media Foundation on Windows adapters that expose
+/// the D3D11 VP9 profile 0 or 10-bit profile 2 decoder, and VideoToolbox on
+/// Macs whose media engine decodes VP9 (profile 0, and 10-bit profile 2).
+/// A profile 2 track has hardware only when its configuration names its bit
+/// depth, since a hardware session is created for one bit depth.
 /// `Prefer` falls back to the dependency-free software
 /// decoder when none is available, and `Require` reports
 /// [`CodecSupport::HardwareUnavailable`]. `Avoid` always selects software.
-/// Profile 2 has no hardware backend yet: it always decodes in software, and
-/// `Require` reports [`CodecSupport::HardwareUnavailable`].
 pub fn native_vp9_video_decoder_factory() -> impl VideoDecoderFactory {
     Vp9DecoderFactory
 }
@@ -168,12 +172,15 @@ impl Vp9DecoderFactory {
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
-    // Every backend below decodes profile 0 (8-bit) only.
-    if _configuration.profile != CodecProfile::Vp9Profile0 {
+    // A hardware session decodes one bit depth, which the track must name.
+    let Some(_bit_depth) = zvidlib_vp9_syntax::configured_bit_depth(
+        _configuration.profile,
+        &_configuration.configuration,
+    ) else {
         return false;
-    }
+    };
     // The probes for the backends this target builds, in preference order.
-    let backends: &[fn(VideoDimensions) -> bool] = &[
+    let backends: &[fn(VideoDimensions, u8) -> bool] = &[
         #[cfg(all(
             feature = "hardware",
             any(windows, target_os = "linux"),
@@ -187,7 +194,7 @@ fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
     ];
     backends
         .iter()
-        .any(|is_available| is_available(_configuration.coded_dimensions))
+        .any(|is_available| is_available(_configuration.coded_dimensions, _bit_depth))
 }
 
 /// Creates the first hardware decoder that accepts the configuration, in the
@@ -196,9 +203,15 @@ fn create_hardware(
     _configuration: &VideoDecoderConfig,
     _limits: &Limits,
 ) -> std::result::Result<Box<dyn VideoDecoder>, Vec<String>> {
-    if _configuration.profile != CodecProfile::Vp9Profile0 {
+    if zvidlib_vp9_syntax::configured_bit_depth(
+        _configuration.profile,
+        &_configuration.configuration,
+    )
+    .is_none()
+    {
         return Err(vec![
-            "no hardware backend decodes VP9 profile 2 (10- and 12-bit)".to_owned(),
+            "hardware VP9 profile 2 decoding needs a configuration naming the bit depth"
+                .to_owned(),
         ]);
     }
     #[cfg_attr(

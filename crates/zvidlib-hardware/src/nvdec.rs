@@ -1,7 +1,7 @@
 //! NVIDIA NVDEC backend for Windows and Linux, loaded from the display driver at runtime.
 //!
-//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 for the
-//! VP9 factory. They share the driver loading, the worker thread that owns the CUDA context, and
+//! It decodes HEVC Main for the HEVC factory, VP8 for the VP8 factory and VP9 profile 0 and
+//! profile 2 (10- and 12-bit, read back from P016 surfaces) for the VP9 factory. They share the driver loading, the worker thread that owns the CUDA context, and
 //! the parser callbacks; a `Bitstream` holds what differs between them.
 
 use std::cmp::Reverse;
@@ -17,12 +17,13 @@ use super::engine::hvcc::{HvccRecord, split_length_prefixed};
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
 };
+use super::p016::p016_to_planar;
 use super::readback;
 use crate::{
     CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits,
     PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
 };
-use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames};
+use zvidlib_vp9_syntax::{ChunkInspector, FrameShape, chunk_frames, configured_bit_depth};
 
 const CUDA_SUCCESS: i32 = 0;
 const CUDA_VIDEO_CODEC_HEVC: u32 = 8;
@@ -30,6 +31,7 @@ const CUDA_VIDEO_CODEC_VP8: u32 = 9;
 const CUDA_VIDEO_CODEC_VP9: u32 = 10;
 const CUDA_VIDEO_CHROMA_420: u32 = 1;
 const CUDA_VIDEO_SURFACE_NV12: u32 = 0;
+const CUDA_VIDEO_SURFACE_P016: u32 = 1;
 const CUDA_VIDEO_DEINTERLACE_WEAVE: u32 = 0;
 const CUDA_VIDEO_CREATE_PREFER_CUVID: u32 = 4;
 const CUVID_PKT_ENDOFSTREAM: u32 = 0x01;
@@ -66,26 +68,27 @@ type CuvidParseVideoData =
 type CuvidDestroyVideoParser = unsafe extern "system" fn(*mut c_void) -> i32;
 
 pub fn is_available(dimensions: VideoDimensions) -> bool {
-    probe(CUDA_VIDEO_CODEC_HEVC, dimensions)
+    probe(CUDA_VIDEO_CODEC_HEVC, dimensions, 8)
 }
 
 /// Whether NVDEC can decode VP8 at `dimensions` on this host.
 pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
-    probe(CUDA_VIDEO_CODEC_VP8, dimensions)
+    probe(CUDA_VIDEO_CODEC_VP8, dimensions, 8)
 }
 
-/// Whether NVDEC can decode VP9 profile 0 at `dimensions` on this host.
-pub fn is_vp9_available(dimensions: VideoDimensions) -> bool {
-    probe(CUDA_VIDEO_CODEC_VP9, dimensions)
+/// Whether NVDEC can decode VP9 at `dimensions` and `bit_depth` on this host: 8 bits for profile
+/// 0, and 10 or 12 for profile 2, which are read back from P016 surfaces.
+pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
+    probe(CUDA_VIDEO_CODEC_VP9, dimensions, bit_depth)
 }
 
-fn probe(codec_type: u32, dimensions: VideoDimensions) -> bool {
+fn probe(codec_type: u32, dimensions: VideoDimensions, bit_depth: u8) -> bool {
     let (ready_tx, ready_rx) = sync_channel(1);
     if thread::Builder::new()
         .name("zvidlib-nvdec-probe".into())
         .spawn(move || {
             let result = NvRuntime::start()
-                .and_then(|runtime| runtime.require_codec(codec_type, dimensions));
+                .and_then(|runtime| runtime.require_codec(codec_type, dimensions, bit_depth));
             let _ = ready_tx.send(result);
         })
         .is_err()
@@ -122,16 +125,25 @@ pub fn create_vp8(
         .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
-/// Creates an NVDEC VP9 profile 0 decoder. Its pictures are converted by the software decoder's
-/// own conversion, with the color each frame's header names, so both return the same frames.
+/// Creates an NVDEC VP9 decoder for profile 0, or for profile 2 at the bit depth the track's
+/// configuration names. Its pictures are converted by the software decoder's own conversion, with
+/// the color and bit depth each frame's header names, so both return the same frames.
 pub fn create_vp9(
     configuration: &VideoDecoderConfig,
     limits: &Limits,
 ) -> Result<Box<dyn VideoDecoder>> {
+    let bit_depth = configured_bit_depth(configuration.profile, &configuration.configuration)
+        .ok_or_else(|| {
+            unsupported(
+                "NVDEC decodes VP9 profile 2 only when the track's configuration names its bit \
+                 depth",
+            )
+        })?;
     NvDecoder::spawn(
         configuration.clone(),
         *limits,
         Bitstream::Vp9 {
+            bit_depth,
             inspector: Box::default(),
             shown: VecDeque::new(),
             slots: [None; 8],
@@ -163,7 +175,11 @@ enum Bitstream {
     /// backend shows it itself: `slots` follows which decode surface each of VP9's eight
     /// reference slots holds, and the surface a shown slot names is read back directly. The
     /// parser keeps a surface while any slot still references it.
+    ///
+    /// The decoder is created for `bit_depth`, which every frame must have: 8 for profile 0,
+    /// and 10 or 12 for profile 2, decoded to P016 surfaces.
     Vp9 {
+        bit_depth: u8,
         inspector: Box<ChunkInspector>,
         shown: VecDeque<FrameShape>,
         slots: [Option<c_int>; 8],
@@ -184,6 +200,13 @@ impl Bitstream {
             Self::Hevc { .. } => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
+        }
+    }
+
+    fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Vp9 { bit_depth, .. } => *bit_depth,
+            Self::Hevc { .. } | Self::Vp8 { .. } => 8,
         }
     }
 }
@@ -358,13 +381,18 @@ impl NvDecoderCore {
         bitstream: Bitstream,
     ) -> Result<Self> {
         let runtime = NvRuntime::start()?;
-        runtime.require_codec(bitstream.codec_type(), configuration.coded_dimensions)?;
+        runtime.require_codec(
+            bitstream.codec_type(),
+            configuration.coded_dimensions,
+            bitstream.bit_depth(),
+        )?;
         let callback_api = CallbackApi::from_api(&runtime.api);
         let mut callback_state = Box::new(CallbackState {
             api: callback_api,
             decoder: ptr::null_mut(),
             codec_type: bitstream.codec_type(),
             codec_name: bitstream.name(),
+            bit_depth: bitstream.bit_depth(),
             crop_on_readback: !matches!(bitstream, Bitstream::Hevc { .. }),
             surface_height: 0,
             dimensions: configuration.coded_dimensions,
@@ -453,6 +481,7 @@ impl NvDecoderCore {
             ));
         }
         let Bitstream::Vp9 {
+            bit_depth,
             inspector,
             shown,
             slots,
@@ -468,7 +497,15 @@ impl NvDecoderCore {
         let frames = chunk_frames(&sample.data)?;
         let mut infos = Vec::with_capacity(frames.len());
         for frame in &frames {
-            infos.push(inspector.inspect_frame(frame)?);
+            let info = inspector.inspect_frame(frame)?;
+            if info.shape.bit_depth != *bit_depth {
+                return Err(unsupported(format!(
+                    "VP9 frame is {}-bit, but the track's configuration and the NVDEC decoder are \
+                     {bit_depth}-bit",
+                    info.shape.bit_depth
+                )));
+            }
+            infos.push(info);
         }
         let last = *infos.last().expect("a chunk has a frame");
         if !last.shown {
@@ -556,6 +593,7 @@ impl NvDecoderCore {
             inspector,
             shown,
             slots,
+            ..
         } = &mut self.bitstream
         {
             inspector.reset();
@@ -610,12 +648,18 @@ impl NvDecoderCore {
                     )?,
                     Bitstream::Vp9 { .. } => {
                         let shape = shapes.next().expect("one shape per read-back frame");
-                        let planes = nv12_to_planar(
-                            &raw.data,
-                            raw.pitch,
-                            raw.surface_height,
-                            vp9_dimensions(shape, &self.limits)?,
-                        )?;
+                        let dimensions = vp9_dimensions(shape, &self.limits)?;
+                        let planes = if shape.bit_depth > 8 {
+                            p016_to_planar(
+                                &raw.data,
+                                raw.pitch,
+                                raw.surface_height,
+                                dimensions,
+                                shape.bit_depth,
+                            )?
+                        } else {
+                            nv12_to_planar(&raw.data, raw.pitch, raw.surface_height, dimensions)?
+                        };
                         vp9_frame(planes, shape, &self.limits)?
                     }
                 };
@@ -667,16 +711,22 @@ impl NvRuntime {
         Ok(Self { api, context })
     }
 
-    fn require_codec(&self, codec_type: u32, dimensions: VideoDimensions) -> Result<()> {
-        let name = match codec_type {
-            CUDA_VIDEO_CODEC_VP8 => "VP8",
-            CUDA_VIDEO_CODEC_VP9 => "VP9 profile 0",
-            _ => "HEVC Main",
+    fn require_codec(
+        &self,
+        codec_type: u32,
+        dimensions: VideoDimensions,
+        bit_depth: u8,
+    ) -> Result<()> {
+        let name = match (codec_type, bit_depth) {
+            (CUDA_VIDEO_CODEC_VP8, _) => "VP8".to_owned(),
+            (CUDA_VIDEO_CODEC_VP9, 8) => "VP9 profile 0".to_owned(),
+            (CUDA_VIDEO_CODEC_VP9, _) => format!("VP9 profile 2 {bit_depth}-bit"),
+            _ => "HEVC Main".to_owned(),
         };
         let mut caps = CuvidDecodeCaps {
             codec_type,
             chroma_format: CUDA_VIDEO_CHROMA_420,
-            bit_depth_minus8: 0,
+            bit_depth_minus8: u32::from(bit_depth - 8),
             ..CuvidDecodeCaps::zeroed()
         };
         self.api.check(
@@ -685,7 +735,9 @@ impl NvRuntime {
         )?;
         let macroblocks =
             u64::from(dimensions.width.div_ceil(16)) * u64::from(dimensions.height.div_ceil(16));
+        let output_format = output_format_for(bit_depth);
         if caps.is_supported == 0
+            || caps.output_format_mask & (1 << output_format) == 0
             || dimensions.width < u32::from(caps.min_width)
             || dimensions.height < u32::from(caps.min_height)
             || dimensions.width > caps.max_width
@@ -807,6 +859,9 @@ struct CallbackState {
     decoder: *mut c_void,
     codec_type: u32,
     codec_name: &'static str,
+    /// The sample bit depth the sequence must have and the decoder is created for: 8, or 10
+    /// or 12 for VP9 profile 2, whose pictures are output to P016 surfaces.
+    bit_depth: u8,
     /// Whether the decoder outputs the whole coded surface, to be cropped to `dimensions` on
     /// readback, rather than a picture already scaled to them.
     crop_on_readback: bool,
@@ -830,11 +885,22 @@ struct CallbackState {
     error: Option<String>,
 }
 
+/// A read-back NV12 surface, or a P016 one for a VP9 profile 2 decoder; `pitch` is in bytes.
 struct RawNv12Frame {
     pitch: usize,
     /// Rows from the start of the luma plane to the start of the interleaved chroma plane.
     surface_height: usize,
     data: Vec<u8>,
+}
+
+/// The surface format a decoder outputs `bit_depth`-bit pictures to: NV12, or above 8 bits P016,
+/// which holds each sample at the top of a 16-bit word.
+fn output_format_for(bit_depth: u8) -> u32 {
+    if bit_depth > 8 {
+        CUDA_VIDEO_SURFACE_P016
+    } else {
+        CUDA_VIDEO_SURFACE_NV12
+    }
 }
 
 fn create_parser(api: &NvApi, state: &mut Box<CallbackState>) -> Result<*mut c_void> {
@@ -878,12 +944,12 @@ unsafe extern "system" fn sequence_callback(
         let format = unsafe { format.as_ref() }.ok_or("NVDEC sequence format was null")?;
         if format.codec != state.codec_type
             || format.chroma_format != CUDA_VIDEO_CHROMA_420
-            || format.bit_depth_luma_minus8 != 0
-            || format.bit_depth_chroma_minus8 != 0
+            || format.bit_depth_luma_minus8 != state.bit_depth - 8
+            || format.bit_depth_chroma_minus8 != state.bit_depth - 8
         {
             return Err(format!(
-                "NVDEC sequence is not 8-bit {} 4:2:0",
-                state.codec_name
+                "NVDEC sequence is not {}-bit {} 4:2:0",
+                state.bit_depth, state.codec_name
             ));
         }
         let display_width = format.display_area.right - format.display_area.left;
@@ -937,10 +1003,11 @@ unsafe extern "system" fn sequence_callback(
             codec_type: state.codec_type,
             chroma_format: CUDA_VIDEO_CHROMA_420,
             creation_flags: CUDA_VIDEO_CREATE_PREFER_CUVID,
+            bit_depth_minus8: u32::from(state.bit_depth - 8),
             max_width: format.coded_width,
             max_height: format.coded_height,
             display_area,
-            output_format: CUDA_VIDEO_SURFACE_NV12,
+            output_format: output_format_for(state.bit_depth),
             deinterlace_mode: CUDA_VIDEO_DEINTERLACE_WEAVE,
             target_width,
             target_height,
@@ -1257,7 +1324,9 @@ struct CuvidDecodeCaps {
     bit_depth_minus8: u32,
     reserved1: [u32; 3],
     is_supported: u8,
-    reserved2: [u8; 3],
+    num_nvdecs: u8,
+    /// One bit per `cudaVideoSurfaceFormat` the decoder can output.
+    output_format_mask: u16,
     max_width: u32,
     max_height: u32,
     max_mb_count: u32,
