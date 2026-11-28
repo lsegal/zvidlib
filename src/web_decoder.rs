@@ -1708,20 +1708,21 @@ mod tests {
 
     /// A track neither `WebCodecs` nor the software decoder can take is still
     /// reported `Unsupported`, naming why the fallback refused it. The software
-    /// AV1 decoder covers 8-bit streams, so a 10-bit Main track is refused.
+    /// AV1 decoder covers the Main profile, so a 4:4:4 High-profile track is
+    /// refused.
     #[wasm_bindgen_test(async)]
     async fn a_track_the_software_decoder_refuses_stays_unsupported() {
-        const MAIN_10_AV1: &[u8] =
-            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_main10_64x64.mp4");
+        const HIGH_444_AV1: &[u8] =
+            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_high444_64x64.mp4");
         let error = match WebVideoDecodeSession::open_with(
-            MAIN_10_AV1,
+            HIGH_444_AV1,
             0,
             &Limits::default(),
             BackendChoice::SoftwareOnly,
         )
         .await
         {
-            Ok(_) => panic!("the AV1 software decoder covers 8-bit streams only"),
+            Ok(_) => panic!("the AV1 software decoder covers the Main profile only"),
             Err(error) => error,
         };
         assert_eq!(error.kind(), ErrorKind::Unsupported);
@@ -1730,6 +1731,62 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// Issue #705: a 10-bit AV1 Main track decodes through the software
+    /// fallback, in reverse order and forwards, to exactly the frames the
+    /// native decoder produces from the same samples, whose 10-bit decode the
+    /// decoder crate checks against libdav1d's.
+    #[wasm_bindgen_test(async)]
+    async fn software_fallback_decodes_10_bit_av1() {
+        const MAIN_10_AV1: &[u8] =
+            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_main10_tools.mp4");
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        let source = MemorySource::new(MAIN_10_AV1.to_vec());
+        let track = parse_video_track(&source, 0, &limits).await.unwrap();
+        let samples = track
+            .to_encoded_video_samples(&source, &limits)
+            .await
+            .unwrap();
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Av1,
+            profile: CodecProfile::Av1Main,
+            coded_dimensions: track.dimensions.unwrap(),
+            output_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: track.decoder_config.clone(),
+        };
+        let mut decoder = crate::native_av1_video_decoder_factory()
+            .create(&configuration, &limits)
+            .unwrap();
+        let mut native = vec![String::new(); samples.len()];
+        for sample in &samples {
+            for output in decoder.submit(sample, &cancellation).unwrap() {
+                native[output.presentation_index.0 as usize] =
+                    crate::conformance::FrameDigest::from_frame(&output.frame)
+                        .unwrap()
+                        .to_hex();
+            }
+        }
+        assert_eq!(native.len(), 6);
+        assert!(native.iter().all(|digest| !digest.is_empty()));
+
+        let mut session =
+            WebVideoDecodeSession::open_with(MAIN_10_AV1, 0, &limits, BackendChoice::SoftwareOnly)
+                .await
+                .unwrap();
+        assert!(session.is_software());
+        for index in (0..6_u64).rev().chain(0..6) {
+            let (dimensions, rgba) = session.get(FrameIndex(index), &cancellation).await.unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (256, 144));
+            assert_eq!(
+                digest(dimensions, rgba),
+                native[index as usize],
+                "frame {index}"
+            );
+        }
     }
 
     const VP8_ALTREF: &[u8] =
