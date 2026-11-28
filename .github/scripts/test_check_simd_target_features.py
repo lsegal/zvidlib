@@ -12,6 +12,8 @@ for, in a form that runs on every CI host rather than only the x86_64 one.
 from __future__ import annotations
 
 import io
+import pathlib
+import tempfile
 import unittest
 
 import check_simd_target_features as checker
@@ -233,6 +235,40 @@ class CheckTest(unittest.TestCase):
 
     def test_a_missing_file_is_an_error(self):
         self.assertEqual(checker.main(["check", "--asm", "/nonexistent/crate.s"]), 2)
+
+
+class EmittedAssemblyTest(unittest.TestCase):
+    def emitted(self, paths):
+        with tempfile.TemporaryDirectory() as directory:
+            release = pathlib.Path(directory)
+            for path in paths:
+                (release / path).parent.mkdir(parents=True, exist_ok=True)
+                (release / path).write_text("")
+            return [p.relative_to(release).as_posix() for p in checker.emitted_assembly(release)]
+
+    def test_finds_the_pre_1_100_deps_layout(self):
+        self.assertEqual(
+            self.emitted(["deps/zvidlib_color-1a2b.s", "deps/other-3c4d.s"]),
+            ["deps/zvidlib_color-1a2b.s"],
+        )
+
+    def test_finds_the_per_crate_build_directory_layout(self):
+        self.assertEqual(
+            self.emitted(
+                [
+                    "build/zvidlib-color/cac3/out/zvidlib_color-cac3.s",
+                    "build/zvidlib-vp8/77ab/out/zvidlib_vp8-77ab.s",
+                    "build/libc/9f00/out/libc-9f00.s",
+                ]
+            ),
+            [
+                "build/zvidlib-color/cac3/out/zvidlib_color-cac3.s",
+                "build/zvidlib-vp8/77ab/out/zvidlib_vp8-77ab.s",
+            ],
+        )
+
+    def test_an_empty_build_finds_nothing(self):
+        self.assertEqual(self.emitted([]), [])
 
 
 if __name__ == "__main__":

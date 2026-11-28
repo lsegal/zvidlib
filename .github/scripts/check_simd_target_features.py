@@ -288,6 +288,22 @@ def check(args: argparse.Namespace) -> int:
     return 0
 
 
+def emitted_assembly(release: pathlib.Path) -> list[pathlib.Path]:
+    """The zvidlib crates' `.s` files under a release profile directory.
+
+    Cargo before 1.100 writes every crate's artifacts to `release/deps`; from
+    1.100 on, the build directory gives each crate its own
+    `release/build/<package>/<hash>/out` instead. Both are searched, so the
+    check works with either toolchain.
+    """
+    return sorted(
+        {
+            *release.glob("deps/zvidlib*.s"),
+            *release.glob("build/*/*/out/zvidlib*.s"),
+        }
+    )
+
+
 def build(args: argparse.Namespace) -> int:
     # A `--target` is what makes this runnable from an aarch64 workstation:
     # cross-compiling the assembly is enough, nothing has to execute. Without
@@ -332,11 +348,12 @@ def build(args: argparse.Namespace) -> int:
 
     # Cargo nests the artifacts under the triple as soon as `--target` is given.
     prefix = f"{args.target}/" if args.target else ""
-    produced = sorted(target_dir.glob(f"{prefix}release/deps/zvidlib*.s"))
+    release = target_dir / f"{prefix}release"
+    produced = emitted_assembly(release)
     if not produced:
         print(
-            f"the build produced no assembly under "
-            f"{target_dir}/{prefix}release/deps",
+            f"the build produced no assembly under {release}/deps or "
+            f"{release}/build/*/*/out",
             file=sys.stderr,
         )
         return 2
