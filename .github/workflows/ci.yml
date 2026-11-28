@@ -584,6 +584,27 @@ jobs:
         run: wasm-pack build --target web --out-dir pkg --features web
       - name: Test in headless Chrome
         run: wasm-pack test --headless --chrome --features web
+      # Issue #717: the H.264 MP4 the browser test encodes must also decode
+      # through FFmpeg. The test logs its file as hex when built with
+      # `ZVIDLIB_EXPORT_BROWSER_H264=1`, and the native test decodes it. Chrome
+      # on Linux encodes H.264 through OpenH264, so a missing file is a failure.
+      - name: Install ffmpeg and native audio dependencies
+        timeout-minutes: 15
+        run: python3 .github/scripts/apt_install.py libasound2-dev ffmpeg
+      - name: Decode the browser's H.264 output through FFmpeg
+        run: |
+          set -euo pipefail
+          ZVIDLIB_EXPORT_BROWSER_H264=1 wasm-pack test --headless --chrome --features web --lib \
+            -- --nocapture put_encodes_h264_with_audio > "$RUNNER_TEMP/h264.log"
+          python3 - "$RUNNER_TEMP/h264.log" "$RUNNER_TEMP/browser-h264.mp4" <<'EOF'
+          import re, sys
+          log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          match = re.search(r"ZVIDLIB_BROWSER_H264_MP4_BEGIN([0-9a-f]+)ZVIDLIB_BROWSER_H264_MP4_END", log)
+          if not match:
+              sys.exit("the browser test exported no H.264 MP4")
+          open(sys.argv[2], "wb").write(bytes.fromhex(match.group(1)))
+          EOF
+          ZVIDLIB_BROWSER_H264_MP4="$RUNNER_TEMP/browser-h264.mp4" cargo test --test browser_h264_ffmpeg
 
   # Every package's tests on Linux, one job per package the pull request can
   # affect (#612). cargo-nextest runs each test as its own process across every
