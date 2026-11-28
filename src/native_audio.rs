@@ -34,13 +34,6 @@ use software::Decoder as Backend;
 #[cfg(all(feature = "aac-decoder", windows))]
 use windows_mf::Decoder as Backend;
 
-/// AAC access-unit decoder: AudioToolbox on macOS, Media Foundation on
-/// Windows, and on the native targets with no platform AAC decoder, such as
-/// Linux, Symphonia's decoder for AAC-LC and `rusty_aac`'s for HE-AAC.
-///
-/// Mono and stereo AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (SBR and parametric
-/// stereo, a mono core decoded to stereo) are accepted. HE-AAC decodes at its
-/// SBR output rate, 2048 frames per access unit.
 /// How many earlier access units [`NativeAacDecoder::decode_trailing`] replays
 /// before an HE-AAC one: the SBR filter banks and the HF generator reach back
 /// into the previous frame's core output, which overlaps the frame before it,
@@ -48,6 +41,13 @@ use windows_mf::Decoder as Backend;
 #[cfg(feature = "aac-decoder")]
 const HE_AAC_HISTORY: usize = 3;
 
+/// AAC access-unit decoder: AudioToolbox on macOS, Media Foundation on
+/// Windows, and on the native targets with no platform AAC decoder, such as
+/// Linux, Symphonia's decoder for AAC-LC and `rusty_aac`'s for HE-AAC.
+///
+/// Mono and stereo AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (SBR and parametric
+/// stereo, a mono core decoded to stereo) are accepted. HE-AAC decodes at its
+/// SBR output rate, 2048 frames per access unit.
 #[cfg(feature = "aac-decoder")]
 pub struct NativeAacDecoder {
     backend: Backend,
@@ -59,7 +59,7 @@ pub struct NativeAacDecoder {
     trailing: bool,
     /// The access units last decoded and their positions, oldest first, whose
     /// state the next one needs; empty when the backend is fresh or was just
-    /// reset. At most [`Self::history`] are kept.
+    /// reset. At most `history` are kept.
     previous: VecDeque<(Vec<u8>, u64)>,
     /// How many earlier access units an access unit's PCM depends on.
     history: usize,
