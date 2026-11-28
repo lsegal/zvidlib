@@ -7,6 +7,7 @@
 
 mod bitstream;
 mod cavlc;
+mod deblock;
 mod encoder;
 mod frame;
 mod inter;

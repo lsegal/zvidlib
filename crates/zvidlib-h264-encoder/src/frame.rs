@@ -4,12 +4,14 @@
 //! macroblocks; other frames are P pictures predicted from the previous
 //! picture, whose macroblocks are skipped, split into 16x16, 16x8, 8x16 or
 //! 8x8 partitions (each 8x8 further into 8x4, 4x8 or 4x4) with a
-//! quarter-sample motion vector each, or intra coded where that is cheaper. The
-//! deblocking filter is disabled in the slice header, so the reconstruction
-//! here is exactly the decoder's output and the next picture's reference.
+//! quarter-sample motion vector each, or intra coded where that is cheaper.
+//! Once every macroblock is coded, the in-loop deblocking filter runs over the
+//! reconstruction, which is then exactly the decoder's output and the next
+//! picture's reference.
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cavlc::write_block;
+use crate::deblock::{MbEdgeInfo, deblock_picture};
 use crate::inter::{
     MotionSearch, Mv, Neighbor, Partition, Shape, SubMbType, mv_predictor, skip_mv, sub_partitions,
     ue_bits,
@@ -100,6 +102,9 @@ pub(crate) struct FrameEncoder {
     /// 8x8) and each `sub_mb_type`, for tests.
     #[cfg(test)]
     pub(crate) shape_counts: ShapeCounts,
+    /// Whether the in-loop deblocking filter is on; tests compare against
+    /// pictures coded without it.
+    deblocking: bool,
 }
 
 /// Inter macroblock shape statistics.
@@ -122,6 +127,7 @@ impl FrameEncoder {
             // reaches.
             max_mvs_per_2mb: (level_idc >= 31).then_some(16),
             partitions: true,
+            deblocking: true,
             #[cfg(test)]
             shape_counts: ShapeCounts::default(),
         }
@@ -131,6 +137,13 @@ impl FrameEncoder {
     #[cfg(test)]
     pub(crate) fn set_partitions(&mut self, enabled: bool) {
         self.partitions = enabled;
+    }
+
+    /// Turns the in-loop deblocking filter off, signaling that in every slice.
+    #[cfg(test)]
+    pub(crate) fn without_deblocking(mut self) -> Self {
+        self.deblocking = false;
+        self
     }
 
     /// The last reconstructed picture, which the next P picture predicts from.
@@ -164,13 +177,29 @@ impl FrameEncoder {
             #[cfg(test)]
             shape_counts: self.shape_counts,
         };
-        picture.slice_header(idr, self.frame_num, self.idr_pic_id);
+        picture.slice_header(idr, self.frame_num, self.idr_pic_id, self.deblocking);
         picture.slice_data();
         #[cfg(test)]
         {
             self.shape_counts = picture.shape_counts;
         }
-        let PictureCoder { recon, writer, .. } = picture;
+        let PictureCoder {
+            mut recon,
+            writer,
+            states,
+            ..
+        } = picture;
+        if self.deblocking {
+            let infos: Vec<MbEdgeInfo> = states
+                .iter()
+                .map(|state| MbEdgeInfo {
+                    intra: state.intra,
+                    mvs: state.mvs,
+                    coded: state.luma.map(|count| count != 0),
+                })
+                .collect();
+            deblock_picture(&mut recon, &infos, self.mb_width, self.mb_height, qp);
+        }
         let nal_type = if idr {
             NalType::IdrSlice
         } else {
@@ -396,7 +425,7 @@ struct PictureCoder<'a> {
 }
 
 impl PictureCoder<'_> {
-    fn slice_header(&mut self, idr: bool, frame_num: u32, idr_pic_id: u32) {
+    fn slice_header(&mut self, idr: bool, frame_num: u32, idr_pic_id: u32, deblocking: bool) {
         let w = &mut self.writer;
         w.ue(0); // first_mb_in_slice
         w.ue(if idr { 7 } else { 5 }); // slice_type: I or P, every slice alike
@@ -415,7 +444,13 @@ impl PictureCoder<'_> {
             w.flag(false); // adaptive_ref_pic_marking_mode_flag: sliding window
         }
         w.se(i32::from(self.qp) - 26); // slice_qp_delta
-        w.ue(1); // disable_deblocking_filter_idc
+        if deblocking {
+            w.ue(0); // disable_deblocking_filter_idc: filter every edge
+            w.se(0); // slice_alpha_c0_offset_div2
+            w.se(0); // slice_beta_offset_div2
+        } else {
+            w.ue(1); // disable_deblocking_filter_idc: filter off
+        }
     }
 
     fn state(&self, mbx: isize, mby: isize) -> Option<&MbState> {
