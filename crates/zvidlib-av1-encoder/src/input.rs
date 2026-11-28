@@ -1,0 +1,203 @@
+//! Turns a CPU input frame into the tightly packed, top-down planes the tile coder reads.
+//!
+//! `Gray8` is a single luma plane and codes a monochrome stream. `Yuv420p8` is copied plane by
+//! plane. `Rgba8` and `Bgra8` are converted to 4:2:0 with the BT.601 matrix in the frame's
+//! range, using the same integer coefficients as the native VP9 encoder: luma per pixel, and
+//! chroma from each 2x2 block's averaged channels, replicating the last column and row of an
+//! odd-sized frame.
+
+use crate::{Error, ErrorKind, Orientation, PixelFormat, Result, VideoFrame};
+
+/// Packed source planes: luma `width x height`, and for a color frame U and V of
+/// `ceil(width / 2) x ceil(height / 2)` each.
+pub(crate) struct SourcePlanes {
+    pub(crate) luma: Vec<u8>,
+    pub(crate) chroma: Option<[Vec<u8>; 2]>,
+}
+
+/// Whether the native AV1 encoder accepts `format` as input.
+pub(crate) fn is_supported_input(format: PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::Gray8 | PixelFormat::Yuv420p8 | PixelFormat::Rgba8 | PixelFormat::Bgra8
+    )
+}
+
+pub(crate) fn source_planes(frame: &VideoFrame, orientation: Orientation) -> Result<SourcePlanes> {
+    let invalid = |message: &str| Error::new(ErrorKind::InvalidInput, message);
+    let layouts =
+        zvidlib_core::media::required_plane_layouts(frame.dimensions, frame.pixel_format)?;
+    if frame.planes.len() < layouts.len() {
+        return Err(invalid(
+            "AV1 input frame has too few planes for its pixel format",
+        ));
+    }
+    for (plane, &(row_bytes, rows)) in frame.planes.iter().zip(&layouts) {
+        let required = rows
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(plane.stride))
+            .and_then(|bytes| bytes.checked_add(row_bytes))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 plane size overflow"))?;
+        if plane.stride < row_bytes || plane.data.len() < required {
+            return Err(invalid(
+                "an AV1 input plane is shorter than its stride and height",
+            ));
+        }
+    }
+    // The stored row of logical row `row` in a plane `rows` tall, as a slice `row_bytes` long.
+    let row = |index: usize, logical: usize, rows: usize, row_bytes: usize| {
+        let stored = match orientation {
+            Orientation::TopLeft => logical,
+            Orientation::BottomLeft => rows - 1 - logical,
+        };
+        let plane = &frame.planes[index];
+        &plane.data[stored * plane.stride..stored * plane.stride + row_bytes]
+    };
+    let pack = |index: usize| {
+        let (row_bytes, rows) = layouts[index];
+        let mut packed = Vec::with_capacity(row_bytes * rows);
+        for logical in 0..rows {
+            packed.extend_from_slice(row(index, logical, rows, row_bytes));
+        }
+        packed
+    };
+
+    match frame.pixel_format {
+        PixelFormat::Gray8 => Ok(SourcePlanes {
+            luma: pack(0),
+            chroma: None,
+        }),
+        PixelFormat::Yuv420p8 => Ok(SourcePlanes {
+            luma: pack(0),
+            chroma: Some([pack(1), pack(2)]),
+        }),
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            let (width, height) = (layouts[0].0 / 4, layouts[0].1);
+            let rows: Vec<&[u8]> = (0..height)
+                .map(|logical| row(0, logical, height, width * 4))
+                .collect();
+            Ok(rgb_to_yuv420(
+                &rows,
+                width,
+                frame.pixel_format == PixelFormat::Bgra8,
+                frame.color_range == crate::ColorRange::Full,
+            ))
+        }
+        _ => Err(Error::new(
+            ErrorKind::Unsupported,
+            "the native AV1 encoder requires Gray8, Yuv420p8, Rgba8 or Bgra8 input",
+        )),
+    }
+}
+
+/// BT.601 RGB to 4:2:0 over top-down rows of 4-byte pixels.
+pub(crate) fn rgb_to_yuv420(rows: &[&[u8]], width: usize, bgra: bool, full: bool) -> SourcePlanes {
+    let height = rows.len();
+    let (mut luma, luma_offset, mut cb, mut cr) = if full {
+        ([77, 150, 29], 0, [-43, -85, 128], [128, -107, -21])
+    } else {
+        ([66, 129, 25], 16, [-38, -74, 112], [112, -94, -18])
+    };
+    if bgra {
+        // Reorder the R, G, B rows to the pixels' byte order.
+        luma.swap(0, 2);
+        cb.swap(0, 2);
+        cr.swap(0, 2);
+    }
+    let dot = |coefficients: [i32; 3], pixel: [i32; 3]| {
+        (coefficients[0] * pixel[0] + coefficients[1] * pixel[1] + coefficients[2] * pixel[2] + 128)
+            >> 8
+    };
+    let mut y_plane = Vec::with_capacity(width * height);
+    for row in rows {
+        for pixel in row.chunks_exact(4) {
+            let rgb = [pixel[0], pixel[1], pixel[2]].map(i32::from);
+            y_plane.push((dot(luma, rgb) + luma_offset).clamp(0, 255) as u8);
+        }
+    }
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    let mut u_plane = Vec::with_capacity(chroma_width * chroma_height);
+    let mut v_plane = Vec::with_capacity(chroma_width * chroma_height);
+    for cy in 0..chroma_height {
+        let pair = [rows[cy * 2], rows[(cy * 2 + 1).min(height - 1)]];
+        for cx in 0..chroma_width {
+            let columns = [cx * 2, (cx * 2 + 1).min(width - 1)];
+            let mut average = [0_i32; 3];
+            for (channel, average) in average.iter_mut().enumerate() {
+                let sum: i32 = pair
+                    .iter()
+                    .flat_map(|row| columns.map(|column| i32::from(row[column * 4 + channel])))
+                    .sum();
+                *average = (sum + 2) >> 2;
+            }
+            u_plane.push((dot(cb, average) + 128).clamp(0, 255) as u8);
+            v_plane.push((dot(cr, average) + 128).clamp(0, 255) as u8);
+        }
+    }
+    SourcePlanes {
+        luma: y_plane,
+        chroma: Some([u_plane, v_plane]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColorRange, Limits, Plane, VideoDimensions};
+
+    fn rgba(width: u32, height: u32, rows: Vec<u8>, format: PixelFormat) -> VideoFrame {
+        VideoFrame::new(
+            VideoDimensions::new(width, height, &Limits::default()).unwrap(),
+            format,
+            ColorRange::Limited,
+            vec![Plane {
+                data: rows,
+                stride: width as usize * 4,
+            }],
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rgb_converts_with_bt601_and_bottom_up_frames_are_flipped() {
+        // 3x3: odd in both directions, so the last chroma column and row
+        // average the frame's edge with itself.
+        let pixels: Vec<u8> = (0..9_u8)
+            .flat_map(|index| [index * 28, 255 - index * 20, index * 9, 255])
+            .collect();
+        let top_down = source_planes(
+            &rgba(3, 3, pixels.clone(), PixelFormat::Rgba8),
+            Orientation::TopLeft,
+        )
+        .unwrap();
+        let flipped: Vec<u8> = pixels.chunks_exact(12).rev().flatten().copied().collect();
+        let bottom_up = source_planes(
+            &rgba(3, 3, flipped, PixelFormat::Rgba8),
+            Orientation::BottomLeft,
+        )
+        .unwrap();
+        assert_eq!(top_down.luma, bottom_up.luma);
+        assert_eq!(top_down.chroma, bottom_up.chroma);
+
+        let bgra: Vec<u8> = pixels
+            .chunks_exact(4)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+        let from_bgra =
+            source_planes(&rgba(3, 3, bgra, PixelFormat::Bgra8), Orientation::TopLeft).unwrap();
+        assert_eq!(top_down.luma, from_bgra.luma);
+        assert_eq!(top_down.chroma, from_bgra.chroma);
+
+        // Limited-range BT.601 luma of the first pixel, (0, 255, 0).
+        assert_eq!(i32::from(top_down.luma[0]), ((129 * 255 + 128) >> 8) + 16);
+        let [u, v] = top_down.chroma.unwrap();
+        assert_eq!((u.len(), v.len()), (4, 4));
+        // The last chroma sample covers only the bottom-right pixel.
+        let last: [i32; 3] = [8 * 28, 255 - 8 * 20, 8 * 9];
+        assert_eq!(
+            i32::from(u[3]),
+            ((-38 * last[0] - 74 * last[1] + 112 * last[2] + 128) >> 8) + 128
+        );
+    }
+}
