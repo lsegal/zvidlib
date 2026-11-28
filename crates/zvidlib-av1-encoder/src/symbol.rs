@@ -54,8 +54,16 @@ pub struct SymbolEncoder {
 /// already-resolved interval rather than its CDF, so holding it back copies no table.
 #[derive(Debug, Clone, Copy)]
 pub enum DeferredWrite {
-    Symbol { fl: u32, fh: u32, s: u32, nsyms: u32 },
-    Literal { value: u32, n: u32 },
+    Symbol {
+        fl: u32,
+        fh: u32,
+        s: u32,
+        nsyms: u32,
+    },
+    Literal {
+        value: u32,
+        n: u32,
+    },
 }
 
 impl Default for SymbolEncoder {

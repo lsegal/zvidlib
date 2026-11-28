@@ -786,6 +786,8 @@ pub(crate) struct SearchReport {
     pub(crate) tile: Vec<u8>,
     pub(crate) reconstruction: Vec<u8>,
     pub(crate) coded_width: usize,
+    /// The U and V reconstruction, `coded_width / 2` samples per row, on a color frame.
+    pub(crate) chroma_reconstruction: Option<[Vec<u8>; 2]>,
     pub(crate) trace: Vec<(usize, Av1TxType)>,
     pub(crate) candidates_evaluated: u64,
     /// Every transform-size decision the frame's searches made, as `(row, column, block width,
@@ -1446,6 +1448,7 @@ impl<'a> FrameEncoder<'a> {
         SearchReport {
             reconstruction: std::mem::take(&mut self.recon),
             coded_width: self.coded_w,
+            chroma_reconstruction: self.chroma.as_mut().map(|chroma| chroma.take_recon()),
             trace: std::mem::take(&mut self.emitted),
             candidates_evaluated: self.candidates_evaluated,
             size_choices: std::mem::take(&mut self.size_choices),

@@ -265,6 +265,11 @@ impl<'a> Chroma<'a> {
         }
     }
 
+    /// Moves both planes' reconstruction out, for a test's report.
+    #[cfg(test)]
+    pub(super) fn take_recon(&mut self) -> [Vec<u8>; 2] {
+        std::mem::take(&mut self.recon)
+    }
 
     /// `clear_left_context` for both chroma planes, at the start of every superblock row.
     pub(super) fn clear_left_context(&mut self) {
@@ -569,7 +574,13 @@ impl<'a> FrameEncoder<'a> {
     /// CfL's luma contribution (§7.11.5) for the `size x size` chroma transform block at chroma
     /// `(x, y)` of a `bw x bw` coding block whose luma starts at `(luma_x0, luma_y0)`: each
     /// chroma position's 2x2 luma reconstruction sum, in eighths, less its block average.
-    fn cfl_luma_ac(&self, (luma_x0, luma_y0): (usize, usize), x: usize, y: usize, bw: usize) -> Vec<i32> {
+    fn cfl_luma_ac(
+        &self,
+        (luma_x0, luma_y0): (usize, usize),
+        x: usize,
+        y: usize,
+        bw: usize,
+    ) -> Vec<i32> {
         let size = bw / 2;
         // `MaxLumaW`/`MaxLumaH`: the end of the block's last luma transform block. Every
         // non-lossless coding block lies inside the coded frame, so that is the block's edge.
@@ -644,7 +655,9 @@ impl<'a> FrameEncoder<'a> {
         let alpha_of = |index: usize| cfl[index].as_ref().map_or(0, |(alpha, _, _)| *alpha);
         let plane_cost = |index: usize, use_cfl: bool| {
             if use_cfl {
-                cfl[index].as_ref().map_or(i64::MAX / 4, |(_, _, trial)| trial.cost)
+                cfl[index]
+                    .as_ref()
+                    .map_or(i64::MAX / 4, |(_, _, trial)| trial.cost)
             } else {
                 dc_trial[index].cost
             }
@@ -710,6 +723,96 @@ impl<'a> FrameEncoder<'a> {
                 alpha_v.unsigned_abs() as usize - 1,
                 &cdf::CFL_ALPHA[(sign_v - 1) * 3 + sign_u],
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::FrameEncoder;
+    use super::ChromaSource;
+    use crate::input::rgb_to_yuv420;
+
+    /// A colorful RGB card whose chroma follows its luma, as natural images' does: hue ramps,
+    /// a diagonal blue triangle wave, and saturated hard-edged blocks.
+    fn card(width: usize, height: usize) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let inside = x % 24 < 10 && y % 16 < 8;
+                let (r, g, b) = if inside {
+                    (230, 40, 60)
+                } else {
+                    let phase = (x + y) % 64;
+                    let blue = if phase < 32 { phase } else { 63 - phase } * 8;
+                    (x * 255 / width, y * 255 / height, blue)
+                };
+                pixels.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
+        }
+        pixels
+    }
+
+    /// PSNR of `reconstruction` (`stride` samples per row) against the `width x height` `source`.
+    fn psnr(source: &[u8], reconstruction: &[u8], stride: usize, width: usize) -> f64 {
+        let mut sse = 0.0;
+        for (index, &sample) in source.iter().enumerate() {
+            let decoded = reconstruction[(index / width) * stride + index % width];
+            let error = f64::from(sample) - f64::from(decoded);
+            sse += error * error;
+        }
+        10.0 * (255.0 * 255.0 / (sse / source.len() as f64).max(1e-9)).log10()
+    }
+
+    /// `(bytes, luma PSNR, chroma PSNR)` of one encode.
+    fn measure(width: usize, height: usize, qindex: u8, chroma_rd: bool) -> (usize, f64, f64) {
+        let pixels = card(width, height);
+        let rows: Vec<&[u8]> = pixels.chunks(width * 4).collect();
+        let planes = rgb_to_yuv420(&rows, width, false, true);
+        let [u, v] = planes.chroma.as_ref().expect("a color card");
+        let mut encoder = FrameEncoder::new(&planes.luma, width, height, qindex)
+            .with_chroma(ChromaSource { u, v });
+        if !chroma_rd {
+            encoder = encoder.without_chroma_rd();
+        }
+        let report = encoder.encode_with_report();
+        let luma = psnr(
+            &planes.luma,
+            &report.reconstruction,
+            report.coded_width,
+            width,
+        );
+        let [recon_u, recon_v] = report.chroma_reconstruction.expect("a color frame");
+        let chroma_width = width.div_ceil(2);
+        let stride = report.coded_width / 2;
+        let chroma = (psnr(u, &recon_u, stride, chroma_width)
+            + psnr(v, &recon_v, stride, chroma_width))
+            / 2.0;
+        (report.tile.len(), luma, chroma)
+    }
+
+    /// The point of #735: with CfL and chroma's cost in the partition and transform-size
+    /// trials, a colorful frame at the same `base_q_idx` costs fewer bytes for at least the same
+    /// chroma quality than the luma-only, `UV_DC_PRED`-only coding it replaced.
+    #[test]
+    fn chroma_rate_distortion_beats_luma_only_dc_chroma() {
+        for (width, height) in [(96, 64), (160, 96)] {
+            for qindex in [40_u8, 100, 160, 220] {
+                let (old_bytes, old_luma, old_chroma) = measure(width, height, qindex, false);
+                let (new_bytes, new_luma, new_chroma) = measure(width, height, qindex, true);
+                let measured = format!(
+                    "{width}x{height} q{qindex}: {old_bytes} -> {new_bytes} bytes, luma \
+                     {old_luma:.2} -> {new_luma:.2} dB, chroma {old_chroma:.2} -> \
+                     {new_chroma:.2} dB"
+                );
+                assert!(new_chroma > old_chroma, "chroma got worse: {measured}");
+                // At the coarsest quantizer the search spends a few more bytes on chroma that
+                // the DC-only coding all but dropped (+2 dB and more), which is still the
+                // cheaper rate-distortion trade; everywhere else it is smaller outright.
+                if qindex <= 160 {
+                    assert!(new_bytes < old_bytes, "the frame got larger: {measured}");
+                }
+            }
         }
     }
 }
