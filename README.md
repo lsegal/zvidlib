@@ -35,7 +35,7 @@ Building something with zvidlib? Open a pull request to add it here.
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, intra-only | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
-| **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit monochrome, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit 4:2:0 and monochrome, intra-only, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
@@ -291,7 +291,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Encoder | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | HEVC Main (`native_hevc_video_encoder_factory`) | **Hardware**: Media Foundation (NVENC, Quick Sync, AMF) for `Prefer`/`Require` target-bitrate configurations, with `Prefer` falling back to Media Foundation's **software** HEVC encoder. **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the last `Prefer` fallback | **Hardware**: VideoToolbox for `Prefer`/`Require` target-bitrate configurations (`Rgba8`/`Bgra8`, even dimensions). **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the `Prefer` fallback | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
-| AV1 Main, 8-bit monochrome (`native_av1_video_encoder_factory`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
+| AV1 Main, 8-bit 4:2:0 and monochrome (`native_av1_video_encoder_factory`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
 | VP8 (`native_vp8_video_encoder_factory`) | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | VP9 profile 0 (`native_vp9_video_encoder_factory`) | **Hardware**: Media Foundation (for example Quick Sync) for `Prefer`/`Require` where the adapter has a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Hardware**: VideoToolbox for `Prefer`/`Require` on Macs with a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | AAC-LC (`native_aac_audio_encoder_factory`) | **Platform**: Media Foundation AAC encoder MFT (44.1 or 48 kHz, mono or stereo) | **Platform**: AudioToolbox | None: reports `HardwareUnavailable` |
@@ -481,7 +481,7 @@ python -m http.server 8000 --directory site
 
 zvidlib's core is complete: exact reads, synchronized writes, two containers, seven codecs, and hardware backends on every desktop platform. The remaining work is breadth and polish:
 
-1. **Color AV1 encoding.** The native AV1 encoder writes 8-bit monochrome key frames. Color and inter-frame AV1 come next. Browsers already encode color AV1 through WebCodecs.
+1. **Inter-frame AV1 encoding.** The native AV1 encoder writes 8-bit 4:2:0 color and monochrome key frames. Inter frames come next. Browsers already encode inter-frame AV1 through WebCodecs.
 2. **Inter-frame HEVC in pure Rust.** The software HEVC encoder writes every picture as an IDR. Hardware HEVC encoders already use inter prediction.
 3. **Playback backends.** A browser `Playback` backend over a `MediaInput` (`Playback.play()` and `present()` report `UNSUPPORTED` today; `OnDemandPlayback` plays a URL or `Blob` read on demand, and [`examples/web_canvas`](examples/web_canvas) shows the equivalent loop built from `get(n)` and Web Audio), and portable native audio devices beyond default-device PCM output.
 4. **More hardware.** Hardware encoders on Linux, hardware HEVC Main 10 decoding, and hardware AV1 decoding.

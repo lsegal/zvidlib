@@ -32,6 +32,10 @@ use crate::av1_intra::{Av1TxType, dq_denom, get_ac_quant, get_dc_quant, inverse_
 use crate::av1_intra_pred::add_residual_row;
 use crate::av1_simd::coeff;
 
+mod chroma;
+use chroma::Chroma;
+pub(crate) use chroma::ChromaSource;
+
 /// `NUM_BASE_LEVELS` (§3).
 const NUM_BASE_LEVELS: i32 = 2;
 /// `NUM_BASE_LEVELS + COEFF_BASE_RANGE`, the golomb threshold (§5.11.39).
@@ -523,6 +527,8 @@ const MIN_PARTITION_WIDTH: usize = 16;
 /// Encoder for the single tile that spans the whole frame.
 pub(crate) struct FrameEncoder<'a> {
     plane: &'a [u8],
+    /// The 4:2:0 chroma planes and their coding state, or `None` for a monochrome frame.
+    chroma: Option<Box<Chroma<'a>>>,
     width: usize,
     height: usize,
     mi_cols: usize,
@@ -906,6 +912,7 @@ impl<'a> FrameEncoder<'a> {
         let ac_quant = get_ac_quant(qindex);
         Self {
             plane,
+            chroma: None,
             width,
             height,
             mi_cols,
@@ -1469,6 +1476,9 @@ impl<'a> FrameEncoder<'a> {
             self.left_level.fill(0);
             self.left_dc.fill(0);
             self.left_tx_height.fill(0);
+            if let Some(chroma) = self.chroma.as_mut() {
+                chroma.clear_left_context();
+            }
             let mut c = 0;
             while c < self.mi_cols {
                 self.encode_partition(r, c, 64, true);
@@ -1637,10 +1647,13 @@ impl<'a> FrameEncoder<'a> {
         let bsl = n4.trailing_zeros() as u8;
 
         if emit {
-            // intra_frame_mode_info: skip=0 (ctx 0), y_mode=DC_PRED (ctx [0][0]).
-            // Monochrome streams have no UV mode syntax.
+            // intra_frame_mode_info: skip=0 (ctx 0), y_mode=DC_PRED (ctx [0][0]), and on a color
+            // frame uv_mode=UV_DC_PRED. Monochrome streams have no UV mode syntax.
             self.sym.encode_symbol(0, &cdf::SKIP[0]);
             self.sym.encode_symbol(0, &cdf::INTRA_FRAME_Y_MODE_DC_DC);
+            if let Some(uv_mode_cdf) = self.uv_mode_cdf(bw) {
+                self.sym.encode_symbol(0, uv_mode_cdf);
+            }
 
             for y in 0..n4 {
                 for x in 0..n4 {
@@ -1664,6 +1677,7 @@ impl<'a> FrameEncoder<'a> {
                     self.lossless_transform_block(sx, sy, bw);
                 }
             }
+            self.encode_chroma(r, c, bw, emit);
             return 0;
         }
 
@@ -1680,7 +1694,9 @@ impl<'a> FrameEncoder<'a> {
             }
             self.set_tx_ctx(r, c, n4, tx_width);
         }
-        self.code_block_transforms(r, c, bw, tx_width, emit)
+        let cost = self.code_block_transforms(r, c, bw, tx_width, emit);
+        self.encode_chroma(r, c, bw, emit);
+        cost
     }
 
     /// Picks the transform size for a `bw x bw` coding block by trial-coding every size
@@ -2240,6 +2256,7 @@ impl<'a> FrameEncoder<'a> {
         }
         let quant = fwht4x4(&res);
         self.code_coefficients(
+            0,
             sx >> 2,
             sy >> 2,
             block_width,
@@ -2469,6 +2486,7 @@ impl<'a> FrameEncoder<'a> {
         let tx_type_symbol =
             cdf::tx_type_cdf(set, size, 0).map(|tx_cdf| (candidate.symbol, tx_cdf));
         self.code_coefficients(
+            0,
             x >> 2,
             y >> 2,
             block_width,
@@ -2507,7 +2525,17 @@ impl<'a> FrameEncoder<'a> {
         let levels = vec![0i32; size * size];
         // §5.11.39 `coeffs` reads `transform_type()` only when `all_zero` is 0, so a block whose
         // every coefficient is zero carries no `tx_type` symbol at all.
-        self.code_coefficients(x >> 2, y >> 2, block_width, size, &levels, scan, None, emit);
+        self.code_coefficients(
+            0,
+            x >> 2,
+            y >> 2,
+            block_width,
+            size,
+            &levels,
+            scan,
+            None,
+            emit,
+        );
         #[cfg(test)]
         if emit {
             // No `tx_type` symbol follows a block the decoder reads as fully skipped, so the
@@ -2542,58 +2570,13 @@ impl<'a> FrameEncoder<'a> {
     /// block: the rounded average of the `size` samples immediately above and/or to the left, or
     /// 128 when neither neighbor is available. Mirrors the decoder's `dc_prediction_sized`.
     fn dc_prediction(&self, x: usize, y: usize, size: usize) -> u8 {
-        let above = |offset: usize| u32::from(self.recon[(y - 1) * self.coded_w + x + offset]);
-        let left = |offset: usize| u32::from(self.recon[(y + offset) * self.coded_w + x - 1]);
-        match (y > 0, x > 0) {
-            (true, true) => {
-                let sum = (0..size).map(above).sum::<u32>() + (0..size).map(left).sum::<u32>();
-                let count = 2 * size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (false, true) => {
-                let sum = (0..size).map(left).sum::<u32>();
-                let count = size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (true, false) => {
-                let sum = (0..size).map(above).sum::<u32>();
-                let count = size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (false, false) => 128,
-        }
+        dc_prediction_in(&self.recon, self.coded_w, x, y, size)
     }
 
     /// DC intra prediction for the lossless path, whose neighbors are the (padded) source
     /// samples because lossless reconstruction reproduces them exactly (§7.11.2.5).
     fn lossless_dc_avg(&self, sx: usize, sy: usize) -> i32 {
-        let have_above = sy > 0;
-        let have_left = sx > 0;
-        match (have_above, have_left) {
-            (true, true) => {
-                let mut s = 0;
-                for k in 0..4 {
-                    s += self.sample(sx + k, sy - 1);
-                    s += self.sample(sx - 1, sy + k);
-                }
-                (s + 4) >> 3
-            }
-            (false, true) => {
-                let mut s = 0;
-                for k in 0..4 {
-                    s += self.sample(sx - 1, sy + k);
-                }
-                (s + 2) >> 2
-            }
-            (true, false) => {
-                let mut s = 0;
-                for k in 0..4 {
-                    s += self.sample(sx + k, sy - 1);
-                }
-                (s + 2) >> 2
-            }
-            (false, false) => 128, // 1 << (BitDepth - 1)
-        }
+        lossless_dc_of(|x, y| self.sample(x, y), sx, sy)
     }
 
     /// Codes one transform block's quantized coefficients (§5.11.39), returning whether the
@@ -2601,8 +2584,9 @@ impl<'a> FrameEncoder<'a> {
     /// updated either way; only the symbol writes are suppressed when `emit` is false, so a
     /// speculative trial and the replay that follows it derive identical contexts.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn code_coefficients(
+    pub(super) fn code_coefficients(
         &mut self,
+        plane: usize,
         x4: usize,
         y4: usize,
         block_width: usize,
@@ -2612,7 +2596,8 @@ impl<'a> FrameEncoder<'a> {
         tx_type_symbol: Option<(usize, &'static [u16])>,
         emit: bool,
     ) -> bool {
-        let ptype = 0;
+        // Luma codes under plane type 0 and both chroma planes under plane type 1.
+        let ptype = usize::from(plane > 0);
         // The specification selects every coefficient CDF below by a quantizer context derived
         // from `base_q_idx` and (except for `dc_sign`) by a transform-size context, exactly as
         // the decoders do. A lossless TX_4X4 frame lands on `qctx = 0`, `txSzCtx = 0`.
@@ -2630,7 +2615,10 @@ impl<'a> FrameEncoder<'a> {
             }
         }
 
-        let txb_ctx = self.txb_skip_ctx(x4, y4, units, block_width, size);
+        let txb_ctx = match (plane, self.chroma.as_ref()) {
+            (0, _) | (_, None) => self.txb_skip_ctx(x4, y4, units, block_width, size),
+            (_, Some(chroma)) => chroma.txb_skip_ctx(plane - 1, x4, y4, units, block_width, size),
+        };
         if emit {
             self.sym.encode_symbol(
                 usize::from(eob == 0),
@@ -2638,7 +2626,7 @@ impl<'a> FrameEncoder<'a> {
             );
         }
         if eob == 0 {
-            self.set_ctx(x4, y4, units, 0, 0);
+            self.set_plane_ctx(plane, x4, y4, units, 0, 0);
             return false;
         }
 
@@ -2718,7 +2706,10 @@ impl<'a> FrameEncoder<'a> {
                 let neg = quant[pos] < 0;
                 if emit {
                     if c == 0 {
-                        let ctx = self.dc_sign_ctx(x4, y4, units);
+                        let ctx = match (plane, self.chroma.as_ref()) {
+                            (0, _) | (_, None) => self.dc_sign_ctx(x4, y4, units),
+                            (_, Some(chroma)) => chroma.dc_sign_ctx(plane - 1, x4, y4, units),
+                        };
                         self.sym
                             .encode_symbol(usize::from(neg), cdf::dc_sign_cdf(qctx, ptype, ctx));
                     } else {
@@ -2741,8 +2732,16 @@ impl<'a> FrameEncoder<'a> {
         } else {
             2
         };
-        self.set_ctx(x4, y4, units, cul, dc_cat);
+        self.set_plane_ctx(plane, x4, y4, units, cul, dc_cat);
         true
+    }
+
+    /// [`Self::set_ctx`] for luma, or the matching chroma plane's context update.
+    fn set_plane_ctx(&mut self, plane: usize, x4: usize, y4: usize, units: usize, cul: u8, dc: u8) {
+        match (plane, self.chroma.as_mut()) {
+            (0, _) | (_, None) => self.set_ctx(x4, y4, units, cul, dc),
+            (_, Some(chroma)) => chroma.set_ctx(plane - 1, x4, y4, units, cul, dc),
+        }
     }
 
     /// §5.11.39's trailing context update: a transform block leaves its cumulative level and DC
@@ -2802,23 +2801,10 @@ impl<'a> FrameEncoder<'a> {
 
     /// `getDcSignCtx` (§8.3.2), summed over every 4x4 column and row the block covers.
     fn dc_sign_ctx(&self, x4: usize, y4: usize, units: usize) -> usize {
-        let mut s = 0i32;
-        let above = &self.above_dc[x4..(x4 + units).min(self.mi_cols)];
-        let left = &self.left_dc[y4..(y4 + units).min(self.mi_rows)];
-        for &cat in above.iter().chain(left.iter()) {
-            if cat == 1 {
-                s -= 1;
-            } else if cat == 2 {
-                s += 1;
-            }
-        }
-        if s < 0 {
-            1
-        } else if s > 0 {
-            2
-        } else {
-            0
-        }
+        dc_sign_ctx_of(
+            &self.above_dc[x4..(x4 + units).min(self.mi_cols)],
+            &self.left_dc[y4..(y4 + units).min(self.mi_rows)],
+        )
     }
 
     /// Captures the reconstruction and coefficient-context state a `bw x bw` block at `(r, c)`
@@ -2866,6 +2852,70 @@ impl<'a> FrameEncoder<'a> {
         self.left_level[left..left + snapshot.left_level.len()]
             .copy_from_slice(&snapshot.left_level);
         self.left_dc[left..left + snapshot.left_dc.len()].copy_from_slice(&snapshot.left_dc);
+    }
+}
+
+/// `getDcSignCtx` (§8.3.2) over the DC sign categories of the above and left 4x4 units a
+/// transform block covers, shared by every plane.
+fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
+    let mut s = 0i32;
+    for &cat in above.iter().chain(left.iter()) {
+        if cat == 1 {
+            s -= 1;
+        } else if cat == 2 {
+            s += 1;
+        }
+    }
+    if s < 0 {
+        1
+    } else if s > 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Spec §7.11.2 DC intra prediction over a plane's reconstruction (`stride` samples per row), for
+/// any `size x size` transform block: the rounded average of the `size` samples immediately above
+/// and/or to the left, or 128 when neither neighbor is available. Mirrors the decoder's
+/// `dc_prediction_sized`.
+fn dc_prediction_in(recon: &[u8], stride: usize, x: usize, y: usize, size: usize) -> u8 {
+    let above = |offset: usize| u32::from(recon[(y - 1) * stride + x + offset]);
+    let left = |offset: usize| u32::from(recon[(y + offset) * stride + x - 1]);
+    match (y > 0, x > 0) {
+        (true, true) => {
+            let sum = (0..size).map(above).sum::<u32>() + (0..size).map(left).sum::<u32>();
+            let count = 2 * size as u32;
+            ((sum + count / 2) / count) as u8
+        }
+        (false, true) => {
+            let sum = (0..size).map(left).sum::<u32>();
+            let count = size as u32;
+            ((sum + count / 2) / count) as u8
+        }
+        (true, false) => {
+            let sum = (0..size).map(above).sum::<u32>();
+            let count = size as u32;
+            ((sum + count / 2) / count) as u8
+        }
+        (false, false) => 128,
+    }
+}
+
+/// DC intra prediction for a lossless 4x4 transform block at `(sx, sy)`, whose neighbors are the
+/// (padded) source samples `sample` returns, because lossless reconstruction reproduces them
+/// exactly (§7.11.2.5).
+fn lossless_dc_of(sample: impl Fn(usize, usize) -> i32, sx: usize, sy: usize) -> i32 {
+    match (sy > 0, sx > 0) {
+        (true, true) => {
+            let s: i32 = (0..4)
+                .map(|k| sample(sx + k, sy - 1) + sample(sx - 1, sy + k))
+                .sum();
+            (s + 4) >> 3
+        }
+        (false, true) => ((0..4).map(|k| sample(sx - 1, sy + k)).sum::<i32>() + 2) >> 2,
+        (true, false) => ((0..4).map(|k| sample(sx + k, sy - 1)).sum::<i32>() + 2) >> 2,
+        (false, false) => 128, // 1 << (BitDepth - 1)
     }
 }
 
