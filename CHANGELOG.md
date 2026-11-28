@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.4 - 2026-11-28
+
 - The pure-Rust H.264 encoder now runs the in-loop deblocking filter (issue #743). Its streams used to turn the filter off, so blocking showed at low bit rates; every slice now enables it, and the encoder filters its own reconstruction before predicting the next frame from it, exactly as decoders do, so FFmpeg's output still matches the encoder's sample for sample. At the same bit rate, quality is higher, by about 1 to 2 dB PSNR at low rates on the tests' moving content. Streams are no longer byte-identical to 0.5.3's.
 
 ## 0.5.3 - 2026-11-28
