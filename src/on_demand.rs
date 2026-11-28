@@ -236,6 +236,8 @@ impl PrefetchAudioSource for SilentAudioSource {
 /// The crate's own decoder for `codec`.
 fn decoder_factory(codec: Codec) -> Result<Box<dyn VideoDecoderFactory>> {
     match codec {
+        #[cfg(feature = "h264-decoder")]
+        Codec::H264 => Ok(Box::new(crate::native_h264_video_decoder_factory())),
         #[cfg(feature = "hevc-decoder")]
         Codec::Hevc => Ok(Box::new(crate::native_hevc_video_decoder_factory())),
         #[cfg(feature = "av1-decoder")]
@@ -244,11 +246,11 @@ fn decoder_factory(codec: Codec) -> Result<Box<dyn VideoDecoderFactory>> {
         Codec::Vp8 => Ok(Box::new(crate::native_vp8_video_decoder_factory())),
         #[cfg(feature = "vp9-decoder")]
         Codec::Vp9 => Ok(Box::new(crate::native_vp9_video_decoder_factory())),
-        // Uncompressed video, H.264, the audio codecs, any codec a later
+        // Uncompressed video, the audio codecs, any codec a later
         // zvidlib-core adds, and a decoder whose Cargo feature is off.
         _ => Err(Error::new(
             ErrorKind::Unsupported,
-            "only HEVC, AV1, VP8 and VP9 have a decoder in this crate, each with its \
+            "only H.264, HEVC, AV1, VP8 and VP9 have a decoder in this crate, each with its \
              <codec>-decoder Cargo feature",
         )),
     }
