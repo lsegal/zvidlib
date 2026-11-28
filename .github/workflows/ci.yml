@@ -198,6 +198,7 @@ jobs:
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
               - 'crates/zvidlib-hevc-decoder/**'
+              - 'crates/zvidlib-h264-encoder/**'
               - 'crates/zvidlib-hevc-encoder/**'
               - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus/**'
@@ -267,6 +268,15 @@ jobs:
               - 'examples/media/**'
             zvidlib-core:
               - 'crates/zvidlib-core/**'
+            zvidlib-h264-encoder:
+              - 'crates/zvidlib-av1-decoder/**'
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-color/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-h264-encoder/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-hardware:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-build/**'
@@ -411,6 +421,7 @@ jobs:
             zvidlib-color
             zvidlib-container
             zvidlib-core
+            zvidlib-h264-encoder
             zvidlib-hardware
             zvidlib-hevc
             zvidlib-hevc-decoder
