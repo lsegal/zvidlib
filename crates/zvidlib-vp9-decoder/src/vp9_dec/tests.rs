@@ -224,17 +224,13 @@ fn libvpx_test_vectors() {
                 Ok(Some(picture)) => {
                     if expected.get(shown) != Some(&picture_md5(&picture)) {
                         failure = Some(format!("frame {shown} (chunk {index}) differs"));
-                    } else if picture.bit_depth == 8
-                        && shape.as_ref().ok().copied().flatten() != Some(shape_of(&picture))
-                    {
-                        // The inspector serves the hardware backends, which
-                        // decode profile 0 only.
+                    } else if shape.as_ref().ok().copied().flatten() != Some(shape_of(&picture)) {
                         failure = Some(format!("chunk {index} is inspected as {shape:?}"));
                     }
                     shown += 1;
                 }
                 Ok(None) => {
-                    if decoder.bit_depth() == 8 && !matches!(shape, Ok(None)) {
+                    if !matches!(shape, Ok(None)) {
                         failure = Some(format!("chunk {index} is inspected as {shape:?}"));
                     }
                 }
@@ -333,6 +329,7 @@ fn shape_of(picture: &DecodedPicture) -> FrameShape {
         height: picture.height,
         color_space: picture.color_space,
         full_range: picture.full_range,
+        bit_depth: picture.bit_depth,
     }
 }
 
