@@ -556,19 +556,29 @@ pub fn inverse_transform(
     // `BitDepth + 8`-bit input range.
     let denominator = i64::from(dq_denom(size));
     let (min, max) = (-(1i64 << 15), (1i64 << 15) - 1);
-    let dequantized: Vec<i64> = coefficients
+    let dequantized: Vec<i32> = coefficients
         .iter()
         .enumerate()
         .map(|(index, &level)| {
             let quant = if index == 0 { dc_quant } else { ac_quant };
             let product = i64::from(level) * i64::from(quant);
             let magnitude = (product.abs() & 0xFF_FFFF) / denominator;
-            (product.signum() * magnitude).clamp(min, max)
+            // Clamped to 16 bits, so the narrowing is exact.
+            (product.signum() * magnitude).clamp(min, max) as i32
         })
         .collect();
     let (column, row, lr_flip, ud_flip) = tx_type.kernels();
-    let mut residual = vec![0i64; size * size];
-    crate::av1_itx::inverse_2d(&dequantized, size, column, row, &mut residual);
+    let mut residual = vec![0i32; size * size];
+    if !crate::av1_simd::inverse_transform(
+        crate::av1_simd::active_isa(),
+        &dequantized,
+        size,
+        column,
+        row,
+        &mut residual,
+    ) {
+        inverse_2d_scalar(&dequantized, size, column, row, &mut residual);
+    }
     let mut output = vec![0i16; size * size];
     for (index, &value) in residual.iter().enumerate() {
         let (row_index, column_index) = (index / size, index % size);
@@ -584,9 +594,27 @@ pub fn inverse_transform(
         };
         // Any residual past `i16` saturates an 8-bit sample just the same.
         output[target_row * size + target_column] =
-            value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
     output
+}
+
+/// The scalar reference `crate::av1_itx::inverse_2d` on the `i32` buffers the
+/// vector kernel (`crate::av1_simd::inverse_transform`) takes. Its output
+/// always fits 32 bits: the column pass reads 16-bit inputs.
+pub(crate) fn inverse_2d_scalar(
+    dequantized: &[i32],
+    size: usize,
+    column: Tx1d,
+    row: Tx1d,
+    residual: &mut [i32],
+) {
+    let dequantized: Vec<i64> = dequantized.iter().map(|&value| i64::from(value)).collect();
+    let mut wide = vec![0i64; size * size];
+    crate::av1_itx::inverse_2d(&dequantized, size, column, row, &mut wide);
+    for (target, value) in residual.iter_mut().zip(wide) {
+        *target = value as i32;
+    }
 }
 
 fn malformed(message: &str) -> Error {

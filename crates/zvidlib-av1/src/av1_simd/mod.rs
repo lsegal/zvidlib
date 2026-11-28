@@ -44,6 +44,7 @@ use crate::av1_intra::Tx1d;
 #[doc(hidden)]
 pub mod coeff;
 pub(crate) mod filters;
+pub(crate) mod itx;
 pub(crate) mod transforms;
 pub(crate) use crate::simd::vector;
 
@@ -147,6 +148,16 @@ simd_entry_points! {
 simd_entry_points! {
     fn [fwht4x4_sse41, fwht4x4_avx2, fwht4x4_neon](residual: &[i32; 16]) -> [i32; 16]
         = transforms::fwht4x4, avx2 = Sse4;
+}
+simd_entry_points! {
+    fn [itx_narrow_sse41, itx_narrow_avx2, itx_narrow_neon](
+        dequantized: &[i32], size: usize, column: Tx1d, row: Tx1d, residual: &mut [i32]
+    ) -> bool = itx::inverse_2d, avx2 = Sse4;
+}
+simd_entry_points! {
+    fn [itx_wide_sse41, itx_wide_avx2, itx_wide_neon](
+        dequantized: &[i32], size: usize, column: Tx1d, row: Tx1d, residual: &mut [i32]
+    ) -> bool = itx::inverse_2d, avx2 = Avx2;
 }
 simd_entry_points! {
     #[allow(clippy::fn_params_excessive_bools)]
@@ -440,6 +451,56 @@ pub(crate) fn fwht4x4(isa: SimdIsa, residual: &[i32; 16]) -> Option<[i32; 16]> {
         return None
     );
     Some(coefficients)
+}
+
+/// Vectorized specification-exact non-lossless inverse transform
+/// (`crate::av1_itx::inverse_2d`) for one `size x size` block of dequantized
+/// coefficients, already clamped to the dequantizer's 16-bit range, into the
+/// row-major `residual` before any flip.
+///
+/// Returns `false`, leaving `residual` untouched, when `isa` has no vector
+/// kernel in this build or `size` is not 4, 8, 16, 32 or 64; the caller then
+/// runs the scalar reference. A 4x4 block is one SSE4.1 vector per row, so
+/// AVX2 hosts run it through the SSE4.1 kernel instead of leaving half of
+/// every register idle.
+pub(crate) fn inverse_transform(
+    isa: SimdIsa,
+    dequantized: &[i32],
+    size: usize,
+    column: Tx1d,
+    row: Tx1d,
+    residual: &mut [i32],
+) -> bool {
+    debug_assert!(
+        dequantized
+            .iter()
+            .all(|&value| (-(1 << 15)..1 << 15).contains(&value))
+    );
+    match size {
+        4 => dispatch!(
+            isa,
+            [itx_narrow_sse41, itx_narrow_avx2, itx_narrow_neon](
+                dequantized,
+                size,
+                column,
+                row,
+                residual
+            ),
+            false
+        ),
+        8 | 16 | 32 | 64 => dispatch!(
+            isa,
+            [itx_wide_sse41, itx_wide_avx2, itx_wide_neon](
+                dequantized,
+                size,
+                column,
+                row,
+                residual
+            ),
+            false
+        ),
+        _ => false,
+    }
 }
 
 /// Vectorized non-lossless forward transform for one `size x size` block.
