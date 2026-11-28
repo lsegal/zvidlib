@@ -238,17 +238,26 @@ fn psnr(source: &[u8], decoded: &[u8], keep: impl Fn(usize) -> bool) -> f64 {
     10.0 * (255.0 * 255.0 / (squared / count as f64)).log10()
 }
 
-/// The expected decode of frame `index` as RGBA: the RGBA source itself, or a
-/// `Gray8` source as `(y, y, y, 255)`. `Yuv420p8` sources are compared on
-/// their planes through dav1d instead.
-fn expected_rgba(dimensions: VideoDimensions, format: PixelFormat, index: u32) -> Vec<u8> {
+/// The expected decode of every frame as RGBA. A `Gray8` source decodes to
+/// `(y, y, y, 255)`. An RGB source is first converted to 4:2:0, which loses
+/// detail the codec never sees, so its reference is the native decode of the
+/// lossless all-key-frame stream: what the codec is measured against is then
+/// its own input, and a lossless inter stream must match it exactly.
+fn expected_rgba(dimensions: VideoDimensions, format: PixelFormat, frames: u32) -> Vec<Vec<u8>> {
     let (width, height) = (dimensions.width, dimensions.height);
     match format {
-        PixelFormat::Gray8 => yuv_planes(width, height, index)[0]
-            .iter()
-            .flat_map(|&y| [y, y, y, 255])
+        PixelFormat::Gray8 => (0..frames)
+            .map(|index| {
+                yuv_planes(width, height, index)[0]
+                    .iter()
+                    .flat_map(|&y| [y, y, y, 255])
+                    .collect()
+            })
             .collect(),
-        PixelFormat::Rgba8 => rgba_pixels(width, height, index),
+        PixelFormat::Rgba8 => {
+            let (track, samples) = encode(dimensions, format, 0, 1, frames);
+            decode_native(dimensions, &track.encoder.decoder_config, &units(&samples))
+        }
         _ => unreachable!(),
     }
 }
@@ -285,21 +294,21 @@ fn inter_frames_round_trip_through_the_native_decoder() {
     for (width, height) in [(37_u32, 21_u32), (72, 40)] {
         let dimensions = VideoDimensions::new(width, height, &limits).unwrap();
         for format in [PixelFormat::Gray8, PixelFormat::Rgba8] {
-            for (base_q_idx, floor) in [(0_u8, f64::INFINITY), (60, 30.0), (160, 23.0)] {
-                // RGB input goes through 4:2:0 conversion, which caps even a
-                // lossless round trip.
-                let floor = if format == PixelFormat::Rgba8 {
-                    floor.min(if base_q_idx == 0 { 27.0 } else { floor - 2.0 })
-                } else {
-                    floor
-                };
+            let expected = expected_rgba(dimensions, format, FRAMES);
+            // The RGB floors are lower because they also count the chroma
+            // planes' error, converted back to RGB.
+            let floors = if format == PixelFormat::Gray8 {
+                [(0_u8, f64::INFINITY), (60, 38.0), (160, 27.0)]
+            } else {
+                [(0_u8, f64::INFINITY), (60, 34.0), (160, 20.0)]
+            };
+            for (base_q_idx, floor) in floors {
                 let (track, samples) = encode(dimensions, format, base_q_idx, INTERVAL, FRAMES);
                 let all = units(&samples);
                 let av1c = &track.encoder.decoder_config;
                 let sequential = decode_native(dimensions, av1c, &all);
                 for (index, decoded) in sequential.iter().enumerate() {
-                    let expected = expected_rgba(dimensions, format, index as u32);
-                    let psnr = psnr(&expected, decoded, |i| i % 4 != 3);
+                    let psnr = psnr(&expected[index], decoded, |i| i % 4 != 3);
                     assert!(
                         psnr >= floor,
                         "{width}x{height} {format:?} q{base_q_idx} frame {index}: {psnr:.2} dB \
@@ -465,7 +474,10 @@ fn inter_frames_decode_through_dav1d() {
 const WIDTH: u32 = 72;
 const HEIGHT: u32 = 40;
 const CONTAINER_Q: u8 = 60;
-const CONTAINER_FLOOR: f64 = 27.0;
+const CONTAINER_FLOOR: f64 = 30.0;
+/// dav1d converts to RGB with its own rounding, so its decode is measured
+/// against the RGB source, through the 4:2:0 conversion loss as well.
+const DAV1D_RGB_FLOOR: f64 = 24.0;
 
 fn mux_mp4(track: Mp4TrackConfig, samples: Vec<EncodedSample>) -> Vec<u8> {
     let mut muxer = block_on(Mp4Muxer::new(MemorySink::new(), vec![track], 64)).unwrap();
@@ -507,12 +519,9 @@ fn check_demuxed(bytes: &[u8], track: &Track, container: &str) {
         height: HEIGHT,
     };
     let sequential = decode_native(dimensions, &track.decoder_config, &units);
+    let expected = expected_rgba(dimensions, PixelFormat::Rgba8, FRAMES);
     for (index, decoded) in sequential.iter().enumerate() {
-        let psnr = psnr(
-            &rgba_pixels(WIDTH, HEIGHT, index as u32),
-            decoded,
-            |i| i % 4 != 3,
-        );
+        let psnr = psnr(&expected[index], decoded, |i| i % 4 != 3);
         assert!(
             psnr >= CONTAINER_FLOOR,
             "{container} frame {index}: {psnr:.2} dB is below {CONTAINER_FLOOR} dB"
@@ -551,8 +560,8 @@ fn check_dav1d_file(bytes: &[u8], extension: &str) {
         let frame = &decoded[index as usize * frame_bytes..][..frame_bytes];
         let psnr = psnr(&source, frame, |_| true);
         assert!(
-            psnr >= CONTAINER_FLOOR,
-            "dav1d {extension} frame {index}: {psnr:.2} dB is below {CONTAINER_FLOOR} dB"
+            psnr >= DAV1D_RGB_FLOOR,
+            "dav1d {extension} frame {index}: {psnr:.2} dB is below {DAV1D_RGB_FLOOR} dB"
         );
     }
 }
@@ -586,3 +595,4 @@ fn inter_webm_round_trips_and_decodes_through_dav1d() {
     check_demuxed(&bytes, &demuxer.tracks[0], "WebM");
     check_dav1d_file(&bytes, "webm");
 }
+

@@ -50,6 +50,12 @@ const LEVELS: usize = 4;
 const MAX_MV: i32 = 256;
 /// How far outside the reference frame a searched block may sit, in whole samples.
 const MV_MARGIN: i32 = 16;
+/// The divisor of the `lambda ~ q^2` multiplier inter frames decide with, four times the key-frame
+/// encoder's. With the key frame's own multiplier, the skip and zero-block decisions dropped the
+/// inter frames of a 96x64 panning texture 6 to 7 dB below the key frame at `base_q_idx` 160,
+/// and the loss compounds from frame to frame; at a quarter of it they stay within about 1 dB
+/// while the stream still shrinks by a third or more.
+const INTER_LAMBDA_DIVISOR: i64 = 1024;
 /// The bits one symbol is assumed to cost wherever the search cannot read its real context.
 const SYMBOL_BITS8: i64 = 16;
 /// The flat bits a split is charged for the extra partition, skip and mode symbols of its four
@@ -188,7 +194,7 @@ pub(crate) struct InterFrameEncoder<'a> {
     qindex: u8,
     dc_quant: i32,
     ac_quant: i32,
-    /// The multiplier of `sse + lambda * bits`, as the key-frame encoder derives it.
+    /// The multiplier of `sse + lambda * bits` (see [`INTER_LAMBDA_DIVISOR`]).
     lambda: i64,
     /// The multiplier of the motion search's `sad + lambda * bits`.
     search_lambda: i64,
@@ -215,7 +221,7 @@ impl<'a> InterFrameEncoder<'a> {
         let coded_w = mi_cols * 4;
         let coded_h = mi_rows * 4;
         let ac_quant = get_ac_quant(qindex);
-        let lambda = (i64::from(ac_quant) * i64::from(ac_quant) / 256).max(1);
+        let lambda = (i64::from(ac_quant) * i64::from(ac_quant) / INTER_LAMBDA_DIVISOR).max(1);
         let planes = source.len();
         let cols4 = |plane: usize| mi_cols >> usize::from(plane > 0);
         let rows4 = |plane: usize| mi_rows >> usize::from(plane > 0);
