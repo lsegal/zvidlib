@@ -22,6 +22,14 @@ pub mod avc;
 #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
 #[doc(hidden)]
 pub mod nvdec;
+// High-bit-depth (P010/P016) surface readback for the VP9 profile 2 backends.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    target_os = "macos"
+))]
+#[doc(hidden)]
+pub mod p016;
 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
 #[doc(hidden)]
 pub mod planar;

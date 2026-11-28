@@ -38,7 +38,7 @@ Building something with zvidlib? Open a pull request to add it here.
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, intra-only | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
-| **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
 Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every frame-coded 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
 
@@ -229,7 +229,7 @@ import init, { AudioBuffer, CreateOptions, MediaOutput, SampleRange, VideoFrame 
 await init();
 
 const options = new CreateOptions("webm");
-options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "hevc" or "vp9" for MP4
+options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "h264", "hevc" or "vp9" for MP4
 options.setTimeline(30, 1, 48_000); // 30 fps video, 48 kHz audio
 const output = await MediaOutput.create(options);
 
@@ -292,6 +292,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Encoder | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | HEVC Main (`native_hevc_video_encoder_factory`) | **Hardware**: Media Foundation (NVENC, Quick Sync, AMF) for `Prefer`/`Require` target-bitrate configurations, with `Prefer` falling back to Media Foundation's **software** HEVC encoder. **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the last `Prefer` fallback | **Hardware**: VideoToolbox for `Prefer`/`Require` target-bitrate configurations (`Rgba8`/`Bgra8`, even dimensions). **Software**: pure Rust for `Avoid`, lossless, fixed QP, and the `Prefer` fallback | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
+| H.264 Baseline, Main or High (`native_h264_video_encoder_factory`) | **Hardware**: Media Foundation (NVENC, Quick Sync, AMF) for `Prefer`/`Require` target-bitrate configurations, with `Prefer` falling back to Windows' **software** H.264 Media Foundation encoder, which `Avoid` selects alone | **Hardware**: VideoToolbox for `Prefer`/`Require` target-bitrate configurations (`Rgba8`/`Bgra8`, even dimensions); `Avoid` reports `UnsupportedCodec` | None: `Require` reports `HardwareUnavailable` and the other preferences `UnsupportedCodec` (no pure-Rust H.264 encoder yet) |
 | AV1 Main, 8-bit 4:2:0 and monochrome (`native_av1_video_encoder_factory`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
 | VP8 (`native_vp8_video_encoder_factory`) | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | VP9 profile 0 (`native_vp9_video_encoder_factory`) | **Hardware**: Media Foundation (for example Quick Sync) for `Prefer`/`Require` where the adapter has a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Hardware**: VideoToolbox for `Prefer`/`Require` on Macs with a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
@@ -353,7 +354,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 
 | Codec | Decoder | Encoder | Both |
 | --- | --- | --- | --- |
-| H.264 | `h264-decoder` | — | `h264` |
+| H.264 | `h264-decoder` | `h264-encoder` (platform encoders only; needs `hardware`) | `h264` |
 | AV1 | `av1-decoder` | `av1-encoder` | `av1` |
 | VP8 | `vp8-decoder` | `vp8-encoder` | `vp8` |
 | VP9 | `vp9-decoder` | `vp9-encoder` | `vp9` |

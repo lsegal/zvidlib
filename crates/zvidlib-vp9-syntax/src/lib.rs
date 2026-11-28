@@ -23,7 +23,28 @@ pub use level::{key_frame_vpcc, pick_level, vpcc_box, vpcc_from_key_frame};
 pub use picture::{matrix_for, picture_to_rgba};
 
 use bits::BitReader;
-use zvidlib_core::{Error, ErrorKind, Result};
+use zvidlib_core::{CodecProfile, Error, ErrorKind, Result, Vp9CodecConfig};
+
+/// The sample bit depth every frame of a track is decoded at, as its profile
+/// and configuration commit it: 8 for profile 0, and for profile 2 the 10 or
+/// 12 bits its `vpcC` box or WebM `CodecPrivate` declares. `None` when the
+/// track does not say, which is a profile 2 track without a configuration,
+/// or for anything else.
+///
+/// A hardware session is created for one bit depth, so the hardware
+/// backends decode a track only when this names it.
+#[doc(hidden)]
+pub fn configured_bit_depth(profile: CodecProfile, configuration: &[u8]) -> Option<u8> {
+    match profile {
+        CodecProfile::Vp9Profile0 => Some(8),
+        CodecProfile::Vp9Profile2 if !configuration.is_empty() => {
+            let record = Vp9CodecConfig::parse(configuration).ok()?;
+            (record.profile == 2 && matches!(record.bit_depth, 10 | 12) && record.is_420())
+                .then_some(record.bit_depth)
+        }
+        _ => None,
+    }
+}
 
 #[doc(hidden)]
 pub fn malformed(message: impl Into<String>) -> Error {
