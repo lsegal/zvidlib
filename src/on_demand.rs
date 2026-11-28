@@ -282,7 +282,10 @@ pub(crate) fn crate_video_decoder(
             CodecProfile::Av1Main,
             av1_color_range(track, samples, limits),
         ),
-        Codec::Vp9 => (profile, vp9_color_range(track, samples)),
+        Codec::Vp9 => (
+            vp9_profile(profile, samples),
+            vp9_color_range(track, samples),
+        ),
         _ => (profile, ColorRange::Limited),
     };
     // The decoders validate the configuration record itself, so a stream
@@ -328,6 +331,19 @@ fn av1_color_range(track: &Track, samples: &[EncodedVideoSample], limits: &Limit
 /// its pictures are decoded in. The `vpcC` box's `videoFullRangeFlag` stands
 /// in when the first sample does not parse, and limited range when neither
 /// says, which leaves the reader to reject the first frame that disagrees.
+/// The VP9 profile to open a track with: profile 2 when the first sample is a
+/// profile 2 frame, which a WebM track without `CodecPrivate` (whose profile
+/// therefore reads as 0) can carry, and otherwise the configured profile.
+fn vp9_profile(configured: CodecProfile, samples: &[EncodedVideoSample]) -> CodecProfile {
+    match samples
+        .first()
+        .and_then(|sample| zvidlib_vp9_syntax::chunk_profile(&sample.data))
+    {
+        Some(2) => CodecProfile::Vp9Profile2,
+        _ => configured,
+    }
+}
+
 fn vp9_color_range(track: &Track, samples: &[EncodedVideoSample]) -> ColorRange {
     let full = samples
         .first()
@@ -341,5 +357,45 @@ fn vp9_color_range(track: &Track, samples: &[EncodedVideoSample]) -> ColorRange 
         ColorRange::Full
     } else {
         ColorRange::Limited
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(data: Vec<u8>) -> EncodedVideoSample {
+        EncodedVideoSample {
+            presentation_index: FrameIndex(0),
+            random_access: true,
+            data,
+        }
+    }
+
+    /// Issue #706: a VP9 track whose first frame names profile 2 opens as
+    /// profile 2 even when its configuration (such as a WebM track without
+    /// `CodecPrivate`) reads as profile 0, and keeps the configured profile
+    /// otherwise.
+    #[test]
+    fn a_vp9_track_opens_with_the_profile_its_first_frame_names() {
+        // frame_marker 2, then profile_low_bit and profile_high_bit.
+        let profile_2 = sample(vec![0b1001_0000, 0, 0]);
+        let profile_0 = sample(vec![0b1000_0000, 0, 0]);
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, std::slice::from_ref(&profile_2)),
+            CodecProfile::Vp9Profile2
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, std::slice::from_ref(&profile_0)),
+            CodecProfile::Vp9Profile0
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, &[]),
+            CodecProfile::Vp9Profile0
+        );
+        assert_eq!(
+            vp9_profile(CodecProfile::Vp9Profile0, &[sample(vec![0xff])]),
+            CodecProfile::Vp9Profile0
+        );
     }
 }
