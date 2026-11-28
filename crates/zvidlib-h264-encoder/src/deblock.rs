@@ -1,0 +1,377 @@
+//! The in-loop deblocking filter (H.264 section 8.7) for frame pictures of
+//! one slice whose macroblocks share one quantizer, with the slice's alpha
+//! and beta offsets at zero.
+//!
+//! The encoder runs it over the whole reconstruction once every macroblock is
+//! coded, because intra prediction reads unfiltered neighbors, and the result
+//! becomes the next picture's reference, exactly as the decoder outputs it.
+
+use crate::frame::Picture;
+use crate::predict::Plane;
+use crate::tables::chroma_qp;
+
+/// `alpha'` by `indexA` (table 8-16).
+const ALPHA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,
+    22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226,
+    255, 255,
+];
+
+/// `beta'` by `indexB` (table 8-16).
+const BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+];
+
+/// `tC0'` by `indexA` from 17 up for `bS` 1, 2 and 3 (table 8-17); below 17
+/// it is zero.
+const TC0: [[u8; 3]; 35] = [
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 1, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 2, 3],
+    [1, 2, 3],
+    [2, 2, 3],
+    [2, 2, 4],
+    [2, 3, 4],
+    [2, 3, 4],
+    [3, 3, 5],
+    [3, 4, 6],
+    [3, 4, 6],
+    [4, 5, 7],
+    [4, 5, 8],
+    [4, 6, 9],
+    [5, 7, 10],
+    [6, 8, 11],
+    [6, 8, 13],
+    [7, 10, 14],
+    [8, 11, 16],
+    [9, 12, 18],
+    [10, 13, 20],
+    [11, 15, 23],
+    [13, 17, 25],
+];
+
+/// What the boundary strength derivation needs to know about a macroblock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MbEdgeInfo {
+    pub(crate) intra: bool,
+    /// Which lists an inter macroblock predicts from. Each list holds one
+    /// reference picture, and in a B picture the two lists' pictures differ.
+    pub(crate) uses: [bool; 2],
+    /// Quarter-sample luma motion vector for each list used.
+    pub(crate) mv: [(i32, i32); 2],
+    /// Whether each 4x4 luma block, in raster order, has nonzero
+    /// coefficients.
+    pub(crate) coded: [bool; 16],
+}
+
+/// The thresholds of one plane at one quantizer.
+#[derive(Clone, Copy)]
+struct Thresholds {
+    alpha: i32,
+    beta: i32,
+    tc0: [i32; 3],
+}
+
+impl Thresholds {
+    fn new(qp: u8) -> Self {
+        // Both offsets are zero, so indexA and indexB equal qPav.
+        let index = usize::from(qp.min(51));
+        let tc0 = if index >= 17 {
+            TC0[index - 17].map(i32::from)
+        } else {
+            [0; 3]
+        };
+        Self {
+            alpha: i32::from(ALPHA[index]),
+            beta: i32::from(BETA[index]),
+            tc0,
+        }
+    }
+}
+
+/// The boundary strength between 4x4 luma blocks `p` and `q` (section
+/// 8.7.2.1) of macroblocks `mb_p` and `mb_q`, across a macroblock edge when
+/// `mb_edge`.
+fn strength(mb_p: &MbEdgeInfo, p: usize, mb_q: &MbEdgeInfo, q: usize, mb_edge: bool) -> u8 {
+    if mb_p.intra || mb_q.intra {
+        return if mb_edge { 4 } else { 3 };
+    }
+    if mb_p.coded[p] || mb_q.coded[q] {
+        return 2;
+    }
+    // Different reference pictures, or a different number of motion
+    // vectors, filter at 1. Otherwise each list's picture is distinct, so
+    // the vectors for the same picture are those of the same list, and any
+    // pair a sample or more apart filters at 1 too.
+    if mb_p.uses != mb_q.uses {
+        return 1;
+    }
+    let apart = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4;
+    u8::from((0..2).any(|list| mb_p.uses[list] && apart(mb_p.mv[list], mb_q.mv[list])))
+}
+
+/// Filters one line of samples across an edge (section 8.7.2.3 and 8.7.2.4):
+/// `q0` is at `at`, and `step` moves from `q0` towards `q1`.
+fn filter_line(data: &mut [u8], at: usize, step: usize, bs: u8, t: &Thresholds, chroma: bool) {
+    let s = |i: usize| i32::from(data[i]);
+    let (p0, p1, q0, q1) = (s(at - step), s(at - 2 * step), s(at), s(at + step));
+    if (p0 - q0).abs() >= t.alpha || (p1 - p0).abs() >= t.beta || (q1 - q0).abs() >= t.beta {
+        return;
+    }
+    let clip = |v: i32| v.clamp(0, 255) as u8;
+    if chroma {
+        if bs < 4 {
+            let tc = t.tc0[usize::from(bs) - 1] + 1;
+            let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+            data[at - step] = clip(p0 + delta);
+            data[at] = clip(q0 - delta);
+        } else {
+            data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+            data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+        }
+        return;
+    }
+    let (p2, q2) = (s(at - 3 * step), s(at + 2 * step));
+    let (p3, q3) = (s(at - 4 * step), s(at + 3 * step));
+    let ap = (p2 - p0).abs() < t.beta;
+    let aq = (q2 - q0).abs() < t.beta;
+    if bs < 4 {
+        let tc0 = t.tc0[usize::from(bs) - 1];
+        let tc = tc0 + i32::from(ap) + i32::from(aq);
+        let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+        data[at - step] = clip(p0 + delta);
+        data[at] = clip(q0 - delta);
+        if ap {
+            data[at - 2 * step] =
+                (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+        }
+        if aq {
+            data[at + step] =
+                (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+        }
+        return;
+    }
+    let strong = (p0 - q0).abs() < (t.alpha >> 2) + 2;
+    if ap && strong {
+        data[at - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+        data[at - 2 * step] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
+        data[at - 3 * step] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+    } else {
+        data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+    }
+    if aq && strong {
+        data[at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+        data[at + step] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
+        data[at + 2 * step] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+    } else {
+        data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+    }
+}
+
+/// The strengths of the 16 luma lines of one edge of the macroblock at
+/// `(mbx, mby)`: vertical edge `edge` (0 to 3, left to right) when
+/// `vertical`, otherwise horizontal edge `edge` (top to bottom). Returns
+/// `None` for a macroblock edge on the picture boundary.
+fn edge_strengths(
+    infos: &[MbEdgeInfo],
+    mb_width: usize,
+    mbx: usize,
+    mby: usize,
+    vertical: bool,
+    edge: usize,
+) -> Option<[u8; 4]> {
+    let current = &infos[mby * mb_width + mbx];
+    let block = |along: usize, across: usize| {
+        if vertical {
+            along * 4 + across
+        } else {
+            across * 4 + along
+        }
+    };
+    let neighbor = if edge > 0 {
+        current
+    } else if vertical {
+        &infos[mby * mb_width + mbx.checked_sub(1)?]
+    } else {
+        &infos[mby.checked_sub(1)? * mb_width + mbx]
+    };
+    Some(std::array::from_fn(|along| {
+        let p = block(along, if edge > 0 { edge - 1 } else { 3 });
+        strength(neighbor, p, current, block(along, edge), edge == 0)
+    }))
+}
+
+/// Filters the vertical or horizontal edge at `offset` samples into the
+/// macroblock block whose top-left sample is `(x0, y0)`, `size` samples long,
+/// with line `i` using strength `strengths[i * 4 / size]`.
+#[allow(clippy::too_many_arguments)]
+fn filter_edge(
+    plane: &mut Plane,
+    x0: usize,
+    y0: usize,
+    size: usize,
+    vertical: bool,
+    offset: usize,
+    strengths: &[u8; 4],
+    t: &Thresholds,
+    chroma: bool,
+) {
+    let width = plane.width;
+    for line in 0..size {
+        let bs = strengths[line * 4 / size];
+        if bs == 0 {
+            continue;
+        }
+        let (at, step) = if vertical {
+            ((y0 + line) * width + x0 + offset, 1)
+        } else {
+            ((y0 + offset) * width + x0 + line, width)
+        };
+        filter_line(&mut plane.data, at, step, bs, t, chroma);
+    }
+}
+
+/// Deblocks `picture` in place, macroblock by macroblock in raster order,
+/// from each macroblock's edge information and the picture's quantizer.
+pub(crate) fn deblock_picture(
+    picture: &mut Picture,
+    infos: &[MbEdgeInfo],
+    mb_width: usize,
+    mb_height: usize,
+    qp: u8,
+) {
+    let luma = Thresholds::new(qp);
+    let chroma = Thresholds::new(chroma_qp(qp));
+    for mby in 0..mb_height {
+        for mbx in 0..mb_width {
+            for vertical in [true, false] {
+                let mut strengths = [None; 4];
+                for (edge, slot) in strengths.iter_mut().enumerate() {
+                    *slot = edge_strengths(infos, mb_width, mbx, mby, vertical, edge);
+                }
+                for (edge, edge_strengths) in strengths.iter().enumerate() {
+                    if let Some(s) = edge_strengths {
+                        let (x, y) = (mbx * 16, mby * 16);
+                        filter_edge(
+                            &mut picture.y,
+                            x,
+                            y,
+                            16,
+                            vertical,
+                            edge * 4,
+                            s,
+                            &luma,
+                            false,
+                        );
+                    }
+                }
+                // Chroma edges 0 and 1 lie on luma edges 0 and 2.
+                for (edge, edge_strengths) in [strengths[0], strengths[2]].iter().enumerate() {
+                    if let Some(s) = edge_strengths {
+                        let (x, y) = (mbx * 8, mby * 8);
+                        for plane in [&mut picture.cb, &mut picture.cr] {
+                            filter_edge(plane, x, y, 8, vertical, edge * 4, s, &chroma, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inter(mv: (i32, i32), coded: &[usize]) -> MbEdgeInfo {
+        let mut info = MbEdgeInfo {
+            uses: [true, false],
+            mv: [mv, (0, 0)],
+            ..MbEdgeInfo::default()
+        };
+        for &block in coded {
+            info.coded[block] = true;
+        }
+        info
+    }
+
+    #[test]
+    fn boundary_strength_follows_intra_coefficients_and_motion() {
+        let intra = MbEdgeInfo {
+            intra: true,
+            ..MbEdgeInfo::default()
+        };
+        let still = inter((0, 0), &[]);
+        assert_eq!(strength(&intra, 3, &still, 0, true), 4);
+        assert_eq!(strength(&intra, 0, &intra, 1, false), 3);
+        assert_eq!(strength(&inter((0, 0), &[3]), 3, &still, 0, true), 2);
+        assert_eq!(strength(&inter((4, 0), &[]), 3, &still, 0, true), 1);
+        assert_eq!(strength(&inter((3, -3), &[]), 3, &still, 0, true), 0);
+    }
+
+    #[test]
+    fn b_picture_strength_compares_reference_pictures_then_vectors() {
+        let motion = |uses: [bool; 2], mv0: (i32, i32), mv1: (i32, i32)| MbEdgeInfo {
+            uses,
+            mv: [mv0, mv1],
+            ..MbEdgeInfo::default()
+        };
+        let bi = motion([true, true], (8, 0), (-8, 0));
+        // Different pictures, or one vector against two, filter at 1 even
+        // with equal vectors.
+        let backward = motion([false, true], (8, 0), (-8, 0));
+        let forward = motion([true, false], (8, 0), (-8, 0));
+        assert_eq!(strength(&forward, 3, &backward, 0, true), 1);
+        assert_eq!(strength(&bi, 3, &forward, 0, true), 1);
+        // The same pictures compare each list's vectors, ignoring a list
+        // neither uses.
+        assert_eq!(
+            strength(&bi, 3, &motion([true, true], (11, 3), (-5, -3)), 0, true),
+            0
+        );
+        assert_eq!(
+            strength(&bi, 3, &motion([true, true], (8, 0), (-8, 4)), 0, true),
+            1
+        );
+        assert_eq!(
+            strength(
+                &backward,
+                3,
+                &motion([false, true], (90, 9), (-8, 0)),
+                0,
+                true
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn filtering_smooths_a_step_and_keeps_real_edges() {
+        let t = Thresholds::new(36);
+        // A small step across the edge is softened.
+        let mut line = [60, 60, 60, 60, 70, 70, 70, 70];
+        filter_line(&mut line, 4, 1, 2, &t, false);
+        assert!(line[3] > 60 && line[4] < 70, "{line:?}");
+        // A step larger than alpha is an image edge and is left alone.
+        let mut line = [20, 20, 20, 20, 200, 200, 200, 200];
+        filter_line(&mut line, 4, 1, 4, &t, false);
+        assert_eq!(line, [20, 20, 20, 20, 200, 200, 200, 200]);
+        // Below indexA 16 nothing is filtered.
+        let mut line = [60, 60, 60, 60, 62, 62, 62, 62];
+        filter_line(&mut line, 4, 1, 4, &Thresholds::new(15), false);
+        assert_eq!(line, [60, 60, 60, 60, 62, 62, 62, 62]);
+    }
+}
