@@ -54,7 +54,8 @@ fn yuv_digest(picture: &DecodedPicture) -> FrameDigest {
     }
     assert_eq!(picture.bit_depth, 8);
     let limits = Limits::default();
-    let bytes = |plane: usize| -> Vec<u8> { picture.planes[plane].iter().map(|&v| v as u8).collect() };
+    let bytes =
+        |plane: usize| -> Vec<u8> { picture.planes[plane].iter().map(|&v| v as u8).collect() };
     let chroma_width = picture.width.div_ceil(2);
     let frame = VideoFrame::new(
         VideoDimensions::new(picture.width as u32, picture.height as u32, &limits).unwrap(),
@@ -218,7 +219,11 @@ macro_rules! main10_fixture {
         ToolFixture {
             name: $name,
             mp4: include_bytes!(concat!("../../tests/fixtures/", $name, ".mp4")),
-            digests: include_str!(concat!("../../tests/fixtures/", $name, "_yuv420p10le.sha256")),
+            digests: include_str!(concat!(
+                "../../tests/fixtures/",
+                $name,
+                "_yuv420p10le.sha256"
+            )),
             size: $size,
             tools: $tools,
             bit_depth: 10,

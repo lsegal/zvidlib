@@ -26,13 +26,15 @@ decoder against every one of them. `big_buck_bunny_av1_rgba.sha256` carries the
 streams; `tests/av1_conformance.rs` and the browser fallback test in
 `src/web_decoder.rs` compare the factory's output with them.
 
-`av1_main10_64x64.mp4` is a single 64x64 10-bit 4:2:0 AV1 Main frame, which
-the browser fallback test decodes with the software AV1 decoder, generated
-offline with
+`av1_high444_64x64.mp4` is a single 64x64 8-bit 4:4:4 AV1 High-profile
+frame, which the software AV1 decoder refuses because it decodes the Main
+profile only. It is the browser fallback's example of a track neither decoder
+can take, generated offline with
 
 ```sh
-ffmpeg -f lavfi -i testsrc=size=64x64:rate=30 -frames:v 1 -c:v libaom-av1 \
-  -cpu-used 8 -crf 40 -pix_fmt yuv420p10le -movflags +faststart av1_main10_64x64.mp4
+ffmpeg -f lavfi -i testsrc=size=64x64:rate=30 -frames:v 1 -pix_fmt yuv444p hi.y4m
+aomenc --profile=1 --cpu-used=8 --end-usage=q --cq-level=40 --limit=1 --ivf -o hi.ivf hi.y4m
+ffmpeg -i hi.ivf -c copy -movflags +faststart av1_high444_64x64.mp4
 ```
 
 As above, FFmpeg is only the offline fixture generator and is not a build,
@@ -107,7 +109,7 @@ Main, coded to reach the same tools at 10 bits (issue #705):
 | `av1_main10_palette_intrabc.mp4` | palette mode and intra block copy |
 | `av1_main10_superres.mp4` | super-resolution upscaling |
 
-They were generated offline with aomenc (libaom 3.15) and SvtAv1EncApp from
+They were generated offline with aomenc (libaom 3.11) and SvtAv1EncApp from
 the same sources at 10 bits:
 
 ```sh

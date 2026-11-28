@@ -238,20 +238,10 @@ fn picture_to_rgba(
     } else {
         let chroma_width = width.div_ceil(2);
         let chroma_height = height.div_ceil(2);
-        let u = FilterPlane::from_samples(
-            chroma_width,
-            chroma_height,
-            to_8bit(1),
-            limits,
-        )
-        .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
-        let v = FilterPlane::from_samples(
-            chroma_width,
-            chroma_height,
-            to_8bit(2),
-            limits,
-        )
-        .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
+        let u = FilterPlane::from_samples(chroma_width, chroma_height, to_8bit(1), limits)
+            .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
+        let v = FilterPlane::from_samples(chroma_width, chroma_height, to_8bit(2), limits)
+            .map_err(|error| malformed(format!("invalid AV1 decoded plane: {error}")))?;
         let frame = FilterFrame::new_yuv(y, u, v, picture.subsampling_x, picture.subsampling_y)
             .map_err(|error| malformed(format!("invalid AV1 decoded plane layout: {error}")))?;
         let matrix = match MatrixCoefficients::from_raw(picture.matrix_coefficients) {
@@ -393,6 +383,15 @@ mod tests {
             factory.capability(&candidate),
             CodecSupport::InvalidConfiguration { .. }
         ));
+    }
+
+    #[test]
+    fn ten_bit_samples_round_to_the_nearest_8_bit_value() {
+        assert_eq!(
+            to_8bit(&[0, 1, 2, 5, 6, 512, 1021, 1022, 1023], 10),
+            [0, 0, 1, 1, 2, 128, 255, 255, 255]
+        );
+        assert_eq!(to_8bit(&[0, 128, 255], 8), [0, 128, 255]);
     }
 
     #[test]
