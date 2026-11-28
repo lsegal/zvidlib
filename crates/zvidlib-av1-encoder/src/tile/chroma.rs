@@ -79,6 +79,13 @@ struct PlaneTrial {
     residual: Vec<i16>,
 }
 
+/// How much a chroma sample's squared error counts against luma's in every rate-distortion cost.
+/// A 4:2:0 chroma sample covers four pixels, so its error reaches four times as many displayed
+/// pixels as one luma sample's. Weighing it like luma's let the CfL search trade away several dB
+/// of chroma for a few bytes on small, saturated frames, because the cost undercounted what the
+/// viewer sees.
+const CHROMA_DISTORTION_WEIGHT: i64 = 4;
+
 /// `CFL_SIGN_ZERO`, `CFL_SIGN_NEG` or `CFL_SIGN_POS` for an alpha.
 fn cfl_sign(alpha: i32) -> usize {
     match alpha.signum() {
@@ -265,9 +272,17 @@ impl<'a> Chroma<'a> {
         }
     }
 
-    /// Moves both planes' reconstruction out, for a test's report.
-    #[cfg(test)]
-    pub(super) fn take_recon(&mut self) -> [Vec<u8>; 2] {
+    /// The source U and V planes, tightly packed.
+    pub(super) fn source_planes(&self) -> [Vec<u8>; 2] {
+        let len = self.width * self.height;
+        [
+            self.planes[0][..len].to_vec(),
+            self.planes[1][..len].to_vec(),
+        ]
+    }
+
+    /// The non-lossless U and V reconstruction, `coded_w x coded_h` each.
+    pub(super) fn take_reconstruction(&mut self) -> [Vec<u8>; 2] {
         std::mem::take(&mut self.recon)
     }
 
@@ -497,9 +512,15 @@ impl<'a> FrameEncoder<'a> {
             .iter()
             .map(|&sample| i64::from(sample) * i64::from(sample))
             .sum();
-        let coded =
-            distortion + self.lambda * estimate_rate(&levels, &scan).max(MIN_CODED_BLOCK_BITS);
-        let zero = energy + self.lambda * ZERO_BLOCK_BITS;
+        // The luma-only, DC-only baseline weighed chroma error like luma's.
+        let weight = if self.chroma.as_ref().is_some_and(|chroma| chroma.rd) {
+            CHROMA_DISTORTION_WEIGHT
+        } else {
+            1
+        };
+        let coded = weight * distortion
+            + self.lambda * estimate_rate(&levels, &scan).max(MIN_CODED_BLOCK_BITS);
+        let zero = weight * energy + self.lambda * ZERO_BLOCK_BITS;
         let cost = if zero <= coded {
             levels.fill(0);
             reconstructed.fill(0);
