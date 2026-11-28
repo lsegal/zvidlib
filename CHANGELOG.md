@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+- The README shows Qlty's maintainability and code coverage badges under its title, each linking to the project's Qlty page (issue #753).
+
 ## 0.5.10 - 2026-11-28
 
 ## 0.5.9 - 2026-11-28
