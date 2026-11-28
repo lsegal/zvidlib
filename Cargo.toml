@@ -170,6 +170,11 @@ required-features = ["aac-decoder"]
 [[test]]
 name = "native_h264_encoder"
 path = "tests/native_h264_encoder.rs"
+required-features = ["h264-encoder", "aac-encoder"]
+
+[[test]]
+name = "native_h264_software_encoder"
+path = "tests/native_h264_software_encoder.rs"
 required-features = ["h264-encoder", "opus-encoder"]
 
 [[test]]
@@ -248,9 +253,10 @@ vp9-decoder = ["dep:zvidlib-vp9-decoder"]
 vp9-encoder = ["dep:zvidlib-vp9-encoder"]
 hevc-decoder = ["dep:zvidlib-hevc-decoder"]
 hevc-encoder = ["dep:zvidlib-hevc-encoder"]
-# H.264 has a pure-Rust Constrained Baseline encoder, which also builds for
-# WebAssembly.
-h264-encoder = ["dep:zvidlib-h264-encoder"]
+# H.264 encoding: the platform encoders (VideoToolbox on macOS, Media
+# Foundation on Windows) under `hardware`, then the pure-Rust Constrained
+# Baseline encoder, which also builds for WebAssembly.
+h264-encoder = ["dep:zvidlib-h264-encoder", "dep:zvidlib-hardware"]
 opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
@@ -309,6 +315,7 @@ zvidlib-h264-decoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
 zvidlib-h264-encoder = { workspace = true, optional = true }
+zvidlib-hardware = { workspace = true, optional = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-opus = { workspace = true, optional = true }
 zvidlib-vorbis-syntax = { workspace = true }

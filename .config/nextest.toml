@@ -26,7 +26,7 @@ hardware = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = '''
     binary(vp9_hardware) | binary(native_hevc_encoder) | binary(native_hevc_hardware)
-    | binary(vp9_conformance) | binary(preview_index)
+    | binary(native_h264_encoder) | binary(vp9_conformance) | binary(preview_index)
     | (kind(lib) & test(/videotoolbox|windows_mf|nvdec|media_foundation|audiotoolbox|hardware/))
     | (kind(lib) & binary_id(zvidlib-h264-decoder))
 '''
@@ -58,7 +58,7 @@ failure-output = 'immediate-final'
 [[profile.ci.overrides]]
 filter = '''
     binary(vp9_hardware) | binary(native_hevc_hardware) | binary(native_hevc_encoder)
-    | binary(vp8_conformance) | binary(native_aac_encoder) | binary(native_aac_decoder)
+    | binary(native_h264_encoder) | binary(vp8_conformance) | binary(native_aac_encoder) | binary(native_aac_decoder)
     | (binary_id(zvidlib-av1) & test(/^av1_mc::|^av1_simd::/))
     | (kind(lib) & test(/libvpx/))
 '''

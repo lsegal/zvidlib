@@ -57,11 +57,11 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// Without an explicit interval a key frame starts every second, rounded up
 /// to a whole frame.
 ///
-/// This is the last fallback of zvidlib's H.264 encoders. zvidlib has no
-/// hardware H.264 encoder backend yet, so this factory always runs in
-/// software: `Prefer` and `Avoid` select it, and `Require` reports
-/// [`CodecSupport::HardwareUnavailable`]. Like the other software encoders it
-/// runs on the calling thread.
+/// This is the last fallback of zvidlib's H.264 encoder factory, after the
+/// platform encoders, and the whole factory in WebAssembly builds. On its own
+/// it always runs in software: `Prefer` and `Avoid` select it, and `Require`
+/// reports [`CodecSupport::HardwareUnavailable`]. Like the other software
+/// encoders it runs on the calling thread.
 pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
     H264EncoderFactory
 }
