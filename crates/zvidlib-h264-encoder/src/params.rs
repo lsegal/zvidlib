@@ -3,13 +3,12 @@
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 
-/// Constrained Baseline: `profile_idc` 66 with `constraint_set0_flag` and
-/// `constraint_set1_flag` set.
-pub(crate) const PROFILE_IDC: u8 = 66;
-pub(crate) const CONSTRAINT_FLAGS: u8 = 0xC0;
-
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
+
+/// `log2_max_pic_order_cnt_lsb_minus4` of a Main stream: `pic_order_cnt_lsb`
+/// counts modulo 256, twice the frames since the last IDR picture.
+pub(crate) const LOG2_MAX_POC_LSB: u32 = 8;
 
 /// Per level (table A-1): `level_idc`, MaxMBPS, MaxFS, and MaxBR in kbit/s.
 const LEVELS: [(u8, u64, u64, u64); 19] = [
@@ -69,9 +68,22 @@ pub(crate) struct StreamParameters {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) level_idc: u8,
+    /// A Main stream with B pictures and output reordering, rather than
+    /// Constrained Baseline in decoding order.
+    pub(crate) main: bool,
 }
 
 impl StreamParameters {
+    /// Constrained Baseline is `profile_idc` 66 with `constraint_set0_flag`
+    /// and `constraint_set1_flag` set; Main is 77 with `constraint_set1_flag`.
+    pub(crate) fn profile_idc(&self) -> u8 {
+        if self.main { 77 } else { 66 }
+    }
+
+    pub(crate) fn constraint_flags(&self) -> u8 {
+        if self.main { 0x40 } else { 0xC0 }
+    }
+
     pub(crate) fn mb_width(&self) -> u32 {
         self.width.div_ceil(16)
     }
@@ -83,13 +95,19 @@ impl StreamParameters {
     /// The sequence parameter set NAL unit.
     pub(crate) fn sps(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.bits(8, u32::from(PROFILE_IDC));
-        w.bits(8, u32::from(CONSTRAINT_FLAGS));
+        w.bits(8, u32::from(self.profile_idc()));
+        w.bits(8, u32::from(self.constraint_flags()));
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
         w.ue(LOG2_MAX_FRAME_NUM - 4);
-        w.ue(2); // pic_order_cnt_type: output order is decoding order
-        w.ue(1); // max_num_ref_frames
+        if self.main {
+            w.ue(0); // pic_order_cnt_type: each slice carries its output order
+            w.ue(LOG2_MAX_POC_LSB - 4);
+            w.ue(2); // max_num_ref_frames: the anchors either side of B pictures
+        } else {
+            w.ue(2); // pic_order_cnt_type: output order is decoding order
+            w.ue(1); // max_num_ref_frames
+        }
         w.flag(false); // gaps_in_frame_num_value_allowed_flag
         w.ue(self.mb_width() - 1);
         w.ue(self.mb_height() - 1);
@@ -111,7 +129,9 @@ impl StreamParameters {
     }
 
     /// Video usability information (Annex E): square samples, BT.601
-    /// limited-range color, and a stream that never reorders frames.
+    /// limited-range color, and how far the stream reorders frames: not at
+    /// all in Constrained Baseline, and by the one anchor picture held back
+    /// for the B pictures before it in Main.
     fn vui(&self, w: &mut BitWriter) {
         w.flag(true); // aspect_ratio_info_present_flag
         w.bits(8, 1); // aspect_ratio_idc: 1:1
@@ -134,8 +154,8 @@ impl StreamParameters {
         w.ue(0); // max_bits_per_mb_denom
         w.ue(16); // log2_max_mv_length_horizontal
         w.ue(16); // log2_max_mv_length_vertical
-        w.ue(0); // max_num_reorder_frames
-        w.ue(1); // max_dec_frame_buffering
+        w.ue(u32::from(self.main)); // max_num_reorder_frames
+        w.ue(if self.main { 2 } else { 1 }); // max_dec_frame_buffering
     }
 
     /// The picture parameter set NAL unit.
@@ -166,8 +186,8 @@ impl StreamParameters {
         let pps = self.pps();
         let mut record = vec![
             1, // configurationVersion
-            PROFILE_IDC,
-            CONSTRAINT_FLAGS,
+            self.profile_idc(),
+            self.constraint_flags(),
             self.level_idc,
             0xFF, // lengthSizeMinusOne = 3
             0xE1, // one sequence parameter set
@@ -207,6 +227,7 @@ mod tests {
             width: 100,
             height: 60,
             level_idc: 12,
+            main: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -216,5 +237,20 @@ mod tests {
         );
         assert_eq!(&avcc[8..12], &[1, 66, 0xC0, 12]);
         assert_eq!(avcc[16] & 0x1F, 7, "the record's first unit is the SPS");
+        assert_eq!(avcc[17..19], [66, 0xC0], "the SPS repeats the profile");
+    }
+
+    #[test]
+    fn avcc_record_declares_main_with_b_pictures() {
+        let params = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            main: true,
+        };
+        let avcc = params.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
+        assert_eq!(avcc[17..19], [77, 0x40], "the SPS repeats the profile");
+        assert_ne!(params.sps(), StreamParameters { main: false, ..params }.sps());
     }
 }
