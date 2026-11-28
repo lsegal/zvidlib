@@ -27,8 +27,7 @@ streams; `tests/av1_conformance.rs` and the browser fallback test in
 `src/web_decoder.rs` compare the factory's output with them.
 
 `av1_main10_64x64.mp4` is a single 64x64 10-bit 4:2:0 AV1 Main frame, which
-the software AV1 decoder refuses because it decodes 8-bit streams only. It is
-the browser fallback's example of a track neither decoder can take, generated
+the browser fallback test decodes with the software AV1 decoder, generated
 offline with
 
 ```sh
@@ -39,7 +38,7 @@ ffmpeg -f lavfi -i testsrc=size=64x64:rate=30 -frames:v 1 -c:v libaom-av1 \
 As above, FFmpeg is only the offline fixture generator and is not a build,
 test, or runtime dependency.
 
-The `av1_*.mp4` fixtures below each hold six frames of 8-bit 4:2:0 AV1 Main,
+The `av1_*.mp4` fixtures below (except `av1_main10_*`) each hold six frames of 8-bit 4:2:0 AV1 Main,
 coded to reach decoder tools the bundled `BigBuckBunny.av1.mp4` sample never
 does (issue #519). Together they are about 58 KB.
 
@@ -97,6 +96,52 @@ reaches the tools it is listed against (recorded by `crates/zvidlib-av1-decoder/
 in test builds), so a regenerated fixture that stops using a tool fails rather
 than silently losing its check. As above, FFmpeg is only the offline fixture
 generator and is not a build, test, or runtime dependency.
+
+The `av1_main10_*.mp4` fixtures each hold six frames of 10-bit 4:2:0 AV1
+Main, coded to reach the same tools at 10 bits (issue #705):
+
+| Fixture | Tools it exists to reach |
+| --- | --- |
+| `av1_main10_tools.mp4` | filter intra, wedge, difference-weighted and distance-weighted compound, dual filter, quantizer matrices |
+| `av1_main10_film_grain.mp4` | film grain synthesis |
+| `av1_main10_palette_intrabc.mp4` | palette mode and intra block copy |
+| `av1_main10_superres.mp4` | super-resolution upscaling |
+
+They were generated offline with aomenc (libaom 3.15) and SvtAv1EncApp from
+the same sources at 10 bits:
+
+```sh
+B=../../../../examples/media/BigBuckBunny.mp4
+P="-pix_fmt yuv420p10le -strict -1"
+ffmpeg -ss 10 -i $B -an -frames:v 6 -vf scale=256:144 $P bbb10.y4m
+ffmpeg -ss 20 -i $B -an -frames:v 6 -vf scale=250:142 $P bbb10_odd.y4m
+ffmpeg -f lavfi -i testsrc=size=256x144:rate=30 -frames:v 6 $P screen10.y4m
+A="--bit-depth=10 --input-bit-depth=10 --cpu-used=1 --end-usage=q --limit=6 --ivf"
+aomenc $A --cq-level=40 --enable-filter-intra=1 --enable-masked-comp=1 \
+  --enable-interinter-wedge=1 --enable-diff-wtd-comp=1 --enable-dist-wtd-comp=1 \
+  --enable-dual-filter=1 --enable-qm=1 --qm-min=0 --qm-max=15 -o main10_tools.ivf bbb10.y4m
+aomenc $A --cq-level=40 --film-grain-test=1 -o main10_film_grain.ivf bbb10.y4m
+aomenc $A --cq-level=30 --tune-content=screen --enable-palette=1 --enable-intrabc=1 \
+  -o main10_palette_intrabc.ivf screen10.y4m
+SvtAv1EncApp -i bbb10_odd.y4m --preset 6 --crf 40 --input-depth 10 \
+  --superres-mode 1 --superres-denom 12 -b main10_superres.ivf
+for f in main10_tools main10_film_grain main10_palette_intrabc main10_superres; do
+  ffmpeg -i $f.ivf -c copy -movflags +faststart av1_$f.mp4
+done
+```
+
+Each `av1_main10_*_yuv420p10le.sha256` holds, per presentation frame, the
+SHA-256 of FFmpeg/libdav1d's `yuv420p10le` output for that frame (its Y, U and
+V samples as 16-bit little-endian words, film grain applied):
+
+```sh
+ffmpeg -c:v libdav1d -i av1_main10_tools.mp4 -fps_mode passthrough \
+  -f rawvideo -pix_fmt yuv420p10le ref.yuv
+```
+
+`crates/zvidlib-av1-decoder/src/av1_dec/tests.rs` compares the decoder's
+10-bit samples with them, so the 10-bit decode is checked before any
+conversion to 8 bits.
 
 Each `vp9_bbb_*_yuv420.sha256` holds one `FrameDigest` per presentation
 frame of libvpx's own decode of the fixture, hashed as

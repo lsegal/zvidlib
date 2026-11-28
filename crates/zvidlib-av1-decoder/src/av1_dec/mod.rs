@@ -1,6 +1,6 @@
 //! A dependency-free AV1 Main-profile decoder following the decoding process
 //! of the AV1 Bitstream & Decoding Process Specification (with its errata)
-//! for 8-bit 4:2:0 and monochrome streams.
+//! for 8- and 10-bit 4:2:0 and monochrome streams.
 //!
 //! The decoder is organized as the specification is: `header` parses the
 //! sequence and frame headers (sections 5.5 and 5.9), `tile`, `residual` and

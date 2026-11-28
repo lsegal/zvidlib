@@ -37,7 +37,21 @@ fn digests(text: &str) -> Vec<FrameDigest> {
         .collect()
 }
 
+/// A 10-bit picture's fingerprint: the SHA-256 of its Y, U and V samples as
+/// 16-bit little-endian words, the layout of FFmpeg's `yuv420p10le` raw video.
+fn yuv420p10le_digest(picture: &DecodedPicture) -> FrameDigest {
+    assert_eq!(picture.bit_depth, 10);
+    let mut bytes = Vec::new();
+    for plane in &picture.planes {
+        bytes.extend(plane.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    FrameDigest(crate::conformance::sha256(&bytes))
+}
+
 fn yuv_digest(picture: &DecodedPicture) -> FrameDigest {
+    if picture.bit_depth == 10 {
+        return yuv420p10le_digest(picture);
+    }
     assert_eq!(picture.bit_depth, 8);
     let limits = Limits::default();
     let bytes = |plane: usize| -> Vec<u8> { picture.planes[plane].iter().map(|&v| v as u8).collect() };
@@ -181,6 +195,7 @@ struct ToolFixture {
     digests: &'static str,
     size: (usize, usize),
     tools: u32,
+    bit_depth: u8,
 }
 
 macro_rules! tool_fixture {
@@ -191,6 +206,22 @@ macro_rules! tool_fixture {
             digests: include_str!(concat!("../../tests/fixtures/", $name, "_yuv420.sha256")),
             size: $size,
             tools: $tools,
+            bit_depth: 8,
+        }
+    };
+}
+
+/// A 10-bit Main fixture (issue #705), whose digests are of libdav1d's
+/// `yuv420p10le` output (see `yuv420p10le_digest`).
+macro_rules! main10_fixture {
+    ($name:literal, $size:expr, $tools:expr) => {
+        ToolFixture {
+            name: $name,
+            mp4: include_bytes!(concat!("../../tests/fixtures/", $name, ".mp4")),
+            digests: include_str!(concat!("../../tests/fixtures/", $name, "_yuv420p10le.sha256")),
+            size: $size,
+            tools: $tools,
+            bit_depth: 10,
         }
     };
 }
@@ -224,6 +255,26 @@ const COMPOUND_FILTERS: ToolFixture = tool_fixture!(
         | coverage::DUAL_FILTER
 );
 
+const MAIN10_TOOLS: ToolFixture = main10_fixture!(
+    "av1_main10_tools",
+    (256, 144),
+    coverage::FILTER_INTRA
+        | coverage::WEDGE_COMPOUND
+        | coverage::DIFF_WEIGHTED_COMPOUND
+        | coverage::DISTANCE_WEIGHTED_COMPOUND
+        | coverage::DUAL_FILTER
+        | coverage::QUANTIZER_MATRIX
+);
+const MAIN10_FILM_GRAIN: ToolFixture =
+    main10_fixture!("av1_main10_film_grain", (256, 144), coverage::FILM_GRAIN);
+const MAIN10_PALETTE_INTRABC: ToolFixture = main10_fixture!(
+    "av1_main10_palette_intrabc",
+    (256, 144),
+    coverage::PALETTE | coverage::INTRA_BLOCK_COPY
+);
+const MAIN10_SUPERRES: ToolFixture =
+    main10_fixture!("av1_main10_superres", (256, 144), coverage::SUPERRES);
+
 const TOOL_FIXTURES: [&ToolFixture; 8] = [
     &PALETTE_INTRABC,
     &FILM_GRAIN,
@@ -247,6 +298,7 @@ fn check_tool_fixture(fixture: &ToolFixture) {
         for picture in decoder.decode_temporal_unit(&sample.data).unwrap() {
             assert_eq!((picture.width, picture.height), fixture.size, "{name}");
             assert!(!picture.monochrome && !picture.full_range, "{name}");
+            assert_eq!(picture.bit_depth, fixture.bit_depth, "{name}");
             assert!(shown < expected.len(), "{name} shows too many frames");
             assert_eq!(
                 yuv_digest(&picture),
@@ -304,6 +356,26 @@ fn segmentation_and_delta_q_and_loop_filter_decode_bit_exactly() {
 #[test]
 fn filter_intra_masked_and_distance_compound_and_dual_filter_decode_bit_exactly() {
     check_tool_fixture(&COMPOUND_FILTERS);
+}
+
+#[test]
+fn main10_compound_and_intra_tools_decode_bit_exactly() {
+    check_tool_fixture(&MAIN10_TOOLS);
+}
+
+#[test]
+fn main10_film_grain_decodes_bit_exactly() {
+    check_tool_fixture(&MAIN10_FILM_GRAIN);
+}
+
+#[test]
+fn main10_palette_and_intra_block_copy_decode_bit_exactly() {
+    check_tool_fixture(&MAIN10_PALETTE_INTRABC);
+}
+
+#[test]
+fn main10_super_resolution_decodes_bit_exactly() {
+    check_tool_fixture(&MAIN10_SUPERRES);
 }
 
 /// Between them the fixtures are required to reach every tool `coverage`
