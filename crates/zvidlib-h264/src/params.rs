@@ -11,8 +11,12 @@ pub(crate) const FLAT8: [u8; 64] = [16; 64];
 
 /// `Default_4x4_Intra` and `Default_4x4_Inter` of Table 7-3, in zigzag order.
 const DEFAULT4: [[u8; 16]; 2] = [
-    [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42],
-    [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34],
+    [
+        6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+    ],
+    [
+        10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+    ],
 ];
 
 /// `Default_8x8_Intra` and `Default_8x8_Inter` of Table 7-4, in zigzag order.
@@ -118,7 +122,10 @@ fn parse_scaling_matrix(
     } else if let Some(sps) = fallback {
         matrix.list8 = sps.list8;
     } else {
-        matrix.list8 = [zigzag_to_raster8(&DEFAULT8[0]), zigzag_to_raster8(&DEFAULT8[1])];
+        matrix.list8 = [
+            zigzag_to_raster8(&DEFAULT8[0]),
+            zigzag_to_raster8(&DEFAULT8[1]),
+        ];
     }
     Ok(matrix)
 }
@@ -413,10 +420,7 @@ pub(crate) struct Pps {
 impl Pps {
     /// Parses a PPS; `sps_lookup` returns the SPS a PPS references, whose
     /// scaling lists the PPS's own fall back to.
-    pub(crate) fn parse<'s>(
-        rbsp: &[u8],
-        sps_lookup: impl Fn(u32) -> Option<&'s Sps>,
-    ) -> Res<Self> {
+    pub(crate) fn parse<'s>(rbsp: &[u8], sps_lookup: impl Fn(u32) -> Option<&'s Sps>) -> Res<Self> {
         let mut r = BitReader::new(rbsp);
         let id = r.ue_max(255, "pic_parameter_set_id")?;
         let sps_id = r.ue_max(31, "seq_parameter_set_id")?;
@@ -453,8 +457,7 @@ impl Pps {
                 let fallback = sps.scaling.as_ref();
                 scaling = parse_scaling_matrix(&mut r, fallback, transform_8x8_mode)?;
             }
-            second_chroma_qp_index_offset =
-                r.se_range(-12, 12, "second_chroma_qp_index_offset")?;
+            second_chroma_qp_index_offset = r.se_range(-12, 12, "second_chroma_qp_index_offset")?;
         }
         Ok(Self {
             id,

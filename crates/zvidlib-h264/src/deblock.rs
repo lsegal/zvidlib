@@ -13,7 +13,8 @@ fn motion_differs(p: &MbMotion, p_blk: usize, q: &MbMotion, q_blk: usize) -> boo
         })
     };
     let far = |a: [i16; 2], b: [i16; 2]| {
-        (i32::from(a[0]) - i32::from(b[0])).abs() >= 4 || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+        (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
+            || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
     };
     let pr = refs(p, p_blk);
     let qr = refs(q, q_blk);
@@ -69,7 +70,8 @@ fn edge_params(qp_p: i32, qp_q: i32, params: &SliceParams) -> EdgeParams {
 /// `step` the distance between successive samples across the edge.
 #[inline]
 fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParams, chroma: bool) {
-    let at = |plane: &[u8], k: isize| i32::from(plane[(base as isize + k * step as isize) as usize]);
+    let at =
+        |plane: &[u8], k: isize| i32::from(plane[(base as isize + k * step as isize) as usize]);
     let p0 = at(plane, -1);
     let q0 = at(plane, 0);
     let p1 = at(plane, -2);
@@ -106,10 +108,16 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
         set(-1, p0 + delta);
         set(0, q0 - delta);
         if ap < e.beta {
-            set(-2, p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0));
+            set(
+                -2,
+                p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0),
+            );
         }
         if aq < e.beta {
-            set(1, q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0));
+            set(
+                1,
+                q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0),
+            );
         }
     } else {
         let strong = (p0 - q0).abs() < ((e.alpha >> 2) + 2);
@@ -221,7 +229,11 @@ pub(crate) fn deblock(
                     if chroma_edge {
                         for comp in 0..2 {
                             let offset = params.chroma_qp_offset[comp];
-                            let e = edge_params(chroma_qp(p.qp, offset), chroma_qp(q.qp, offset), params);
+                            let e = edge_params(
+                                chroma_qp(p.qp, offset),
+                                chroma_qp(q.qp, offset),
+                                params,
+                            );
                             let (cx0, cy0) = (mb_x * 8, mb_y * 8);
                             for line in 0..8 {
                                 let segment_bs = bs[line / 2];
@@ -233,7 +245,14 @@ pub(crate) fn deblock(
                                 } else {
                                     ((cy0 + edge * 2) * cstride + cx0 + line, cstride)
                                 };
-                                filter_line(&mut frame.planes[1 + comp], base, step, segment_bs, &e, true);
+                                filter_line(
+                                    &mut frame.planes[1 + comp],
+                                    base,
+                                    step,
+                                    segment_bs,
+                                    &e,
+                                    true,
+                                );
                             }
                         }
                     }

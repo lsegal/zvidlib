@@ -112,12 +112,20 @@ impl SliceHeader {
             0 => SliceType::P,
             1 => SliceType::B,
             2 => SliceType::I,
-            _ => return Err(unsupported("SP and SI slices (Extended profile) are not supported")),
+            _ => {
+                return Err(unsupported(
+                    "SP and SI slices (Extended profile) are not supported",
+                ));
+            }
         };
         let pps_id = r.ue_max(255, "pic_parameter_set_id")?;
         let frame_num = r.u(sps.log2_max_frame_num)?;
         let idr = nal_unit_type == 5;
-        let idr_pic_id = if idr { r.ue_max(65535, "idr_pic_id")? } else { 0 };
+        let idr_pic_id = if idr {
+            r.ue_max(65535, "idr_pic_id")?
+        } else {
+            0
+        };
         let mut poc_lsb = 0;
         let mut delta_poc_bottom = 0;
         let mut delta_poc = [0; 2];
@@ -170,7 +178,9 @@ impl SliceHeader {
                     break;
                 }
                 if idc > 2 {
-                    return Err(unsupported("MVC reference list modifications are not supported"));
+                    return Err(unsupported(
+                        "MVC reference list modifications are not supported",
+                    ));
                 }
                 let value = r.ue()?;
                 ref_list_modification[list].push((idc, value));

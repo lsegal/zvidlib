@@ -53,7 +53,11 @@ pub(crate) struct CabacDecoder<'a> {
 impl<'a> CabacDecoder<'a> {
     /// Starts decoding at `bit_pos`, which must be byte aligned (after the
     /// `cabac_alignment_one_bit`s).
-    pub(crate) fn new(data: &'a [u8], byte_pos: usize, contexts: [Context; NUM_CONTEXTS]) -> Res<Self> {
+    pub(crate) fn new(
+        data: &'a [u8],
+        byte_pos: usize,
+        contexts: [Context; NUM_CONTEXTS],
+    ) -> Res<Self> {
         let mut decoder = Self {
             data,
             next_byte: byte_pos,
@@ -103,7 +107,9 @@ impl<'a> CabacDecoder<'a> {
     /// Whether decoding has run past the end of the slice data, which only a
     /// damaged stream does.
     pub(crate) fn overran(&self) -> bool {
-        let consumed_bytes = self.next_byte.saturating_sub((self.cache_bits / 8) as usize);
+        let consumed_bytes = self
+            .next_byte
+            .saturating_sub((self.cache_bits / 8) as usize);
         consumed_bytes > self.data.len() + 2
     }
 
@@ -401,7 +407,12 @@ impl<'a> CabacDecoder<'a> {
     /// `cat` is the `ctxBlockCat` (0 to 5) and `max_coeff` the number of
     /// coefficients the block codes. Returns the number of non-zero
     /// coefficients.
-    pub(crate) fn residual_block(&mut self, cat: usize, max_coeff: usize, coeffs: &mut [i32]) -> Res<u32> {
+    pub(crate) fn residual_block(
+        &mut self,
+        cat: usize,
+        max_coeff: usize,
+        coeffs: &mut [i32],
+    ) -> Res<u32> {
         const SIG_OFFSET: [usize; 6] = [105, 120, 134, 149, 152, 402];
         const LAST_OFFSET: [usize; 6] = [166, 181, 195, 210, 213, 417];
         const ABS_OFFSET: [usize; 6] = [227, 237, 247, 257, 266, 426];
@@ -415,10 +426,7 @@ impl<'a> CabacDecoder<'a> {
                     let inc = i.min(2);
                     (inc, inc)
                 }
-                5 => (
-                    usize::from(SIG_8X8_FRAME[i]),
-                    usize::from(LAST_8X8[i]),
-                ),
+                5 => (usize::from(SIG_8X8_FRAME[i]), usize::from(LAST_8X8[i])),
                 _ => (i, i),
             };
             if self.decision(SIG_OFFSET[cat] + sig_inc) == 1 {
@@ -438,7 +446,11 @@ impl<'a> CabacDecoder<'a> {
         let mut num_eq1 = 0usize;
         let gt1_cap = if cat == 3 { 3 } else { 4 };
         for k in (0..count).rev() {
-            let inc0 = if num_gt1 != 0 { 0 } else { (1 + num_eq1).min(4) };
+            let inc0 = if num_gt1 != 0 {
+                0
+            } else {
+                (1 + num_eq1).min(4)
+            };
             let mut abs_minus1 = 0u32;
             if self.decision(ABS_OFFSET[cat] + inc0) == 1 {
                 let ctx = ABS_OFFSET[cat] + 5 + num_gt1.min(gt1_cap);
@@ -455,9 +467,13 @@ impl<'a> CabacDecoder<'a> {
             } else {
                 num_gt1 += 1;
             }
-            let magnitude = i32::try_from(abs_minus1 + 1).map_err(|_| malformed("coefficient overflows"))?;
-            coeffs[significant[k]] = if self.bypass() == 1 { -magnitude } else { magnitude };
-            if std::env::var("H264_CABAC").is_ok() { eprintln!("  cat {cat} pos {} abs_minus1 {abs_minus1} -> {}", significant[k], coeffs[significant[k]]); }
+            let magnitude =
+                i32::try_from(abs_minus1 + 1).map_err(|_| malformed("coefficient overflows"))?;
+            coeffs[significant[k]] = if self.bypass() == 1 {
+                -magnitude
+            } else {
+                magnitude
+            };
         }
         Ok(count as u32)
     }
@@ -465,9 +481,9 @@ impl<'a> CabacDecoder<'a> {
 
 /// `ctxIdxInc` of `significant_coeff_flag` for 8x8 frame blocks (Table 9-43).
 const SIG_8X8_FRAME: [u8; 63] = [
-    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7,
-    7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13,
-    11, 14, 10, 12,
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
 ];
 
 /// `ctxIdxInc` of `last_significant_coeff_flag` for 8x8 blocks (Table 9-43).

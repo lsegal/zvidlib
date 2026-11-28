@@ -62,7 +62,12 @@ fn tables() -> &'static Tables {
             .map(|i| Vlc::new(&TOTAL_ZEROS_LEN[i], &TOTAL_ZEROS_BITS[i]))
             .collect(),
         chroma_dc_total_zeros: (0..3)
-            .map(|i| Vlc::new(&CHROMA_DC_TOTAL_ZEROS_LEN[i], &CHROMA_DC_TOTAL_ZEROS_BITS[i]))
+            .map(|i| {
+                Vlc::new(
+                    &CHROMA_DC_TOTAL_ZEROS_LEN[i],
+                    &CHROMA_DC_TOTAL_ZEROS_BITS[i],
+                )
+            })
             .collect(),
         run_before: (0..7)
             .map(|i| Vlc::new(&RUN_LEN[i], &RUN_BITS[i]))
@@ -104,7 +109,11 @@ pub(crate) fn residual_block(
         return Err(malformed("TotalCoeff exceeds the block size"));
     }
     let mut levels = [0i32; 16];
-    let mut suffix_length: u32 = if total_coeff > 10 && trailing_ones < 3 { 1 } else { 0 };
+    let mut suffix_length: u32 = if total_coeff > 10 && trailing_ones < 3 {
+        1
+    } else {
+        0
+    };
     for (i, level) in levels.iter_mut().enumerate().take(total_coeff) {
         if i < trailing_ones {
             *level = if reader.flag()? { -1 } else { 1 };
@@ -168,9 +177,8 @@ pub(crate) fn residual_block(
     let mut runs = [0usize; 16];
     for run in runs.iter_mut().take(total_coeff - 1) {
         if zeros_left > 0 {
-            let value = usize::from(
-                tables.run_before[zeros_left.min(7) - 1].read(reader, "run_before")?,
-            );
+            let value =
+                usize::from(tables.run_before[zeros_left.min(7) - 1].read(reader, "run_before")?);
             if value > zeros_left {
                 return Err(malformed("run_before exceeds zerosLeft"));
             }

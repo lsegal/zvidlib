@@ -11,6 +11,8 @@ use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{BLK_XY, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTRA_CBP, ZIGZAG4, ZIGZAG8};
 use crate::transform::{LevelScale4, LevelScale8};
 
+// The CABAC decoder carries its contexts inline; one lives per slice.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Entropy<'a> {
     Cavlc(BitReader<'a>),
     Cabac(CabacDecoder<'a>),
@@ -140,7 +142,6 @@ pub(crate) enum MbType {
     I16x16 { mode: u8, cbp: u8 },
     IPcm,
     PSkip,
-    BSkip,
     BDirect,
     Inter(InterLayout),
 }
@@ -233,7 +234,6 @@ pub(crate) struct SliceDecoder<'a> {
     pub(crate) scale4: &'a [LevelScale4; 6],
     pub(crate) scale8: &'a [LevelScale8; 2],
     pub(crate) tools: SliceTools,
-    pub(crate) cur_poc: i32,
     pub(crate) mb_addr: usize,
     pub(crate) mb_x: usize,
     pub(crate) mb_y: usize,
@@ -351,7 +351,11 @@ impl<'a> SliceDecoder<'a> {
                     }
                     Entropy::Cabac(c) => {
                         let inc = self.skip_ctx_inc();
-                        let offset = if self.hdr.slice_type == SliceType::B { 24 } else { 11 };
+                        let offset = if self.hdr.slice_type == SliceType::B {
+                            24
+                        } else {
+                            11
+                        };
                         skipped = c.decision(offset + inc) == 1;
                     }
                 }
@@ -410,7 +414,11 @@ impl<'a> SliceDecoder<'a> {
         let b_slice = self.hdr.slice_type == SliceType::B;
         let cur = self.cur();
         cur.qp = qp;
-        cur.kind = if b_slice { MbKind::BSkip } else { MbKind::PSkip };
+        cur.kind = if b_slice {
+            MbKind::BSkip
+        } else {
+            MbKind::PSkip
+        };
         if b_slice {
             cur.direct = 0xF;
         }
@@ -431,14 +439,20 @@ impl<'a> SliceDecoder<'a> {
             Entropy::Cavlc(r) => r.ue_max(48, "mb_type")?,
             Entropy::Cabac(c) => match slice_type {
                 SliceType::I => {
-                    let cond = |nb: Nb| nb.is_some_and(|a| self.mbs[a].kind != MbKind::I4x4 && self.mbs[a].kind != MbKind::I8x8) as usize;
+                    let cond = |nb: Nb| {
+                        nb.is_some_and(|a| {
+                            self.mbs[a].kind != MbKind::I4x4 && self.mbs[a].kind != MbKind::I8x8
+                        }) as usize
+                    };
                     let inc = cond(self.mb_a()) + cond(self.mb_b());
                     c.intra_mb_type(3, true, inc)
                 }
                 SliceType::P => c.p_mb_type(),
                 SliceType::B => {
                     let cond = |nb: Nb| {
-                        nb.is_some_and(|a| !matches!(self.mbs[a].kind, MbKind::BSkip | MbKind::BDirect)) as usize
+                        nb.is_some_and(|a| {
+                            !matches!(self.mbs[a].kind, MbKind::BSkip | MbKind::BDirect)
+                        }) as usize
                     };
                     let inc = cond(self.mb_a()) + cond(self.mb_b());
                     c.b_mb_type(inc)
@@ -497,7 +511,6 @@ impl<'a> SliceDecoder<'a> {
 
     fn macroblock(&mut self, entropy: &mut Entropy<'_>) -> Res<()> {
         let mut mb_type = self.read_mb_type(entropy)?;
-        if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 3 { eprintln!("mb {} type {:?}", self.mb_addr, mb_type); }
         if let MbType::IPcm = mb_type {
             return self.pcm(entropy);
         }
@@ -511,7 +524,9 @@ impl<'a> SliceDecoder<'a> {
                 let mut direct_mask = 0u8;
                 for part in 0..4 {
                     let sub = match entropy {
-                        Entropy::Cavlc(r) => r.ue_max(if b_slice { 12 } else { 3 }, "sub_mb_type")?,
+                        Entropy::Cavlc(r) => {
+                            r.ue_max(if b_slice { 12 } else { 3 }, "sub_mb_type")?
+                        }
                         Entropy::Cabac(c) => {
                             if b_slice {
                                 c.b_sub_mb_type()
@@ -565,7 +580,11 @@ impl<'a> SliceDecoder<'a> {
                 if self.pps.transform_8x8_mode {
                     transform8x8 = self.read_transform_flag(entropy)?;
                 }
-                self.cur().kind = if transform8x8 { MbKind::I8x8 } else { MbKind::I4x4 };
+                self.cur().kind = if transform8x8 {
+                    MbKind::I8x8
+                } else {
+                    MbKind::I4x4
+                };
                 self.intra_modes(entropy, transform8x8)?;
                 self.chroma_pred_mode(entropy)?;
             }
@@ -573,7 +592,7 @@ impl<'a> SliceDecoder<'a> {
                 self.cur().kind = MbKind::I16x16;
                 self.chroma_pred_mode(entropy)?;
             }
-            MbType::IPcm | MbType::PSkip | MbType::BSkip => unreachable!(),
+            MbType::IPcm | MbType::PSkip => unreachable!(),
         }
         let cbp = match mb_type {
             MbType::I16x16 { cbp, .. } => cbp,
@@ -648,7 +667,8 @@ impl<'a> SliceDecoder<'a> {
         let stride = self.frame.width;
         for row in 0..16 {
             let start = (y + row) * stride + x;
-            self.frame.planes[0][start..start + 16].copy_from_slice(&self.pcm[row * 16..row * 16 + 16]);
+            self.frame.planes[0][start..start + 16]
+                .copy_from_slice(&self.pcm[row * 16..row * 16 + 16]);
         }
         let cstride = stride / 2;
         for c in 0..2 {
@@ -684,10 +704,7 @@ impl<'a> SliceDecoder<'a> {
         let mode_of = |nb: Option<(usize, usize)>| -> Option<u8> {
             let (addr, blk) = nb?;
             let mb = &self.mbs[addr];
-            if mb.kind != MbKind::IPcm
-                && !mb.kind.is_intra()
-                && self.pps.constrained_intra_pred
-            {
+            if mb.kind != MbKind::IPcm && !mb.kind.is_intra() && self.pps.constrained_intra_pred {
                 return None;
             }
             Some(match mb.kind {
@@ -776,13 +793,8 @@ impl<'a> SliceDecoder<'a> {
                         None => 0,
                         Some(addr) => {
                             let mb = &mbs[addr];
-                            if mb.kind == MbKind::IPcm {
-                                0
-                            } else if !mb.kind.is_skip() && (mb.cbp >> b8) & 1 != 0 {
-                                0
-                            } else {
-                                1
-                            }
+                            let coded = !mb.kind.is_skip() && (mb.cbp >> b8) & 1 != 0;
+                            usize::from(mb.kind != MbKind::IPcm && !coded)
                         }
                     }
                 };
@@ -822,7 +834,11 @@ impl<'a> SliceDecoder<'a> {
     fn n_c(&self, comp: usize, x: isize, y: isize) -> i32 {
         let lookup = |nb: Option<(usize, usize)>| -> Option<i32> {
             let (addr, blk) = nb?;
-            let index = if comp == 0 { blk } else { 16 + (comp - 1) * 4 + blk };
+            let index = if comp == 0 {
+                blk
+            } else {
+                16 + (comp - 1) * 4 + blk
+            };
             Some(i32::from(self.mbs[addr].total_coeff[index]))
         };
         let (a, b) = if comp == 0 {
@@ -888,7 +904,7 @@ impl<'a> SliceDecoder<'a> {
             Entropy::Cavlc(r) => {
                 let n_c = match cat {
                     3 => -1,
-                    0 | 1 | 2 => self.n_c(0, x, y),
+                    0..=2 => self.n_c(0, x, y),
                     _ => self.n_c(comp, x, y),
                 };
                 cavlc::residual_block(r, n_c, 0, max_coeff - 1, max_coeff, scan)
@@ -903,7 +919,13 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
-    fn residual(&mut self, entropy: &mut Entropy<'_>, i16: bool, cbp: u8, transform8x8: bool) -> Res<()> {
+    fn residual(
+        &mut self,
+        entropy: &mut Entropy<'_>,
+        i16: bool,
+        cbp: u8,
+        transform8x8: bool,
+    ) -> Res<()> {
         let mut scan = [0i32; 64];
         if i16 {
             scan[..16].fill(0);
@@ -925,7 +947,9 @@ impl<'a> SliceDecoder<'a> {
             }
             if transform8x8 && cabac {
                 scan.fill(0);
-                let Entropy::Cabac(c) = entropy else { unreachable!() };
+                let Entropy::Cabac(c) = entropy else {
+                    unreachable!()
+                };
                 let count = c.residual_block(5, 64, &mut scan)?;
                 let block = &mut self.coeffs.luma8[b8];
                 for k in 0..64 {
@@ -946,7 +970,15 @@ impl<'a> SliceDecoder<'a> {
                 let raster = y * 4 + x;
                 scan[..16].fill(0);
                 let (cat, max_coeff) = if i16 { (1, 15) } else { (2, 16) };
-                let count = self.block(entropy, cat, 0, x as isize, y as isize, max_coeff, &mut scan[..16])?;
+                let count = self.block(
+                    entropy,
+                    cat,
+                    0,
+                    x as isize,
+                    y as isize,
+                    max_coeff,
+                    &mut scan[..16],
+                )?;
                 self.mbs[self.mb_addr].total_coeff[raster] = count as u8;
                 if count == 0 {
                     continue;
@@ -1057,7 +1089,10 @@ impl<'a> SliceDecoder<'a> {
                             }
                         };
                     }
-                    let saturated = [mvd[0].unsigned_abs().min(255) as u8, mvd[1].unsigned_abs().min(255) as u8];
+                    let saturated = [
+                        mvd[0].unsigned_abs().min(255) as u8,
+                        mvd[1].unsigned_abs().min(255) as u8,
+                    ];
                     let cur = &mut self.mbs[self.mb_addr];
                     for dy in 0..h {
                         for dx in 0..w {
@@ -1084,8 +1119,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn set_ref(&mut self, list: usize, layout: &InterLayout, part: usize, ref_idx: i8) -> Res<()> {
-        let id = self
-            .refs[list]
+        let id = self.refs[list]
             .get(ref_idx as usize)
             .map(|r| r.id)
             .ok_or_else(|| malformed("ref_idx names a missing reference picture"))?;
@@ -1118,9 +1152,12 @@ impl<'a> SliceDecoder<'a> {
 
     fn mvd_inc(&self, list: usize, comp: usize, x: usize, y: usize) -> usize {
         let value = |nb: Option<(usize, usize)>| -> u32 {
-            nb.map_or(0, |(addr, blk)| u32::from(self.mbs[addr].mvd[list][blk][comp]))
+            nb.map_or(0, |(addr, blk)| {
+                u32::from(self.mbs[addr].mvd[list][blk][comp])
+            })
         };
-        let sum = value(self.nb4(x as isize - 1, y as isize)) + value(self.nb4(x as isize, y as isize - 1));
+        let sum = value(self.nb4(x as isize - 1, y as isize))
+            + value(self.nb4(x as isize, y as isize - 1));
         if sum < 3 {
             0
         } else if sum > 32 {

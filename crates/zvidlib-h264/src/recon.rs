@@ -62,9 +62,8 @@ impl SliceDecoder<'_> {
     /// is not available (8.4.1.3.2).
     fn nb_motion_c(&self, list: usize, x: usize, y: usize, w: usize) -> NbMotion {
         let cx = x + w;
-        let inside_unavailable = y >= 1
-            && cx < 4
-            && BLK_INDEX[(y - 1) * 4 + cx] > BLK_INDEX[y * 4 + x];
+        let inside_unavailable =
+            y >= 1 && cx < 4 && BLK_INDEX[(y - 1) * 4 + cx] > BLK_INDEX[y * 4 + x];
         let c = if inside_unavailable {
             UNAVAILABLE
         } else {
@@ -151,8 +150,7 @@ impl SliceDecoder<'_> {
     /// The co-located motion for 4x4 block `blk` (raster): (mvCol,
     /// refIdxCol, the picture refIdxCol references).
     fn colocated(&self, blk: usize) -> Res<([i32; 2], i32, i32)> {
-        let col_pic = self
-            .refs[1]
+        let col_pic = self.refs[1]
             .first()
             .ok_or_else(|| malformed("direct prediction without a list 1 reference"))?;
         let col = &col_pic.motion[self.mb_addr];
@@ -177,7 +175,14 @@ impl SliceDecoder<'_> {
         let corner = (by / 2) * 3 * 4 + (bx / 2) * 3;
         std::array::from_fn(|k| {
             let blk = (by + k / 2) * 4 + bx + k % 2;
-            (blk, if self.sps.direct_8x8_inference { corner } else { blk })
+            (
+                blk,
+                if self.sps.direct_8x8_inference {
+                    corner
+                } else {
+                    blk
+                },
+            )
         })
     }
 
@@ -208,13 +213,18 @@ impl SliceDecoder<'_> {
                 mvp[list] = self.predict_mv(list, 0, 0, 4, 4, refs[list] as i8, 0, 0);
             }
         }
-        let col_short_term = self
-            .refs[1]
-            .first()
-            .is_some_and(|r| !r.long_term);
+        let col_short_term = self.refs[1].first().is_some_and(|r| !r.long_term);
         let ids = [
-            if refs[0] >= 0 { self.ref_id(0, refs[0])? } else { -1 },
-            if refs[1] >= 0 { self.ref_id(1, refs[1])? } else { -1 },
+            if refs[0] >= 0 {
+                self.ref_id(0, refs[0])?
+            } else {
+                -1
+            },
+            if refs[1] >= 0 {
+                self.ref_id(1, refs[1])?
+            } else {
+                -1
+            },
         ];
         for b8 in 0..4 {
             if mask & (1 << b8) == 0 {
@@ -338,7 +348,10 @@ impl SliceDecoder<'_> {
         let motion = self.motion[self.mb_addr];
         let b8 = (y4 / 2) * 2 + x4 / 2;
         let blk = y4 * 4 + x4;
-        let ref_idx = [i32::from(motion.ref_idx[0][b8]), i32::from(motion.ref_idx[1][b8])];
+        let ref_idx = [
+            i32::from(motion.ref_idx[0][b8]),
+            i32::from(motion.ref_idx[1][b8]),
+        ];
         let px = self.mb_x * 16 + x4 * 4;
         let py = self.mb_y * 16 + y4 * 4;
         let (w, h) = (w4 * 4, h4 * 4);
@@ -349,12 +362,14 @@ impl SliceDecoder<'_> {
             if ref_idx[list] < 0 {
                 continue;
             }
-            let reference = self
-                .refs[list]
+            let reference = self.refs[list]
                 .get(ref_idx[list] as usize)
                 .ok_or_else(|| malformed("prediction references a missing reference picture"))?;
             used[list] = true;
-            let mv = [i32::from(motion.mv[list][blk][0]), i32::from(motion.mv[list][blk][1])];
+            let mv = [
+                i32::from(motion.mv[list][blk][0]),
+                i32::from(motion.mv[list][blk][1]),
+            ];
             let frame = &reference.frame;
             inter::luma(
                 RefPlane {
@@ -464,7 +479,11 @@ impl SliceDecoder<'_> {
                 if self.coeffs.luma8_nz & (1 << b8) != 0 {
                     scale8(&mut self.coeffs.luma8[b8], scale, qp);
                     let (x, y) = (x0 + (b8 % 2) * 8, y0 + (b8 / 2) * 8);
-                    idct8_add(&self.coeffs.luma8[b8], &mut self.frame.planes[0][y * stride + x..], stride);
+                    idct8_add(
+                        &self.coeffs.luma8[b8],
+                        &mut self.frame.planes[0][y * stride + x..],
+                        stride,
+                    );
                 }
             }
         } else {
@@ -473,7 +492,11 @@ impl SliceDecoder<'_> {
                 if self.coeffs.luma_nz & (1 << blk) != 0 {
                     scale4(&mut self.coeffs.luma[blk], scale, qp, false);
                     let (x, y) = (x0 + (blk % 4) * 4, y0 + (blk / 4) * 4);
-                    idct4_add(&self.coeffs.luma[blk], &mut self.frame.planes[0][y * stride + x..], stride);
+                    idct4_add(
+                        &self.coeffs.luma[blk],
+                        &mut self.frame.planes[0][y * stride + x..],
+                        stride,
+                    );
                 }
             }
         }
@@ -515,7 +538,11 @@ impl SliceDecoder<'_> {
                 }
                 block[0] = dc[blk];
                 let (x, y) = (x0 + (blk % 2) * 4, y0 + (blk / 2) * 4);
-                idct4_add(block, &mut self.frame.planes[1 + comp][y * cstride + x..], cstride);
+                idct4_add(
+                    block,
+                    &mut self.frame.planes[1 + comp][y * cstride + x..],
+                    cstride,
+                );
                 // Mark the block so `Coeffs::clear` zeroes it.
                 self.coeffs.chroma_ac_nz[comp] |= 1 << blk;
             }
@@ -543,7 +570,6 @@ impl SliceDecoder<'_> {
                 }
                 intra::predict16x16(&mut self.frame.planes[0], stride, x0, y0, *mode, avail);
                 let mut dc = self.coeffs.luma_dc;
-                if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 2 { eprintln!("mb {} mode {} qp {} dc {:?} ac_nz {:x} pred00 {}", self.mb_addr, mode, qp, dc, self.coeffs.luma_nz, self.frame.planes[0][y0*stride+x0]); }
                 if self.coeffs.luma_dc_nz {
                     luma_dc(&mut dc, &self.scale4[0], qp);
                 }
@@ -589,7 +615,11 @@ impl SliceDecoder<'_> {
                     intra::predict8x8(&mut self.frame.planes[0], stride, x, y, mode, avail);
                     if self.coeffs.luma8_nz & (1 << b8) != 0 {
                         scale8(&mut self.coeffs.luma8[b8], scale, qp);
-                        idct8_add(&self.coeffs.luma8[b8], &mut self.frame.planes[0][y * stride + x..], stride);
+                        idct8_add(
+                            &self.coeffs.luma8[b8],
+                            &mut self.frame.planes[0][y * stride + x..],
+                            stride,
+                        );
                     }
                 }
             }
@@ -615,22 +645,25 @@ impl SliceDecoder<'_> {
                     };
                     let raster = by * 4 + bx;
                     let mode = self.mbs[self.mb_addr].intra_modes[raster];
-                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("blk {k} mode {mode} qp {qp} coeffs {:?}", self.coeffs.luma[raster]); }
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
                     intra::predict4x4(&mut self.frame.planes[0], stride, x, y, mode, avail);
-                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("  pred row0 {:?}", &self.frame.planes[0][y*stride+x..y*stride+x+4]); }
                     if self.coeffs.luma_nz & (1 << raster) != 0 {
                         scale4(&mut self.coeffs.luma[raster], scale, qp, false);
-                        idct4_add(&self.coeffs.luma[raster], &mut self.frame.planes[0][y * stride + x..], stride);
+                        idct4_add(
+                            &self.coeffs.luma[raster],
+                            &mut self.frame.planes[0][y * stride + x..],
+                            stride,
+                        );
                     }
-                    if std::env::var("H264_DEBUG").is_ok() && self.mb_addr < 1 { eprintln!("  out row0 {:?} scaled {:?}", &self.frame.planes[0][y*stride+x..y*stride+x+4], self.coeffs.luma[raster]); }
                 }
             }
         }
         let mode = self.mbs[self.mb_addr].chroma_pred_mode;
         if (mode == 3 && !(a && b && d)) || (mode == 1 && !a) || (mode == 2 && !b) {
-            return Err(malformed("chroma intra prediction uses unavailable samples"));
+            return Err(malformed(
+                "chroma intra prediction uses unavailable samples",
+            ));
         }
         let avail = Neighbors {
             left: a,
@@ -640,7 +673,14 @@ impl SliceDecoder<'_> {
         };
         let cstride = stride / 2;
         for comp in 0..2 {
-            intra::predict_chroma(&mut self.frame.planes[1 + comp], cstride, x0 / 2, y0 / 2, mode, avail);
+            intra::predict_chroma(
+                &mut self.frame.planes[1 + comp],
+                cstride,
+                x0 / 2,
+                y0 / 2,
+                mode,
+                avail,
+            );
         }
         self.add_chroma_residual(true);
         Ok(())

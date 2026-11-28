@@ -53,10 +53,6 @@ impl<'a> BitReader<'a> {
         self.pos / 8
     }
 
-    pub(crate) fn data(&self) -> &'a [u8] {
-        self.data
-    }
-
     /// Reads up to 32 bits without consuming them; bits past the end read as
     /// zero.
     #[inline]

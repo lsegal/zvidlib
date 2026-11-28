@@ -30,7 +30,15 @@ fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
 
 /// Predicts a `w`x`h` luma block whose top-left full-sample position is
 /// (`x`, `y`) displaced by `mv` (quarter samples), into `out` (stride 16).
-pub(crate) fn luma(plane: RefPlane<'_>, x: isize, y: isize, mv: [i32; 2], w: usize, h: usize, out: &mut [i32; 256]) {
+pub(crate) fn luma(
+    plane: RefPlane<'_>,
+    x: isize,
+    y: isize,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    out: &mut [i32; 256],
+) {
     let x_int = x + (mv[0] >> 2) as isize;
     let y_int = y + (mv[1] >> 2) as isize;
     let x_frac = mv[0] & 3;
@@ -63,7 +71,14 @@ pub(crate) fn luma(plane: RefPlane<'_>, x: isize, y: isize, mv: [i32; 2], w: usi
     // -2..h+3) between columns c and c+1.
     let b1 = |r: isize, c: usize| {
         let row = ((r + 2) as usize) * PAD + c;
-        tap(win[row], win[row + 1], win[row + 2], win[row + 3], win[row + 4], win[row + 5])
+        tap(
+            win[row],
+            win[row + 1],
+            win[row + 2],
+            win[row + 3],
+            win[row + 4],
+            win[row + 5],
+        )
     };
     // Unclipped vertical half-sample value h1 at column c (relative, may be
     // -2..w+3) between rows r and r+1.
@@ -118,15 +133,23 @@ pub(crate) fn luma(plane: RefPlane<'_>, x: isize, y: isize, mv: [i32; 2], w: usi
 
 /// Predicts a `w`x`h` 4:2:0 chroma block at chroma position (`x`, `y`)
 /// displaced by the luma `mv` (eighth chroma samples), into `out` (stride 8).
-pub(crate) fn chroma(plane: RefPlane<'_>, x: isize, y: isize, mv: [i32; 2], w: usize, h: usize, out: &mut [i32; 64]) {
+pub(crate) fn chroma(
+    plane: RefPlane<'_>,
+    x: isize,
+    y: isize,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    out: &mut [i32; 64],
+) {
     let x_int = x + (mv[0] >> 3) as isize;
     let y_int = y + (mv[1] >> 3) as isize;
     let xf = mv[0] & 7;
     let yf = mv[1] & 7;
     let inside = x_int >= 0
         && y_int >= 0
-        && x_int + w as isize + 1 <= plane.width as isize
-        && y_int + h as isize + 1 <= plane.height as isize;
+        && x_int + (w as isize) < plane.width as isize
+        && y_int + (h as isize) < plane.height as isize;
     for r in 0..h {
         for c in 0..w {
             let (px, py) = (x_int + c as isize, y_int + r as isize);
@@ -146,8 +169,12 @@ pub(crate) fn chroma(plane: RefPlane<'_>, x: isize, y: isize, mv: [i32; 2], w: u
                     plane.at(px + 1, py + 1),
                 )
             };
-            out[r * 8 + c] =
-                ((8 - xf) * (8 - yf) * a + xf * (8 - yf) * b + (8 - xf) * yf * cc + xf * yf * d + 32) >> 6;
+            out[r * 8 + c] = ((8 - xf) * (8 - yf) * a
+                + xf * (8 - yf) * b
+                + (8 - xf) * yf * cc
+                + xf * yf * d
+                + 32)
+                >> 6;
         }
     }
 }
@@ -159,7 +186,11 @@ pub(crate) enum Weighting {
     Default,
     /// Explicit or implicit weights: `log_wd`, then (weight, offset) for
     /// each list used.
-    Weighted { log_wd: u32, w: [i32; 2], o: [i32; 2] },
+    Weighted {
+        log_wd: u32,
+        w: [i32; 2],
+        o: [i32; 2],
+    },
 }
 
 /// Combines one or two predictions into final samples (8.4.2.3).
@@ -180,10 +211,15 @@ pub(crate) fn combine(
                 (Some(a), Some(b), Weighting::Default) => (a[i] + b[i] + 1) >> 1,
                 (Some(a), None, Weighting::Default) | (None, Some(a), Weighting::Default) => a[i],
                 (Some(a), Some(b), Weighting::Weighted { log_wd, w, o }) => {
-                    ((a[i] * w[0] + b[i] * w[1] + (1 << log_wd)) >> (log_wd + 1)) + ((o[0] + o[1] + 1) >> 1)
+                    ((a[i] * w[0] + b[i] * w[1] + (1 << log_wd)) >> (log_wd + 1))
+                        + ((o[0] + o[1] + 1) >> 1)
                 }
-                (Some(a), None, Weighting::Weighted { log_wd, w, o }) => single(a[i], log_wd, w[0], o[0]),
-                (None, Some(b), Weighting::Weighted { log_wd, w, o }) => single(b[i], log_wd, w[1], o[1]),
+                (Some(a), None, Weighting::Weighted { log_wd, w, o }) => {
+                    single(a[i], log_wd, w[0], o[0])
+                }
+                (None, Some(b), Weighting::Weighted { log_wd, w, o }) => {
+                    single(b[i], log_wd, w[1], o[1])
+                }
                 (None, None, _) => 0,
             };
             dst[r * dst_stride + c] = clip(value) as u8;

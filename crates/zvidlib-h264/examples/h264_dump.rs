@@ -27,13 +27,17 @@ fn main() {
             std::process::exit(1);
         }
         for p in decoder.take_output() {
-            for plane in &p.planes { out.write_all(plane).unwrap(); }
+            for plane in &p.planes {
+                out.write_all(plane).unwrap();
+            }
             count += 1;
         }
     }
     decoder.flush().unwrap();
     for p in decoder.take_output() {
-        for plane in &p.planes { out.write_all(plane).unwrap(); }
+        for plane in &p.planes {
+            out.write_all(plane).unwrap();
+        }
         count += 1;
     }
     eprintln!("{count} frames");

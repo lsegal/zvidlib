@@ -18,12 +18,20 @@ impl Frame {
         Self {
             width,
             height,
-            planes: [vec![0; width * height], vec![128; chroma], vec![128; chroma]],
+            planes: [
+                vec![0; width * height],
+                vec![128; chroma],
+                vec![128; chroma],
+            ],
         }
     }
 
     pub(crate) fn stride(&self, plane: usize) -> usize {
-        if plane == 0 { self.width } else { self.width / 2 }
+        if plane == 0 {
+            self.width
+        } else {
+            self.width / 2
+        }
     }
 }
 

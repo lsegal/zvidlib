@@ -17,6 +17,10 @@
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
 //! Depend on `zvidlib` rather than on this crate directly.
 
+// Codec kernels index fixed-size blocks by position, and the prediction
+// functions take the block geometry and its neighbors as separate arguments.
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+
 mod bitreader;
 mod cabac;
 mod cavlc;
@@ -102,7 +106,6 @@ pub fn create_video_decoder(
 ) -> Result<Box<dyn VideoDecoder>> {
     let (length_size, units) = validate(configuration)?;
     let mut decoder = SoftwareDecoder {
-        configuration: configuration.clone(),
         limits: *limits,
         length_size,
         parameter_sets: units,
@@ -115,7 +118,6 @@ pub fn create_video_decoder(
 }
 
 struct SoftwareDecoder {
-    configuration: VideoDecoderConfig,
     limits: Limits,
     length_size: usize,
     parameter_sets: Vec<Vec<u8>>,
@@ -129,7 +131,8 @@ impl SoftwareDecoder {
         self.inner = H264Decoder::new();
         // Each picture costs about 1.5 bytes per pixel plus its motion; the
         // allocation limit bounds a single picture.
-        self.inner.set_max_pixels(self.limits.max_allocation_bytes / 2);
+        self.inner
+            .set_max_pixels(self.limits.max_allocation_bytes / 2);
         for unit in &self.parameter_sets {
             self.inner.decode_nal(unit).map_err(to_error)?;
         }
@@ -187,12 +190,18 @@ impl VideoDecoder for SoftwareDecoder {
             let end = pos
                 .checked_add(len)
                 .filter(|&end| end <= data.len())
-                .ok_or_else(|| Error::new(ErrorKind::MalformedMedia, "H.264 NAL unit runs past its sample"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::MalformedMedia,
+                        "H.264 NAL unit runs past its sample",
+                    )
+                })?;
             self.inner.decode_nal(&data[pos..end]).map_err(to_error)?;
             pos = end;
         }
         self.inner.end_access_unit().map_err(to_error)?;
-        self.presentation_indexes.push(Reverse(sample.presentation_index));
+        self.presentation_indexes
+            .push(Reverse(sample.presentation_index));
         self.collect()
     }
 

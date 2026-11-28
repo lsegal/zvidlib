@@ -78,7 +78,6 @@ struct Current {
     scale4: Box<[LevelScale4; 6]>,
     scale8: Box<[LevelScale8; 2]>,
     scaling_pps: Vec<u8>,
-    decoded_mbs: usize,
 }
 
 /// A frame-coded H.264 decoder for 8-bit 4:2:0 Constrained Baseline, Main
@@ -234,7 +233,13 @@ impl H264Decoder {
         self.decode_slice(rbsp, hdr, &pps)
     }
 
-    fn start_picture(&mut self, hdr: &SliceHeader, sps: &Sps, pps: &Pps, pps_rbsp: &[u8]) -> Res<()> {
+    fn start_picture(
+        &mut self,
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        pps_rbsp: &[u8],
+    ) -> Res<()> {
         let pixels = u64::from(sps.coded_width()) * u64::from(sps.coded_height());
         if pixels > self.max_pixels {
             return Err(H264Error::ResourceLimit(format!(
@@ -244,9 +249,7 @@ impl H264Decoder {
             )));
         }
         if !self.started && !hdr.is_idr() && hdr.slice_type != SliceType::I {
-            return Err(malformed(
-                "decoding must start at an IDR or I picture",
-            ));
+            return Err(malformed("decoding must start at an IDR or I picture"));
         }
         if hdr.is_idr() {
             // An IDR picture outputs everything before it first.
@@ -281,7 +284,6 @@ impl H264Decoder {
             scale4,
             scale8,
             scaling_pps: pps_rbsp.to_vec(),
-            decoded_mbs: 0,
         });
         self.started = true;
         Ok(())
@@ -425,7 +427,11 @@ impl H264Decoder {
     /// picture with `frame_num`.
     fn sliding_window(&mut self, sps: &Sps, frame_num: u32) {
         let max = sps.max_frame_num();
-        let refs = self.dpb.iter().filter(|p| p.marking != Marking::Unused).count();
+        let refs = self
+            .dpb
+            .iter()
+            .filter(|p| p.marking != Marking::Unused)
+            .count();
         if refs as u32 >= sps.max_num_ref_frames.max(1) {
             if let Some(oldest) = self
                 .dpb
@@ -442,8 +448,8 @@ impl H264Decoder {
         let current = self.current.as_mut().expect("a picture is being decoded");
         let sps = current.sps.clone();
         if current.scaling_pps != self.pps[&hdr.pps_id] {
-            current.scale4 = Box::new(std::array::from_fn(|i| level_scale4(&pps.scaling.list4[i])));
-            current.scale8 = Box::new(std::array::from_fn(|i| level_scale8(&pps.scaling.list8[i])));
+            *current.scale4 = std::array::from_fn(|i| level_scale4(&pps.scaling.list4[i]));
+            *current.scale8 = std::array::from_fn(|i| level_scale8(&pps.scaling.list8[i]));
             current.scaling_pps = self.pps[&hdr.pps_id].clone();
         }
         let lists = self.ref_lists(&hdr, &sps)?;
@@ -453,7 +459,10 @@ impl H264Decoder {
             disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
             alpha_offset: hdr.alpha_offset,
             beta_offset: hdr.beta_offset,
-            chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
+            chroma_qp_offset: [
+                pps.chroma_qp_index_offset,
+                pps.second_chroma_qp_index_offset,
+            ],
         });
         let slice_num = current.slices.len() as u32;
         let mut decoder = SliceDecoder {
@@ -470,7 +479,6 @@ impl H264Decoder {
             scale4: &current.scale4,
             scale8: &current.scale8,
             tools,
-            cur_poc: current.poc,
             mb_addr: 0,
             mb_x: 0,
             mb_y: 0,
@@ -479,9 +487,7 @@ impl H264Decoder {
             coeffs: Coeffs::new(),
             pcm: [0; 384],
         };
-        let result = decoder.decode(rbsp);
-        current.decoded_mbs += 1;
-        result
+        decoder.decode(rbsp)
     }
 
     /// The reference picture lists of a slice (8.2.4), modified and sized to
@@ -501,20 +507,40 @@ impl H264Decoder {
             motion: p.motion.clone(),
         };
         let mut short: Vec<&StoredPic> = self.dpb.iter().filter(|p| p.is_short()).collect();
-        let mut long: Vec<&StoredPic> = self.dpb.iter().filter(|p| p.long_idx().is_some()).collect();
+        let mut long: Vec<&StoredPic> =
+            self.dpb.iter().filter(|p| p.long_idx().is_some()).collect();
         long.sort_by_key(|p| p.long_idx());
         let mut lists: [Vec<&StoredPic>; 2] = [Vec::new(), Vec::new()];
         if hdr.slice_type == SliceType::P {
-            short.sort_by_key(|p| std::cmp::Reverse(Self::frame_num_wrap(p.frame_num, hdr.frame_num, max)));
+            short.sort_by_key(|p| {
+                std::cmp::Reverse(Self::frame_num_wrap(p.frame_num, hdr.frame_num, max))
+            });
             lists[0] = short.into_iter().chain(long.iter().copied()).collect();
         } else {
-            let mut before: Vec<&StoredPic> = short.iter().copied().filter(|p| p.poc < cur_poc).collect();
-            let mut after: Vec<&StoredPic> = short.iter().copied().filter(|p| p.poc > cur_poc).collect();
+            let mut before: Vec<&StoredPic> =
+                short.iter().copied().filter(|p| p.poc < cur_poc).collect();
+            let mut after: Vec<&StoredPic> =
+                short.iter().copied().filter(|p| p.poc > cur_poc).collect();
             before.sort_by_key(|p| std::cmp::Reverse(p.poc));
             after.sort_by_key(|p| p.poc);
-            lists[0] = before.iter().chain(after.iter()).chain(long.iter()).copied().collect();
-            lists[1] = after.iter().chain(before.iter()).chain(long.iter()).copied().collect();
-            if lists[1].len() > 1 && lists[0].iter().map(|p| p.id).eq(lists[1].iter().map(|p| p.id)) {
+            lists[0] = before
+                .iter()
+                .chain(after.iter())
+                .chain(long.iter())
+                .copied()
+                .collect();
+            lists[1] = after
+                .iter()
+                .chain(before.iter())
+                .chain(long.iter())
+                .copied()
+                .collect();
+            if lists[1].len() > 1
+                && lists[0]
+                    .iter()
+                    .map(|p| p.id)
+                    .eq(lists[1].iter().map(|p| p.id))
+            {
                 lists[1].swap(0, 1);
             }
         }
@@ -524,7 +550,8 @@ impl H264Decoder {
             if active == 0 {
                 continue;
             }
-            let mut entries: Vec<Option<&StoredPic>> = lists[list].iter().copied().map(Some).collect();
+            let mut entries: Vec<Option<&StoredPic>> =
+                lists[list].iter().copied().map(Some).collect();
             entries.resize(active.max(entries.len()), None);
             entries.truncate(active);
             // Modification (8.2.4.3).
@@ -548,13 +575,16 @@ impl H264Decoder {
                         no_wrap
                     };
                     self.dpb.iter().find(|p| {
-                        p.is_short() && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
+                        p.is_short()
+                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
                     })
                 } else {
                     self.dpb.iter().find(|p| p.long_idx() == Some(value))
                 };
                 let Some(target) = target else {
-                    return Err(malformed("reference list modification names a missing picture"));
+                    return Err(malformed(
+                        "reference list modification names a missing picture",
+                    ));
                 };
                 entries.insert(index, Some(target));
                 let mut k = index + 1;
@@ -650,7 +680,8 @@ impl H264Decoder {
     /// Removes pictures that are neither referenced nor waiting for output,
     /// then outputs pictures until the DPB has room for one more.
     fn make_room(&mut self, sps: &Sps) {
-        self.dpb.retain(|p| p.marking != Marking::Unused || p.needed_for_output);
+        self.dpb
+            .retain(|p| p.marking != Marking::Unused || p.needed_for_output);
         let size = sps.max_dpb_frames() as usize;
         while self.dpb.len() >= size {
             if !self.bump() {
@@ -695,7 +726,9 @@ impl H264Decoder {
                 Mmco::ForgetShort(diff) => {
                     let pic_num = cur_pic_num - (diff as i32 + 1);
                     for p in &mut self.dpb {
-                        if p.is_short() && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num {
+                        if p.is_short()
+                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
+                        {
                             p.marking = Marking::Unused;
                         }
                     }
@@ -710,7 +743,8 @@ impl H264Decoder {
                 Mmco::ShortToLong(diff, idx) => {
                     let pic_num = cur_pic_num - (diff as i32 + 1);
                     let target = self.dpb.iter().position(|p| {
-                        p.is_short() && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
+                        p.is_short()
+                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
                     });
                     if let Some(target) = target {
                         for p in &mut self.dpb {
@@ -774,7 +808,13 @@ fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: 
     if let Some(pic1) = lists[1].first() {
         tools.dist_scale = lists[0]
             .iter()
-            .map(|pic0| if pic0.long_term { None } else { scale(pic0, pic1) })
+            .map(|pic0| {
+                if pic0.long_term {
+                    None
+                } else {
+                    scale(pic0, pic1)
+                }
+            })
             .collect();
     }
     if pps.weighted_bipred_idc == 2 {
@@ -788,7 +828,9 @@ fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: 
                             return (32, 32);
                         }
                         match scale(pic0, pic1) {
-                            Some(dsf) if (-64..=128).contains(&(dsf >> 2)) => (64 - (dsf >> 2), dsf >> 2),
+                            Some(dsf) if (-64..=128).contains(&(dsf >> 2)) => {
+                                (64 - (dsf >> 2), dsf >> 2)
+                            }
                             _ => (32, 32),
                         }
                     })
@@ -844,7 +886,7 @@ pub fn parse_avcc(record: &[u8]) -> Result<(usize, Vec<Vec<u8>>), H264Error> {
     let length_size = usize::from(record[4] & 3) + 1;
     let mut units = Vec::new();
     let mut pos = 5;
-    let mut read_list = |pos: &mut usize, count: usize, units: &mut Vec<Vec<u8>>| -> Res<()> {
+    let read_list = |pos: &mut usize, count: usize, units: &mut Vec<Vec<u8>>| -> Res<()> {
         for _ in 0..count {
             let len = usize::from(u16::from_be_bytes([
                 *record.get(*pos).ok_or_else(bad)?,

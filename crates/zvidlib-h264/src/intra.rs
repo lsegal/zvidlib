@@ -55,7 +55,14 @@ fn gather(
 
 /// The nine directional modes shared by Intra_4x4 and Intra_8x8, on edge
 /// arrays (already filtered for 8x8).
-fn directional(mode: u8, n: usize, top: &[i32; 17], left: &[i32; 9], out: &mut [[u8; 8]; 8], avail: Neighbors) {
+fn directional(
+    mode: u8,
+    n: usize,
+    top: &[i32; 17],
+    left: &[i32; 9],
+    out: &mut [[u8; 8]; 8],
+    avail: Neighbors,
+) {
     let t = |k: isize| top[(k + 1) as usize];
     let l = |k: isize| left[(k + 1) as usize];
     let n_i = n as isize;
@@ -149,7 +156,14 @@ fn store(plane: &mut [u8], stride: usize, x: usize, y: usize, n: usize, out: &[[
 }
 
 /// Intra_4x4 prediction of the block at (x, y).
-pub(crate) fn predict4x4(plane: &mut [u8], stride: usize, x: usize, y: usize, mode: u8, avail: Neighbors) {
+pub(crate) fn predict4x4(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    mode: u8,
+    avail: Neighbors,
+) {
     let mut top = [128i32; 17];
     let mut left = [128i32; 9];
     gather(plane, stride, x, y, 4, avail, &mut top, &mut left);
@@ -160,7 +174,14 @@ pub(crate) fn predict4x4(plane: &mut [u8], stride: usize, x: usize, y: usize, mo
 
 /// Intra_8x8 prediction of the block at (x, y), with the reference sample
 /// filtering of 8.3.2.2.1.
-pub(crate) fn predict8x8(plane: &mut [u8], stride: usize, x: usize, y: usize, mode: u8, avail: Neighbors) {
+pub(crate) fn predict8x8(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    mode: u8,
+    avail: Neighbors,
+) {
     let mut top = [128i32; 17];
     let mut left = [128i32; 9];
     gather(plane, stride, x, y, 8, avail, &mut top, &mut left);
@@ -204,7 +225,14 @@ pub(crate) fn predict8x8(plane: &mut [u8], stride: usize, x: usize, y: usize, mo
 }
 
 /// Intra_16x16 prediction of the macroblock at (x, y).
-pub(crate) fn predict16x16(plane: &mut [u8], stride: usize, x: usize, y: usize, mode: u8, avail: Neighbors) {
+pub(crate) fn predict16x16(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    mode: u8,
+    avail: Neighbors,
+) {
     let top: [i32; 16] = std::array::from_fn(|k| {
         if avail.top {
             i32::from(plane[(y - 1) * stride + x + k])
@@ -273,7 +301,14 @@ pub(crate) fn predict16x16(plane: &mut [u8], stride: usize, x: usize, y: usize, 
 }
 
 /// 4:2:0 chroma intra prediction of the 8x8 block at (x, y).
-pub(crate) fn predict_chroma(plane: &mut [u8], stride: usize, x: usize, y: usize, mode: u8, avail: Neighbors) {
+pub(crate) fn predict_chroma(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    mode: u8,
+    avail: Neighbors,
+) {
     let top: [i32; 8] = std::array::from_fn(|k| {
         if avail.top {
             i32::from(plane[(y - 1) * stride + x + k])
