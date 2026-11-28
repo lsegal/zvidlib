@@ -35,7 +35,8 @@ for i in range(N):
     if voiced:
         excitation = 1.0 if phase >= 1.0 else 0.0
     else:
-        excitation = (random.random() - 0.5) * 0.3
+        # A seeded, reproducible fixture generator, not cryptography.
+        excitation = (random.random() - 0.5) * 0.3  # nosec B311
     if phase >= 1.0:
         phase -= 1.0
     vowel = VOWELS[int(t * 4) % len(VOWELS)]
