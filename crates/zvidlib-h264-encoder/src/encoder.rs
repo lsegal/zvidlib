@@ -24,20 +24,23 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 
 /// Returns the native H.264 encoder backend.
 ///
-/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`]
-/// and limited-range [`PixelFormat::Rgba8`] or [`PixelFormat::Bgra8`] CPU
-/// frames of even dimensions up to 16880 pixels a side (and at most 139264
-/// macroblocks, level 6.2's largest frame), top-down or bottom-up. It emits a
-/// Constrained Baseline stream, which every H.264 decoder plays: one
-/// four-byte length-prefixed slice NAL unit per sample, with the sequence and
+/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`] or
+/// [`CodecProfile::H264Main`] and limited-range [`PixelFormat::Rgba8`] or
+/// [`PixelFormat::Bgra8`] CPU frames of even dimensions up to 16880 pixels a
+/// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
+/// or bottom-up. For the Baseline profile it emits a Constrained Baseline
+/// stream with CAVLC entropy coding, which every H.264 decoder plays; for the
+/// Main profile the same pictures entropy coded with CABAC, which costs
+/// fewer bits at the same quality. Either way it writes one four-byte
+/// length-prefixed slice NAL unit per sample, with the sequence and
 /// picture parameter sets in the `avcC` box of
 /// [`EncoderConfig::decoder_config`], ready for `crate::mp4::Mp4Muxer`'s
 /// `avc1` track. Frames are converted to YCbCr with the BT.601 matrix, which
 /// the stream signals, and coded in the order they are given, so every
 /// sample's decode and presentation times are equal.
 ///
-/// It is a dependency-free, pure-Rust implementation: CAVLC entropy coding,
-/// IDR key frames of Intra16x16 macroblocks, and P frames predicted from the
+/// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
+/// coding, IDR key frames of Intra16x16 macroblocks, and P frames predicted from the
 /// previous frame with skipped macroblocks, 16x16 partitions with
 /// quarter-sample motion compensation, and intra macroblocks where they are
 /// cheaper. The in-loop deblocking filter is turned off in the stream, so
@@ -107,7 +110,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
         if c.codec != Codec::H264 {
             return CodecSupport::UnsupportedCodec;
         }
-        if c.profile != CodecProfile::H264Baseline {
+        if !matches!(c.profile, CodecProfile::H264Baseline | CodecProfile::H264Main) {
             return CodecSupport::UnsupportedProfile;
         }
         if c.hardware == HardwarePreference::Require {
@@ -157,7 +160,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native H.264 encoder requires the Baseline profile",
+                    "native H.264 encoder requires the Baseline or Main profile",
                 ));
             }
             CodecSupport::HardwareUnavailable => {
@@ -227,6 +230,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 frames_per_second,
                 target,
             ),
+            cabac: c.profile == CodecProfile::H264Main,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -243,7 +247,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             limits: *limits,
             next_index: 0,
             finished: false,
-            frames: FrameEncoder::new(mb_width as usize, mb_height as usize),
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, parameters.cabac),
             rate,
             keyframe_interval: u64::from(keyframe_interval),
         }))
@@ -596,6 +600,9 @@ mod tests {
         c.codec = Codec::Hevc;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedCodec);
         let mut c = configuration(64, 48, vec![]);
+        c.profile = CodecProfile::H264Main;
+        assert_eq!(factory.capability(&c), supported);
+        let mut c = configuration(64, 48, vec![]);
         c.profile = CodecProfile::H264High;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
 
@@ -655,6 +662,25 @@ mod tests {
             .filter_map(|(i, s)| s.is_sync.then_some(i))
             .collect();
         assert_eq!(keys, [0, 7, 14]);
+    }
+
+    #[test]
+    fn the_main_profile_declares_main_and_spends_fewer_bits() {
+        let baseline = configuration(64, 48, vec![26]);
+        let mut main = baseline.clone();
+        main.profile = CodecProfile::H264Main;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&main, &Limits::default())
+            .unwrap();
+        assert_eq!(&encoder.config().decoder_config[8..11], &[1, 77, 0x40]);
+        let size = |config: &VideoEncoderConfig| -> usize {
+            encode_all(config, 10, false, false)
+                .iter()
+                .map(|s| s.data.len())
+                .sum()
+        };
+        let (cavlc, cabac) = (size(&baseline), size(&main));
+        assert!(cabac < cavlc, "CABAC {cabac} bytes, CAVLC {cavlc}");
     }
 
     #[test]

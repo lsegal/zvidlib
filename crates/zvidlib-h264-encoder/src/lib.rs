@@ -6,6 +6,7 @@
 //! rather than on this crate directly.
 
 mod bitstream;
+mod cabac;
 mod cavlc;
 mod encoder;
 mod frame;
