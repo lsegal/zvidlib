@@ -1,5 +1,6 @@
 //! Bounded, read-only ISO BMFF/MP4 probing and sample indexing.
 
+use crate::aac_config::AudioSpecificConfig;
 use crate::codec::{SampleDependency, TrackKind};
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
@@ -1467,34 +1468,19 @@ pub(crate) fn parse_aac_config(
             continue;
         }
         let asc = &payload[start..end];
-        let Ok((object_type, sample_rate, channel_config)) = parse_audio_specific_config(asc)
-        else {
+        let Ok(parsed) = AudioSpecificConfig::parse(asc) else {
             continue;
         };
-        if object_type != 2 {
-            unsupported_type = Some(object_type);
+        if !parsed.is_aac_lc_core() {
+            unsupported_type = Some(parsed.core_object_type);
             continue;
         }
-        if sample_rate != entry_rate {
-            return Err(malformed(
-                "AAC AudioSpecificConfig sample rate disagrees with mp4a",
-            ));
-        }
-        if u16::from(channel_config) != entry_channels {
-            return Err(malformed(
-                "AAC AudioSpecificConfig channel count disagrees with mp4a",
-            ));
-        }
-        return Ok(AacTrackConfig {
-            audio_object_type: object_type,
-            sample_rate,
-            channels: entry_channels,
-            audio_specific_config: asc.to_vec(),
-        });
+        return parsed.resolve(asc, entry_rate, entry_channels);
     }
     if let Some(object_type) = unsupported_type {
         Err(unsupported(format!(
-            "AAC audio object type {object_type} is unsupported; AAC-LC is required"
+            "AAC audio object type {object_type} is unsupported; AAC-LC, HE-AAC (SBR) or \
+             HE-AAC v2 (SBR and PS) is required"
         )))
     } else {
         Err(malformed(
@@ -1517,63 +1503,6 @@ fn descriptor_length(bytes: &[u8]) -> Result<(usize, usize)> {
     Err(malformed("AAC descriptor has an invalid length"))
 }
 
-fn parse_audio_specific_config(bytes: &[u8]) -> Result<(u8, u32, u8)> {
-    let mut bits = AscBits::new(bytes);
-    let mut object_type = bits.read(5)? as u8;
-    if object_type == 31 {
-        object_type = 32_u8
-            .checked_add(bits.read(6)? as u8)
-            .ok_or_else(|| malformed("AAC audio object type overflow"))?;
-    }
-    let frequency_index = bits.read(4)? as usize;
-    const FREQUENCIES: [u32; 13] = [
-        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-        8_000, 7_350,
-    ];
-    let sample_rate = if frequency_index == 15 {
-        bits.read(24)?
-    } else {
-        *FREQUENCIES
-            .get(frequency_index)
-            .ok_or_else(|| malformed("AAC AudioSpecificConfig has an invalid sample rate"))?
-    };
-    let channel_config = bits.read(4)? as u8;
-    if channel_config == 0 || channel_config > 7 {
-        return Err(unsupported(
-            "AAC program-config-element channel layouts are unsupported",
-        ));
-    }
-    Ok((object_type, sample_rate, channel_config))
-}
-
-struct AscBits<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> AscBits<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn read(&mut self, count: usize) -> Result<u32> {
-        if count > 32
-            || self
-                .position
-                .checked_add(count)
-                .is_none_or(|end| end > self.bytes.len() * 8)
-        {
-            return Err(malformed("truncated AAC AudioSpecificConfig"));
-        }
-        let mut value = 0_u32;
-        for _ in 0..count {
-            value = (value << 1)
-                | u32::from((self.bytes[self.position / 8] >> (7 - self.position % 8)) & 1);
-            self.position += 1;
-        }
-        Ok(value)
-    }
-}
 fn be_u16(b: &[u8], a: usize) -> Result<u16> {
     Ok(u16::from_be_bytes(
         slice(b, a, 2)?.try_into().expect("fixed"),
