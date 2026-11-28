@@ -302,8 +302,7 @@ fn inverse_transforms_match_the_scalar_reference_at_every_size_and_type() {
     for (tx_type, sizes) in TX_TYPES {
         for &size in sizes {
             for (span, dc_quant, ac_quant) in [(40, 20, 14), (600, 300, 240), (4000, 1400, 1800)] {
-                let coefficients: Vec<i32> =
-                    (0..size * size).map(|_| rng.in_range(span)).collect();
+                let coefficients: Vec<i32> = (0..size * size).map(|_| rng.in_range(span)).collect();
                 let results = for_each_isa(|_| {
                     inverse_transform(&coefficients, size, tx_type, dc_quant, ac_quant)
                 });

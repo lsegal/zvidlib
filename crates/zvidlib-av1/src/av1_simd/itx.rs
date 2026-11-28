@@ -79,8 +79,8 @@ impl<V: I32x> Tx<V> {
     fn dct_permutation(&mut self, n: u32) {
         let len = 1usize << n;
         let copy = self.t;
-        for i in 0..len {
-            self.t[i] = copy[brev(n, i)];
+        for (i, value) in self.t[..len].iter_mut().enumerate() {
+            *value = copy[brev(n, i)];
         }
     }
 
@@ -273,9 +273,9 @@ impl<V: I32x> Tx<V> {
     fn adst_input_permutation(&mut self, n: u32) {
         let len = 1usize << n;
         let copy = self.t;
-        for i in 0..len {
+        for (i, value) in self.t[..len].iter_mut().enumerate() {
             let index = if i & 1 != 0 { i - 1 } else { len - i - 1 };
-            self.t[i] = copy[index];
+            *value = copy[index];
         }
     }
 
@@ -284,13 +284,13 @@ impl<V: I32x> Tx<V> {
         unsafe {
             let len = 1usize << n;
             let copy = self.t;
-            for i in 0..len {
+            for (i, value) in self.t[..len].iter_mut().enumerate() {
                 let a = (i >> 3) & 1;
                 let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
                 let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
                 let d = (i & 1) ^ ((i >> 1) & 1);
                 let index = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-                self.t[i] = if i & 1 != 0 {
+                *value = if i & 1 != 0 {
                     V::zero().sub(copy[index])
                 } else {
                     copy[index]
@@ -303,9 +303,10 @@ impl<V: I32x> Tx<V> {
     #[inline(always)]
     unsafe fn inverse_adst4(&mut self) {
         unsafe {
-            let k = |value: i32| V::splat(value);
-            let (sinpi_1_9, sinpi_2_9, sinpi_3_9, sinpi_4_9) =
-                (k(1321), k(2482), k(3344), k(3803));
+            let sinpi_1_9 = V::splat(1321);
+            let sinpi_2_9 = V::splat(2482);
+            let sinpi_3_9 = V::splat(3344);
+            let sinpi_4_9 = V::splat(3803);
             let t = &mut self.t;
             let mut s0 = t[0].mul(sinpi_1_9);
             let mut s1 = t[0].mul(sinpi_2_9);
@@ -483,7 +484,10 @@ pub(crate) unsafe fn inverse_2d<V: I32x>(
             }
             tx.run(row, n, row_clamp);
             for j in 0..size {
-                let value = tx.t[j].add(row_rounding).sra_var(shift as i32).clamp(lo, hi);
+                let value = tx.t[j]
+                    .add(row_rounding)
+                    .sra_var(shift as i32)
+                    .clamp(lo, hi);
                 value.store(&mut lane);
                 for (l, &sample) in lane[..lanes].iter().enumerate() {
                     residual[(i0 + l) * size + j] = sample;
@@ -501,7 +505,10 @@ pub(crate) unsafe fn inverse_2d<V: I32x>(
             }
             tx.run(column, n, column_clamp);
             for (i, value) in tx.t[..size].iter().enumerate() {
-                value.add(rounding).sra::<4>().store(&mut residual[i * size + j0..]);
+                value
+                    .add(rounding)
+                    .sra::<4>()
+                    .store(&mut residual[i * size + j0..]);
             }
         }
         true
