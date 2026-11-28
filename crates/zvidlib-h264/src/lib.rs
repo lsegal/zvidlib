@@ -44,10 +44,11 @@ use std::collections::BinaryHeap;
 pub use decoder::{DecodedPicture, H264Decoder, parse_avcc};
 pub use error::H264Error;
 
-use zvidlib_color::{FilterFrame, FilterPlane, MatrixCoefficients, convert_to_rgba8};
+use zvidlib_color::color_convert;
 use zvidlib_core::{
     CancellationToken, Codec, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind,
-    FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig, VideoFrame,
+    FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
+    VideoDimensions, VideoFrame,
 };
 
 fn to_error(error: H264Error) -> Error {
@@ -224,40 +225,42 @@ impl VideoDecoder for SoftwareDecoder {
     }
 }
 
-/// Converts a decoded picture to an RGBA frame with its signaled color
-/// description (BT.601 limited range when the VUI is silent).
+/// Converts a decoded picture to a limited-range RGBA frame with the fixed
+/// BT.601 integer conversion every zvidlib video decoder uses
+/// (`zvidlib_color::color_convert`), so the software decoder returns the same
+/// pixels as the hardware backends.
 pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<VideoFrame> {
     let (width, height) = (picture.width as usize, picture.height as usize);
-    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let plane = |w: usize, h: usize, samples: &[u8]| {
-        FilterPlane::from_samples(w, h, samples.to_vec(), limits)
-    };
-    let frame = FilterFrame::new_yuv(
-        plane(width, height, &picture.planes[0])?,
-        plane(cw, ch, &picture.planes[1])?,
-        plane(cw, ch, &picture.planes[2])?,
-        true,
-        true,
-    )?;
-    let range = if picture.full_range {
-        ColorRange::Full
-    } else {
-        ColorRange::Limited
-    };
-    let matrix = picture
-        .matrix_coefficients
-        .and_then(|raw| MatrixCoefficients::from_raw(raw).ok())
-        .filter(|m| !matches!(m, MatrixCoefficients::Identity))
-        .unwrap_or(MatrixCoefficients::Bt601);
-    let rgba = convert_to_rgba8(&frame, range, matrix, limits)?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "H.264 RGBA stride overflows"))?;
+    let length = stride
+        .checked_mul(height)
+        .filter(|&length| length as u64 <= limits.max_allocation_bytes)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::ResourceLimit,
+                "H.264 RGBA output exceeds the allocation limit",
+            )
+        })?;
+    let widen = |plane: &[u8]| plane.iter().map(|&s| i32::from(s)).collect::<Vec<i32>>();
+    let mut rgba = vec![0u8; length];
+    color_convert::convert_yuv420_to_rgba(
+        &widen(&picture.planes[0]),
+        width,
+        &widen(&picture.planes[1]),
+        &widen(&picture.planes[2]),
+        width.div_ceil(2),
+        width,
+        height,
+        &mut rgba,
+        stride,
+    );
     VideoFrame::new(
-        zvidlib_core::VideoDimensions::new(picture.width, picture.height, limits)?,
+        VideoDimensions::new(picture.width, picture.height, limits)?,
         PixelFormat::Rgba8,
-        range,
-        vec![Plane {
-            data: rgba,
-            stride: width * 4,
-        }],
+        ColorRange::Limited,
+        vec![Plane { data: rgba, stride }],
         limits,
     )
 }
