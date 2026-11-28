@@ -39,11 +39,11 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// It is a dependency-free, pure-Rust implementation: CAVLC entropy coding,
 /// IDR key frames of intra macroblocks, each predicted as one 16x16 block or
 /// as sixteen 4x4 blocks in nine directions, whichever costs less in rate and
-/// distortion, and P frames predicted from the
-/// previous frame with skipped macroblocks, 16x16 partitions with
-/// quarter-sample motion compensation, and intra macroblocks where they are
-/// cheaper. The in-loop deblocking filter is turned off in the stream, so
-/// decoders reconstruct exactly the pictures the encoder predicts from.
+/// distortion, and P frames predicted from the previous frame with skipped
+/// macroblocks, 16x16 partitions with quarter-sample motion compensation, and
+/// intra macroblocks where they are cheaper. The in-loop deblocking filter is on, and the encoder filters its
+/// own reconstruction the same way, so decoders reconstruct exactly the
+/// pictures the encoder predicts from.
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point, as for
 /// the native VP8 encoder:
