@@ -84,8 +84,12 @@ struct Intra4Luma {
     /// One bit per 8x8.
     cbp: u8,
     recon: [u8; 256],
-    /// Summed SATD of each block's prediction plus the mode's rate.
+    /// Summed SATD of each block's prediction plus the mode's rate, the
+    /// measure inter macroblocks are compared by.
     cost: u32,
+    /// Squared error of the reconstruction plus the rate of the modes and
+    /// levels, the measure Intra16x16 is compared by.
+    rd_cost: f64,
 }
 
 /// How an intra macroblock predicts its luma.
@@ -175,6 +179,7 @@ impl FrameEncoder {
             mb_height: self.mb_height,
             qp,
             lambda: lambda(qp),
+            rd_lambda: rd_lambda(qp),
             intra4x4: self.intra4x4,
             intra4x4_macroblocks: 0,
             writer: BitWriter::new(),
@@ -214,6 +219,44 @@ fn se_bits(value: i32) -> u32 {
         value.unsigned_abs() * 2
     };
     2 * (32 - (code + 1).leading_zeros() - 1) + 1
+}
+
+/// The rate-distortion multiplier for squared-error costs at `qp`.
+fn rd_lambda(qp: u8) -> f64 {
+    0.85 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
+}
+
+/// Bits of `ue(v)` for `value`.
+fn ue_bits(value: u32) -> u32 {
+    2 * (32 - (value + 1).leading_zeros() - 1) + 1
+}
+
+/// Sum of squared differences.
+fn ssd(source: &[u8], recon: &[u8]) -> u64 {
+    source
+        .iter()
+        .zip(recon)
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+        .sum()
+}
+
+/// The CAVLC bits and `TotalCoeff` of a 16-coefficient luma block's levels,
+/// in raster order, at `nC`.
+fn block_bits(levels: &[i32; 16], nc: u32) -> (u32, u8) {
+    let scan: [i32; 16] = std::array::from_fn(|k| levels[ZIGZAG_4X4[k]]);
+    let mut writer = BitWriter::new();
+    let total = write_block(&mut writer, &scan, Some(nc));
+    (writer.bit_len() as u32, total)
+}
+
+/// One Intra4x4 mode tried on a block.
+struct Intra4Trial {
+    mode: Intra4Mode,
+    satd: u32,
+    rd_cost: f64,
+    levels: [i32; 16],
+    total: u8,
+    recon: [u8; 16],
 }
 
 /// Sum of absolute Hadamard-transformed differences over 4x4 blocks.
@@ -419,6 +462,7 @@ struct PictureCoder<'a> {
     mb_height: usize,
     qp: u8,
     lambda: u32,
+    rd_lambda: f64,
     intra4x4: bool,
     intra4x4_macroblocks: usize,
     writer: BitWriter,
@@ -621,7 +665,10 @@ impl PictureCoder<'_> {
             cbp: 0,
             recon: [0; 256],
             cost: 0,
+            rd_cost: 0.0,
         };
+        // Coefficient counts of the blocks coded so far, for `nC`.
+        let mut totals = MbState::default();
         let plane = &self.recon.y;
         let (x0, y0) = (mbx * 16, mby * 16);
         // Decoding order of each block, raster order.
@@ -661,33 +708,49 @@ impl PictureCoder<'_> {
             let predicted = self.predicted_intra4_mode(&result.modes, mbx, mby, bx, by);
             let source_block: [u8; 16] =
                 std::array::from_fn(|i| source[(by * 4 + i / 4) * 16 + bx * 4 + i % 4]);
-            let mut best = (Intra4Mode::Dc, u32::MAX, [0u8; 16]);
+            let nc = self.luma_nc(&totals, mbx, mby, bx, by);
+            // Each mode coded in full, judged by squared error plus the rate
+            // of its mode and levels.
+            let mut best: Option<Intra4Trial> = None;
             let mut prediction = [0u8; 16];
             for mode in Intra4Mode::ALL {
                 if !mode.available(&neighbors) {
                     continue;
                 }
                 intra4(mode, &neighbors, &mut prediction);
-                let bits = if mode as u8 == predicted { 1 } else { 4 };
-                let cost = satd(&source_block, &prediction, 4) + self.lambda * bits;
-                if cost < best.1 {
-                    best = (mode, cost, prediction);
+                let mode_bits = if mode as u8 == predicted { 1 } else { 4 };
+                let mut levels = residual_4x4(&source_block, &prediction, 4, 0, 0);
+                forward_4x4(&mut levels);
+                quantize_4x4(&mut levels, self.qp, true, false);
+                let (level_bits, total) = block_bits(&levels, nc);
+                let mut block = levels;
+                dequantize_4x4(&mut block, self.qp, false);
+                let mut recon = [0u8; 16];
+                reconstruct_4x4(&mut block, &prediction, &mut recon, 4, 0, 0);
+                let rd_cost = ssd(&source_block, &recon) as f64
+                    + self.rd_lambda * f64::from(mode_bits + level_bits);
+                if best.as_ref().is_none_or(|b| rd_cost < b.rd_cost) {
+                    best = Some(Intra4Trial {
+                        mode,
+                        satd: satd(&source_block, &prediction, 4) + self.lambda * mode_bits,
+                        rd_cost,
+                        levels,
+                        total,
+                        recon,
+                    });
                 }
             }
-            let (mode, cost, prediction) = best;
-            result.modes[raster] = mode as u8;
+            let best = best.expect("DC prediction is always available");
+            result.modes[raster] = best.mode as u8;
             result.predicted[raster] = predicted;
-            result.cost += cost;
-            let mut block = residual_4x4(&source_block, &prediction, 4, 0, 0);
-            forward_4x4(&mut block);
-            quantize_4x4(&mut block, self.qp, true, false);
-            if block.iter().any(|&v| v != 0) {
+            result.cost += best.satd;
+            result.rd_cost += best.rd_cost;
+            if best.total != 0 {
                 result.cbp |= 1 << ((by / 2) * 2 + bx / 2);
             }
-            result.blocks[raster] = block;
-            dequantize_4x4(&mut block, self.qp, false);
-            let mut recon = [0u8; 16];
-            reconstruct_4x4(&mut block, &prediction, &mut recon, 4, 0, 0);
+            totals.luma[raster] = best.total;
+            result.blocks[raster] = best.levels;
+            let recon = best.recon;
             write_samples(&mut result.recon, 16, bx * 4, by * 4, &recon, 4);
         }
         result
@@ -697,18 +760,53 @@ impl PictureCoder<'_> {
     /// cost.
     fn best_intra(&self, mbx: usize, mby: usize, source: &[u8; 256]) -> (IntraLuma, u32) {
         let (mode, satd) = self.best_intra16(mbx, mby, source);
-        // `mb_type` and the mode cost a few bits more than Intra4x4's.
         let intra16_cost = satd + self.lambda * 4;
         if !self.intra4x4 {
             return (IntraLuma::Intra16(mode), intra16_cost);
         }
         let intra4 = self.intra4_luma(mbx, mby, source);
-        if intra4.cost < intra16_cost {
+        // Both codings judged by squared error plus rate. Intra16x16's
+        // `mb_type` carries its coded block pattern, which Intra4x4 codes
+        // separately; the chroma costs both the same.
+        let intra16_rd = self.intra16_rd_cost(mbx, mby, mode, source);
+        let cbp_bits = ue_bits(u32::from(INTRA_CBP_TO_CODE[usize::from(intra4.cbp)]));
+        let intra4_rd = intra4.rd_cost + self.rd_lambda * f64::from(1 + cbp_bits);
+        if intra4_rd < intra16_rd {
             let cost = intra4.cost;
             (IntraLuma::Intra4(Box::new(intra4)), cost)
         } else {
             (IntraLuma::Intra16(mode), intra16_cost)
         }
+    }
+
+    /// Squared error plus rate of coding the luma as Intra16x16 in `mode`.
+    fn intra16_rd_cost(
+        &self,
+        mbx: usize,
+        mby: usize,
+        mode: Intra16Mode,
+        source: &[u8; 256],
+    ) -> f64 {
+        let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
+        let mut prediction = [0u8; 256];
+        intra16(mode, &neighbors, &mut prediction);
+        let luma = code_luma_intra16(source, &prediction, self.qp);
+        let mut totals = MbState::default();
+        let nc = self.luma_nc(&totals, mbx, mby, 0, 0);
+        let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
+        let mut writer = BitWriter::new();
+        write_block(&mut writer, &scan, Some(nc));
+        if luma.cbp != 0 {
+            for &(bx, by) in &LUMA_BLOCK_XY {
+                let nc = self.luma_nc(&totals, mbx, mby, bx, by);
+                let block = &luma.blocks[by * 4 + bx];
+                let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
+                totals.luma[by * 4 + bx] = write_block(&mut writer, &scan, Some(nc));
+            }
+        }
+        // `mb_type`, a few bits for the mode and the pattern.
+        let bits = writer.bit_len() as f64 + 5.0;
+        ssd(source, &luma.recon) as f64 + self.rd_lambda * bits
     }
 
     fn choose(&self, mbx: usize, mby: usize) -> MbChoice {

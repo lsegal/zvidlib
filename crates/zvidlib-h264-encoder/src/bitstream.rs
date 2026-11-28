@@ -81,7 +81,6 @@ impl BitWriter {
     }
 
     /// Number of bits written so far.
-    #[cfg(test)]
     pub(crate) fn bit_len(&self) -> usize {
         self.bytes.len() * 8 + self.filled as usize
     }

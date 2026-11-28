@@ -222,15 +222,14 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
     }
     encode_and_compare(moving_picture, 70, 38, 10, 4, 22, &mut counts);
     encode_and_compare(detailed_picture, 70, 38, 10, 4, 22, &mut counts);
-    eprintln!("intra4x4 I {} P {}", counts.i, counts.p);
     assert!(counts.i > 0, "no Intra4x4 macroblocks in I pictures");
     assert!(counts.p > 0, "no Intra4x4 macroblocks in P pictures");
 }
 
-/// Bytes and luma PSNR against the source of `frames` frames of detailed
+/// Bytes and luma PSNR against the source of six frames of detailed
 /// content, a key frame every third frame, at `qp`.
-fn size_and_psnr(intra4x4: bool, frames: usize, qp: u8) -> (usize, f64) {
-    let (width, height) = (96, 64);
+fn size_and_psnr(intra4x4: bool, qp: u8) -> (f64, f64) {
+    let (width, height, frames) = (96, 64, 6);
     let mut encoder = FrameEncoder::new(width / 16, height / 16);
     if !intra4x4 {
         encoder = encoder.without_intra4x4();
@@ -238,7 +237,7 @@ fn size_and_psnr(intra4x4: bool, frames: usize, qp: u8) -> (usize, f64) {
     let (mut bytes, mut squared_error) = (0, 0u64);
     for index in 0..frames {
         let source = detailed_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, index % KEY == 0, qp);
+        let (nal, _) = encoder.encode(&source, index % 3 == 0, qp);
         bytes += nal.len();
         let recon = encoder.reference().expect("reconstruction");
         squared_error += source
@@ -250,35 +249,37 @@ fn size_and_psnr(intra4x4: bool, frames: usize, qp: u8) -> (usize, f64) {
             .sum::<u64>();
     }
     let mse = squared_error as f64 / (width * height * frames) as f64;
-    (bytes, 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10())
+    (bytes as f64, 10.0 * (255.0 * 255.0 / mse).log10())
 }
 
 #[test]
 fn intra4x4_improves_quality_at_equal_bitrate_on_detailed_content() {
-    for qp in [20, 28, 36] {
-        let (budget, without) = size_and_psnr(false, 6, qp);
-        // The finest quantizer whose Intra4x4 stream fits the same budget.
-        let (bytes, with) = (0..=51)
-            .map(|qp| size_and_psnr(true, 6, qp))
-            .find(|&(bytes, _)| bytes <= budget)
-            .expect("QP 51 fits the budget");
-        eprintln!("qp {qp}: {budget} B {without:.2} dB, intra4x4 {bytes} B {with:.2} dB");
-        assert!(
-            with > without + 0.5,
-            "QP {qp}: Intra4x4 gives {with:.2} dB in {bytes} bytes, Intra16x16 alone \
-             {without:.2} dB in {budget} bytes"
-        );
+    // Rate-distortion curves over a range of quantizers, sorted by size.
+    let curve = |intra4x4: bool| {
+        let mut points: Vec<(f64, f64)> = (20..=40).map(|qp| size_and_psnr(intra4x4, qp)).collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        points
+    };
+    let (without, with) = (curve(false), curve(true));
+    // The Intra4x4 curve's PSNR at each Intra16x16-only point's size,
+    // interpolated linearly in the logarithm of the size, averaged over the
+    // sizes both curves span.
+    let mut differences = Vec::new();
+    for &(bytes, psnr) in &without {
+        let Some(i) = with
+            .windows(2)
+            .position(|w| w[0].0 <= bytes && bytes <= w[1].0)
+        else {
+            continue;
+        };
+        let ((b0, p0), (b1, p1)) = (with[i], with[i + 1]);
+        let t = (bytes.ln() - b0.ln()) / (b1.ln() - b0.ln()).max(f64::EPSILON);
+        differences.push(p0 + (p1 - p0) * t - psnr);
     }
+    assert!(differences.len() >= 10, "the curves barely overlap");
+    let gain = differences.iter().sum::<f64>() / differences.len() as f64;
+    assert!(
+        gain > 0.5,
+        "Intra4x4 changes PSNR at equal bitrate by {gain:.2} dB on average"
+    );
 }
-#[test]
-fn sweep_tmp() {
-    for qp in (16..=40).step_by(2) {
-        let a = size_and_psnr(false, 6, qp);
-        let b = size_and_psnr(true, 6, qp);
-        eprintln!("qp {qp}: off {} {:.2}  on {} {:.2}", a.0, a.1, b.0, b.1);
-    }
-}
-
-
-
-const KEY: usize = 3;
