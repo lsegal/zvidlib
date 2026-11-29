@@ -10,6 +10,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## 0.5.25 - 2026-11-29
 - The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, in both Constrained Baseline and Main profile streams.
+- The pure-Rust H.264 encoder now splits P-frame macroblocks into 16x8, 8x16 and 8x8 partitions, and each 8x8 further into 8x4, 4x8 or 4x4, each with its own motion vector (issue #745). Scenes where different parts of a macroblock move differently now look sharper at the same bit rate. Encoding is somewhat slower: little on uniform motion, up to about four times on scenes where every macroblock splits.
 
 ## 0.5.24 - 2026-11-29
 

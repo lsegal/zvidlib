@@ -23,6 +23,7 @@ pub(crate) mod ctx {
     pub(crate) const MB_SKIP_P: usize = 11;
     pub(crate) const MB_TYPE_P: usize = 14;
     pub(crate) const MB_TYPE_P_INTRA: usize = 17;
+    pub(crate) const SUB_MB_TYPE_P: usize = 21;
     pub(crate) const MB_SKIP_B: usize = 24;
     pub(crate) const MB_TYPE_B: usize = 27;
     pub(crate) const MB_TYPE_B_INTRA: usize = 32;

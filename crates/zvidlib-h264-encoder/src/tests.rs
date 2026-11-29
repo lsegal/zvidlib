@@ -2,7 +2,7 @@
 //! decoder must reproduce the encoder's reconstruction exactly, because the
 //! encoder predicts every later picture from it.
 
-use crate::frame::{FrameEncoder, Picture, PictureType};
+use crate::frame::{FrameEncoder, Picture, PictureType, ShapeCounts};
 use crate::params::StreamParameters;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -72,6 +72,52 @@ pub(crate) fn detailed_picture(width: usize, height: usize, index: usize) -> Pic
             let fx = (x + index / 2) as f64;
             picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.2).sin()) as u8;
             picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (y as f64 * 0.3).cos()) as u8;
+        }
+    }
+    picture
+}
+
+/// A picture whose 4x4 blocks are windows onto a detailed texture moving
+/// with one of four velocities, laid out so that each macroblock's motion
+/// splits a different way: halves across or down, quadrants, 8x4 or 4x8
+/// stripes, or a 4x4 checkerboard.
+pub(crate) fn split_motion_picture(width: usize, height: usize, index: usize) -> Picture {
+    const VELOCITIES: [(f64, f64); 4] = [(1.25, 0.0), (-1.0, 0.75), (0.5, -1.5), (-1.75, -0.5)];
+    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let (pw, ph) = (picture.y.width, picture.y.height);
+    let t = index as f64;
+    let cell = |x: usize, y: usize| {
+        let pattern = (x / 16 + 2 * (y / 16)) % 6;
+        let (bx, by) = ((x % 16) / 4, (y % 16) / 4);
+        let base = (x / 16 + y / 16) % 4;
+        let part = match pattern {
+            0 => by / 2,
+            1 => bx / 2,
+            2 => (by / 2) * 2 + bx / 2,
+            3 => by % 2,
+            4 => bx % 2,
+            _ => (bx + by) % 2 + 2 * (by / 2),
+        };
+        VELOCITIES[(base + part) % 4]
+    };
+    let texture = |fx: f64, fy: f64| {
+        128.0
+            + 45.0 * (fx * 0.61 + fy * 0.17).sin() * (fy * 0.43 - fx * 0.09).cos()
+            + 30.0 * (fx * 1.3).sin() * (fy * 0.9).sin()
+    };
+    for y in 0..ph {
+        for x in 0..pw {
+            let (vx, vy) = cell(x, y);
+            let value = texture(x as f64 - vx * t, y as f64 - vy * t);
+            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u8;
+        }
+    }
+    for y in 0..ph / 2 {
+        for x in 0..pw / 2 {
+            let (vx, vy) = cell(x * 2, y * 2);
+            let (fx, fy) = (x as f64 - vx * t / 2.0, y as f64 - vy * t / 2.0);
+            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.5).sin()) as u8;
+            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (fy * 0.45).cos()) as u8;
         }
     }
     picture
@@ -185,7 +231,8 @@ pub(crate) struct Intra4x4Counts {
 /// Encodes `frames` pictures drawn by `picture`, returning the stream's NAL
 /// units in decoding order, parameter sets first, and every picture's
 /// reconstruction in output order, and adding up its Intra4x4 macroblocks in
-/// `counts`.
+/// `counts`. P macroblocks are limited to 16x16 partitions unless
+/// `partitions`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_pictures(
     picture: fn(usize, usize, usize) -> Picture,
@@ -195,6 +242,7 @@ pub(crate) fn encode_pictures(
     keyframe_interval: usize,
     b_pictures: usize,
     cabac: bool,
+    partitions: bool,
     qp: impl Fn(PictureType) -> u8,
     counts: &mut Intra4x4Counts,
 ) -> (Vec<Vec<u8>>, Vec<Picture>) {
@@ -211,6 +259,7 @@ pub(crate) fn encode_pictures(
         cabac,
         b_pictures > 0,
     );
+    encoder.set_partitions(partitions);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
     for (index, kind) in coding_order(frames, keyframe_interval, b_pictures) {
@@ -250,6 +299,7 @@ fn encode(
         keyframe_interval,
         b_pictures,
         cabac,
+        true,
         |_| qp,
         counts,
     );
@@ -413,7 +463,9 @@ fn luma_psnr(picture: &Picture, source: &Picture, width: usize, height: usize) -
 }
 
 /// Total bits and mean luma PSNR of a stream of moving pictures, B pictures
-/// two steps coarser than anchors as the encoder codes them.
+/// two steps coarser than anchors as the encoder codes them. B macroblocks
+/// are 16x16 partitions, so P macroblocks are too: the comparison measures
+/// what B pictures add, not partitioning.
 fn rate_and_quality(b_pictures: usize, cabac: bool, qp: u8) -> (f64, f64) {
     let (width, height, frames) = (96, 64, 31);
     let (units, reconstructions) = encode_pictures(
@@ -424,6 +476,7 @@ fn rate_and_quality(b_pictures: usize, cabac: bool, qp: u8) -> (f64, f64) {
         30,
         b_pictures,
         cabac,
+        false,
         |kind| if kind == PictureType::B { qp + 2 } else { qp },
         &mut Intra4x4Counts::default(),
     );
@@ -635,4 +688,127 @@ fn intra4x4_improves_quality_at_equal_bitrate_on_detailed_content() {
         gain > 0.5,
         "Intra4x4 changes PSNR at equal bitrate by {gain:.2} dB on average"
     );
+}
+
+/// Encodes `frames` pictures with uneven motion after one key frame, with
+/// `b_pictures` B pictures before each anchor, at `level_idc`; checks FFmpeg
+/// decodes exactly the reconstruction; and returns which partition shapes
+/// the encoder used.
+fn compare_split_motion(
+    (width, height): (usize, usize),
+    frames: usize,
+    qp: u8,
+    level_idc: u8,
+    cabac: bool,
+    b_pictures: usize,
+) -> ShapeCounts {
+    let parameters = StreamParameters {
+        width: width as u32,
+        height: height as u32,
+        level_idc,
+        cabac,
+        b_pictures: b_pictures > 0,
+    };
+    let mut encoder = FrameEncoder::new(
+        width.div_ceil(16),
+        height.div_ceil(16),
+        cabac,
+        b_pictures > 0,
+    )
+    .with_level(level_idc);
+    let mut units = vec![parameters.sps(), parameters.pps()];
+    let mut expected = vec![Vec::new(); frames];
+    for (index, kind) in coding_order(frames, frames, b_pictures) {
+        let source = split_motion_picture(width, height, index);
+        let (nal, coded) = encoder.encode(&source, kind, index as u64, qp);
+        assert_eq!(coded, kind, "frame {index}");
+        units.push(nal);
+        expected[index] = cropped(
+            encoder.reconstruction().expect("reconstruction"),
+            width,
+            height,
+        );
+    }
+    let decoded = ffmpeg_decode(&annex_b(&units), width, height);
+    assert!(
+        decoded == expected,
+        "{width}x{height} qp {qp} level {level_idc} (CABAC {cabac}, {b_pictures} B pictures): \
+         FFmpeg's decode differs from the reconstruction"
+    );
+    encoder.shape_counts
+}
+
+#[test]
+fn ffmpeg_reproduces_every_partition_shape_exactly() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // Level 3 sets no limit on motion vectors per macroblock pair that
+    // partitions reach; level 4 allows 16 per pair. Main profile streams
+    // also run with B pictures, whose direct prediction reads the
+    // partitioned anchors' vectors.
+    for (cabac, b_pictures) in [(false, 0), (true, 0), (true, 2)] {
+        for level_idc in [30, 40] {
+            for (size, qp) in [((96, 64), 22), ((88, 54), 30)] {
+                let counts = compare_split_motion(size, 7, qp, level_idc, cabac, b_pictures);
+                // With B pictures only two pictures are P anchors, so not
+                // every shape is reached; the decode is what is checked.
+                assert!(
+                    b_pictures > 0
+                        || counts.mb_types.iter().all(|&n| n > 0)
+                            && counts.sub_mb_types.iter().all(|&n| n > 0),
+                    "level {level_idc} {size:?} qp {qp} (CABAC {cabac}, {b_pictures} B \
+                     pictures): a shape went unused: {counts:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Bits and luma PSNR of `frames` pictures with uneven motion coded at `qp`,
+/// with or without partitions smaller than 16x16.
+fn partition_rate_and_psnr(
+    (width, height): (usize, usize),
+    frames: usize,
+    qp: u8,
+    partitions: bool,
+) -> (f64, f64) {
+    let mut encoder = FrameEncoder::new(width / 16, height / 16, false, false);
+    encoder.set_partitions(partitions);
+    let (mut bits, mut squared) = (0usize, 0f64);
+    for index in 0..frames {
+        let source = split_motion_picture(width, height, index);
+        let (nal, _) = encoder.encode(&source, kind(index == 0), index as u64, qp);
+        bits += nal.len() * 8;
+        let recon = encoder.reconstruction().expect("reconstruction");
+        squared += source
+            .y
+            .data
+            .iter()
+            .zip(&recon.y.data)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>();
+    }
+    let mse = squared / (width * height * frames) as f64;
+    (bits as f64, 10.0 * (255.0 * 255.0 / mse).log10())
+}
+
+#[test]
+fn partitions_improve_quality_at_equal_bitrate_under_uneven_motion() {
+    let size = (128, 96);
+    let frames = 8;
+    let mut curve: Vec<(f64, f64)> = (18..=42)
+        .step_by(2)
+        .map(|qp| partition_rate_and_psnr(size, frames, qp, false))
+        .collect();
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for qp in [24, 30, 36] {
+        let (bits, psnr) = partition_rate_and_psnr(size, frames, qp, true);
+        let reference = psnr_at(&curve, bits);
+        assert!(
+            psnr > reference + 0.5,
+            "qp {qp}: {psnr:.2} dB with partitions, {reference:.2} dB without at {bits} bits"
+        );
+    }
 }
