@@ -5,6 +5,20 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 
 - Get 10-bit AV1 samples at full precision (issue #731). The new `PixelFormat::Yuv420p10` holds planar 4:2:0 Y, U and V with each 10-bit sample in a little-endian 16-bit word, FFmpeg's `yuv420p10le` layout, so each plane's row is two bytes per sample. `native_av1_video_decoder_factory()` accepts it as `output_format` for 10-bit (`high_bitdepth`) AV1 Main tracks and returns the decoder's samples unchanged, instead of rounding them to 8 bits for `Rgba8`; a monochrome track's chroma planes hold the neutral value 512. Its output matches libdav1d's `yuv420p10le` output frame for frame. 8-bit tracks still decode to `Rgba8` only, and `Rgba8` output is unchanged. `FrameDigest` fingerprints `Yuv420p10` frames with format tag 5. `PixelFormat` is non-exhaustive, so existing matches are unaffected.
+## 0.5.15 - 2026-11-29
+
+## 0.5.14 - 2026-11-29
+
+## 0.5.13 - 2026-11-29
+
+## 0.5.12 - 2026-11-28
+
+## 0.5.11 - 2026-11-28
+
+- The pure-Rust H.264 encoder now writes Main profile streams with CABAC entropy coding (issue #746). `native_h264_video_encoder_factory` takes `CodecProfile::H264Main` in its software fallback and, for it, codes the same pictures as for `H264Baseline` with CABAC instead of CAVLC, so the stream is 14 to 20% smaller at the same quality. `H264Baseline` still writes Constrained Baseline with CAVLC. Under `HardwarePreference::Avoid`, Windows now encodes Main with the pure-Rust encoder rather than Media Foundation's software encoder, which it still uses for High.
+- The README shows Qlty's maintainability and code coverage badges under its title, each linking to the project's Qlty page (issue #753).
+
+## 0.5.10 - 2026-11-28
 
 ## 0.5.9 - 2026-11-28
 

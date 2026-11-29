@@ -113,19 +113,23 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     stream
 }
 
-fn encode_and_compare(
+/// Encodes `frames` moving pictures, returning the NAL units, parameter sets
+/// first, and the encoder's reconstruction of each picture.
+fn encode(
     width: usize,
     height: usize,
     frames: usize,
     keyframe_interval: usize,
     qp: u8,
-) {
+    cabac: bool,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc: 40,
+        cabac,
     };
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), cabac);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = Vec::new();
     for index in 0..frames {
@@ -138,6 +142,18 @@ fn encode_and_compare(
             height,
         ));
     }
+    (units, expected)
+}
+
+fn encode_and_compare(
+    width: usize,
+    height: usize,
+    frames: usize,
+    keyframe_interval: usize,
+    qp: u8,
+    cabac: bool,
+) {
+    let (units, expected) = encode(width, height, frames, keyframe_interval, qp, cabac);
     let decoded = ffmpeg_decode(&annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -152,8 +168,8 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp}: frame {index} differs from the reconstruction first \
-                 at sample {first} (luma row {}, column {})",
+                "{width}x{height} qp {qp} (CABAC {cabac}): frame {index} differs from the \
+                 reconstruction first at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );
@@ -168,25 +184,41 @@ fn ffmpeg_reproduces_the_reconstruction_exactly() {
         return;
     }
     // Whole macroblocks, then a cropped size; key frames only, then long
-    // runs of P frames; fine to coarse quantizers.
-    encode_and_compare(64, 48, 3, 1, 26);
-    for qp in [0, 12, 26, 40, 51] {
-        encode_and_compare(64, 48, 8, 100, qp);
+    // runs of P frames; fine to coarse quantizers; CAVLC, then CABAC.
+    for cabac in [false, true] {
+        encode_and_compare(64, 48, 3, 1, 26, cabac);
+        for qp in [0, 12, 26, 40, 51] {
+            encode_and_compare(64, 48, 8, 100, qp, cabac);
+        }
+        encode_and_compare(70, 38, 10, 4, 22, cabac);
+        // Deblocking strengths in every range: key frames, then P frames, at
+        // quantizers where the filter is off (below 16), weak and strong.
+        for qp in [15, 20, 30, 36, 45] {
+            encode_and_compare(96, 64, 3, 1, qp, cabac);
+            encode_and_compare(96, 64, 6, 6, qp, cabac);
+        }
     }
-    encode_and_compare(70, 38, 10, 4, 22);
-    // Deblocking strengths in every range: key frames, then P frames, at
-    // quantizers where the filter is off (below 16), weak and strong.
-    for qp in [15, 20, 30, 36, 45] {
-        encode_and_compare(96, 64, 3, 1, qp);
-        encode_and_compare(96, 64, 6, 6, qp);
+}
+
+/// CABAC codes the same pictures, reconstructed identically, in fewer bits
+/// than CAVLC at every quantizer.
+#[test]
+fn cabac_is_smaller_than_cavlc_for_the_same_pictures() {
+    for qp in [12, 26, 40] {
+        let (cavlc, cavlc_recon) = encode(96, 64, 12, 6, qp, false);
+        let (cabac, cabac_recon) = encode(96, 64, 12, 6, qp, true);
+        assert_eq!(cavlc_recon, cabac_recon, "QP {qp} reconstructions differ");
+        let bytes = |units: &[Vec<u8>]| units[2..].iter().map(Vec::len).sum::<usize>();
+        let (cavlc, cabac) = (bytes(&cavlc), bytes(&cabac));
+        assert!(cabac < cavlc, "QP {qp}: CABAC {cabac} bytes, CAVLC {cavlc}");
     }
 }
 
 #[test]
 fn deblocking_changes_the_reference() {
     let (width, height) = (64, 48);
-    let mut on = FrameEncoder::new(4, 3);
-    let mut off = FrameEncoder::new(4, 3).without_deblocking();
+    let mut on = FrameEncoder::new(4, 3, false);
+    let mut off = FrameEncoder::new(4, 3, false).without_deblocking();
     for index in 0..3 {
         let source = moving_picture(width, height, index);
         let (filtered, _) = on.encode(&source, index == 0, 36);
@@ -213,7 +245,7 @@ fn rate_and_psnr(
     qp: u8,
     deblocking: bool,
 ) -> (f64, f64) {
-    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16));
+    let mut encoder = FrameEncoder::new(width.div_ceil(16), height.div_ceil(16), false);
     if !deblocking {
         encoder = encoder.without_deblocking();
     }
