@@ -23,10 +23,15 @@ pub(crate) mod ctx {
     pub(crate) const MB_SKIP_P: usize = 11;
     pub(crate) const MB_TYPE_P: usize = 14;
     pub(crate) const MB_TYPE_P_INTRA: usize = 17;
+    pub(crate) const MB_SKIP_B: usize = 24;
+    pub(crate) const MB_TYPE_B: usize = 27;
+    pub(crate) const MB_TYPE_B_INTRA: usize = 32;
     pub(crate) const MVD_X: usize = 40;
     pub(crate) const MVD_Y: usize = 47;
     pub(crate) const MB_QP_DELTA: usize = 60;
     pub(crate) const INTRA_CHROMA_PRED_MODE: usize = 64;
+    pub(crate) const PREV_INTRA4X4_PRED_MODE: usize = 68;
+    pub(crate) const REM_INTRA4X4_PRED_MODE: usize = 69;
     pub(crate) const CBP_LUMA: usize = 73;
     pub(crate) const CBP_CHROMA: usize = 77;
     pub(crate) const CODED_BLOCK_FLAG: usize = 85;
@@ -56,6 +61,16 @@ fn init_contexts(slice_qp: u8, intra: bool) -> [u8; CABAC_CONTEXTS] {
     })
 }
 
+/// Where an Intra16x16 `mb_type`'s suffix is coded (table 9-34): in an I
+/// slice, with the first bin's increment, or after the intra prefix of a P
+/// or B slice.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MbTypeSuffix {
+    I(usize),
+    P,
+    B,
+}
+
 /// The arithmetic encoder of one slice's data.
 pub(crate) struct CabacWriter {
     contexts: [u8; CABAC_CONTEXTS],
@@ -70,8 +85,8 @@ pub(crate) struct CabacWriter {
 }
 
 impl CabacWriter {
-    /// Starts the slice data of an I slice (`intra`) or a P slice coded with
-    /// `cabac_init_idc` 0 at `slice_qp`.
+    /// Starts the slice data of an I slice (`intra`) or a P or B slice coded
+    /// with `cabac_init_idc` 0 at `slice_qp`.
     pub(crate) fn new(slice_qp: u8, intra: bool) -> Self {
         Self {
             contexts: init_contexts(slice_qp, intra),
@@ -188,22 +203,21 @@ impl CabacWriter {
     }
 
     /// The suffix of an Intra16x16 `mb_type` after its prefix (table 9-36):
-    /// in an I slice at offset 3 with the first bin's increment `inc`, or in
-    /// a P slice at offset 17 after the intra prefix bin.
+    /// in an I slice at offset 3 with the first bin's increment, or in a P or
+    /// B slice at offset 17 or 32 after the intra prefix.
     pub(crate) fn intra16_mb_type(
         &mut self,
-        intra_slice: bool,
-        inc: usize,
+        suffix: MbTypeSuffix,
         mode: u8,
         chroma_cbp: u8,
         luma_coded: bool,
     ) {
         // Bins 0, 2 and 3 onwards, and whether the chroma bins shift the
         // prediction mode bins' contexts.
-        let (first, state, s) = if intra_slice {
-            (ctx::MB_TYPE_I + inc, ctx::MB_TYPE_I + 2, 1)
-        } else {
-            (ctx::MB_TYPE_P_INTRA, ctx::MB_TYPE_P_INTRA, 0)
+        let (first, state, s) = match suffix {
+            MbTypeSuffix::I(inc) => (ctx::MB_TYPE_I + inc, ctx::MB_TYPE_I + 2, 1),
+            MbTypeSuffix::P => (ctx::MB_TYPE_P_INTRA, ctx::MB_TYPE_P_INTRA, 0),
+            MbTypeSuffix::B => (ctx::MB_TYPE_B_INTRA, ctx::MB_TYPE_B_INTRA, 0),
         };
         self.decision(first, true); // not I_NxN
         self.terminate(false); // not I_PCM
@@ -214,6 +228,25 @@ impl CabacWriter {
         }
         self.decision(state + 3 + s, mode & 2 != 0);
         self.decision(state + 3 + 2 * s, mode & 1 != 0);
+    }
+
+    /// The bins of a B slice `mb_type`, or of the prefix of an intra one
+    /// (section 9.3.3.1.2): the first bin's increment `inc` counts the left
+    /// and top neighbors that are neither B_Skip nor B_Direct_16x16, the
+    /// second takes increment 3, the third 4 after a set second bin and 5
+    /// otherwise (the bin that picks B_L0_16x16 or B_L1_16x16), and the rest
+    /// 5.
+    pub(crate) fn b_mb_type(&mut self, inc: usize, bins: &[bool]) {
+        for (index, &bin) in bins.iter().enumerate() {
+            let ctx_inc = match index {
+                0 => inc,
+                1 => 3,
+                2 if bins[1] => 4,
+                2 => 5,
+                _ => 5,
+            };
+            self.decision(ctx::MB_TYPE_B + ctx_inc, bin);
+        }
     }
 
     /// `mvd_lX[][][comp]`: `offset` is [`ctx::MVD_X`] or [`ctx::MVD_Y`] and

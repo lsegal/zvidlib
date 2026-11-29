@@ -3,8 +3,30 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
-
+- The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, in both Constrained Baseline and Main profile streams.
 - H.264 now decodes in pure Rust where no hardware decoder takes it (issue #708): on Linux and other hosts without a backend, with `HardwarePreference::Avoid`, in builds without the `hardware` feature, and in the browser when `WebCodecs` cannot decode the track. `native_h264_video_decoder_factory` falls back to the new software decoder, so `ExactFrameReader::get(n)` returns exactly frame `n` of an H.264 track on every target. It decodes frame-coded 8-bit 4:2:0 Constrained Baseline, Main and High streams - CAVLC and CABAC, B-frames, multiple and long-term references, direct and weighted prediction, the 8x8 transform and scaling matrices - and its pictures match FFmpeg's on every such stream of the ITU-T H.264.1 conformance suite. Interlaced streams, 4:2:2, 4:4:4 and high bit depth streams, slice groups and SP/SI slices are refused with `Unsupported` when the track opens. Its RGBA output uses the hardware backends' BT.601 conversion, so the pixels are the same whichever backend decodes.
+
+## 0.5.24 - 2026-11-29
+
+## 0.5.23 - 2026-11-29
+
+- Get 10-bit AV1 samples at full precision (issue #731). The new `PixelFormat::Yuv420p10` holds planar 4:2:0 Y, U and V with each 10-bit sample in a little-endian 16-bit word, FFmpeg's `yuv420p10le` layout, so each plane's row is two bytes per sample. `native_av1_video_decoder_factory()` accepts it as `output_format` for 10-bit (`high_bitdepth`) AV1 Main tracks and returns the decoder's samples unchanged, instead of rounding them to 8 bits for `Rgba8`; a monochrome track's chroma planes hold the neutral value 512. Its output matches libdav1d's `yuv420p10le` output frame for frame. 8-bit tracks still decode to `Rgba8` only, and `Rgba8` output is unchanged. `FrameDigest` fingerprints `Yuv420p10` frames with format tag 5. `PixelFormat` is non-exhaustive, so existing matches are unaffected.
+
+## 0.5.22 - 2026-11-29
+
+## 0.5.21 - 2026-11-29
+
+## 0.5.20 - 2026-11-29
+
+## 0.5.19 - 2026-11-29
+
+- The pure-Rust H.264 encoder's Main profile streams now have B-frames (issue #747). With `CodecProfile::H264Main`, `native_h264_video_encoder_factory`'s software encoder puts two B-frames between each pair of anchor frames. At the same bit rate they reach a higher quality than P frames alone, by about 0.6 to 1.2 dB PSNR on the tests' moving content. Samples come out in decoding order with each frame's own presentation time, so `put(n)` writes an MP4 track that records composition offsets and still starts at zero with the audio aligned; FFmpeg and QuickTime show the frames in order. The encoder holds up to two frames until the frame after them is encoded, so `encode` can return no samples or several, and `finish` returns any still held. Baseline streams are unchanged.
+
+## 0.5.18 - 2026-11-29
+
+## 0.5.17 - 2026-11-29
+
+## 0.5.16 - 2026-11-29
 
 ## 0.5.15 - 2026-11-29
 

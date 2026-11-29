@@ -81,6 +81,13 @@ pub(crate) const INTER_CBP_TO_CODE: [u8; 48] = invert_cbp_table([
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ]);
 
+/// `coded_block_pattern` to its `me(v)` code number for Intra4x4
+/// macroblocks, the inverse of table 9-4's Intra_4x4 column.
+pub(crate) const INTRA_CBP_TO_CODE: [u8; 48] = invert_cbp_table([
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
+    35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+]);
+
 const fn invert_cbp_table(code_to_cbp: [u8; 48]) -> [u8; 48] {
     let mut inverse = [0u8; 48];
     let mut code = 0;
@@ -479,13 +486,17 @@ mod tests {
     }
 
     #[test]
-    fn inter_cbp_table_is_a_permutation() {
-        let mut seen = [false; 48];
-        for &code in &INTER_CBP_TO_CODE {
-            assert!(!seen[usize::from(code)]);
-            seen[usize::from(code)] = true;
+    fn cbp_tables_are_permutations() {
+        for table in [&INTER_CBP_TO_CODE, &INTRA_CBP_TO_CODE] {
+            let mut seen = [false; 48];
+            for &code in table {
+                assert!(!seen[usize::from(code)]);
+                seen[usize::from(code)] = true;
+            }
         }
         assert_eq!(INTER_CBP_TO_CODE[0], 0);
         assert_eq!(INTER_CBP_TO_CODE[47], 12);
+        assert_eq!(INTRA_CBP_TO_CODE[47], 0);
+        assert_eq!(INTRA_CBP_TO_CODE[0], 3);
     }
 }

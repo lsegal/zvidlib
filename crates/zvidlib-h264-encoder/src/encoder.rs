@@ -1,6 +1,6 @@
 //! The native H.264 encoder backend, registered as a [`VideoEncoderFactory`].
 
-use crate::frame::{FrameEncoder, Picture};
+use crate::frame::{FrameEncoder, Picture, PictureType};
 use crate::params::{MAX_FRAME_MACROBLOCKS, StreamParameters, level_idc};
 use zvidlib_color::colorconv;
 use zvidlib_core::{
@@ -14,6 +14,13 @@ use zvidlib_core::{
 /// source at a moderate bit rate.
 const DEFAULT_QP: u8 = 26;
 
+/// B pictures between consecutive anchors of a Main stream.
+const B_PICTURES: usize = 2;
+
+/// How many steps coarser B pictures are quantized than anchors: nothing
+/// predicts from them, so their bits are better spent on the anchors.
+const B_QP_OFFSET: u8 = 2;
+
 /// The widest or tallest picture any level allows: `sqrt(8 * MaxFS)`
 /// macroblocks at level 6.2, rounded down.
 const MAX_DIMENSION: u32 = 1055 * 16;
@@ -24,27 +31,38 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 
 /// Returns the native H.264 encoder backend.
 ///
-/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`] or
-/// [`CodecProfile::H264Main`] and limited-range [`PixelFormat::Rgba8`] or
+/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`]
+/// or [`CodecProfile::H264Main`] and limited-range [`PixelFormat::Rgba8`] or
 /// [`PixelFormat::Bgra8`] CPU frames of even dimensions up to 16880 pixels a
 /// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
-/// or bottom-up. For the Baseline profile it emits a Constrained Baseline
-/// stream with CAVLC entropy coding, which every H.264 decoder plays; for the
-/// Main profile the same pictures entropy coded with CABAC, which costs
-/// fewer bits at the same quality. Either way it writes one four-byte
-/// length-prefixed slice NAL unit per sample, with the sequence and
-/// picture parameter sets in the `avcC` box of
+/// or bottom-up. It emits one four-byte length-prefixed slice NAL unit per
+/// sample, with the sequence and picture parameter sets in the `avcC` box of
 /// [`EncoderConfig::decoder_config`], ready for `crate::mp4::Mp4Muxer`'s
 /// `avc1` track. Frames are converted to YCbCr with the BT.601 matrix, which
-/// the stream signals, and coded in the order they are given, so every
-/// sample's decode and presentation times are equal.
+/// the stream signals.
+///
+/// Baseline configurations get a Constrained Baseline stream with CAVLC
+/// entropy coding, which every H.264 decoder plays, coded in the order frames
+/// are given, so every sample's decode and presentation times are equal.
+/// Main configurations get a Main stream entropy coded with CABAC, which
+/// costs fewer bits at the same quality, with two B pictures between
+/// consecutive anchor (I or P) pictures: each anchor is coded before the B pictures shown ahead of it,
+/// so samples come out in decoding order. Their decode times count up one
+/// frame duration a sample from zero and their presentation times are the
+/// input frames' own, so the MP4 muxer writes a `ctts` box of signed
+/// composition offsets and the track starts at time zero, alongside its
+/// audio. A Main encoder holds up to two frames back until the anchor after
+/// them arrives, a key frame starts, or [`VideoEncoder::finish`].
 ///
 /// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
-/// coding, IDR key frames of Intra16x16 macroblocks, and P frames predicted from the
-/// previous frame with skipped macroblocks, 16x16 partitions with
-/// quarter-sample motion compensation, and intra macroblocks where they are
-/// cheaper. The in-loop deblocking filter is on, and the encoder filters its
-/// own reconstruction the same way, so decoders reconstruct exactly the
+/// coding, IDR key frames of intra macroblocks, each predicted as one 16x16
+/// block or as sixteen 4x4 blocks in nine directions, whichever costs less in
+/// rate and distortion, P pictures predicted from the previous anchor, and B
+/// pictures predicted from the anchors either side, with skipped macroblocks,
+/// spatial direct prediction, 16x16 partitions with quarter-sample motion
+/// compensation from either anchor or both, and intra macroblocks where they
+/// are cheaper. The in-loop deblocking filter is on, and the encoder filters
+/// its own reconstruction the same way, so decoders reconstruct exactly the
 /// pictures the encoder predicts from.
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point, as for
@@ -193,9 +211,13 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         let mb_width = dimensions.width.div_ceil(16);
         let mb_height = dimensions.height.div_ceil(16);
-        // The source, the picture being coded and the reference, each 4:2:0.
+        let main = c.profile == CodecProfile::H264Main;
+        // The source, the picture being coded and the reference, each 4:2:0;
+        // Main also holds a second reference and the frames waiting for the
+        // anchor after them.
         let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * 384;
-        if frame_bytes.saturating_mul(3) > limits.max_allocation_bytes {
+        let frames = if main { 4 + B_PICTURES as u64 } else { 3 };
+        if frame_bytes.saturating_mul(frames) > limits.max_allocation_bytes {
             return Err(Error::new(
                 ErrorKind::ResourceLimit,
                 "H.264 frame exceeds the allocation limit",
@@ -234,7 +256,8 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 frames_per_second,
                 target,
             ),
-            cabac: c.profile == CodecProfile::H264Main,
+            cabac: main,
+            b_pictures: main,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -250,8 +273,11 @@ impl VideoEncoderFactory for H264EncoderFactory {
             frame_duration: c.frame_duration,
             limits: *limits,
             next_index: 0,
+            next_decode: 0,
             finished: false,
-            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, parameters.cabac),
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main),
+            main,
+            pending: Vec::new(),
             rate,
             keyframe_interval: u64::from(keyframe_interval),
         }))
@@ -293,7 +319,7 @@ impl RateControl {
         }
     }
 
-    fn update(&mut self, bytes: usize, key_frame: bool, frames_per_second: f64) {
+    fn update(&mut self, bytes: usize, kind: PictureType, frames_per_second: f64) {
         let Self::Target {
             target_bits,
             qp,
@@ -306,9 +332,15 @@ impl RateControl {
         // Hold at most two seconds of surplus or deficit.
         let limit = *target_bits * frames_per_second.max(1.0) * 2.0;
         *buffer = (*buffer + bits - *target_bits).clamp(-limit, limit);
-        // A key frame is expected to cost several inter frames; judging the
-        // quantizer by its size alone would starve the frames after it.
-        let observed = if key_frame { bits / 4.0 } else { bits };
+        // A key frame is expected to cost several inter frames, and a B
+        // picture less than a P picture; judging the quantizer by their sizes
+        // alone would starve the frames after a key frame and swing it
+        // between anchors and B pictures.
+        let observed = match kind {
+            PictureType::Idr => bits / 4.0,
+            PictureType::P => bits,
+            PictureType::B => bits * 1.5,
+        };
         let ratio = ((observed + *buffer * 0.1) / *target_bits).max(1.0 / 64.0);
         *qp = (*qp + (3.0 * ratio.log2()).clamp(-4.0, 4.0)).clamp(0.0, 51.0);
     }
@@ -321,8 +353,14 @@ struct H264Encoder {
     frame_duration: u32,
     limits: Limits,
     next_index: u64,
+    /// The decoding position of the next coded picture.
+    next_decode: u64,
     finished: bool,
     frames: FrameEncoder,
+    main: bool,
+    /// Input frames of a Main stream waiting for the anchor after them, with
+    /// their indexes.
+    pending: Vec<(u64, Picture)>,
     rate: RateControl,
     keyframe_interval: u64,
 }
@@ -346,9 +384,12 @@ impl VideoEncoder for H264Encoder {
 
     fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
         Box::pin(async move {
-            // Every frame is emitted as it is encoded.
+            if self.finished {
+                return Ok(Vec::new());
+            }
             self.finished = true;
-            Ok(Vec::new())
+            let order = self.flush();
+            self.code_all(order)
         })
     }
 }
@@ -388,9 +429,55 @@ impl H264Encoder {
             ));
         }
         let picture = source_picture(frame, source.orientation)?;
+        self.next_index += 1;
 
-        let key_frame = index.0 % self.keyframe_interval == 0;
-        let (nal, key_frame) = self.frames.encode(&picture, key_frame, self.rate.qp());
+        let mut order = Vec::new();
+        if index.0 % self.keyframe_interval == 0 {
+            // Frames waiting for an anchor take the last one before the key
+            // frame: B pictures never predict across an IDR picture.
+            order = self.flush();
+            order.push((index.0, picture, PictureType::Idr));
+        } else if !self.main {
+            order.push((index.0, picture, PictureType::P));
+        } else {
+            self.pending.push((index.0, picture));
+            if self.pending.len() > B_PICTURES {
+                order = self.flush();
+            }
+        }
+        self.code_all(order)
+    }
+
+    /// The waiting frames in coding order: the last as a P picture, then the
+    /// others as the B pictures before it.
+    fn flush(&mut self) -> Vec<(u64, Picture, PictureType)> {
+        let mut pending = std::mem::take(&mut self.pending);
+        let Some((index, anchor)) = pending.pop() else {
+            return Vec::new();
+        };
+        let mut order = vec![(index, anchor, PictureType::P)];
+        order.extend(
+            pending
+                .into_iter()
+                .map(|(index, picture)| (index, picture, PictureType::B)),
+        );
+        order
+    }
+
+    fn code_all(&mut self, order: Vec<(u64, Picture, PictureType)>) -> Result<Vec<EncodedSample>> {
+        order
+            .into_iter()
+            .map(|(index, picture, kind)| self.code(index, &picture, kind))
+            .collect()
+    }
+
+    /// Codes input frame `index` as the next sample in decoding order.
+    fn code(&mut self, index: u64, picture: &Picture, kind: PictureType) -> Result<EncodedSample> {
+        let qp = match kind {
+            PictureType::B => (self.rate.qp() + B_QP_OFFSET).min(51),
+            _ => self.rate.qp(),
+        };
+        let (nal, kind) = self.frames.encode(picture, kind, index, qp);
         let mut data = Vec::with_capacity(nal.len() + 4);
         data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         data.extend_from_slice(&nal);
@@ -401,25 +488,32 @@ impl H264Encoder {
             ));
         }
         let frames_per_second = f64::from(self.declared.timescale) / f64::from(self.frame_duration);
-        self.rate.update(data.len(), key_frame, frames_per_second);
+        self.rate.update(data.len(), kind, frames_per_second);
 
-        let timestamp = i64::try_from(index.0)
-            .ok()
-            .and_then(|value| value.checked_mul(i64::from(self.frame_duration)))
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "H.264 timestamp overflow"))?;
-        self.next_index += 1;
-        Ok(vec![EncodedSample {
+        let timestamp = |position: u64| {
+            i64::try_from(position)
+                .ok()
+                .and_then(|value| value.checked_mul(i64::from(self.frame_duration)))
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "H.264 timestamp overflow"))
+        };
+        let (dts, pts) = (timestamp(self.next_decode)?, timestamp(index)?);
+        self.next_decode += 1;
+        Ok(EncodedSample {
             data,
-            dts: timestamp,
-            pts: timestamp,
+            dts,
+            pts,
             duration: self.frame_duration,
-            is_sync: key_frame,
-            dependency: if key_frame {
-                SampleDependency::INDEPENDENT
-            } else {
-                SampleDependency::DEPENDENT
+            is_sync: kind == PictureType::Idr,
+            dependency: match kind {
+                PictureType::Idr => SampleDependency::INDEPENDENT,
+                PictureType::P => SampleDependency::DEPENDENT,
+                // Nothing predicts from a B picture.
+                PictureType::B => SampleDependency {
+                    is_depended_on: 2,
+                    ..SampleDependency::DEPENDENT
+                },
             },
-        }])
+        })
     }
 }
 
@@ -603,9 +697,9 @@ mod tests {
         let mut c = configuration(64, 48, vec![]);
         c.codec = Codec::Hevc;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedCodec);
-        let mut c = configuration(64, 48, vec![]);
-        c.profile = CodecProfile::H264Main;
-        assert_eq!(factory.capability(&c), supported);
+        let mut main = configuration(64, 48, vec![]);
+        main.profile = CodecProfile::H264Main;
+        assert_eq!(factory.capability(&main), supported);
         let mut c = configuration(64, 48, vec![]);
         c.profile = CodecProfile::H264High;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
@@ -685,6 +779,71 @@ mod tests {
         };
         let (cavlc, cabac) = (size(&baseline), size(&main));
         assert!(cabac < cavlc, "CABAC {cabac} bytes, CAVLC {cavlc}");
+    }
+
+    #[test]
+    fn main_samples_come_in_decoding_order_with_b_pictures_between_anchors() {
+        // Key frames every 8 frames, 19 frames: each GOP's last frame and the
+        // stream's last two have no anchor after them within their GOP.
+        let mut interval = 400_000u32.to_be_bytes().to_vec();
+        interval.extend_from_slice(&8u32.to_be_bytes());
+        let mut config = configuration(48, 32, interval);
+        config.profile = CodecProfile::H264Main;
+        let decoder_config = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap()
+            .config()
+            .decoder_config
+            .clone();
+        assert_eq!(&decoder_config[8..11], &[1, 77, 0x40], "Main profile");
+        let samples = encode_all(&config, 19, false, false);
+        let order: Vec<i64> = samples.iter().map(|s| s.pts).collect();
+        assert_eq!(
+            order,
+            [
+                0, 3, 1, 2, 6, 4, 5, 7, 8, 11, 9, 10, 14, 12, 13, 15, 16, 18, 17
+            ]
+        );
+        for (position, sample) in samples.iter().enumerate() {
+            let pts = sample.pts;
+            assert_eq!(sample.dts, position as i64, "decode times count samples");
+            assert_eq!(sample.duration, 1);
+            let length = u32::from_be_bytes(sample.data[..4].try_into().unwrap()) as usize;
+            assert_eq!(length + 4, sample.data.len(), "one NAL unit per sample");
+            let header = sample.data[4];
+            let key = pts % 8 == 0;
+            assert_eq!(sample.is_sync, key, "frame {pts}");
+            assert_eq!(header & 0x1F, if key { 5 } else { 1 }, "frame {pts}");
+            // B pictures are the frames shown before the sample decoded
+            // ahead of them; they are not references.
+            let b = samples[..position].iter().any(|s| s.pts > pts);
+            assert_eq!(header >> 5 == 0, b, "frame {pts}: nal_ref_idc");
+            assert_eq!(sample.dependency.is_depended_on == 2, b, "frame {pts}");
+        }
+    }
+
+    #[test]
+    fn main_encoders_return_waiting_frames_on_finish() {
+        let mut config = configuration(32, 32, vec![]);
+        config.profile = CodecProfile::H264Main;
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let mut returned = Vec::new();
+        for index in 0..3 {
+            let frame = frame(32, 32, index, false, false);
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            });
+            let samples = block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap();
+            returned.push(samples.len());
+        }
+        assert_eq!(returned, [1, 0, 0], "frames 1 and 2 wait for an anchor");
+        let rest = block_on(encoder.finish()).unwrap();
+        let pts: Vec<i64> = rest.iter().map(|s| s.pts).collect();
+        assert_eq!(pts, [2, 1]);
+        assert!(block_on(encoder.finish()).unwrap().is_empty());
     }
 
     #[test]

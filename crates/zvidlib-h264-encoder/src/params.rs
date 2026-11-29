@@ -9,12 +9,17 @@ const BASELINE_PROFILE_IDC: u8 = 66;
 const BASELINE_CONSTRAINT_FLAGS: u8 = 0xC0;
 
 /// Main: `profile_idc` 77 with `constraint_set1_flag` set, the profile of
-/// CABAC streams.
+/// CABAC streams and of streams with B pictures.
 const MAIN_PROFILE_IDC: u8 = 77;
 const MAIN_CONSTRAINT_FLAGS: u8 = 0x40;
 
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
+
+/// `log2_max_pic_order_cnt_lsb_minus4` of a stream with B pictures:
+/// `pic_order_cnt_lsb` counts modulo 256, twice the frames since the last
+/// IDR picture.
+pub(crate) const LOG2_MAX_POC_LSB: u32 = 8;
 
 /// Per level (table A-1): `level_idc`, MaxMBPS, MaxFS, and MaxBR in kbit/s.
 const LEVELS: [(u8, u64, u64, u64); 19] = [
@@ -76,6 +81,9 @@ pub(crate) struct StreamParameters {
     pub(crate) level_idc: u8,
     /// CABAC entropy coding, which makes the stream Main profile.
     pub(crate) cabac: bool,
+    /// B pictures with output reordering, which make the stream Main
+    /// profile too.
+    pub(crate) b_pictures: bool,
 }
 
 impl StreamParameters {
@@ -89,7 +97,7 @@ impl StreamParameters {
 
     /// `profile_idc` and the byte of constraint flags after it.
     fn profile(&self) -> (u8, u8) {
-        if self.cabac {
+        if self.cabac || self.b_pictures {
             (MAIN_PROFILE_IDC, MAIN_CONSTRAINT_FLAGS)
         } else {
             (BASELINE_PROFILE_IDC, BASELINE_CONSTRAINT_FLAGS)
@@ -105,8 +113,14 @@ impl StreamParameters {
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
         w.ue(LOG2_MAX_FRAME_NUM - 4);
-        w.ue(2); // pic_order_cnt_type: output order is decoding order
-        w.ue(1); // max_num_ref_frames
+        if self.b_pictures {
+            w.ue(0); // pic_order_cnt_type: each slice carries its output order
+            w.ue(LOG2_MAX_POC_LSB - 4);
+            w.ue(2); // max_num_ref_frames: the anchors either side of B pictures
+        } else {
+            w.ue(2); // pic_order_cnt_type: output order is decoding order
+            w.ue(1); // max_num_ref_frames
+        }
         w.flag(false); // gaps_in_frame_num_value_allowed_flag
         w.ue(self.mb_width() - 1);
         w.ue(self.mb_height() - 1);
@@ -128,7 +142,9 @@ impl StreamParameters {
     }
 
     /// Video usability information (Annex E): square samples, BT.601
-    /// limited-range color, and a stream that never reorders frames.
+    /// limited-range color, and how far the stream reorders frames: not at
+    /// all without B pictures, and by the one anchor picture held back for
+    /// the B pictures before it with them.
     fn vui(&self, w: &mut BitWriter) {
         w.flag(true); // aspect_ratio_info_present_flag
         w.bits(8, 1); // aspect_ratio_idc: 1:1
@@ -151,8 +167,8 @@ impl StreamParameters {
         w.ue(0); // max_bits_per_mb_denom
         w.ue(16); // log2_max_mv_length_horizontal
         w.ue(16); // log2_max_mv_length_vertical
-        w.ue(0); // max_num_reorder_frames
-        w.ue(1); // max_dec_frame_buffering
+        w.ue(u32::from(self.b_pictures)); // max_num_reorder_frames
+        w.ue(if self.b_pictures { 2 } else { 1 }); // max_dec_frame_buffering
     }
 
     /// The picture parameter set NAL unit.
@@ -226,6 +242,7 @@ mod tests {
             height: 60,
             level_idc: 12,
             cabac: false,
+            b_pictures: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -245,6 +262,7 @@ mod tests {
             height: 48,
             level_idc: 30,
             cabac: true,
+            b_pictures: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -259,5 +277,25 @@ mod tests {
             ..params
         };
         assert_eq!(cavlc.pps()[1] >> 5, 0b110);
+    }
+
+    #[test]
+    fn b_pictures_declare_main_profile_and_reordering() {
+        let params = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: false,
+            b_pictures: true,
+        };
+        let avcc = params.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
+        assert_eq!(&avcc[17..19], &[77, 0x40], "the SPS agrees");
+        let without = StreamParameters {
+            b_pictures: false,
+            ..params
+        };
+        assert_ne!(params.sps(), without.sps());
+        assert_eq!(params.pps(), without.pps(), "the PPS does not change");
     }
 }
