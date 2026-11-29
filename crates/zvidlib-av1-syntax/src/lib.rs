@@ -276,16 +276,8 @@ impl Av1CodecConfigurationRecord {
             .iter()
             .find(|obu| matches!(obu, Av1Obu::SequenceHeader { .. }))
         {
-            let c = &sequence.color_config;
-            let expected_high = c.bit_depth > 8;
-            let expected_twelve = c.bit_depth == 12;
             if sequence.seq_profile != seq_profile
-                || expected_high != (p[2] & 0x40 != 0)
-                || expected_twelve != (p[2] & 0x20 != 0)
-                || c.monochrome != (p[2] & 0x10 != 0)
-                || c.subsampling_x != (p[2] & 0x08 != 0)
-                || c.subsampling_y != (p[2] & 0x04 != 0)
-                || c.chroma_sample_position != p[2] & 0x03
+                || av1c_color_bits(&sequence.color_config) != p[2] & 0x7f
             {
                 return malformed("av1C fields disagree with its sequence header OBU");
             }
@@ -569,6 +561,18 @@ impl Av1Parser {
             }
         }
     }
+}
+
+/// The low seven bits of the `av1C` record's third byte (`high_bitdepth`,
+/// `twelve_bit`, `monochrome`, `chroma_subsampling_x`, `chroma_subsampling_y`
+/// and `chroma_sample_position`, AV1-ISOBMFF §2.3.3) that `c` implies.
+fn av1c_color_bits(c: &Av1ColorConfig) -> u8 {
+    (u8::from(c.bit_depth > 8) << 6)
+        | (u8::from(c.bit_depth == 12) << 5)
+        | (u8::from(c.monochrome) << 4)
+        | (u8::from(c.subsampling_x) << 3)
+        | (u8::from(c.subsampling_y) << 2)
+        | c.chroma_sample_position
 }
 
 fn parse_obu_header(bytes: &[u8]) -> Result<(Av1ObuHeader, usize)> {

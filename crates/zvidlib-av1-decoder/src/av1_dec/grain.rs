@@ -323,6 +323,26 @@ pub(crate) fn apply_film_grain(p: &FilmGrainParams, out: &mut OutPlanes<'_>) {
     };
     let scaling_shift = u32::from(p.grain_scaling_minus_8) + 8;
     let pixel_max = (1i32 << bit_depth) - 1;
+    // Noises chroma sample `i` of `plane` given the co-located average luma
+    // and that plane's (luma multiplier, multiplier, offset) (§7.18.3.5).
+    let blend_chroma =
+        |plane: usize, i: usize, sample: u16, average_luma: i32, mults: (u8, u8, u16)| {
+            let (luma_mult, mult, offset) = mults;
+            let orig = i32::from(sample);
+            let merged = if p.chroma_scaling_from_luma {
+                average_luma
+            } else {
+                let combined =
+                    average_luma * (i32::from(luma_mult) - 128) + orig * (i32::from(mult) - 128);
+                ((combined >> 6) + ((i32::from(offset) - 256) << (bit_depth - 8)))
+                    .clamp(0, pixel_max)
+            };
+            let noise = round2(
+                scale_lut(plane, merged) * noise_image[plane][i],
+                scaling_shift,
+            );
+            (orig + noise).clamp(min_value, max_chroma) as u16
+        };
     if !out.mono {
         let cw = (w + sub_x) >> sub_x;
         let ch = (h + sub_y) >> sub_y;
@@ -340,37 +360,14 @@ pub(crate) fn apply_film_grain(p: &FilmGrainParams, out: &mut OutPlanes<'_>) {
                 } else {
                     i32::from(out.planes[0][luma_y * w + luma_x])
                 };
+                let i = y * cw + x;
                 if p.num_cb_points > 0 || p.chroma_scaling_from_luma {
-                    let orig = i32::from(out.planes[1][y * cw + x]);
-                    let merged = if p.chroma_scaling_from_luma {
-                        average_luma
-                    } else {
-                        let combined = average_luma * (i32::from(p.cb_luma_mult) - 128)
-                            + orig * (i32::from(p.cb_mult) - 128);
-                        ((combined >> 6) + ((i32::from(p.cb_offset) - 256) << (bit_depth - 8)))
-                            .clamp(0, pixel_max)
-                    };
-                    let noise = round2(
-                        scale_lut(1, merged) * noise_image[1][y * cw + x],
-                        scaling_shift,
-                    );
-                    out.planes[1][y * cw + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
+                    let cb = (p.cb_luma_mult, p.cb_mult, p.cb_offset);
+                    out.planes[1][i] = blend_chroma(1, i, out.planes[1][i], average_luma, cb);
                 }
                 if p.num_cr_points > 0 || p.chroma_scaling_from_luma {
-                    let orig = i32::from(out.planes[2][y * cw + x]);
-                    let merged = if p.chroma_scaling_from_luma {
-                        average_luma
-                    } else {
-                        let combined = average_luma * (i32::from(p.cr_luma_mult) - 128)
-                            + orig * (i32::from(p.cr_mult) - 128);
-                        ((combined >> 6) + ((i32::from(p.cr_offset) - 256) << (bit_depth - 8)))
-                            .clamp(0, pixel_max)
-                    };
-                    let noise = round2(
-                        scale_lut(2, merged) * noise_image[2][y * cw + x],
-                        scaling_shift,
-                    );
-                    out.planes[2][y * cw + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
+                    let cr = (p.cr_luma_mult, p.cr_mult, p.cr_offset);
+                    out.planes[2][i] = blend_chroma(2, i, out.planes[2][i], average_luma, cr);
                 }
             }
         }

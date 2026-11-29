@@ -6,22 +6,30 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "common/audio_backend.rs"]
+mod audio_backend;
+#[path = "../crates/zvidlib-vorbis-encoder/tests/support/ogg.rs"]
+mod ogg;
+
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use audio_backend::Backend;
+use ogg::ogg_packets;
+
 use zvidlib::io::{ByteSource, IoFuture, MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
-    AudioBuffer, AudioGapless, AudioOutputBackend, AudioSampleReader, CancellationToken, Codec,
-    ColorRange, EncodedSample, EncoderConfig, ErrorKind, FrameIndex, IndexedPresentationTimeline,
-    Limits, NativeVorbisDecoder, OnDemandAudioSource, PixelFormat, Plane, PlaybackAudioSource,
-    PlaybackController, PlaybackOptions, PlaybackVideoSource, PrefetchAudioSource,
-    PrefetchVideoSource, Result, SampleDependency, SampleRange, Track, TrackAudioPacketProvider,
-    TrackKind, TrackSampleLoader, VORBIS_PREROLL_PACKETS, VideoDimensions, VideoFrame,
-    VorbisConfig, WebAudioOutput, WebmDemuxer, WebmDemuxerOptions,
+    AudioGapless, AudioSampleReader, CancellationToken, Codec, ColorRange, EncodedSample,
+    EncoderConfig, ErrorKind, FrameIndex, IndexedPresentationTimeline, Limits, NativeVorbisDecoder,
+    OnDemandAudioSource, PixelFormat, Plane, PlaybackAudioSource, PlaybackController,
+    PlaybackOptions, PlaybackVideoSource, PrefetchAudioSource, PrefetchVideoSource, Result,
+    SampleDependency, SampleRange, Track, TrackAudioPacketProvider, TrackKind, TrackSampleLoader,
+    VORBIS_PREROLL_PACKETS, VideoDimensions, VideoFrame, VorbisConfig, WebAudioOutput, WebmDemuxer,
+    WebmDemuxerOptions,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -50,31 +58,6 @@ const FIXTURES: [(&str, &[u8]); 3] = [
         include_bytes!("../crates/zvidlib-vorbis-decoder/tests/fixtures/vorbis_6ch_16k.ogg"),
     ),
 ];
-
-/// The packets of a single-stream Ogg file (RFC 3533), and the granule
-/// position of its last page.
-fn ogg_packets(bytes: &[u8]) -> (Vec<Vec<u8>>, u64) {
-    let mut packets = Vec::new();
-    let mut partial = Vec::new();
-    let mut granule = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        assert_eq!(&bytes[at..at + 4], b"OggS", "an Ogg page at {at}");
-        granule = u64::from_le_bytes(bytes[at + 6..at + 14].try_into().unwrap());
-        let segments = usize::from(bytes[at + 26]);
-        let lacing = &bytes[at + 27..at + 27 + segments];
-        let mut body = at + 27 + segments;
-        for &length in lacing {
-            partial.extend_from_slice(&bytes[body..body + usize::from(length)]);
-            body += usize::from(length);
-            if length < 255 {
-                packets.push(std::mem::take(&mut partial));
-            }
-        }
-        at = body;
-    }
-    (packets, granule)
-}
 
 /// An Ogg Vorbis stream remuxed into a WebM, its end trimmed to its last
 /// granule position with the last block's `DiscardPadding`.
@@ -497,31 +480,6 @@ impl PlaybackVideoSource for GrayVideo {
 impl PrefetchVideoSource for GrayVideo {
     fn prefetch(&mut self, _: FrameIndex) -> IoFuture<'_, ()> {
         Box::pin(async { Ok(()) })
-    }
-}
-
-#[derive(Clone, Default)]
-struct Backend {
-    clock: Arc<Mutex<u64>>,
-    scheduled: Arc<Mutex<Vec<AudioBuffer>>>,
-}
-
-impl AudioOutputBackend for Backend {
-    fn clock_samples(&self) -> u64 {
-        *self.clock.lock().unwrap()
-    }
-    fn start(&mut self, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn schedule(&mut self, buffer: AudioBuffer, _: u64) -> Result<()> {
-        self.scheduled.lock().unwrap().push(buffer);
-        Ok(())
-    }
-    fn cancel_queued(&mut self, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn stop(&mut self) -> Result<()> {
-        Ok(())
     }
 }
 

@@ -22,29 +22,12 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+mod common;
 
-use zvidlib_container::{FrameDigest, Mp4DemuxerOptions, VideoDecoderConformanceVector};
-use zvidlib_core::io::MemorySource;
-use zvidlib_core::{
-    CancellationToken, Codec, CodecProfile, ColorRange, HardwarePreference, Limits, PixelFormat,
-    VideoDecoderConfig, VideoDecoderFactory, VideoDimensions,
-};
+use common::bundled_vector;
+
+use zvidlib_core::{CancellationToken, Limits, VideoDecoderFactory};
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
-
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
-    loop {
-        match Pin::new(&mut future).poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
 
 /// §8.7.3.2 `bandShift` at this crate's 8-bit geometry.
 const BAND_SHIFT: u32 = 3;
@@ -158,34 +141,8 @@ fn synthetic_chroma(width: usize, height: usize, frame: usize, offset: i32) -> P
 /// against synthetic content alone would be chosen against a wrapped gradient
 /// rather than against video.
 fn decoded_luma(frames: usize) -> Vec<Plane8> {
-    let expected =
-        include_str!("../../zvidlib-hevc-decoder/tests/fixtures/big_buck_bunny_hevc_rgba.sha256")
-            .lines()
-            .map(|line| {
-                let (_, digest) = line.split_once(' ').unwrap();
-                FrameDigest::from_hex(digest).unwrap()
-            })
-            .collect::<Vec<_>>();
     let limits = Limits::default();
-    let source =
-        MemorySource::new(include_bytes!("../../../examples/media/BigBuckBunny.mp4").to_vec());
-    let vector = block_on(VideoDecoderConformanceVector::from_mp4(
-        "bundled HEVC Main sample",
-        &source,
-        Mp4DemuxerOptions::default(),
-        1,
-        VideoDecoderConfig {
-            codec: Codec::Hevc,
-            profile: CodecProfile::HevcMain,
-            coded_dimensions: VideoDimensions::new(1920, 1080, &limits).unwrap(),
-            output_format: PixelFormat::Rgba8,
-            color_range: ColorRange::Limited,
-            hardware: HardwarePreference::Avoid,
-            configuration: Vec::new(),
-        },
-        &expected,
-    ))
-    .unwrap();
+    let vector = bundled_vector();
     let factory = native_hevc_video_decoder_factory();
     let mut decoder = factory.create(&vector.configuration, &limits).unwrap();
     let cancellation = CancellationToken::new();

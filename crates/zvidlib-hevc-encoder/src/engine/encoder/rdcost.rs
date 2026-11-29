@@ -18,7 +18,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The instruction set the distortion metrics in this module are running on.
+/// The instruction set the distortion metrics in this module, and the reconstruction
+/// kernels in [`super::recon_simd`], are running on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Isa {
@@ -38,11 +39,11 @@ pub enum Isa {
 const ISA_UNDETECTED: u8 = 0;
 const ISA_SCALAR: u8 = 1;
 #[cfg(target_arch = "x86_64")]
-const ISA_SSE41: u8 = 2;
+pub(super) const ISA_SSE41: u8 = 2;
 #[cfg(target_arch = "x86_64")]
-const ISA_AVX2: u8 = 3;
+pub(super) const ISA_AVX2: u8 = 3;
 #[cfg(target_arch = "aarch64")]
-const ISA_NEON: u8 = 4;
+pub(super) const ISA_NEON: u8 = 4;
 
 static DETECTED_ISA: AtomicU8 = AtomicU8::new(ISA_UNDETECTED);
 
@@ -84,7 +85,8 @@ fn overridden_isa_code() -> Option<u8> {
 
 /// The cached ISA code, with any [`crate::simd::set_override`] override taking
 /// precedence so it applies even after detection has resolved.
-fn isa_code() -> u8 {
+#[inline]
+pub(super) fn isa_code() -> u8 {
     if let Some(code) = overridden_isa_code() {
         return code;
     }
@@ -97,7 +99,8 @@ fn isa_code() -> u8 {
     detected
 }
 
-/// Returns the instruction set the distortion metrics will use on this machine.
+/// Returns the instruction set the distortion metrics and reconstruction kernels will use on
+/// this machine.
 #[doc(hidden)]
 pub fn isa() -> Isa {
     match isa_code() {

@@ -20,76 +20,13 @@
 //! performs the same products, in the same widths, in the same order,
 //! and the rounding offset and clip are applied at the same points.
 
-use core::sync::atomic::{AtomicU8, Ordering};
-
-pub use crate::engine::transform_simd::Backend;
-
-/// Candidate backends in descending preference order, matching the
-/// decode-side kernel's list. SSE4.1 is enough here — the clip runs on
-/// narrowed 32-bit lanes, so the 64-bit `pcmpgtq` compare the
-/// dequantization clip needs is not required — but SSE4.2 is still
-/// preferred so a host that has it reports the same backend for both
-/// transform-domain sites.
-const PRIORITY: [Backend; 4] = [Backend::Avx2, Backend::Neon, Backend::Sse42, Backend::Sse41];
-
-static DETECTED: AtomicU8 = AtomicU8::new(0);
-
-/// Maps the crate-wide SIMD override, if any, onto this module's
-/// [`Backend`], exactly as the decode-side transform kernels do.
-fn overridden_backend() -> Option<Backend> {
-    use crate::simd::SimdIsa;
-    Some(match crate::simd::override_isa()? {
-        SimdIsa::Scalar => Backend::Scalar,
-        SimdIsa::Sse41 => {
-            if Backend::Sse42.supported() {
-                Backend::Sse42
-            } else {
-                Backend::Sse41
-            }
-        }
-        SimdIsa::Avx2 => Backend::Avx2,
-        SimdIsa::Neon => Backend::Neon,
-    })
-}
-
-/// The best quantization backend this host supports.
-///
-/// The CPU feature probe runs once and is cached. A
-/// [`crate::simd::set_override`] override wins over the cache and is
-/// re-read on every call, so an instruction set pinned after the first
-/// probe still reaches this kernel.
-#[must_use]
-pub fn detected() -> Backend {
-    if let Some(backend) = overridden_backend() {
-        return backend;
-    }
-    let cached = DETECTED.load(Ordering::Relaxed);
-    if cached != 0 {
-        return PRIORITY
-            .get(cached as usize - 1)
-            .copied()
-            .unwrap_or(Backend::Scalar);
-    }
-    let mut chosen = Backend::Scalar;
-    let mut index = PRIORITY.len();
-    for (i, candidate) in PRIORITY.iter().enumerate() {
-        if candidate.supported() {
-            chosen = *candidate;
-            index = i;
-            break;
-        }
-    }
-    DETECTED.store(index as u8 + 1, Ordering::Relaxed);
-    chosen
-}
-
-/// Every backend the host can actually run, scalar first.
-#[must_use]
-pub fn supported_backends() -> Vec<Backend> {
-    let mut backends = vec![Backend::Scalar];
-    backends.extend(PRIORITY.iter().copied().filter(|b| b.supported()));
-    backends
-}
+// The backend choice, its override mapping, the cached probe and the list of runnable
+// backends are the decode-side kernel's: quantization prefers the same backends in the same
+// order (SSE4.1 alone would do here, since the clip runs on narrowed 32-bit lanes and needs
+// no 64-bit `pcmpgtq`, but SSE4.2 is still preferred so a host that has it reports the same
+// backend for both transform-domain sites). A `crate::simd::set_override` override is
+// re-read on every call.
+pub use crate::engine::transform_simd::{Backend, detected, supported_backends};
 
 /// Fixed inputs of the quantization equation that are constant across a
 /// transform block.

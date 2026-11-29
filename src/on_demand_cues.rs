@@ -25,7 +25,7 @@ use crate::audio::{AudioDecoder, AudioSampleReader, AudioTrackTiming};
 use crate::codec::CancellationToken;
 use crate::io::{ByteSource, IoFuture};
 use crate::media::{AudioBuffer, Codec};
-use crate::on_demand::VIDEO_READAHEAD_SAMPLES;
+use crate::on_demand::{SilentAudioSource, VIDEO_READAHEAD_SAMPLES};
 use crate::playback::{
     LazyPresentationTimeline, PlaybackAudioSource, PlaybackVideoSource, PrefetchAudioSource,
     PrefetchVideoSource, scale_to_audio_samples,
@@ -472,6 +472,64 @@ impl<I: ByteSource> PlaybackAudioSource for CuedSilence<I> {
 impl<I: ByteSource> PrefetchAudioSource for CuedSilence<I> {
     fn prefetch(&mut self, _: SampleRange) -> IoFuture<'_, ()> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// What on-demand playback's audio comes from, natively and in the browser:
+/// the selected audio track `T`, or silence when the input has none, lasting
+/// as long as its video does whether it is indexed whole or a cue span at a
+/// time over `I`.
+pub(crate) enum TrackOrSilence<T, I> {
+    Track(T),
+    Silent(SilentAudioSource),
+    CuedSilent(CuedSilence<I>),
+}
+
+impl<T: PlaybackAudioSource, I: ByteSource> PlaybackAudioSource for TrackOrSilence<T, I> {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Track(audio) => audio.sample_rate(),
+            Self::Silent(audio) => audio.sample_rate(),
+            Self::CuedSilent(audio) => audio.sample_rate(),
+        }
+    }
+
+    fn presentation_length(&self) -> u64 {
+        match self {
+            Self::Track(audio) => audio.presentation_length(),
+            Self::Silent(audio) => audio.presentation_length(),
+            Self::CuedSilent(audio) => audio.presentation_length(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        range: SampleRange,
+        cancellation: &CancellationToken,
+    ) -> Result<AudioBuffer> {
+        match self {
+            Self::Track(audio) => audio.read(range, cancellation),
+            Self::Silent(audio) => audio.read(range, cancellation),
+            Self::CuedSilent(audio) => audio.read(range, cancellation),
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Track(audio) => audio.reset(),
+            Self::Silent(audio) => audio.reset(),
+            Self::CuedSilent(audio) => audio.reset(),
+        }
+    }
+}
+
+impl<T: PrefetchAudioSource, I: ByteSource> PrefetchAudioSource for TrackOrSilence<T, I> {
+    fn prefetch(&mut self, range: SampleRange) -> IoFuture<'_, ()> {
+        match self {
+            Self::Track(audio) => audio.prefetch(range),
+            Self::Silent(audio) => audio.prefetch(range),
+            Self::CuedSilent(audio) => audio.prefetch(range),
+        }
     }
 }
 

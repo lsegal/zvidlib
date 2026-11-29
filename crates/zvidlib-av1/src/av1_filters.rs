@@ -50,9 +50,10 @@
 //!   (`cdef_directions`) are reproduced from the widely published reference
 //!   decoder tables; see the comment above the `CDEF_DIRECTIONS` constant.
 //!
-//! Film grain synthesis (§7.18) reproduces the spec's `Gaussian_Sequence`
-//! 2048-entry lookup table (§7.18.3.3, `GAUSSIAN_SEQUENCE`) verbatim from
-//! the reference decoder, indexed by the 11-bit LFSR draw as specified. The
+//! Film grain synthesis (§7.18) reads the spec's `Gaussian_Sequence`
+//! 2048-entry lookup table (§7.18.3.3, `GAUSSIAN_SEQUENCE`, shared through
+//! `zvidlib_av1_syntax::film_grain`) verbatim from the reference decoder,
+//! indexed by the 11-bit LFSR draw as specified. The
 //! LFSR itself (§7.18.3.3, "Random number process"), the autoregressive
 //! shaping, the piecewise-linear scaling lookup (§7.18.3.4), and the
 //! scaling/application process (§7.18.3.5) all follow the spec's structure,
@@ -557,12 +558,9 @@ fn flat_mask(
     q_b: i32,
     q_c: i32,
 ) -> bool {
-    (p_a - p0).abs() <= thresh
-        && (p_b - p0).abs() <= thresh
-        && (p_c - p0).abs() <= thresh
-        && (q_a - q0).abs() <= thresh
-        && (q_b - q0).abs() <= thresh
-        && (q_c - q0).abs() <= thresh
+    let p_max = (p_a - p0).abs().max((p_b - p0).abs()).max((p_c - p0).abs());
+    let q_max = (q_a - q0).abs().max((q_b - q0).abs()).max((q_c - q0).abs());
+    p_max.max(q_max) <= thresh
 }
 
 /// Spec §7.14.6.3 `filter6`, the wide filter chroma edges take: the

@@ -659,12 +659,9 @@ impl Decoder {
             return Err(malformed("VP9 compressed header is truncated"));
         }
 
-        let use_prev_frame_mvs = !header.error_resilient
-            && header.width == self.last_width
-            && header.height == self.last_height
-            && !last_intra_only
-            && self.last_show_frame
-            && !last_frame_was_key;
+        let same_size = header.width == self.last_width && header.height == self.last_height;
+        let last_frame_usable = self.last_show_frame && !last_intra_only && !last_frame_was_key;
+        let use_prev_frame_mvs = !header.error_resilient && same_size && last_frame_usable;
 
         let mut fc = self.frame_contexts[header.frame_context_idx].clone();
         read_compressed_header(

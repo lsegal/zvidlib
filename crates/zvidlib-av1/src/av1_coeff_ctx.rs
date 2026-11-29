@@ -109,14 +109,7 @@ pub fn coeff_base_ctx(position: usize, levels: &[i32], size: usize) -> usize {
     if row == 0 && column == 0 {
         return 0;
     }
-    let magnitude = neighbor_magnitude(
-        row,
-        column,
-        levels,
-        size,
-        &cdf::SIG_REF_DIFF_OFFSET_2D,
-        3,
-    );
+    let magnitude = neighbor_magnitude(row, column, levels, size, &cdf::SIG_REF_DIFF_OFFSET_2D, 3);
     let context = (((magnitude + 1) >> 1).min(4)) as usize;
     context + cdf::coeff_base_ctx_offset(row, column)
 }

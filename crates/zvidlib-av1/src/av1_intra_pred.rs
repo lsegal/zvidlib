@@ -299,11 +299,13 @@ fn directional_row_scalar(
             left_edge.set(-1, corner);
         }
         if angle < 180 {
-            let strength = intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 90);
+            let strength =
+                intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 90);
             above.filter(width + usize::from(angle < 90) * height + 1, strength);
         }
         if angle > 90 {
-            let strength = intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 180);
+            let strength =
+                intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 180);
             left_edge.filter(height + usize::from(angle > 180) * width + 1, strength);
         }
         upsample_above = intra_edge_upsample(width, height, filter_type, i32::from(angle) - 90);

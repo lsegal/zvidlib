@@ -121,6 +121,92 @@ use crate::engine::profile::{Stage as ProfStage, scope as prof_scope};
 use crate::engine::scan::{ScanIdx, ScanOrderError, scan_order};
 
 // ---------------------------------------------------------------------
+// coded_sub_block_flag grid
+// ---------------------------------------------------------------------
+
+/// The `coded_sub_block_flag[ xS ][ yS ]` grid of one transform block,
+/// row-major by `yS`, shared by the decoder's residual parse and the
+/// encoder's residual writer so both derive the §9.3.4.2.4 /
+/// §9.3.4.2.5 neighbor contexts from the same cells.
+#[derive(Debug, Clone)]
+pub struct CodedSubBlockGrid {
+    flags: Vec<u8>,
+    num_sb_1d: usize,
+}
+
+/// The per-transform-block inputs of the §9.3.4.2.5 `sigCtx`
+/// derivation that do not vary with the coefficient position.
+#[derive(Debug, Clone, Copy)]
+pub struct SigCtxBlock {
+    /// `cIdx > 0`.
+    pub is_chroma: bool,
+    /// `log2TrafoSize`.
+    pub log2: u32,
+    /// `scanIdx`.
+    pub scan_idx: u32,
+}
+
+impl CodedSubBlockGrid {
+    /// An all-zero grid of `num_sb_1d` x `num_sb_1d` sub-blocks.
+    #[must_use]
+    pub fn new(num_sb_1d: usize) -> Self {
+        Self {
+            flags: vec![0u8; num_sb_1d * num_sb_1d],
+            num_sb_1d,
+        }
+    }
+
+    /// The flag at `(xs, ys)`, or 0 outside the grid.
+    #[must_use]
+    pub fn at(&self, xs: usize, ys: usize) -> u8 {
+        if xs < self.num_sb_1d && ys < self.num_sb_1d {
+            self.flags[ys * self.num_sb_1d + xs]
+        } else {
+            0
+        }
+    }
+
+    /// Records the flag of sub-block `(xs, ys)`.
+    pub fn set(&mut self, xs: u32, ys: u32, flag: u8) {
+        self.flags[ys as usize * self.num_sb_1d + xs as usize] = flag;
+    }
+
+    /// The right and below neighbors' flags of sub-block `(xs, ys)`,
+    /// 0 past the grid edge.
+    #[must_use]
+    pub fn right_below(&self, xs: u32, ys: u32) -> (u8, u8) {
+        let right = self.at(xs as usize + 1, ys as usize);
+        let below = self.at(xs as usize, ys as usize + 1);
+        (right, below)
+    }
+
+    /// §9.3.4.2.5 `sigCtx` of coefficient `(xc, yc)` in sub-block
+    /// `(xs, ys)` for the non-transform-skip branches: the 4x4
+    /// table, the DC position, and the general neighbor-driven case.
+    #[must_use]
+    pub fn sig_ctx(&self, block: SigCtxBlock, (xs, ys): (u32, u32), (xc, yc): (u32, u32)) -> u32 {
+        if block.log2 == 2 {
+            sig_coeff_flag_sig_ctx_log2_2(xc & 3, yc & 3)
+        } else if xc + yc == 0 {
+            sig_coeff_flag_sig_ctx_dc(block.is_chroma, block.log2, block.scan_idx)
+        } else {
+            let (right, below) = self.right_below(xs, ys);
+            sig_coeff_flag_sig_ctx_general(
+                block.is_chroma,
+                block.log2,
+                xc,
+                yc,
+                xs,
+                ys,
+                right,
+                below,
+                block.scan_idx,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // Context banks
 // ---------------------------------------------------------------------
 
@@ -685,13 +771,11 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
 
     let mut levels = vec![0i32; size * size];
     // coded_sub_block_flag[ xS ][ yS ] grid, row-major by yS.
-    let mut csbf = vec![0u8; num_sb_1d * num_sb_1d];
-    let csbf_at = |grid: &[u8], xs: usize, ys: usize| -> u8 {
-        if xs < num_sb_1d && ys < num_sb_1d {
-            grid[ys * num_sb_1d + xs]
-        } else {
-            0
-        }
+    let mut csbf = CodedSubBlockGrid::new(num_sb_1d);
+    let sig_block = SigCtxBlock {
+        is_chroma,
+        log2,
+        scan_idx: scan_idx_num,
     };
 
     // §9.3.4.2.6 cross-sub-block greater-1 state. `last_g1_bin` is
@@ -712,8 +796,7 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
         // last-significant sub-block is lastSubBlock).
         let mut infer_sb_dc_sig = false;
         let sb_coded: u8 = if i < last_sub_block && i > 0 {
-            let right = csbf_at(&csbf, xs as usize + 1, ys as usize);
-            let below = csbf_at(&csbf, xs as usize, ys as usize + 1);
+            let (right, below) = csbf.right_below(xs, ys);
             let ctx_inc =
                 coded_sub_block_flag_ctx_inc_with_edge(is_chroma, xs, ys, log2, right, below);
             let bin = bins.decision(ResidualElement::CodedSubBlockFlag, ctx_inc)?;
@@ -722,7 +805,7 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
         } else {
             1
         };
-        csbf[ys as usize * num_sb_1d + xs as usize] = sb_coded;
+        csbf.set(xs, ys, sb_coded);
 
         // sig_coeff_flag pass. `sig[n]` is indexed by the in-sub-block
         // scan position n.
@@ -740,24 +823,8 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
                 // §9.3.4.2.5 sigCtx branch dispatch.
                 let sig_ctx = if params.transform_skip_sig_ctx {
                     sig_coeff_flag_sig_ctx_transform_skip(is_chroma)
-                } else if log2 == 2 {
-                    sig_coeff_flag_sig_ctx_log2_2(xc & 3, yc & 3)
-                } else if xc + yc == 0 {
-                    sig_coeff_flag_sig_ctx_dc(is_chroma, log2, scan_idx_num)
                 } else {
-                    let right = csbf_at(&csbf, xs as usize + 1, ys as usize);
-                    let below = csbf_at(&csbf, xs as usize, ys as usize + 1);
-                    sig_coeff_flag_sig_ctx_general(
-                        is_chroma,
-                        log2,
-                        xc,
-                        yc,
-                        xs,
-                        ys,
-                        right,
-                        below,
-                        scan_idx_num,
-                    )
+                    csbf.sig_ctx(sig_block, (xs, ys), (xc, yc))
                 };
                 let ctx_inc = sig_coeff_flag_ctx_inc_from_sig_ctx(sig_ctx, is_chroma);
                 let bin = bins.decision(ResidualElement::SigCoeffFlag, ctx_inc)?;

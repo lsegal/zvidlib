@@ -294,13 +294,8 @@ fn filter_mask(limit: u8, blimit: u8, p: [i32; 4], q: [i32; 4], shift: u32) -> b
     let limit = i32::from(limit) << shift;
     let blimit = i32::from(blimit) << shift;
     let d = |a: i32, b: i32| (a - b).abs();
-    !(d(p[3], p[2]) > limit
-        || d(p[2], p[1]) > limit
-        || d(p[1], p[0]) > limit
-        || d(q[1], q[0]) > limit
-        || d(q[2], q[1]) > limit
-        || d(q[3], q[2]) > limit
-        || d(p[0], q[0]) * 2 + d(p[1], q[1]) / 2 > blimit)
+    let interior = (0..3).all(|i| d(p[i + 1], p[i]) <= limit && d(q[i + 1], q[i]) <= limit);
+    interior && d(p[0], q[0]) * 2 + d(p[1], q[1]) / 2 <= blimit
 }
 
 /// `flat_mask4(1, ...)` and `highbd_flat_mask4(1, ...)`.
@@ -308,12 +303,7 @@ fn filter_mask(limit: u8, blimit: u8, p: [i32; 4], q: [i32; 4], shift: u32) -> b
 fn flat_mask4(p: [i32; 4], q: [i32; 4], shift: u32) -> bool {
     let flat = 1 << shift;
     let d = |a: i32, b: i32| (a - b).abs();
-    !(d(p[1], p[0]) > flat
-        || d(q[1], q[0]) > flat
-        || d(p[2], p[0]) > flat
-        || d(q[2], q[0]) > flat
-        || d(p[3], p[0]) > flat
-        || d(q[3], q[0]) > flat)
+    (1..4).all(|i| d(p[i], p[0]) <= flat && d(q[i], q[0]) <= flat)
 }
 
 impl<P: Pixel> Pixels<'_, P> {

@@ -6,15 +6,14 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+mod common;
+
 use std::time::{Duration, Instant};
 
 use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{
-    FrameDigest, Mp4Demuxer, Mp4DemuxerOptions, VideoDecoderConformanceVector,
-    VideoEncoderConformanceVector, verify_video_encoder_conformance,
+    FrameDigest, Mp4Demuxer, Mp4DemuxerOptions, VideoEncoderConformanceVector,
+    verify_video_encoder_conformance,
 };
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{CancellationToken, ExactFrameReader, FrameIndex};
@@ -28,48 +27,7 @@ use zvidlib_hardware::readback;
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
 
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
-    loop {
-        match Pin::new(&mut future).poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
-
-fn bundled_vector() -> VideoDecoderConformanceVector {
-    let expected =
-        include_str!("../../zvidlib-hevc-decoder/tests/fixtures/big_buck_bunny_hevc_rgba.sha256")
-            .lines()
-            .map(|line| {
-                let (_, digest) = line.split_once(' ').unwrap();
-                FrameDigest::from_hex(digest).unwrap()
-            })
-            .collect::<Vec<_>>();
-    let limits = Limits::default();
-    let source =
-        MemorySource::new(include_bytes!("../../../examples/media/BigBuckBunny.mp4").to_vec());
-    block_on(VideoDecoderConformanceVector::from_mp4(
-        "bundled HEVC Main sample",
-        &source,
-        Mp4DemuxerOptions::default(),
-        1,
-        VideoDecoderConfig {
-            codec: Codec::Hevc,
-            profile: CodecProfile::HevcMain,
-            coded_dimensions: VideoDimensions::new(1920, 1080, &limits).unwrap(),
-            output_format: PixelFormat::Rgba8,
-            color_range: ColorRange::Limited,
-            hardware: HardwarePreference::Avoid,
-            configuration: Vec::new(),
-        },
-        &expected,
-    ))
-    .unwrap()
-}
+use common::{block_on, bundled_vector};
 
 #[test]
 fn native_hevc_factory_honors_hardware_preference_and_fallback() {

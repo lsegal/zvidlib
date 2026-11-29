@@ -814,11 +814,9 @@ impl TileDecoder<'_> {
                 0
             } else if self.motion_mode == LOCALWARP && self.local_valid {
                 1
-            } else if (self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV)
-                && self.fh.gm_type[ref_frame.max(0) as usize] > TRANSLATION
-                && !self.is_scaled(ref_frame)
-                && global_valid
-            {
+            } else if global_valid && !self.is_scaled(ref_frame) {
+                // `global_valid` is only set for a global mode whose motion is
+                // beyond translation, so it carries those two conditions.
                 2
             } else {
                 0

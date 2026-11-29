@@ -1029,12 +1029,10 @@ fn motion_search(
 ) -> MotionVector {
     let valid = |mv: MotionVector| {
         let (x, y) = (i32::from(mv.x), i32::from(mv.y));
-        x >= bounds.left
-            && x <= bounds.right
-            && y >= bounds.top
-            && y <= bounds.bottom
-            && ((x - i32::from(best.x)) / 2).abs() <= MAX_MV_DIFFERENCE
-            && ((y - i32::from(best.y)) / 2).abs() <= MAX_MV_DIFFERENCE
+        let inside =
+            (bounds.left..=bounds.right).contains(&x) && (bounds.top..=bounds.bottom).contains(&y);
+        let near_best = |v: i32, b: i16| ((v - i32::from(b)) / 2).abs() <= MAX_MV_DIFFERENCE;
+        inside && near_best(x, best.x) && near_best(y, best.y)
     };
     let cost = |sad: u32, mv: MotionVector| quantizer.cost(sad, mv_cost(mv, best));
 

@@ -38,6 +38,8 @@ pub mod sps;
 pub mod vps;
 #[doc(hidden)]
 pub mod vui;
+#[cfg(test)]
+mod test_bits;
 #[doc(hidden)]
 pub mod encoder {
     pub mod bitwriter;

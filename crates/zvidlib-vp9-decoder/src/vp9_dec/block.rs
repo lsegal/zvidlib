@@ -1958,12 +1958,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         );
         let average = reference == 1;
 
-        if is_scaled
-            || scaled_col != 0
-            || scaled_row != 0
-            || frame_width & 7 != 0
-            || frame_height & 7 != 0
-        {
+        let subpel_motion = (scaled_col | scaled_row) != 0;
+        let unaligned_frame = (frame_width | frame_height) & 7 != 0;
+        if is_scaled || subpel_motion || unaligned_frame {
             let mut y1 = ((y0_16 + (h - 1) * ys) >> 4) + 1;
             let mut x1 = ((x0_16 + (w - 1) * xs) >> 4) + 1;
             let mut fx0 = x0;
@@ -1980,15 +1977,10 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
                 y1 += 4;
                 y_pad = 1;
             }
-            if fx0 < 0
-                || fx0 > frame_width - 1
-                || x1 < 0
-                || x1 > frame_width - 1
-                || fy0 < 0
-                || fy0 > frame_height - 1
-                || y1 < 0
-                || y1 > frame_height - 1
-            {
+            let outside = |v: i32, size: i32| !(0..size).contains(&v);
+            let x_outside = outside(fx0, frame_width) || outside(x1, frame_width);
+            let y_outside = outside(fy0, frame_height) || outside(y1, frame_height);
+            if x_outside || y_outside {
                 // extend_and_predict: copy the referenced area with its
                 // edges replicated, keeping three columns and rows of
                 // margin plus the filter's reach on every side.

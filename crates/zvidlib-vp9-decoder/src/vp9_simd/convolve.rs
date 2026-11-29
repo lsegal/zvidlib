@@ -107,7 +107,8 @@ pub(super) unsafe fn convolve<C: Convolver>(
     temp: &mut [u8; 64 * 135],
 ) -> bool {
     unsafe {
-        if w == 0 || h == 0 || w % 4 != 0 || w > 64 || x_frac < 0 || y_frac < 0 {
+        let unsupported_width = w == 0 || w % 4 != 0 || w > 64;
+        if unsupported_width || h == 0 || x_frac.min(y_frac) < 0 {
             return false;
         }
         if (h - 1) * stride + w > dest.len() {

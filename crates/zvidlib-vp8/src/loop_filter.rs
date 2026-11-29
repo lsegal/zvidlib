@@ -72,14 +72,14 @@ impl Segment<'_> {
     }
 
     fn normal_threshold(&self, edge_limit: i32, interior_limit: i32) -> bool {
+        self.simple_threshold(edge_limit) && self.interior_threshold(interior_limit)
+    }
+
+    /// Every step between neighboring pixels on either side of the edge is
+    /// within `limit`.
+    fn interior_threshold(&self, limit: i32) -> bool {
         let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
-        self.simple_threshold(edge_limit)
-            && d(self.p(3), self.p(2)) <= interior_limit
-            && d(self.p(2), self.p(1)) <= interior_limit
-            && d(self.p(1), self.p(0)) <= interior_limit
-            && d(self.q(3), self.q(2)) <= interior_limit
-            && d(self.q(2), self.q(1)) <= interior_limit
-            && d(self.q(1), self.q(0)) <= interior_limit
+        (0..3).all(|i| d(self.p(i + 1), self.p(i)) <= limit && d(self.q(i + 1), self.q(i)) <= limit)
     }
 
     fn high_edge_variance(&self, threshold: i32) -> bool {
