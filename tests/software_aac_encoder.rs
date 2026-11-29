@@ -16,9 +16,9 @@ use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AacSampleReader, AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, CancellationToken,
-    Codec, CodecImplementation, CodecProfile, CodecSupport, FrameIndex, HardwarePreference, Limits,
-    Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, SampleRange, TrackKind,
-    aac_audio_encoder_factory,
+    Codec, CodecImplementation, CodecProfile, CodecSupport, ErrorKind, FrameIndex,
+    HardwarePreference, Limits, Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, SampleRange,
+    TrackKind, aac_audio_encoder_factory,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -183,6 +183,13 @@ fn encode_with(
 
 /// Decodes an MP4's AAC track through the edit list with `NativeAacDecoder`.
 fn decode_natively(mp4: Vec<u8>) -> Vec<f32> {
+    try_decode_natively(mp4).expect("the platform AAC decoder accepts this configuration")
+}
+
+/// [`decode_natively`], or `None` when the platform decoder refuses the
+/// configuration with `Unsupported`: Media Foundation's decoder, for one,
+/// treats low-rate AAC as implicit HE-AAC and offers no 8 kHz mono output.
+fn try_decode_natively(mp4: Vec<u8>) -> Option<Vec<f32>> {
     let limits = Limits::default();
     let source = MemorySource::new(mp4);
     let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
@@ -194,7 +201,11 @@ fn decode_natively(mp4: Vec<u8>) -> Vec<f32> {
     let config = track.aac_config().unwrap();
     let timing = track.audio_timing(movie.movie_timescale).unwrap();
     let encoded = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
-    let decoder = NativeAacDecoder::new(&config, limits).unwrap();
+    let decoder = match NativeAacDecoder::new(&config, limits) {
+        Ok(decoder) => decoder,
+        Err(error) if error.kind() == ErrorKind::Unsupported => return None,
+        Err(error) => panic!("the platform AAC decoder failed to open: {error:?}"),
+    };
     let mut reader = AacSampleReader::new(
         decoder,
         encoded,
@@ -213,6 +224,7 @@ fn decode_natively(mp4: Vec<u8>) -> Vec<f32> {
         )
         .unwrap()
         .samples
+        .into()
 }
 
 /// Decodes an MP4's audio with FFmpeg, which applies the edit list, to
@@ -377,16 +389,22 @@ fn software_aac_round_trips_at_every_sampling_rate_family() {
         let frames = sample_rate as usize + 100;
         let original = test_signal(sample_rate, 1, frames);
         let encoded = encode(sample_rate, 1, &original, None);
-        let decoded = decode_natively(encoded.mp4);
-        assert_round_trip(
-            sample_rate,
-            1,
-            None,
-            &decoded,
-            &original,
-            15.0,
-            "NativeAacDecoder",
-        );
+        let (decoded, decoder) = match try_decode_natively(encoded.mp4.clone()) {
+            Some(decoded) => (decoded, "NativeAacDecoder"),
+            None if tool_available("ffmpeg") => {
+                let mut decoded = decode_with_ffmpeg(&encoded.mp4, &format!("{sample_rate}hz"));
+                // Older FFmpeg keeps the last frame's padding; see
+                // `software_aac_decodes_with_ffmpeg_from_mono_through_5_1`.
+                assert!(decoded.len() >= original.len() && decoded.len() - original.len() < 1024);
+                decoded.truncate(original.len());
+                (decoded, "ffmpeg")
+            }
+            None => {
+                eprintln!("skipping {sample_rate} Hz: the platform decoder refuses it");
+                continue;
+            }
+        };
+        assert_round_trip(sample_rate, 1, None, &decoded, &original, 15.0, decoder);
     }
 }
 
