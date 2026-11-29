@@ -402,7 +402,9 @@ fn synchronized_output_round_trips_exact_mp4_indexes() {
 
         let edit = box_payload(&bytes, b"elst", 0);
         assert_eq!(u32::from_be_bytes(edit[4..8].try_into().unwrap()), 1);
-        assert_eq!(u32::from_be_bytes(edit[8..12].try_into().unwrap()), 42);
+        // The movie timescale is the audio track's sample rate, so the edit
+        // presents exactly the 2,048 samples encoded (#704).
+        assert_eq!(u32::from_be_bytes(edit[8..12].try_into().unwrap()), 2_048);
         assert_eq!(i32::from_be_bytes(edit[12..16].try_into().unwrap()), 1_024);
     });
 }
