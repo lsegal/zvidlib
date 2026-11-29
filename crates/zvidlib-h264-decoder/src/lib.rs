@@ -1,0 +1,211 @@
+//! H.264/AVC decoding through the platform hardware decoders, with the pure-Rust decoder of
+//! `zvidlib-h264` behind them.
+//!
+//! The factory tries the same backends, in the same order, as the HEVC factory: NVIDIA NVDEC on
+//! 64-bit Windows and Linux, D3D11-aware Media Foundation on Windows, and VideoToolbox on macOS.
+//! Each is configured from the track's `avcC` record. A backend that is unavailable falls
+//! through to the next, and the software decoder (#708) takes the track when none is, when
+//! hardware is avoided, and in builds without the `hardware` feature. In the browser, WebCodecs
+//! decodes H.264 directly from the same `avcC` record and `avc1.*` codec string (see
+//! `zvidlib::derive_codec_string`), and the software decoder takes over where it cannot.
+//!
+//! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
+//! Depend on `zvidlib` rather than on this crate directly.
+
+#[allow(unused_imports)]
+use zvidlib_core::*;
+
+use crate::{
+    AvcConfigurationRecord, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange,
+    Error, ErrorKind, HardwarePreference, Limits, PixelFormat, Result, VideoDecoder,
+    VideoDecoderConfig, VideoDecoderFactory, VideoDimensions,
+};
+
+/// Returns the H.264 Baseline, Main and High decoder backend.
+///
+/// 8-bit 4:2:0 streams decode on NVIDIA NVDEC on supported 64-bit Windows/Linux hosts,
+/// D3D11-aware Media Foundation on Windows, or VideoToolbox on macOS, whichever is available
+/// first. `Prefer` falls back to the pure-Rust decoder when none is, `Require` reports
+/// [`CodecSupport::HardwareUnavailable`] there, and `Avoid` always decodes in pure Rust. The
+/// software decoder decodes frame-coded streams only, so an interlaced stream needs a hardware
+/// backend. Every backend returns the same pixels.
+pub fn native_h264_video_decoder_factory() -> impl VideoDecoderFactory {
+    H264DecoderFactory
+}
+
+#[derive(Clone, Copy, Debug)]
+struct H264DecoderFactory;
+
+impl VideoDecoderFactory for H264DecoderFactory {
+    fn capability(&self, configuration: &VideoDecoderConfig) -> CodecSupport {
+        match validate(configuration, &Limits::default()) {
+            Ok(_) => {}
+            Err(Rejection::Codec) => return CodecSupport::UnsupportedCodec,
+            Err(Rejection::Profile) => return CodecSupport::UnsupportedProfile,
+            Err(Rejection::Configuration(error)) => {
+                return CodecSupport::InvalidConfiguration {
+                    reason: error.message().to_owned(),
+                };
+            }
+        }
+        if configuration.hardware != HardwarePreference::Avoid && hardware_available(configuration)
+        {
+            return CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware,
+            };
+        }
+        if configuration.hardware == HardwarePreference::Require {
+            return CodecSupport::HardwareUnavailable;
+        }
+        match zvidlib_h264::supports(configuration) {
+            Ok(()) => CodecSupport::Supported {
+                implementation: CodecImplementation::Software,
+            },
+            Err(error) => CodecSupport::InvalidConfiguration {
+                reason: error.message().to_owned(),
+            },
+        }
+    }
+
+    fn create(
+        &self,
+        configuration: &VideoDecoderConfig,
+        limits: &Limits,
+    ) -> Result<Box<dyn VideoDecoder>> {
+        let _record = match validate(configuration, limits) {
+            Ok(record) => record,
+            Err(Rejection::Codec) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "native H.264 decoder requires H.264",
+                ));
+            }
+            Err(Rejection::Profile) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "native H.264 decoder supports the Baseline, Main and High profiles",
+                ));
+            }
+            Err(Rejection::Configuration(error)) => return Err(error),
+        };
+        if configuration.hardware == HardwarePreference::Avoid {
+            return zvidlib_h264::create_video_decoder(configuration, limits);
+        }
+        #[cfg_attr(
+            any(target_arch = "wasm32", not(feature = "hardware")),
+            allow(unused_mut)
+        )]
+        let mut hardware_errors = Vec::<String>::new();
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        match zvidlib_hardware::nvdec::create_h264(configuration, limits, &_record) {
+            Ok(decoder) => return Ok(decoder),
+            Err(error) => hardware_errors.push(format!("NVDEC: {}", error.message())),
+        }
+        #[cfg(all(feature = "hardware", windows))]
+        match zvidlib_hardware::windows_mf::create_h264(configuration, limits, &_record) {
+            Ok(decoder) => return Ok(decoder),
+            Err(error) => hardware_errors.push(format!("Media Foundation: {}", error.message())),
+        }
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        match zvidlib_hardware::videotoolbox::create_h264(configuration, limits, &_record) {
+            Ok(decoder) => return Ok(decoder),
+            Err(error) => hardware_errors.push(format!("VideoToolbox: {}", error.message())),
+        }
+        if configuration.hardware == HardwarePreference::Prefer {
+            return zvidlib_h264::create_video_decoder(configuration, limits);
+        }
+        let detail = if hardware_errors.is_empty() {
+            "no accelerated backend exists for this target".to_owned()
+        } else {
+            hardware_errors.join("; ")
+        };
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("hardware H.264 decoding is unavailable ({detail})"),
+        ))
+    }
+}
+
+/// Why a configuration is refused before any backend is asked.
+enum Rejection {
+    Codec,
+    Profile,
+    Configuration(Error),
+}
+
+/// Checks everything about `configuration` but the host's hardware, returning its `avcC` record.
+fn validate(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+) -> std::result::Result<AvcConfigurationRecord, Rejection> {
+    if configuration.codec != Codec::H264 {
+        return Err(Rejection::Codec);
+    }
+    if !matches!(
+        configuration.profile,
+        CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
+    ) {
+        return Err(Rejection::Profile);
+    }
+    let invalid =
+        |message: &str| Rejection::Configuration(Error::new(ErrorKind::InvalidInput, message));
+    if configuration.output_format != PixelFormat::Rgba8 {
+        return Err(invalid("native H.264 decoding outputs RGBA8"));
+    }
+    if configuration.color_range != ColorRange::Limited {
+        return Err(invalid(
+            "native H.264 RGBA output requires limited-range input",
+        ));
+    }
+    if configuration.configuration.len() as u64 > limits.max_allocation_bytes {
+        return Err(Rejection::Configuration(Error::new(
+            ErrorKind::ResourceLimit,
+            "H.264 configuration exceeds the allocation limit",
+        )));
+    }
+    let record = AvcConfigurationRecord::parse(&configuration.configuration)
+        .map_err(Rejection::Configuration)?;
+    // A decoder opened for a lower profile does not take a stream of a higher one: Main does not
+    // decode High's 8x8 transforms, and Baseline does not decode B-slices or CABAC.
+    let allowed = match configuration.profile {
+        CodecProfile::H264Baseline => record.profile_idc == 66,
+        CodecProfile::H264Main => matches!(record.profile_idc, 66 | 77),
+        _ => matches!(record.profile_idc, 66 | 77 | 100),
+    };
+    if !allowed || !record.is_8bit_420() {
+        return Err(Rejection::Configuration(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "native H.264 decoder requires an 8-bit 4:2:0 avcC configuration within the {:?} profile",
+                configuration.profile
+            ),
+        )));
+    }
+    Ok(record)
+}
+
+fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
+    // The probes for the backends this target builds, in preference order.
+    let backends: &[fn(VideoDimensions) -> bool] = &[
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        zvidlib_hardware::nvdec::is_h264_available,
+        #[cfg(all(feature = "hardware", windows))]
+        zvidlib_hardware::windows_mf::is_h264_available,
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        zvidlib_hardware::videotoolbox::is_h264_available,
+    ];
+    backends
+        .iter()
+        .any(|is_available| is_available(_configuration.coded_dimensions))
+}
+
+#[cfg(test)]
+mod tests;

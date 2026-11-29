@@ -9,7 +9,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.47"
 license = "MIT"
 edition = "2024"
 rust-version = "1.85"
@@ -18,29 +18,32 @@ keywords = ["video", "audio", "webassembly", "webgl", "mp4"]
 categories = ["multimedia", "wasm"]
 
 [workspace.dependencies]
-zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.0" }
-zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.0" }
-zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.0" }
-zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.0" }
-zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.0" }
-zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.0" }
-zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.0" }
-zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.0" }
-zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.0" }
-zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.0" }
-zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.0", default-features = false }
-zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.0", default-features = false }
-zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.0", default-features = false }
-zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.0" }
-zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.0", default-features = false }
-zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.0", default-features = false }
-zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.0" }
-zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.0" }
-zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.0" }
-zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.0" }
-zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.0" }
-zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.0" }
-zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.0" }
+zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.47" }
+zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.47" }
+zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.47" }
+zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.47" }
+zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.47" }
+zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.47" }
+zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.47" }
+zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.47" }
+zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.47" }
+zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.47" }
+zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.47", default-features = false }
+zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.47", default-features = false }
+zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.47", default-features = false }
+zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.47" }
+zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.47", default-features = false }
+zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.47" }
+zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.47", default-features = false }
+zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.47", default-features = false }
+zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.47" }
+zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.47" }
+zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.47" }
+zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.47" }
+zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.47" }
+zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.47" }
+zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.47" }
+zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.47" }
 
 criterion = { version = "0.7", features = ["html_reports"] }
 opus-pure = "0.2.2"
@@ -156,6 +159,11 @@ path = "tests/native_aac_decoder.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "native_he_aac_decoder"
+path = "tests/native_he_aac_decoder.rs"
+required-features = ["aac-decoder"]
+
+[[test]]
 name = "on_demand_audio_packet_provider"
 path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
@@ -164,6 +172,16 @@ required-features = ["aac-decoder"]
 name = "software_aac_encoder"
 path = "tests/software_aac_encoder.rs"
 required-features = ["aac-decoder", "aac-encoder"]
+
+[[test]]
+name = "native_h264_encoder"
+path = "tests/native_h264_encoder.rs"
+required-features = ["h264-encoder", "aac-encoder"]
+
+[[test]]
+name = "native_h264_software_encoder"
+path = "tests/native_h264_software_encoder.rs"
+required-features = ["h264-encoder", "opus-encoder"]
 
 [[test]]
 name = "native_aac_encoder"
@@ -214,9 +232,10 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
+h264 = ["h264-decoder", "h264-encoder"]
 av1 = ["av1-decoder", "av1-encoder"]
 vp8 = ["vp8-decoder", "vp8-encoder"]
 vp9 = ["vp9-decoder", "vp9-encoder"]
@@ -229,6 +248,7 @@ aac = ["aac-decoder", "aac-encoder"]
 # directions (VP8, Opus), both features enable it. The containers, the shared
 # core and the codec syntax crates they write configuration records with are
 # built in every configuration.
+h264-decoder = ["dep:zvidlib-h264-decoder"]
 av1-decoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-decoder"]
 av1-encoder = ["dep:zvidlib-av1", "dep:zvidlib-av1-encoder"]
 vp8-decoder = ["dep:zvidlib-vp8"]
@@ -237,6 +257,10 @@ vp9-decoder = ["dep:zvidlib-vp9-decoder"]
 vp9-encoder = ["dep:zvidlib-vp9-encoder"]
 hevc-decoder = ["dep:zvidlib-hevc-decoder"]
 hevc-encoder = ["dep:zvidlib-hevc-encoder"]
+# H.264 encoding: the platform encoders (VideoToolbox on macOS, Media
+# Foundation on Windows) under `hardware`, then the pure-Rust Constrained
+# Baseline encoder, which also builds for WebAssembly.
+h264-encoder = ["dep:zvidlib-h264-encoder", "dep:zvidlib-hardware"]
 opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
@@ -248,6 +272,7 @@ aac-decoder = [
     "dep:zvidlib-aac-encoder",
     "dep:symphonia-codec-aac",
     "dep:symphonia-core",
+    "dep:rusty_aac",
     "dep:windows",
 ]
 aac-encoder = ["dep:zvidlib-aac-encoder"]
@@ -256,6 +281,7 @@ aac-encoder = ["dep:zvidlib-aac-encoder"]
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
 # `Prefer` falls back to software as it does on a host with no backend.
 hardware = [
+    "zvidlib-h264-decoder?/hardware",
     "zvidlib-vp8?/hardware",
     "zvidlib-vp9-decoder?/hardware",
     "zvidlib-vp9-encoder?/hardware",
@@ -289,8 +315,11 @@ zvidlib-hevc-syntax = { workspace = true }
 zvidlib-vp8 = { workspace = true, optional = true }
 zvidlib-vp9-decoder = { workspace = true, optional = true }
 zvidlib-vp9-encoder = { workspace = true, optional = true }
+zvidlib-h264-decoder = { workspace = true, optional = true }
 zvidlib-hevc-decoder = { workspace = true, optional = true }
 zvidlib-hevc-encoder = { workspace = true, optional = true }
+zvidlib-h264-encoder = { workspace = true, optional = true }
+zvidlib-hardware = { workspace = true, optional = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-opus = { workspace = true, optional = true }
 zvidlib-vorbis-syntax = { workspace = true }
@@ -328,6 +357,10 @@ web-sys = { version = "0.3.104", optional = true, features = [
     "AudioScheduledSourceNode",
     "BaseAudioContext",
     "Blob",
+    # Cropping a WebCodecs H.264 frame its decoder returned at the
+    # macroblock-aligned size (issue #709).
+    "DomRectInit",
+    "DomRectReadOnly",
     "EncodedAudioChunk",
     "EncodedAudioChunkInit",
     "EncodedAudioChunkMetadata",
@@ -379,6 +412,12 @@ cpal = "0.15.3"
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "macos", windows)))'.dependencies]
 symphonia-codec-aac = { version = "0.5.5", optional = true }
 symphonia-core = { workspace = true, optional = true }
+
+# HE-AAC decoding everywhere but macOS, whose AudioToolbox decodes it: Symphonia
+# has no SBR or parametric stereo, and Media Foundation's decoder cannot be
+# driven one access unit at a time (issue #702). Its SIMD kernels are left out.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "macos")))'.dependencies]
+rusty_aac = { version = "2.3.0", default-features = false, optional = true }
 
 # The AAC decoder's Media Foundation backend.
 [target.'cfg(windows)'.dependencies]

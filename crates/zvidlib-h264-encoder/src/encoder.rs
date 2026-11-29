@@ -1,0 +1,916 @@
+//! The native H.264 encoder backend, registered as a [`VideoEncoderFactory`].
+
+use crate::frame::{FrameEncoder, Picture, PictureType};
+use crate::params::{MAX_FRAME_MACROBLOCKS, StreamParameters, level_idc};
+use zvidlib_color::colorconv;
+use zvidlib_core::{
+    Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
+    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
+    Limits, Orientation, PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderConfig,
+    VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
+};
+
+/// The quantizer an empty configuration encodes at: visually close to the
+/// source at a moderate bit rate.
+const DEFAULT_QP: u8 = 26;
+
+/// B pictures between consecutive anchors of a Main stream.
+const B_PICTURES: usize = 2;
+
+/// How many steps coarser B pictures are quantized than anchors: nothing
+/// predicts from them, so their bits are better spent on the anchors.
+const B_QP_OFFSET: u8 = 2;
+
+/// The widest or tallest picture any level allows: `sqrt(8 * MaxFS)`
+/// macroblocks at level 6.2, rounded down.
+const MAX_DIMENSION: u32 = 1055 * 16;
+
+const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is empty (the default \
+     quality), one QP byte from 0 to 51, or four big-endian bytes of target bits a second \
+     optionally followed by four big-endian bytes of keyframe interval in frames";
+
+/// Returns the native H.264 encoder backend.
+///
+/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`]
+/// or [`CodecProfile::H264Main`] and limited-range [`PixelFormat::Rgba8`] or
+/// [`PixelFormat::Bgra8`] CPU frames of even dimensions up to 16880 pixels a
+/// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
+/// or bottom-up. It emits one four-byte length-prefixed slice NAL unit per
+/// sample, with the sequence and picture parameter sets in the `avcC` box of
+/// [`EncoderConfig::decoder_config`], ready for `crate::mp4::Mp4Muxer`'s
+/// `avc1` track. Frames are converted to YCbCr with the BT.601 matrix, which
+/// the stream signals.
+///
+/// Baseline configurations get a Constrained Baseline stream with CAVLC
+/// entropy coding, which every H.264 decoder plays, coded in the order frames
+/// are given, so every sample's decode and presentation times are equal.
+/// Main configurations get a Main stream entropy coded with CABAC, which
+/// costs fewer bits at the same quality, with two B pictures between
+/// consecutive anchor (I or P) pictures: each anchor is coded before the B pictures shown ahead of it,
+/// so samples come out in decoding order. Their decode times count up one
+/// frame duration a sample from zero and their presentation times are the
+/// input frames' own, so the MP4 muxer writes a `ctts` box of signed
+/// composition offsets and the track starts at time zero, alongside its
+/// audio. A Main encoder holds up to two frames back until the anchor after
+/// them arrives, a key frame starts, or [`VideoEncoder::finish`].
+///
+/// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
+/// coding, IDR key frames of intra macroblocks, each predicted as one 16x16
+/// block or as sixteen 4x4 blocks in nine directions, whichever costs less in
+/// rate and distortion, P pictures predicted from the previous anchor, and B
+/// pictures predicted from the anchors either side, with skipped macroblocks,
+/// spatial direct prediction, 16x16 partitions with quarter-sample motion
+/// compensation from either anchor or both, and intra macroblocks where they
+/// are cheaper. The in-loop deblocking filter is on, and the encoder filters
+/// its own reconstruction the same way, so decoders reconstruct exactly the
+/// pictures the encoder predicts from.
+///
+/// [`VideoEncoderConfig::configuration`] selects the operating point, as for
+/// the native VP8 encoder:
+///
+/// * empty: a fixed quantizer (QP 26) giving good quality at a moderate bit
+///   rate;
+/// * one byte: a fixed QP from 0 (finest) to 51 (coarsest);
+/// * four big-endian bytes: a target bit rate in bits a second, which the
+///   encoder meets on average by adjusting the quantizer from frame to frame;
+/// * eight big-endian bytes: a target bit rate followed by a keyframe interval
+///   in frames.
+///
+/// Without an explicit interval a key frame starts every second, rounded up
+/// to a whole frame.
+///
+/// This is the last fallback of zvidlib's H.264 encoder factory, after the
+/// platform encoders, and the whole factory in WebAssembly builds. On its own
+/// it always runs in software: `Prefer` and `Avoid` select it, and `Require`
+/// reports [`CodecSupport::HardwareUnavailable`]. Like the other software
+/// encoders it runs on the calling thread.
+pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
+    H264EncoderFactory
+}
+
+struct H264EncoderFactory;
+
+/// How the encoder chooses each frame's quantizer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperatingPoint {
+    FixedQp(u8),
+    TargetBitrate {
+        bits_per_second: u32,
+        /// Zero for the default interval.
+        keyframe_interval: u32,
+    },
+}
+
+fn parse_operating_point(configuration: &[u8]) -> Option<OperatingPoint> {
+    let bitrate = |bytes: [u8; 4], keyframe_interval: u32| match u32::from_be_bytes(bytes) {
+        0 => None,
+        bits_per_second => Some(OperatingPoint::TargetBitrate {
+            bits_per_second,
+            keyframe_interval,
+        }),
+    };
+    match *configuration {
+        [] => Some(OperatingPoint::FixedQp(DEFAULT_QP)),
+        [qp] if qp <= 51 => Some(OperatingPoint::FixedQp(qp)),
+        [a, b, c, d] => bitrate([a, b, c, d], 0),
+        [a, b, c, d, e, f, g, h] => bitrate([a, b, c, d], u32::from_be_bytes([e, f, g, h])),
+        _ => None,
+    }
+}
+
+fn invalid(reason: &str) -> CodecSupport {
+    CodecSupport::InvalidConfiguration {
+        reason: reason.into(),
+    }
+}
+
+impl VideoEncoderFactory for H264EncoderFactory {
+    fn capability(&self, c: &VideoEncoderConfig) -> CodecSupport {
+        if c.codec != Codec::H264 {
+            return CodecSupport::UnsupportedCodec;
+        }
+        if !matches!(
+            c.profile,
+            CodecProfile::H264Baseline | CodecProfile::H264Main
+        ) {
+            return CodecSupport::UnsupportedProfile;
+        }
+        if c.hardware == HardwarePreference::Require {
+            return CodecSupport::HardwareUnavailable;
+        }
+        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+            return invalid("native H.264 encoding requires RGBA8 or BGRA8 input");
+        }
+        if c.color_range != ColorRange::Limited {
+            return invalid("native H.264 encoding requires limited-range input");
+        }
+        let dimensions = c.coded_dimensions;
+        if dimensions.width == 0 || dimensions.height == 0 {
+            return invalid("H.264 coded dimensions must be nonzero");
+        }
+        if dimensions.width % 2 != 0 || dimensions.height % 2 != 0 {
+            return invalid("4:2:0 H.264 frames must have even dimensions");
+        }
+        if dimensions.width > MAX_DIMENSION || dimensions.height > MAX_DIMENSION {
+            return invalid("H.264 frames are at most 16880 pixels wide and high");
+        }
+        let macroblocks =
+            u64::from(dimensions.width.div_ceil(16)) * u64::from(dimensions.height.div_ceil(16));
+        if macroblocks > MAX_FRAME_MACROBLOCKS {
+            return invalid("H.264 frames are at most 139264 macroblocks");
+        }
+        if c.timescale == 0 || c.frame_duration == 0 {
+            return invalid("H.264 timescale and frame duration must be nonzero");
+        }
+        if parse_operating_point(&c.configuration).is_none() {
+            return invalid(CONFIGURATION_HELP);
+        }
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        }
+    }
+
+    fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        match self.capability(c) {
+            CodecSupport::Supported { .. } => {}
+            CodecSupport::UnsupportedCodec => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "native H.264 encoder requires H.264",
+                ));
+            }
+            CodecSupport::UnsupportedProfile => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "native H.264 encoder requires the Baseline or Main profile",
+                ));
+            }
+            CodecSupport::HardwareUnavailable => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "hardware H.264 encoding is unavailable; the native H.264 encoder is \
+                     software-only",
+                ));
+            }
+            CodecSupport::InvalidConfiguration { reason } => {
+                return Err(Error::new(ErrorKind::InvalidInput, reason));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "native H.264 encoder does not support this configuration",
+                ));
+            }
+        }
+        let dimensions = c.coded_dimensions;
+        if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
+            return Err(Error::new(
+                ErrorKind::ResourceLimit,
+                "H.264 dimensions exceed the configured limits",
+            ));
+        }
+        let mb_width = dimensions.width.div_ceil(16);
+        let mb_height = dimensions.height.div_ceil(16);
+        let main = c.profile == CodecProfile::H264Main;
+        // The source, the picture being coded and the reference, each 4:2:0;
+        // Main also holds a second reference and the frames waiting for the
+        // anchor after them.
+        let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * 384;
+        let frames = if main { 4 + B_PICTURES as u64 } else { 3 };
+        if frame_bytes.saturating_mul(frames) > limits.max_allocation_bytes {
+            return Err(Error::new(
+                ErrorKind::ResourceLimit,
+                "H.264 frame exceeds the allocation limit",
+            ));
+        }
+        let operating_point =
+            parse_operating_point(&c.configuration).expect("capability checked the configuration");
+        let frames_per_second = f64::from(c.timescale) / f64::from(c.frame_duration);
+        let (rate, keyframe_interval, target) = match operating_point {
+            OperatingPoint::FixedQp(qp) => (RateControl::Fixed(qp), 0, None),
+            OperatingPoint::TargetBitrate {
+                bits_per_second,
+                keyframe_interval,
+            } => (
+                RateControl::target(
+                    bits_per_second,
+                    c.timescale,
+                    c.frame_duration,
+                    u64::from(dimensions.width) * u64::from(dimensions.height),
+                ),
+                keyframe_interval,
+                Some(bits_per_second),
+            ),
+        };
+        let keyframe_interval = match keyframe_interval {
+            // One second, rounded up to a whole frame.
+            0 => c.timescale.div_ceil(c.frame_duration).max(1),
+            frames => frames,
+        };
+        let parameters = StreamParameters {
+            width: dimensions.width,
+            height: dimensions.height,
+            level_idc: level_idc(
+                u64::from(mb_width),
+                u64::from(mb_height),
+                frames_per_second,
+                target,
+            ),
+            cabac: main,
+            b_pictures: main,
+        };
+        Ok(Box::new(H264Encoder {
+            declared: EncoderConfig {
+                codec: Codec::H264,
+                timescale: c.timescale,
+                decoder_config: parameters.avcc_box(),
+            },
+            format: VideoEncoderFormat {
+                dimensions,
+                pixel_format: c.input_format,
+            },
+            color_range: c.color_range,
+            frame_duration: c.frame_duration,
+            limits: *limits,
+            next_index: 0,
+            next_decode: 0,
+            finished: false,
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main)
+                .with_level(parameters.level_idc),
+            main,
+            pending: Vec::new(),
+            rate,
+            keyframe_interval: u64::from(keyframe_interval),
+        }))
+    }
+}
+
+/// The quantizer each frame is coded at.
+#[derive(Clone, Copy, Debug)]
+enum RateControl {
+    Fixed(u8),
+    /// Steers QP towards `target_bits` a frame, carrying the accumulated
+    /// surplus or deficit in `buffer` so the average converges.
+    Target {
+        target_bits: f64,
+        qp: f64,
+        buffer: f64,
+    },
+}
+
+impl RateControl {
+    fn target(bits_per_second: u32, timescale: u32, frame_duration: u32, pixels: u64) -> Self {
+        let target_bits =
+            f64::from(bits_per_second) * f64::from(frame_duration) / f64::from(timescale);
+        let bits_per_pixel = target_bits / pixels.max(1) as f64;
+        // A starting QP from the budget, which the feedback then corrects
+        // within a few frames: each six steps of QP halve the bits.
+        let qp = (30.0 - 6.0 * (bits_per_pixel / 0.1).log2()).clamp(10.0, 51.0);
+        Self::Target {
+            target_bits: target_bits.max(1.0),
+            qp,
+            buffer: 0.0,
+        }
+    }
+
+    fn qp(&self) -> u8 {
+        match *self {
+            Self::Fixed(qp) => qp,
+            Self::Target { qp, .. } => qp.round().clamp(0.0, 51.0) as u8,
+        }
+    }
+
+    fn update(&mut self, bytes: usize, kind: PictureType, frames_per_second: f64) {
+        let Self::Target {
+            target_bits,
+            qp,
+            buffer,
+        } = self
+        else {
+            return;
+        };
+        let bits = (bytes * 8) as f64;
+        // Hold at most two seconds of surplus or deficit.
+        let limit = *target_bits * frames_per_second.max(1.0) * 2.0;
+        *buffer = (*buffer + bits - *target_bits).clamp(-limit, limit);
+        // A key frame is expected to cost several inter frames, and a B
+        // picture less than a P picture; judging the quantizer by their sizes
+        // alone would starve the frames after a key frame and swing it
+        // between anchors and B pictures.
+        let observed = match kind {
+            PictureType::Idr => bits / 4.0,
+            PictureType::P => bits,
+            PictureType::B => bits * 1.5,
+        };
+        let ratio = ((observed + *buffer * 0.1) / *target_bits).max(1.0 / 64.0);
+        *qp = (*qp + (3.0 * ratio.log2()).clamp(-4.0, 4.0)).clamp(0.0, 51.0);
+    }
+}
+
+struct H264Encoder {
+    declared: EncoderConfig,
+    format: VideoEncoderFormat,
+    color_range: ColorRange,
+    frame_duration: u32,
+    limits: Limits,
+    next_index: u64,
+    /// The decoding position of the next coded picture.
+    next_decode: u64,
+    finished: bool,
+    frames: FrameEncoder,
+    main: bool,
+    /// Input frames of a Main stream waiting for the anchor after them, with
+    /// their indexes.
+    pending: Vec<(u64, Picture)>,
+    rate: RateControl,
+    keyframe_interval: u64,
+}
+
+impl VideoEncoder for H264Encoder {
+    fn config(&self) -> &EncoderConfig {
+        &self.declared
+    }
+
+    fn format(&self) -> VideoEncoderFormat {
+        self.format
+    }
+
+    fn encode<'a>(
+        &'a mut self,
+        index: FrameIndex,
+        frame: FrameSource<'a>,
+    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
+        Box::pin(async move { self.encode_frame(index, frame) })
+    }
+
+    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
+        Box::pin(async move {
+            if self.finished {
+                return Ok(Vec::new());
+            }
+            self.finished = true;
+            let order = self.flush();
+            self.code_all(order)
+        })
+    }
+}
+
+impl H264Encoder {
+    fn encode_frame(
+        &mut self,
+        index: FrameIndex,
+        source: FrameSource<'_>,
+    ) -> Result<Vec<EncodedSample>> {
+        if self.finished {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "cannot encode H.264 frames after finish",
+            ));
+        }
+        if index.0 != self.next_index {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "H.264 input frame indexes must be zero-based and consecutive",
+            ));
+        }
+        let FrameSource::Cpu(source) = source else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the native H.264 encoder requires CPU frames",
+            ));
+        };
+        let frame = source.frame;
+        if frame.dimensions != self.format.dimensions
+            || frame.pixel_format != self.format.pixel_format
+            || frame.color_range != self.color_range
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "H.264 input frame does not match the configured dimensions, format, and range",
+            ));
+        }
+        let picture = source_picture(frame, source.orientation)?;
+        self.next_index += 1;
+
+        let mut order = Vec::new();
+        if index.0 % self.keyframe_interval == 0 {
+            // Frames waiting for an anchor take the last one before the key
+            // frame: B pictures never predict across an IDR picture.
+            order = self.flush();
+            order.push((index.0, picture, PictureType::Idr));
+        } else if !self.main {
+            order.push((index.0, picture, PictureType::P));
+        } else {
+            self.pending.push((index.0, picture));
+            if self.pending.len() > B_PICTURES {
+                order = self.flush();
+            }
+        }
+        self.code_all(order)
+    }
+
+    /// The waiting frames in coding order: the last as a P picture, then the
+    /// others as the B pictures before it.
+    fn flush(&mut self) -> Vec<(u64, Picture, PictureType)> {
+        let mut pending = std::mem::take(&mut self.pending);
+        let Some((index, anchor)) = pending.pop() else {
+            return Vec::new();
+        };
+        let mut order = vec![(index, anchor, PictureType::P)];
+        order.extend(
+            pending
+                .into_iter()
+                .map(|(index, picture)| (index, picture, PictureType::B)),
+        );
+        order
+    }
+
+    fn code_all(&mut self, order: Vec<(u64, Picture, PictureType)>) -> Result<Vec<EncodedSample>> {
+        order
+            .into_iter()
+            .map(|(index, picture, kind)| self.code(index, &picture, kind))
+            .collect()
+    }
+
+    /// Codes input frame `index` as the next sample in decoding order.
+    fn code(&mut self, index: u64, picture: &Picture, kind: PictureType) -> Result<EncodedSample> {
+        let qp = match kind {
+            PictureType::B => (self.rate.qp() + B_QP_OFFSET).min(51),
+            _ => self.rate.qp(),
+        };
+        let (nal, kind) = self.frames.encode(picture, kind, index, qp);
+        let mut data = Vec::with_capacity(nal.len() + 4);
+        data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        data.extend_from_slice(&nal);
+        if data.len() as u64 > self.limits.max_allocation_bytes {
+            return Err(Error::new(
+                ErrorKind::ResourceLimit,
+                "encoded H.264 frame exceeds the configured allocation limit",
+            ));
+        }
+        let frames_per_second = f64::from(self.declared.timescale) / f64::from(self.frame_duration);
+        self.rate.update(data.len(), kind, frames_per_second);
+
+        let timestamp = |position: u64| {
+            i64::try_from(position)
+                .ok()
+                .and_then(|value| value.checked_mul(i64::from(self.frame_duration)))
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "H.264 timestamp overflow"))
+        };
+        let (dts, pts) = (timestamp(self.next_decode)?, timestamp(index)?);
+        self.next_decode += 1;
+        Ok(EncodedSample {
+            data,
+            dts,
+            pts,
+            duration: self.frame_duration,
+            is_sync: kind == PictureType::Idr,
+            dependency: match kind {
+                PictureType::Idr => SampleDependency::INDEPENDENT,
+                PictureType::P => SampleDependency::DEPENDENT,
+                // Nothing predicts from a B picture.
+                PictureType::B => SampleDependency {
+                    is_depended_on: 2,
+                    ..SampleDependency::DEPENDENT
+                },
+            },
+        })
+    }
+}
+
+/// Converts an `Rgba8` or `Bgra8` frame to a BT.601 limited-range 4:2:0
+/// picture of whole macroblocks, padded by repeating the last column and row.
+fn source_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Picture> {
+    let width = frame.dimensions.width as usize;
+    let height = frame.dimensions.height as usize;
+    let plane = frame
+        .planes
+        .first()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "H.264 input requires one plane"))?;
+    let row_bytes = width * 4;
+    if plane.stride < row_bytes || plane.data.len() < plane.stride * (height - 1) + row_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "H.264 input plane is smaller than its stride and dimensions",
+        ));
+    }
+    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let (padded_width, padded_height) = (picture.y.width, picture.y.height);
+    let bgra = frame.pixel_format == PixelFormat::Bgra8;
+    // One padded RGBA row of the source, for row `y` of the padded picture.
+    let fill_row = |y: usize, row: &mut [u8]| {
+        let y = y.min(height - 1);
+        let stored = match orientation {
+            Orientation::TopLeft => y,
+            Orientation::BottomLeft => height - 1 - y,
+        };
+        let start = stored * plane.stride;
+        row[..row_bytes].copy_from_slice(&plane.data[start..start + row_bytes]);
+        if bgra {
+            for pixel in row[..row_bytes].chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        let (filled, rest) = row.split_at_mut(row_bytes);
+        let last = &filled[row_bytes - 4..];
+        for pixel in rest.chunks_exact_mut(4) {
+            pixel.copy_from_slice(last);
+        }
+    };
+    let Picture { y: luma, cb, cr } = &mut picture;
+    let mut top = vec![0u8; padded_width * 4];
+    let mut bottom = vec![0u8; padded_width * 4];
+    let chroma_width = padded_width / 2;
+    for pair in 0..padded_height / 2 {
+        fill_row(pair * 2, &mut top);
+        fill_row(pair * 2 + 1, &mut bottom);
+        let y = pair * 2 * padded_width;
+        colorconv::luma_row(&top, &mut luma.data[y..y + padded_width]);
+        colorconv::luma_row(
+            &bottom,
+            &mut luma.data[y + padded_width..y + 2 * padded_width],
+        );
+        let c = pair * chroma_width;
+        colorconv::chroma_row_pair(
+            &top,
+            &bottom,
+            &mut cb.data[c..c + chroma_width],
+            &mut cr.data[c..c + chroma_width],
+        );
+    }
+    Ok(picture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    use zvidlib_core::{CpuFrameSource, Plane as FramePlane, VideoDimensions};
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = pin!(future);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    fn configuration(width: u32, height: u32, configuration: Vec<u8>) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            codec: Codec::H264,
+            profile: CodecProfile::H264Baseline,
+            coded_dimensions: VideoDimensions { width, height },
+            input_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            timescale: 30,
+            frame_duration: 1,
+            configuration,
+        }
+    }
+
+    /// A moving textured frame in RGBA, or BGRA when `bgra`, stored bottom-up
+    /// when `bottom_up`.
+    fn frame(width: u32, height: u32, index: u32, bgra: bool, bottom_up: bool) -> VideoFrame {
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let stored = if bottom_up { height - 1 - y } else { y };
+                let at = ((stored * width + x) * 4) as usize;
+                let shifted = x + index * 3;
+                let (r, g, b) = (
+                    (shifted * 255 / (width + 90)) as u8,
+                    (y * 255 / height) as u8,
+                    ((shifted / 4 + y / 4) % 2 * 60 + 80) as u8,
+                );
+                let pixel = if bgra { [b, g, r, 255] } else { [r, g, b, 255] };
+                data[at..at + 4].copy_from_slice(&pixel);
+            }
+        }
+        VideoFrame::new(
+            VideoDimensions { width, height },
+            if bgra {
+                PixelFormat::Bgra8
+            } else {
+                PixelFormat::Rgba8
+            },
+            ColorRange::Limited,
+            vec![FramePlane {
+                data,
+                stride: (width * 4) as usize,
+            }],
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn encode_all(
+        config: &VideoEncoderConfig,
+        frames: u32,
+        bgra: bool,
+        bottom_up: bool,
+    ) -> Vec<EncodedSample> {
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(config, &Limits::default())
+            .unwrap();
+        let (width, height) = (
+            config.coded_dimensions.width,
+            config.coded_dimensions.height,
+        );
+        let mut samples = Vec::new();
+        for index in 0..frames {
+            let frame = frame(width, height, index, bgra, bottom_up);
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: if bottom_up {
+                    Orientation::BottomLeft
+                } else {
+                    Orientation::TopLeft
+                },
+            });
+            samples.extend(block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap());
+        }
+        samples.extend(block_on(encoder.finish()).unwrap());
+        samples
+    }
+
+    #[test]
+    fn capability_reports_what_the_encoder_takes() {
+        let factory = native_h264_video_encoder_factory();
+        let supported = CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        };
+        assert_eq!(
+            factory.capability(&configuration(64, 48, vec![])),
+            supported
+        );
+        let mut prefer = configuration(64, 48, vec![30]);
+        prefer.hardware = HardwarePreference::Prefer;
+        assert_eq!(factory.capability(&prefer), supported);
+
+        let mut c = configuration(64, 48, vec![]);
+        c.hardware = HardwarePreference::Require;
+        assert_eq!(factory.capability(&c), CodecSupport::HardwareUnavailable);
+        let mut c = configuration(64, 48, vec![]);
+        c.codec = Codec::Hevc;
+        assert_eq!(factory.capability(&c), CodecSupport::UnsupportedCodec);
+        let mut main = configuration(64, 48, vec![]);
+        main.profile = CodecProfile::H264Main;
+        assert_eq!(factory.capability(&main), supported);
+        let mut c = configuration(64, 48, vec![]);
+        c.profile = CodecProfile::H264High;
+        assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
+
+        let invalid = |c: &VideoEncoderConfig| {
+            matches!(
+                factory.capability(c),
+                CodecSupport::InvalidConfiguration { .. }
+            )
+        };
+        assert!(invalid(&configuration(63, 48, vec![])), "odd width");
+        assert!(invalid(&configuration(64, 0, vec![])), "zero height");
+        assert!(invalid(&configuration(16_896, 16, vec![])), "too wide");
+        assert!(invalid(&configuration(64, 48, vec![52])), "QP beyond 51");
+        assert!(
+            invalid(&configuration(64, 48, vec![0, 0, 0, 0])),
+            "zero bit rate"
+        );
+        assert!(invalid(&configuration(64, 48, vec![1, 2])), "two bytes");
+        let mut c = configuration(64, 48, vec![]);
+        c.input_format = PixelFormat::Gray8;
+        assert!(invalid(&c), "gray input");
+        let mut c = configuration(64, 48, vec![]);
+        c.color_range = ColorRange::Full;
+        assert!(invalid(&c), "full range");
+        let mut c = configuration(64, 48, vec![]);
+        c.frame_duration = 0;
+        assert!(invalid(&c), "zero frame duration");
+
+        let error = factory
+            .create(&configuration(63, 48, vec![]), &Limits::default())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn samples_are_length_prefixed_slices_with_key_frames_each_second() {
+        let samples = encode_all(&configuration(48, 32, vec![]), 61, false, false);
+        assert_eq!(samples.len(), 61);
+        for (index, sample) in samples.iter().enumerate() {
+            let length = u32::from_be_bytes(sample.data[..4].try_into().unwrap()) as usize;
+            assert_eq!(length + 4, sample.data.len(), "one NAL unit per sample");
+            let key = index % 30 == 0;
+            assert_eq!(sample.is_sync, key, "frame {index}");
+            assert_eq!(sample.data[4] & 0x1F, if key { 5 } else { 1 });
+            assert_eq!(sample.dts, index as i64);
+            assert_eq!(sample.pts, sample.dts);
+            assert_eq!(sample.duration, 1);
+        }
+        // An explicit keyframe interval of 7 frames.
+        let mut interval = 8_000u32.to_be_bytes().to_vec();
+        interval.extend_from_slice(&7u32.to_be_bytes());
+        let samples = encode_all(&configuration(48, 32, interval), 15, false, false);
+        let keys: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_sync.then_some(i))
+            .collect();
+        assert_eq!(keys, [0, 7, 14]);
+    }
+
+    #[test]
+    fn the_main_profile_declares_main_and_spends_fewer_bits() {
+        let baseline = configuration(64, 48, vec![26]);
+        let mut main = baseline.clone();
+        main.profile = CodecProfile::H264Main;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&main, &Limits::default())
+            .unwrap();
+        assert_eq!(&encoder.config().decoder_config[8..11], &[1, 77, 0x40]);
+        let size = |config: &VideoEncoderConfig| -> usize {
+            encode_all(config, 10, false, false)
+                .iter()
+                .map(|s| s.data.len())
+                .sum()
+        };
+        let (cavlc, cabac) = (size(&baseline), size(&main));
+        assert!(cabac < cavlc, "CABAC {cabac} bytes, CAVLC {cavlc}");
+    }
+
+    #[test]
+    fn main_samples_come_in_decoding_order_with_b_pictures_between_anchors() {
+        // Key frames every 8 frames, 19 frames: each GOP's last frame and the
+        // stream's last two have no anchor after them within their GOP.
+        let mut interval = 400_000u32.to_be_bytes().to_vec();
+        interval.extend_from_slice(&8u32.to_be_bytes());
+        let mut config = configuration(48, 32, interval);
+        config.profile = CodecProfile::H264Main;
+        let decoder_config = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap()
+            .config()
+            .decoder_config
+            .clone();
+        assert_eq!(&decoder_config[8..11], &[1, 77, 0x40], "Main profile");
+        let samples = encode_all(&config, 19, false, false);
+        let order: Vec<i64> = samples.iter().map(|s| s.pts).collect();
+        assert_eq!(
+            order,
+            [
+                0, 3, 1, 2, 6, 4, 5, 7, 8, 11, 9, 10, 14, 12, 13, 15, 16, 18, 17
+            ]
+        );
+        for (position, sample) in samples.iter().enumerate() {
+            let pts = sample.pts;
+            assert_eq!(sample.dts, position as i64, "decode times count samples");
+            assert_eq!(sample.duration, 1);
+            let length = u32::from_be_bytes(sample.data[..4].try_into().unwrap()) as usize;
+            assert_eq!(length + 4, sample.data.len(), "one NAL unit per sample");
+            let header = sample.data[4];
+            let key = pts % 8 == 0;
+            assert_eq!(sample.is_sync, key, "frame {pts}");
+            assert_eq!(header & 0x1F, if key { 5 } else { 1 }, "frame {pts}");
+            // B pictures are the frames shown before the sample decoded
+            // ahead of them; they are not references.
+            let b = samples[..position].iter().any(|s| s.pts > pts);
+            assert_eq!(header >> 5 == 0, b, "frame {pts}: nal_ref_idc");
+            assert_eq!(sample.dependency.is_depended_on == 2, b, "frame {pts}");
+        }
+    }
+
+    #[test]
+    fn main_encoders_return_waiting_frames_on_finish() {
+        let mut config = configuration(32, 32, vec![]);
+        config.profile = CodecProfile::H264Main;
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let mut returned = Vec::new();
+        for index in 0..3 {
+            let frame = frame(32, 32, index, false, false);
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            });
+            let samples = block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap();
+            returned.push(samples.len());
+        }
+        assert_eq!(returned, [1, 0, 0], "frames 1 and 2 wait for an anchor");
+        let rest = block_on(encoder.finish()).unwrap();
+        let pts: Vec<i64> = rest.iter().map(|s| s.pts).collect();
+        assert_eq!(pts, [2, 1]);
+        assert!(block_on(encoder.finish()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bgra_and_bottom_up_frames_encode_like_top_down_rgba() {
+        let config = configuration(40, 24, vec![28]);
+        let reference = encode_all(&config, 3, false, false);
+        let mut bgra = config.clone();
+        bgra.input_format = PixelFormat::Bgra8;
+        assert_eq!(encode_all(&bgra, 3, true, false), reference);
+        assert_eq!(encode_all(&config, 3, false, true), reference);
+    }
+
+    #[test]
+    fn finer_quantizers_spend_more_bits() {
+        let size = |qp: u8| -> usize {
+            encode_all(&configuration(64, 48, vec![qp]), 4, false, false)
+                .iter()
+                .map(|s| s.data.len())
+                .sum()
+        };
+        let (fine, default, coarse) = (size(10), size(26), size(45));
+        assert!(
+            fine > default && default > coarse,
+            "{fine} {default} {coarse}"
+        );
+    }
+
+    #[test]
+    fn target_bitrate_is_met_on_average() {
+        // 160x96 at 30 frames a second for three seconds.
+        for bits_per_second in [100_000u32, 400_000] {
+            let config = configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+            let samples = encode_all(&config, 90, false, false);
+            let bits: usize = samples.iter().map(|s| s.data.len() * 8).sum();
+            let rate = bits as f64 / 3.0;
+            let ratio = rate / f64::from(bits_per_second);
+            assert!(
+                (0.6..1.5).contains(&ratio),
+                "{bits_per_second} b/s target produced {rate:.0} b/s"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_order_and_mismatched_frames() {
+        let config = configuration(32, 32, vec![]);
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let good = frame(32, 32, 0, false, false);
+        let source = |frame| {
+            FrameSource::Cpu(CpuFrameSource {
+                frame,
+                orientation: Orientation::TopLeft,
+            })
+        };
+        let error = block_on(encoder.encode(FrameIndex(1), source(&good))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let wrong_size = frame(48, 32, 0, false, false);
+        let error = block_on(encoder.encode(FrameIndex(0), source(&wrong_size))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        block_on(encoder.encode(FrameIndex(0), source(&good))).unwrap();
+        block_on(encoder.finish()).unwrap();
+        let error = block_on(encoder.encode(FrameIndex(1), source(&good))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidState);
+        assert_eq!(encoder.config().codec, Codec::H264);
+        assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
+    }
+}

@@ -31,8 +31,9 @@ jobs:
     name: Prepare the release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: main
           fetch-depth: 0
       - name: Select the release version
@@ -98,9 +99,16 @@ jobs:
             { print }
           ' CHANGELOG.md > "$RUNNER_TEMP/CHANGELOG.md"
           mv "$RUNNER_TEMP/CHANGELOG.md" CHANGELOG.md
+      # The checkout keeps no credentials (#699), so only this step gets the
+      # token, as the same authorization header `actions/checkout` would set.
       - name: Push the release commit and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git config "http.${GITHUB_SERVER_URL}/.extraheader" "AUTHORIZATION: basic ${auth}"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Cargo.toml CHANGELOG.md

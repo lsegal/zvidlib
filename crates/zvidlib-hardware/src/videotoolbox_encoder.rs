@@ -1,4 +1,4 @@
-//! macOS VideoToolbox hardware HEVC Main and VP9 profile 0 encoder.
+//! macOS VideoToolbox hardware HEVC Main, H.264 and VP9 profile 0 encoder.
 //!
 //! A `VTCompressionSession` that is required to be hardware-backed, in real-time mode, with frame
 //! reordering off so decode order is presentation order and every sample's DTS equals its PTS.
@@ -6,16 +6,17 @@
 //! `Bgra8` input and a byte swizzle for `Rgba8` - and VideoToolbox does the conversion to YCbCr on
 //! the media engine, so no CPU color conversion runs.
 //!
-//! # The `hvcC` has to exist before the first frame
+//! # The `hvcC` or `avcC` has to exist before the first frame
 //!
 //! [`VideoEncoder::config`] is read before any frame is written, and VideoToolbox only reveals the
 //! parameter sets it chose once it has encoded something. So creation encodes one black priming
-//! frame, one frame duration *before* the stream starts, and builds the `hvcC` from the parameter
-//! sets that frame came out with; its sample is discarded. Every caller frame is then submitted
+//! frame, one frame duration *before* the stream starts, and builds the `hvcC` (or for H.264 the
+//! `avcC`) from the parameter sets that frame came out with; its sample is discarded. Every caller frame is then submitted
 //! one frame duration later than its own timestamp, so the priming frame never collides with
 //! frame zero, and frame zero is forced to be a keyframe so the stream still opens on one. Any
-//! later sample that references a parameter set the `hvcC` does not declare is an error rather
-//! than a stream that would not decode.
+//! later sample that references a parameter set the decoder configuration does not declare is an
+//! error rather than a stream that would not decode. H.264 is framed exactly as HEVC is: four-byte
+//! length-prefixed samples with the parameter sets moved out of band.
 //!
 //! A VP9 stream's `vpcC` is built the same way, from the color space and range the priming key
 //! frame signals, and every later key frame has to signal the same. VP9 is rate controlled by
@@ -39,11 +40,12 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use super::annexb::{ParameterSets, reframe_length_prefixed};
+use super::annexb::{NalCodec, ParameterSets, reframe_length_prefixed};
 use crate::{
-    Codec, CodecImplementation, ColorRange, EncodedSample, EncoderConfig, EncoderFuture, Error,
-    ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat, Result, SampleDependency,
-    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFormat, VideoFrame,
+    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig,
+    EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat,
+    Result, SampleDependency, VideoDimensions, VideoEncoder, VideoEncoderConfig,
+    VideoEncoderFormat, VideoFrame,
 };
 
 type OSStatus = i32;
@@ -78,6 +80,8 @@ const CM_TIME_INVALID: CMTime = CMTime {
 };
 /// `kCMVideoCodecType_HEVC`.
 const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
+/// `kCMVideoCodecType_H264`.
+const H264: u32 = u32::from_be_bytes(*b"avc1");
 /// `kCMVideoCodecType_VP9`.
 const VP9: u32 = u32::from_be_bytes(*b"vp09");
 /// `kCVPixelFormatType_32BGRA`.
@@ -166,6 +170,14 @@ unsafe extern "C" {
         count_out: *mut usize,
         header_length_out: *mut i32,
     ) -> OSStatus;
+    fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        description: CMFormatDescriptionRef,
+        index: usize,
+        set_out: *mut *const u8,
+        size_out: *mut usize,
+        count_out: *mut usize,
+        header_length_out: *mut i32,
+    ) -> OSStatus;
 }
 
 #[link(name = "VideoToolbox", kind = "framework")]
@@ -175,6 +187,9 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     static kVTCompressionPropertyKey_Quality: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
@@ -235,7 +250,7 @@ unsafe extern "C" {
     fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
 }
 
-/// What the HEVC or VP9 factory resolved from a configuration for the hardware path.
+/// What the HEVC, H.264 or VP9 factory resolved from a configuration for the hardware path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)]
 pub struct Settings {
@@ -251,6 +266,7 @@ pub struct Settings {
 fn codec_type(codec: Codec) -> Option<u32> {
     match codec {
         Codec::Hevc => Some(HEVC),
+        Codec::H264 => Some(H264),
         Codec::Vp9 => Some(VP9),
         _ => None,
     }
@@ -259,7 +275,18 @@ fn codec_type(codec: Codec) -> Option<u32> {
 fn codec_name(codec: Codec) -> &'static str {
     match codec {
         Codec::Vp9 => "VP9",
+        Codec::H264 => "H.264",
         _ => "HEVC",
+    }
+}
+
+/// The NAL unit syntax a codec's samples use, for the codecs whose format descriptions carry
+/// parameter sets.
+fn nal_codec(codec: Codec) -> Option<NalCodec> {
+    match codec {
+        Codec::Hevc => Some(NalCodec::Hevc),
+        Codec::H264 => Some(NalCodec::H264),
+        _ => None,
     }
 }
 
@@ -309,8 +336,8 @@ pub fn create(
 
 /// One encoded picture as the output callback saw it.
 struct Picture {
-    /// The sample as VideoToolbox emitted it: an HEVC access unit, four-byte length-prefixed, or
-    /// a VP9 chunk.
+    /// The sample as VideoToolbox emitted it: an HEVC or H.264 access unit, four-byte
+    /// length-prefixed, or a VP9 chunk.
     data: Vec<u8>,
     pts: CMTime,
     is_sync: bool,
@@ -327,15 +354,16 @@ enum Output {
 
 /// What the output callback shares with the encoder.
 struct Shared {
-    /// Whether the session encodes HEVC, whose format descriptions carry parameter sets.
-    hevc: bool,
+    /// The NAL syntax of a session encoding HEVC or H.264, whose format descriptions carry
+    /// parameter sets. `None` for VP9.
+    nal: Option<NalCodec>,
     outputs: Mutex<Vec<Output>>,
 }
 
 /// What the track's decoder configuration declares, which every sample is held to.
 enum Declared {
-    /// The parameter sets the `hvcC` carries.
-    Hevc(ParameterSets),
+    /// The parameter sets the `hvcC` or `avcC` carries.
+    Nal(ParameterSets),
     /// The `vpcC`, and the level it names, as the priming key frame signaled them.
     Vp9 { vpcc: Vec<u8>, level: u8 },
 }
@@ -366,10 +394,10 @@ impl VideoToolboxEncoder {
         let height = i32::try_from(dimensions.height)
             .map_err(|_| limit("frame height exceeds VideoToolbox's range"))?;
         let codec_type = codec_type(configuration.codec)
-            .ok_or_else(|| unsupported("VideoToolbox encodes HEVC or VP9 only"))?;
+            .ok_or_else(|| unsupported("VideoToolbox encodes HEVC, H.264 or VP9 only"))?;
         let name = codec_name(configuration.codec);
         let shared = Arc::new(Shared {
-            hevc: configuration.codec == Codec::Hevc,
+            nal: nal_codec(configuration.codec),
             outputs: Mutex::default(),
         });
         let refcon = Arc::into_raw(Arc::clone(&shared))
@@ -421,7 +449,7 @@ impl VideoToolboxEncoder {
             limits,
             session,
             shared,
-            declared: Declared::Hevc(ParameterSets::default()),
+            declared: Declared::Nal(ParameterSets::default()),
             next_index: 0,
             pending: None,
             emitted: false,
@@ -488,12 +516,17 @@ impl VideoToolboxEncoder {
                     kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                 ),
             ];
-            if self.configuration.codec == Codec::Hevc {
-                required.push((
-                    kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_HEVC_Main_AutoLevel,
-                    "profile",
-                ));
+            let profile = match (self.configuration.codec, self.configuration.profile) {
+                (Codec::Hevc, _) => Some(kVTProfileLevel_HEVC_Main_AutoLevel),
+                (Codec::H264, CodecProfile::H264Baseline) => {
+                    Some(kVTProfileLevel_H264_Baseline_AutoLevel)
+                }
+                (Codec::H264, CodecProfile::H264Main) => Some(kVTProfileLevel_H264_Main_AutoLevel),
+                (Codec::H264, _) => Some(kVTProfileLevel_H264_High_AutoLevel),
+                _ => None,
+            };
+            if let Some(profile) = profile {
+                required.push((kVTCompressionPropertyKey_ProfileLevel, profile, "profile"));
             }
             match &quality {
                 // A stream rate controlled by quality still declares its nominal bitrate, but
@@ -562,12 +595,15 @@ impl VideoToolboxEncoder {
         if self.configuration.codec == Codec::Vp9 {
             return self.prime_vp9();
         }
-        let mut declared = ParameterSets::default();
+        let name = self.name();
+        let nal = nal_codec(self.configuration.codec).unwrap_or_default();
+        let mut declared = ParameterSets::new(nal);
         for output in self.take_outputs() {
             match output {
                 Output::Picture(picture) => {
-                    reframe_length_prefixed(&picture.data, &mut declared)
-                        .ok_or_else(|| codec("VideoToolbox primed with no HEVC picture"))?;
+                    reframe_length_prefixed(&picture.data, &mut declared).ok_or_else(|| {
+                        codec(format!("VideoToolbox primed with no {name} picture"))
+                    })?;
                     for set in [
                         &picture.parameter_sets.vps,
                         &picture.parameter_sets.sps,
@@ -584,13 +620,15 @@ impl VideoToolboxEncoder {
             }
         }
         self.config = EncoderConfig {
-            codec: Codec::Hevc,
+            codec: self.configuration.codec,
             timescale: self.configuration.timescale,
-            decoder_config: declared.hvcc().ok_or_else(|| {
-                codec("VideoToolbox did not produce a complete set of HEVC parameter sets")
+            decoder_config: declared.decoder_config().ok_or_else(|| {
+                codec(format!(
+                    "VideoToolbox did not produce a complete set of {name} parameter sets"
+                ))
             })?,
         };
-        self.declared = Declared::Hevc(declared);
+        self.declared = Declared::Nal(declared);
         Ok(())
     }
 
@@ -765,15 +803,20 @@ impl VideoToolboxEncoder {
                 Output::Failed(error) => return Err(codec(error)),
             };
             let (data, is_sync) = match &self.declared {
-                Declared::Hevc(declared) => {
+                Declared::Nal(declared) => {
+                    let name = codec_name(self.configuration.codec);
                     let mut sets = picture.parameter_sets;
                     let data = reframe_length_prefixed(&picture.data, &mut sets)
-                        .ok_or_else(|| codec("VideoToolbox returned a malformed HEVC access unit"))?
+                        .ok_or_else(|| {
+                            codec(format!(
+                                "VideoToolbox returned a malformed {name} access unit"
+                            ))
+                        })?
                         .data;
                     if !declared.contains_all(&sets) {
-                        return Err(codec(
-                            "VideoToolbox changed its HEVC parameter sets after the stream was declared",
-                        ));
+                        return Err(codec(format!(
+                            "VideoToolbox changed its {name} parameter sets after the stream was declared"
+                        )));
                     }
                     (data, picture.is_sync)
                 }
@@ -868,6 +911,7 @@ impl VideoEncoder for VideoToolboxEncoder {
     fn backend_name(&self) -> &str {
         match self.configuration.codec {
             Codec::Vp9 => "VideoToolbox VP9",
+            Codec::H264 => "VideoToolbox H.264",
             _ => "VideoToolbox HEVC",
         }
     }
@@ -979,7 +1023,7 @@ unsafe extern "C" fn on_output(
         Output::Dropped
     } else {
         // SAFETY: the sample buffer is valid for the duration of the callback.
-        unsafe { read_sample(sample, shared.hevc) }
+        unsafe { read_sample(sample, shared.nal) }
     };
     shared
         .outputs
@@ -988,18 +1032,18 @@ unsafe extern "C" fn on_output(
         .push(output);
 }
 
-/// Copies an encoded sample, and for HEVC the parameter sets it declares, out of its buffer.
-unsafe fn read_sample(sample: CMSampleBufferRef, hevc: bool) -> Output {
+/// Copies an encoded sample, and for HEVC or H.264 the parameter sets it declares, out of its
+/// buffer.
+unsafe fn read_sample(sample: CMSampleBufferRef, nal: Option<NalCodec>) -> Output {
     // SAFETY: the caller passes a valid sample buffer, and everything read from it is copied
     // before the callback returns.
     unsafe {
-        let parameter_sets = if hevc {
-            match read_parameter_sets(sample) {
+        let parameter_sets = match nal {
+            Some(nal) => match read_parameter_sets(sample, nal) {
                 Ok(sets) => sets,
                 Err(error) => return Output::Failed(error),
-            }
-        } else {
-            ParameterSets::default()
+            },
+            None => ParameterSets::default(),
         };
         let block = CMSampleBufferGetDataBuffer(sample);
         if block.is_null() {
@@ -1029,20 +1073,25 @@ unsafe fn read_sample(sample: CMSampleBufferRef, hevc: bool) -> Output {
     }
 }
 
-/// The HEVC parameter sets an encoded sample's format description declares.
+/// The HEVC or H.264 parameter sets an encoded sample's format description declares.
 unsafe fn read_parameter_sets(
     sample: CMSampleBufferRef,
+    nal: NalCodec,
 ) -> std::result::Result<ParameterSets, String> {
+    let (get_parameter_set, name): (ParameterSetGetter, &str) = match nal {
+        NalCodec::Hevc => (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, "HEVC"),
+        NalCodec::H264 => (CMVideoFormatDescriptionGetH264ParameterSetAtIndex, "H.264"),
+    };
     // SAFETY: the caller passes a valid sample buffer, and every set is copied out of it.
     unsafe {
-        let mut parameter_sets = ParameterSets::default();
+        let mut parameter_sets = ParameterSets::new(nal);
         let description = CMSampleBufferGetFormatDescription(sample);
         if description.is_null() {
-            return Err("VideoToolbox returned HEVC without a format".into());
+            return Err(format!("VideoToolbox returned {name} without a format"));
         }
         let mut count = 0_usize;
         let mut header_length = 0_i32;
-        let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        let status = get_parameter_set(
             description,
             0,
             ptr::null_mut(),
@@ -1052,18 +1101,18 @@ unsafe fn read_parameter_sets(
         );
         if status != 0 {
             return Err(format!(
-                "VideoToolbox HEVC format has no parameter sets (OSStatus {status})"
+                "VideoToolbox {name} format has no parameter sets (OSStatus {status})"
             ));
         }
         if header_length != 4 {
             return Err(format!(
-                "VideoToolbox HEVC uses {header_length}-byte NAL lengths instead of 4"
+                "VideoToolbox {name} uses {header_length}-byte NAL lengths instead of 4"
             ));
         }
         for index in 0..count {
             let mut set = ptr::null();
             let mut size = 0_usize;
-            if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            if get_parameter_set(
                 description,
                 index,
                 &mut set,
@@ -1079,6 +1128,17 @@ unsafe fn read_parameter_sets(
         Ok(parameter_sets)
     }
 }
+
+/// `CMVideoFormatDescriptionGetHEVCParameterSetAtIndex` or its H.264 counterpart, which share a
+/// signature.
+type ParameterSetGetter = unsafe extern "C" fn(
+    CMFormatDescriptionRef,
+    usize,
+    *mut *const u8,
+    *mut usize,
+    *mut usize,
+    *mut i32,
+) -> OSStatus;
 
 /// An owned Core Foundation object, released on drop.
 struct Owned(CFTypeRef);

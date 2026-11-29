@@ -23,7 +23,28 @@ pub use level::{key_frame_vpcc, pick_level, vpcc_box, vpcc_from_key_frame};
 pub use picture::{matrix_for, picture_to_rgba};
 
 use bits::BitReader;
-use zvidlib_core::{Error, ErrorKind, Result};
+use zvidlib_core::{CodecProfile, Error, ErrorKind, Result, Vp9CodecConfig};
+
+/// The sample bit depth every frame of a track is decoded at, as its profile
+/// and configuration commit it: 8 for profile 0, and for profile 2 the 10 or
+/// 12 bits its `vpcC` box or WebM `CodecPrivate` declares. `None` when the
+/// track does not say, which is a profile 2 track without a configuration,
+/// or for anything else.
+///
+/// A hardware session is created for one bit depth, so the hardware
+/// backends decode a track only when this names it.
+#[doc(hidden)]
+pub fn configured_bit_depth(profile: CodecProfile, configuration: &[u8]) -> Option<u8> {
+    match profile {
+        CodecProfile::Vp9Profile0 => Some(8),
+        CodecProfile::Vp9Profile2 if !configuration.is_empty() => {
+            let record = Vp9CodecConfig::parse(configuration).ok()?;
+            (record.profile == 2 && matches!(record.bit_depth, 10 | 12) && record.is_420())
+                .then_some(record.bit_depth)
+        }
+        _ => None,
+    }
+}
 
 #[doc(hidden)]
 pub fn malformed(message: impl Into<String>) -> Error {
@@ -46,11 +67,15 @@ pub struct DecodedPicture {
     pub width: usize,
     pub height: usize,
     /// Y, U and V, tightly packed; the chroma planes are subsampled 2x2.
+    /// Above 8 bits each sample takes two bytes, little-endian, as libvpx
+    /// writes high-bit-depth pictures out.
     pub planes: [Vec<u8>; 3],
     /// `color_space` of the uncompressed header (`CS_BT_601` is 1,
     /// `CS_BT_709` 2 and so on).
     pub color_space: u8,
     pub full_range: bool,
+    /// The sample bit depth: 8, or 10 or 12 for a profile 2 picture.
+    pub bit_depth: u8,
 }
 
 #[doc(hidden)]
@@ -71,35 +96,72 @@ pub fn read_render_size(reader: &mut BitReader) -> Result<()> {
 }
 
 /// The color range a chunk's first frame signals: `Some(full_range)` when
-/// that frame is a profile 0 key frame, or an intra-only frame (which profile
-/// 0 makes studio range), and `None` for any other frame or for data that
-/// does not parse. A track's first sample is a key frame, so this is the
-/// range of its first picture, read without decoding it.
+/// that frame is a profile 0 or 2 key frame, or an intra-only frame (which
+/// profile 0 makes studio range and profile 2 signals), and `None` for any
+/// other frame or for data that does not parse. A track's first sample is a
+/// key frame, so this is the range of its first picture, read without
+/// decoding it.
 #[doc(hidden)]
 pub fn chunk_full_range(data: &[u8]) -> Option<bool> {
-    let first = match superframe_index(data).ok()? {
-        Some(sizes) => data.get(..*sizes.first()?)?,
-        None => data,
-    };
+    let first = first_frame(data)?;
     let mut reader = BitReader::new(first);
-    if reader.literal(2).ok()? != 2 || reader.literal(2).ok()? != 0 || reader.bit().ok()? {
-        // Not a frame marker, not profile 0, or show_existing_frame.
+    if reader.literal(2).ok()? != 2 {
+        return None;
+    }
+    let profile = reader.literal(1).ok()? | (reader.literal(1).ok()? << 1);
+    if (profile != 0 && profile != 2) || reader.bit().ok()? {
+        // Not a 4:2:0 profile, or show_existing_frame.
         return None;
     }
     let key_frame = !reader.bit().ok()?;
     let show_frame = reader.bit().ok()?;
     let error_resilient = reader.bit().ok()?;
-    if key_frame {
-        if reader.literal(24).ok()? != 0x49_83_42 || reader.literal(3).ok()? == 7 {
+    let intra_only = !key_frame && !show_frame && reader.bit().ok()?;
+    if !key_frame {
+        if !error_resilient {
+            reader.literal(2).ok()?;
+        }
+        if !intra_only {
             return None;
         }
-        return reader.bit().ok();
+        if profile == 0 {
+            return Some(false);
+        }
     }
-    let intra_only = !show_frame && reader.bit().ok()?;
-    if !error_resilient {
-        reader.literal(2).ok()?;
+    if reader.literal(24).ok()? != 0x49_83_42 {
+        return None;
     }
-    intra_only.then_some(false)
+    if profile == 2 {
+        // ten_or_twelve_bit
+        reader.bit().ok()?;
+    }
+    if reader.literal(3).ok()? == 7 {
+        return None;
+    }
+    reader.bit().ok()
+}
+
+/// The profile a chunk's first frame names (0 to 3), or `None` for data
+/// that does not start with a frame marker.
+#[doc(hidden)]
+pub fn chunk_profile(data: &[u8]) -> Option<u8> {
+    let mut reader = BitReader::new(first_frame(data)?);
+    if reader.literal(2).ok()? != 2 {
+        return None;
+    }
+    let mut profile = reader.literal(1).ok()? | (reader.literal(1).ok()? << 1);
+    if profile > 2 {
+        profile += reader.literal(1).ok()?;
+    }
+    u8::try_from(profile).ok()
+}
+
+/// The first frame of a chunk: the whole chunk, or a superframe's first.
+fn first_frame(data: &[u8]) -> Option<&[u8]> {
+    match superframe_index(data).ok()? {
+        Some(sizes) => data.get(..*sizes.first()?),
+        None => Some(data),
+    }
 }
 
 /// Parses a superframe index (Annex B.3), returning the frame sizes it

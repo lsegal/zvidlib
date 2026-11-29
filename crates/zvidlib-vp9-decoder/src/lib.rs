@@ -2,8 +2,9 @@
 //! dependency-free software decoder, and the platform's hardware decoder
 //! where the host has one.
 //!
-//! This wraps the crate's VP9 profile 0 decoder (`crate::vp9_dec`), which
-//! decodes 8-bit 4:2:0 streams bit for bit as libvpx does: hidden frames,
+//! This wraps the crate's VP9 profile 0 and 2 decoder (`crate::vp9_dec`),
+//! which decodes 8-bit, 10-bit and 12-bit 4:2:0 streams bit for bit as libvpx
+//! does: hidden frames,
 //! superframes, `show_existing_frame`, intra-only frames, reference frames
 //! of another size, tiles, segmentation, lossless coding and every
 //! interpolation filter.
@@ -14,7 +15,15 @@
 //! [`convert_to_rgba8`], using the matrix the frame's `color_space` names
 //! (BT.601 when it is unknown or one the conversion does not implement), at
 //! the size the frame was coded at: a stream that changes resolution emits
-//! frames of each size.
+//! frames of each size. A 10- or 12-bit picture is rounded to 8 bits before
+//! that conversion.
+//!
+//! Profile 2 is decoded in hardware where a backend decodes its bit depth,
+//! which the track's `vpcC` box or WebM `CodecPrivate` must name: NVDEC
+//! decodes 10- and 12-bit streams, and Media Foundation and VideoToolbox
+//! 10-bit ones. A profile 2 track without a configuration, or whose bit depth
+//! no backend on the host decodes, is decoded in software by `Prefer`, and
+//! `Require` reports that no hardware backend is available for it.
 //!
 //! The hardware backends decode the same chunks. A chunk's headers are read
 //! before it reaches the platform decoder, so each sample still shows exactly
@@ -43,13 +52,17 @@ pub(crate) use zvidlib_vp9_syntax::picture_to_rgba;
 #[allow(unused_imports)]
 use zvidlib_container::*;
 
-/// Returns the native VP9 profile 0 (8-bit 4:2:0) decoder backend.
+/// Returns the native VP9 profile 0 (8-bit 4:2:0) and profile 2 (10- and
+/// 12-bit 4:2:0) decoder backend.
 ///
 /// `Prefer` and `Require` select a hardware decoder where the host has one
-/// that decodes VP9 profile 0 at the configured size: NVIDIA NVDEC on 64-bit
-/// Windows and Linux, then Media Foundation on Windows adapters that expose the
-/// D3D11 VP9 profile 0 decoder, and VideoToolbox on Macs whose media engine
-/// decodes VP9.
+/// that decodes the stream's profile and bit depth at the configured size:
+/// NVIDIA NVDEC on 64-bit Windows and Linux (8-bit profile 0, and 10- and
+/// 12-bit profile 2), then Media Foundation on Windows adapters that expose
+/// the D3D11 VP9 profile 0 or 10-bit profile 2 decoder, and VideoToolbox on
+/// Macs whose media engine decodes VP9 (profile 0, and 10-bit profile 2).
+/// A profile 2 track has hardware only when its configuration names its bit
+/// depth, since a hardware session is created for one bit depth.
 /// `Prefer` falls back to the dependency-free software
 /// decoder when none is available, and `Require` reports
 /// [`CodecSupport::HardwareUnavailable`]. `Avoid` always selects software.
@@ -99,7 +112,7 @@ impl VideoDecoderFactory for Vp9DecoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native VP9 decoder supports profile 0",
+                    "native VP9 decoder supports profiles 0 and 2",
                 ));
             }
             CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
@@ -143,7 +156,10 @@ impl Vp9DecoderFactory {
         if configuration.codec != Codec::Vp9 {
             return CodecSupport::UnsupportedCodec;
         }
-        if configuration.profile != CodecProfile::Vp9Profile0 {
+        if !matches!(
+            configuration.profile,
+            CodecProfile::Vp9Profile0 | CodecProfile::Vp9Profile2
+        ) {
             return CodecSupport::UnsupportedProfile;
         }
         if configuration.output_format != PixelFormat::Rgba8 {
@@ -156,23 +172,29 @@ impl Vp9DecoderFactory {
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
-    #[cfg(all(
-        feature = "hardware",
-        any(windows, target_os = "linux"),
-        target_pointer_width = "64"
-    ))]
-    if zvidlib_hardware::nvdec::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", windows))]
-    if zvidlib_hardware::windows_mf::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", target_os = "macos"))]
-    if zvidlib_hardware::videotoolbox_vp9::is_vp9_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    false
+    // A hardware session decodes one bit depth, which the track must name.
+    let Some(_bit_depth) = zvidlib_vp9_syntax::configured_bit_depth(
+        _configuration.profile,
+        &_configuration.configuration,
+    ) else {
+        return false;
+    };
+    // The probes for the backends this target builds, in preference order.
+    let backends: &[fn(VideoDimensions, u8) -> bool] = &[
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        zvidlib_hardware::nvdec::is_vp9_available,
+        #[cfg(all(feature = "hardware", windows))]
+        zvidlib_hardware::windows_mf::is_vp9_available,
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        zvidlib_hardware::videotoolbox_vp9::is_vp9_available,
+    ];
+    backends
+        .iter()
+        .any(|is_available| is_available(_configuration.coded_dimensions, _bit_depth))
 }
 
 /// Creates the first hardware decoder that accepts the configuration, in the
@@ -181,6 +203,16 @@ fn create_hardware(
     _configuration: &VideoDecoderConfig,
     _limits: &Limits,
 ) -> std::result::Result<Box<dyn VideoDecoder>, Vec<String>> {
+    if zvidlib_vp9_syntax::configured_bit_depth(
+        _configuration.profile,
+        &_configuration.configuration,
+    )
+    .is_none()
+    {
+        return Err(vec![
+            "hardware VP9 profile 2 decoding needs a configuration naming the bit depth".to_owned(),
+        ]);
+    }
     #[cfg_attr(
         not(all(
             feature = "hardware",
@@ -254,17 +286,26 @@ fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
 
 /// Validates the track's `vpcC` box (or WebM `CodecPrivate`). Either may be
 /// empty or absent from a stream, since the VP9 bitstream describes itself;
-/// when present it must describe a profile 0 8-bit 4:2:0 stream.
+/// when present it must describe a 4:2:0 stream of the configured profile:
+/// 8-bit for profile 0, 10- or 12-bit for profile 2.
 fn parse_configuration(configuration: &VideoDecoderConfig, limits: &Limits) -> Result<()> {
     if configuration.configuration.len() as u64 > limits.max_allocation_bytes {
         return Err(limit("VP9 configuration exceeds the allocation limit"));
     }
+    if configuration.configuration.is_empty() {
+        return Ok(());
+    }
     let record = Vp9CodecConfig::parse(&configuration.configuration)
         .map_err(|error| malformed(format!("invalid VP9 configuration: {error}")))?;
-    if record.profile != 0 || record.bit_depth != 8 || !record.is_420() {
+    let supported = match configuration.profile {
+        CodecProfile::Vp9Profile0 => record.profile == 0 && record.bit_depth == 8,
+        _ => record.profile == 2 && matches!(record.bit_depth, 10 | 12),
+    };
+    if !supported || !record.is_420() {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "native VP9 decoder requires a profile 0, 8-bit 4:2:0 configuration",
+            "native VP9 decoder requires a profile 0 8-bit or profile 2 10- or 12-bit 4:2:0 \
+             configuration",
         ));
     }
     Ok(())
@@ -378,12 +419,88 @@ mod tests {
             CodecSupport::UnsupportedCodec
         );
 
-        candidate = config();
-        candidate.profile = CodecProfile::Vp9Profile2;
-        assert_eq!(
-            factory.capability(&candidate),
-            CodecSupport::UnsupportedProfile
-        );
+        for profile in [CodecProfile::Vp9Profile1, CodecProfile::Vp9Profile3] {
+            candidate = config();
+            candidate.profile = profile;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::UnsupportedProfile
+            );
+        }
+
+        // Profile 2 (#706) decodes from a 10- or 12-bit 4:2:0 configuration
+        // or none. Hardware (#727) needs the configuration to name the bit
+        // depth, and a backend on this host that decodes it; `Prefer` falls
+        // back to software, and `Require` agrees with `Prefer`.
+        let software = CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        };
+        let hardware = CodecSupport::Supported {
+            implementation: CodecImplementation::Hardware,
+        };
+        for (configuration, bit_depth) in [
+            (vpcc(&[2, 10, 0xa2, 2, 2, 2, 0, 0]), Some(10)),
+            (vpcc(&[2, 10, 0xc2, 2, 2, 2, 0, 0]), Some(12)),
+            (Vec::new(), None),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            // VideoToolbox creates no session below 64x64.
+            candidate.coded_dimensions = VideoDimensions::new(160, 90, &Limits::default()).unwrap();
+            assert_eq!(
+                zvidlib_vp9_syntax::configured_bit_depth(
+                    candidate.profile,
+                    &candidate.configuration
+                ),
+                bit_depth
+            );
+            candidate.hardware = HardwarePreference::Avoid;
+            assert_eq!(factory.capability(&candidate), software);
+            assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            let available = hardware_available(&candidate);
+            if bit_depth.is_none() {
+                assert!(!available);
+            }
+            candidate.hardware = HardwarePreference::Prefer;
+            let preferred = factory.capability(&candidate);
+            assert_eq!(
+                preferred,
+                if available { &hardware } else { &software }.clone()
+            );
+            assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            candidate.hardware = HardwarePreference::Require;
+            if available {
+                assert_eq!(factory.capability(&candidate), hardware);
+                assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            } else {
+                assert_eq!(
+                    factory.capability(&candidate),
+                    CodecSupport::HardwareUnavailable
+                );
+                let error = factory
+                    .create(&candidate, &Limits::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+                if bit_depth.is_none() {
+                    assert!(error.message().contains("profile 2"), "{error:?}");
+                }
+            }
+        }
+        // A profile 2 track configured as 8-bit or 4:4:4 is refused.
+        for configuration in [
+            vpcc(&[2, 10, 0x82, 2, 2, 2, 0, 0]),
+            vpcc(&[2, 10, 0xa6, 2, 2, 2, 0, 0]),
+        ] {
+            candidate = config();
+            candidate.profile = CodecProfile::Vp9Profile2;
+            candidate.configuration = configuration;
+            assert!(matches!(
+                factory.capability(&candidate),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+        }
 
         // Require and Prefer agree on whether this host has hardware.
         candidate = config();
@@ -544,14 +661,21 @@ mod tests {
 
         let limits = Limits::default();
         let mut streams = Vec::new();
-        for (name, file) in [
+        for (name, file, profile) in [
             (
                 "VP9 256x144 with hidden frames",
                 &include_bytes!("../tests/fixtures/vp9_bbb_256x144.mp4")[..],
+                CodecProfile::Vp9Profile0,
             ),
             (
                 "VP9 250x142",
                 &include_bytes!("../tests/fixtures/vp9_bbb_250x142.mp4")[..],
+                CodecProfile::Vp9Profile0,
+            ),
+            (
+                "VP9 profile 2 10-bit 160x90 with hidden frames",
+                &include_bytes!("../tests/fixtures/vp9_bbb_160x90_10bit.mp4")[..],
+                CodecProfile::Vp9Profile2,
             ),
         ] {
             let source = crate::io::MemorySource::new(file.to_vec());
@@ -559,7 +683,7 @@ mod tests {
             let track = movie.track(1).unwrap();
             let configuration = VideoDecoderConfig {
                 codec: Codec::Vp9,
-                profile: CodecProfile::Vp9Profile0,
+                profile,
                 coded_dimensions: track.dimensions.unwrap(),
                 output_format: PixelFormat::Rgba8,
                 color_range: ColorRange::Limited,
@@ -569,19 +693,47 @@ mod tests {
             let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
             streams.push((name, configuration, samples));
         }
-        // The first frames of the first fixture, then each reference slot shown
-        // again by a one-byte `show_existing_frame` chunk: frame marker 2,
-        // profile 0, show_existing_frame 1, then the slot.
-        let (_, configuration, samples) = &streams[0];
-        let mut existing = samples[..4].to_vec();
-        for slot in 0..8u8 {
-            existing.push(EncodedVideoSample {
-                presentation_index: FrameIndex(existing.len() as u64),
-                random_access: false,
-                data: vec![0x88 | slot],
-            });
+        // The 12-bit fixture is a WebM without `CodecPrivate`, so its track is
+        // given the `vpcC` box that names its bit depth.
+        let twelve_bit = crate::vp9_dec::tests::webm_frames(include_bytes!(
+            "../tests/fixtures/vp9_bbb_160x90_12bit.webm"
+        ));
+        streams.push((
+            "VP9 profile 2 12-bit 160x90",
+            VideoDecoderConfig {
+                configuration: vpcc(&[2, 10, 0xc2, 2, 2, 2, 0, 0]),
+                coded_dimensions: VideoDimensions::new(160, 90, &limits).unwrap(),
+                ..streams[2].1.clone()
+            },
+            twelve_bit
+                .iter()
+                .enumerate()
+                .map(|(index, data)| EncodedVideoSample {
+                    presentation_index: FrameIndex(index as u64),
+                    random_access: index == 0,
+                    data: data.to_vec(),
+                })
+                .collect(),
+        ));
+        // The first frames of the first fixture and of the 10-bit one, then
+        // each reference slot shown again by a one-byte `show_existing_frame`
+        // chunk: frame marker 2, the profile's two bits (low bit first),
+        // show_existing_frame 1, then the slot.
+        for (name, stream, marker) in [
+            ("VP9 show_existing_frame", 0, 0x88),
+            ("VP9 profile 2 10-bit show_existing_frame", 2, 0x98),
+        ] {
+            let (_, configuration, samples) = &streams[stream];
+            let mut existing = samples[..4].to_vec();
+            for slot in 0..8u8 {
+                existing.push(EncodedVideoSample {
+                    presentation_index: FrameIndex(existing.len() as u64),
+                    random_access: false,
+                    data: vec![marker | slot],
+                });
+            }
+            streams.push((name, configuration.clone(), existing));
         }
-        streams.push(("VP9 show_existing_frame", configuration.clone(), existing));
 
         let cancellation = CancellationToken::new();
         let software = native_vp9_video_decoder_factory();
@@ -592,6 +744,14 @@ mod tests {
                 continue;
             }
             for (name, configuration, samples) in &streams {
+                // A backend that does not decode a profile 2 bit depth on this
+                // host is skipped for those streams, as the factory skips it.
+                if configuration.profile == CodecProfile::Vp9Profile2
+                    && let Err(error) = factory.create(configuration, &limits)
+                {
+                    eprintln!("skipping {backend} {name}: {error}");
+                    continue;
+                }
                 let decode = |factory: &dyn VideoDecoderFactory| {
                     let mut decoder = factory.create(configuration, &limits).unwrap();
                     let mut digests = Vec::new();
@@ -623,6 +783,15 @@ mod tests {
                 };
                 verify_video_decoder_conformance(&factory, &vector, limits)
                     .unwrap_or_else(|error| panic!("{backend} {name}: {error}"));
+            }
+            // A session is created for the bit depth the configuration names,
+            // and refuses a frame of another one.
+            if let Ok(mut decoder) = factory.create(&streams[2].1, &limits) {
+                let error = decoder
+                    .submit(&streams[0].2[0], &cancellation)
+                    .err()
+                    .unwrap_or_else(|| panic!("{backend} decoded 8-bit VP9 as 10-bit"));
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{backend}: {error}");
             }
             eprintln!("{backend}: every VP9 frame matches the software decoder");
         }

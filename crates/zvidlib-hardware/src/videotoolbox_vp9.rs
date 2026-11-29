@@ -1,9 +1,14 @@
-//! macOS VideoToolbox VP9 profile 0 backend.
+//! macOS VideoToolbox VP9 backend, for profile 0 (8-bit) and 10-bit profile 2.
 //!
 //! VideoToolbox decodes VP9 through a supplemental decoder that has to be registered before a
 //! session can use it, and only on Macs whose media engine decodes VP9. A sample is handed over
 //! as the whole chunk, so a superframe's hidden frames are decoded on the way to the frame it
 //! shows, and each sample is waited for, since every VP9 sample shows exactly one frame.
+//!
+//! A session decodes one bit depth, which the track's profile and configuration name: profile 0
+//! into NV12 pixel buffers, and 10-bit profile 2 into 10-bit biplanar ones, whose samples are read
+//! out as the two-byte little-endian samples of a software picture. CoreVideo has no 12-bit 4:2:0
+//! format, so 12-bit profile 2 is left to the software decoder.
 //!
 //! A `show_existing_frame` chunk decodes nothing, so it is not handed over at all: the backend
 //! keeps the picture each reference slot holds, as the slots' frames are output, and shows the
@@ -25,15 +30,17 @@ use apple_cf::cm::{CMBlockBuffer, CMFormatDescription, CMSampleBuffer};
 use apple_cf::raw;
 use videotoolbox::DecompressionSession;
 
+use crate::p016::{append_chroma_row, append_row};
 use crate::{
     CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, Limits, Result,
     VideoDecoder, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
 };
-use zvidlib_vp9_syntax::{ChunkInspector, DecodedPicture, chunk_frames};
+use zvidlib_vp9_syntax::{ChunkInspector, DecodedPicture, chunk_frames, configured_bit_depth};
 
 const CODEC_TYPE_VP9: videotoolbox::ffi::CMVideoCodecType = u32::from_be_bytes(*b"vp09");
 
-/// A decoded picture at the size VideoToolbox returned it, as three tightly packed 4:2:0 planes.
+/// A decoded picture at the size VideoToolbox returned it, as three tightly packed 4:2:0 planes,
+/// with two little-endian bytes per sample above 8 bits.
 struct RawPicture {
     width: usize,
     height: usize,
@@ -85,11 +92,39 @@ fn exclusive() -> Option<MutexGuard<'static, ()>> {
     is_virtual_machine().then(|| SESSIONS.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Whether this Mac advertises a hardware VP9 decoder.
+/// Whether this Mac has a hardware VP9 decoder for `bit_depth`-bit 4:2:0 pictures: one that
+/// VideoToolbox advertises for 8 bits, and that also creates a 10-bit session for 10 bits.
 #[doc(hidden)]
-pub fn is_vp9_available(_dimensions: VideoDimensions) -> bool {
+pub fn is_vp9_available(_dimensions: VideoDimensions, bit_depth: u8) -> bool {
     register_decoder();
-    unsafe { videotoolbox::ffi::VTIsHardwareDecodeSupported(CODEC_TYPE_VP9) != 0 }
+    if unsafe { videotoolbox::ffi::VTIsHardwareDecodeSupported(CODEC_TYPE_VP9) } == 0 {
+        return false;
+    }
+    match bit_depth {
+        8 => true,
+        10 => decodes_ten_bit(),
+        _ => false,
+    }
+}
+
+/// Whether VideoToolbox creates a hardware session for 10-bit profile 2, which it does not
+/// advertise separately from profile 0. Asked once, with a small session.
+fn decodes_ten_bit() -> bool {
+    static TEN_BIT: OnceLock<bool> = OnceLock::new();
+    *TEN_BIT.get_or_init(|| {
+        // A profile 2, level 1, 10-bit 4:2:0 `vpcC` box.
+        let configuration = [
+            0, 0, 0, 20, b'v', b'p', b'c', b'C', 1, 0, 0, 0, 2, 10, 0xa2, 2, 2, 2, 0, 0,
+        ];
+        let Ok(format) = create_format_description(&configuration, 64, 64) else {
+            return false;
+        };
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let session = create_session(&format, 10, false, Limits::default(), output);
+        let created = session.is_ok();
+        drop_session(session.ok());
+        created
+    })
 }
 
 /// Decodes the chunks since the last key frame and then `chunk` in software,
@@ -104,17 +139,30 @@ pub fn create_vp9(
     limits: &Limits,
     replay: Replay,
 ) -> Result<Box<dyn VideoDecoder>> {
-    if !is_vp9_available(configuration.coded_dimensions) {
-        return Err(unsupported(
-            "VideoToolbox does not advertise hardware VP9 decoding",
-        ));
+    let bit_depth = configured_bit_depth(configuration.profile, &configuration.configuration)
+        .ok_or_else(|| {
+            unsupported(
+                "VideoToolbox decodes VP9 profile 2 only when the track's configuration names its \
+                 bit depth",
+            )
+        })?;
+    if !is_vp9_available(configuration.coded_dimensions, bit_depth) {
+        return Err(unsupported(format!(
+            "VideoToolbox does not advertise hardware {bit_depth}-bit VP9 decoding"
+        )));
     }
-    let format = create_format_description(configuration)?;
+    let dimensions = configuration.coded_dimensions;
+    let format = create_format_description(
+        &configuration.configuration,
+        dimensions.width,
+        dimensions.height,
+    )?;
     let full_range = vp9_record(&configuration.configuration)?.video_full_range;
     let output = Arc::new(Mutex::new(Vec::new()));
-    let session = create_session(&format, full_range, *limits, Arc::clone(&output))?;
+    let session = create_session(&format, bit_depth, full_range, *limits, Arc::clone(&output))?;
     Ok(Box::new(Vp9Decoder {
         limits: *limits,
+        bit_depth,
         full_range,
         format,
         output,
@@ -129,6 +177,8 @@ pub fn create_vp9(
 
 struct Vp9Decoder {
     limits: Limits,
+    /// The bit depth the session decodes, which every frame must have.
+    bit_depth: u8,
     /// Whether the track declares full-range samples, which are then asked for in a full-range
     /// pixel buffer so that VideoToolbox does not rescale them.
     full_range: bool,
@@ -211,7 +261,15 @@ impl VideoDecoder for Vp9Decoder {
         let frames = chunk_frames(&sample.data)?;
         let mut infos = Vec::with_capacity(frames.len());
         for frame in &frames {
-            infos.push(self.inspector.inspect_frame(frame)?);
+            let info = self.inspector.inspect_frame(frame)?;
+            if info.shape.bit_depth != self.bit_depth {
+                return Err(unsupported(format!(
+                    "VP9 frame is {}-bit, but the track's configuration and the VideoToolbox \
+                     session are {}-bit",
+                    info.shape.bit_depth, self.bit_depth
+                )));
+            }
+            infos.push(info);
         }
         let last = *infos.last().expect("a chunk has a frame");
         if !last.shown {
@@ -266,9 +324,10 @@ impl VideoDecoder for Vp9Decoder {
         let picture = DecodedPicture {
             width: shape.width,
             height: shape.height,
-            planes: crop(&picture, shape.width, shape.height),
+            planes: crop(&picture, shape.width, shape.height, self.bit_depth),
             color_space: shape.color_space,
             full_range: shape.full_range,
+            bit_depth: shape.bit_depth,
         };
         Ok(vec![DecodedVideoFrame {
             presentation_index: sample.presentation_index,
@@ -293,6 +352,7 @@ impl VideoDecoder for Vp9Decoder {
         self.history.clear();
         self.session = Some(create_session(
             &self.format,
+            self.bit_depth,
             self.full_range,
             self.limits,
             Arc::clone(&self.output),
@@ -320,12 +380,13 @@ fn drop_session(session: Option<DecompressionSession>) {
 }
 
 /// Crops a picture's planes to `width` x `height`.
-fn crop(picture: &RawPicture, width: usize, height: usize) -> [Vec<u8>; 3] {
+fn crop(picture: &RawPicture, width: usize, height: usize, bit_depth: u8) -> [Vec<u8>; 3] {
+    let bytes = if bit_depth > 8 { 2 } else { 1 };
     let plane = |index: usize, plane_width: usize, plane_height: usize, stride: usize| {
         picture.planes[index]
-            .chunks(stride)
+            .chunks(stride * bytes)
             .take(plane_height)
-            .flat_map(|row| &row[..plane_width])
+            .flat_map(|row| &row[..plane_width * bytes])
             .copied()
             .collect::<Vec<u8>>()
     };
@@ -337,17 +398,24 @@ fn crop(picture: &RawPicture, width: usize, height: usize) -> [Vec<u8>; 3] {
     ]
 }
 
+/// The biplanar 4:2:0 pixel format a session decodes `bit_depth`-bit pictures into.
+fn pixel_format_for(bit_depth: u8, full_range: bool) -> u32 {
+    match (bit_depth > 8, full_range) {
+        (false, false) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (false, true) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        (true, false) => raw::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        (true, true) => raw::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    }
+}
+
 fn create_session(
     format: &CMFormatDescription,
+    bit_depth: u8,
     full_range: bool,
     limits: Limits,
     output: OutputQueue,
 ) -> Result<DecompressionSession> {
-    let pixel_format = CFNumber::from_u64(u64::from(if full_range {
-        raw::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-    } else {
-        raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    }));
+    let pixel_format = CFNumber::from_u64(u64::from(pixel_format_for(bit_depth, full_range)));
     let pixel_format_key = unsafe {
         CFType::from_raw_retained(raw::kCVPixelBufferPixelFormatTypeKey.cast_mut().cast())
     }
@@ -361,7 +429,7 @@ fn create_session(
         format,
         Some(&attributes),
         move |decoded| {
-            let result = read_picture(decoded, &limits);
+            let result = read_picture(decoded, bit_depth, &limits);
             if let Ok(mut queue) = output.lock() {
                 queue.push(result);
             }
@@ -395,7 +463,8 @@ fn create_session(
 }
 
 /// The `vpcC` sample description extension VideoToolbox needs: the track's own box without its
-/// size and type, or one describing a profile 0, 8-bit 4:2:0 stream when the track has none.
+/// size and type, or one built from its WebM `CodecPrivate`, which describes a profile 0, 8-bit
+/// 4:2:0 stream when the track has none.
 fn vpcc_atom(configuration: &[u8]) -> Result<Vec<u8>> {
     if configuration.len() >= 8 && &configuration[4..8] == b"vpcC" {
         return Ok(configuration[8..].to_vec());
@@ -422,9 +491,13 @@ fn vp9_record(configuration: &[u8]) -> Result<Vp9CodecConfig> {
         .map_err(|error| malformed(format!("invalid VP9 configuration: {error}")))
 }
 
-fn create_format_description(configuration: &VideoDecoderConfig) -> Result<CMFormatDescription> {
+fn create_format_description(
+    configuration: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<CMFormatDescription> {
     let atom_name = CFString::new("vpcC");
-    let atom = CFData::from_bytes(vpcc_atom(&configuration.configuration)?);
+    let atom = CFData::from_bytes(vpcc_atom(configuration)?);
     let atoms = CFDictionary::from_pairs(&[(&atom_name as &dyn AsCFType, &atom as &dyn AsCFType)]);
     let atoms_key = unsafe {
         CFType::from_raw_retained(
@@ -436,14 +509,13 @@ fn create_format_description(configuration: &VideoDecoderConfig) -> Result<CMFor
     .ok_or_else(|| codec("CoreMedia sample description extension key is unavailable"))?;
     let extensions =
         CFDictionary::from_pairs(&[(&atoms_key as &dyn AsCFType, &atoms as &dyn AsCFType)]);
-    let dimensions = configuration.coded_dimensions;
     let mut format: raw::CMVideoFormatDescriptionRef = ptr::null_mut();
     let status = unsafe {
         raw::CMVideoFormatDescriptionCreate(
             raw::kCFAllocatorDefault,
             CODEC_TYPE_VP9,
-            i32::try_from(dimensions.width).map_err(|_| limit("VP9 width overflows"))?,
-            i32::try_from(dimensions.height).map_err(|_| limit("VP9 height overflows"))?,
+            i32::try_from(width).map_err(|_| limit("VP9 width overflows"))?,
+            i32::try_from(height).map_err(|_| limit("VP9 height overflows"))?,
             extensions.as_ptr().cast_const().cast(),
             &mut format,
         )
@@ -505,8 +577,13 @@ fn create_sample_buffer(
         .ok_or_else(|| codec("CoreMedia did not return a VP9 sample buffer"))
 }
 
-/// Copies a decoded NV12 picture out of its pixel buffer as three 4:2:0 planes.
-fn read_picture(decoded: videotoolbox::DecodedFrame, limits: &Limits) -> Result<RawPicture> {
+/// Copies a decoded NV12, or for `bit_depth` 10 a 10-bit biplanar, picture out of its pixel
+/// buffer as three 4:2:0 planes.
+fn read_picture(
+    decoded: videotoolbox::DecodedFrame,
+    bit_depth: u8,
+    limits: &Limits,
+) -> Result<RawPicture> {
     if decoded.status != 0 {
         return Err(codec(format!(
             "VideoToolbox VP9 decode failed with OSStatus {}",
@@ -516,8 +593,8 @@ fn read_picture(decoded: videotoolbox::DecodedFrame, limits: &Limits) -> Result<
     let buffer = decoded
         .image_buffer
         .ok_or_else(|| codec("VideoToolbox completed VP9 decode without an image"))?;
-    if buffer.pixel_format() != raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        && buffer.pixel_format() != raw::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    if buffer.pixel_format() != pixel_format_for(bit_depth, false)
+        && buffer.pixel_format() != pixel_format_for(bit_depth, true)
     {
         return Err(codec(format!(
             "VideoToolbox returned unexpected pixel format 0x{:08x}",
@@ -525,8 +602,9 @@ fn read_picture(decoded: videotoolbox::DecodedFrame, limits: &Limits) -> Result<
         )));
     }
     if buffer.plane_count() != 2 {
-        return Err(codec("VideoToolbox NV12 output does not have two planes"));
+        return Err(codec("VideoToolbox 4:2:0 output does not have two planes"));
     }
+    let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
     let width = buffer.width();
     let height = buffer.height();
     let chroma_width = width.div_ceil(2);
@@ -534,6 +612,7 @@ fn read_picture(decoded: videotoolbox::DecodedFrame, limits: &Limits) -> Result<
     let bytes = width
         .checked_mul(height)
         .and_then(|luma| luma.checked_add(2 * chroma_width * chroma_height))
+        .and_then(|samples| samples.checked_mul(bytes_per_sample))
         .ok_or_else(|| limit("VideoToolbox VP9 picture size overflows"))?;
     if bytes as u64 > limits.max_allocation_bytes {
         return Err(limit(
@@ -543,24 +622,32 @@ fn read_picture(decoded: videotoolbox::DecodedFrame, limits: &Limits) -> Result<
     let guard = buffer
         .lock_read_only()
         .map_err(|status| codec(format!("could not lock VideoToolbox output ({status})")))?;
-    let mut luma = Vec::with_capacity(width * height);
+    let mut luma = Vec::with_capacity(width * height * bytes_per_sample);
     for y in 0..height {
         let row = guard
             .plane_row(0, y)
-            .filter(|row| row.len() >= width)
+            .filter(|row| row.len() >= width * bytes_per_sample)
             .ok_or_else(|| codec("VideoToolbox luma row is unavailable"))?;
-        luma.extend_from_slice(&row[..width]);
+        if bit_depth > 8 {
+            append_row(row, width, bit_depth, &mut luma);
+        } else {
+            luma.extend_from_slice(&row[..width]);
+        }
     }
-    let mut u = Vec::with_capacity(chroma_width * chroma_height);
-    let mut v = Vec::with_capacity(chroma_width * chroma_height);
+    let mut u = Vec::with_capacity(chroma_width * chroma_height * bytes_per_sample);
+    let mut v = Vec::with_capacity(chroma_width * chroma_height * bytes_per_sample);
     for y in 0..chroma_height {
         let row = guard
             .plane_row(1, y)
-            .filter(|row| row.len() >= chroma_width * 2)
+            .filter(|row| row.len() >= chroma_width * 2 * bytes_per_sample)
             .ok_or_else(|| codec("VideoToolbox chroma row is unavailable"))?;
-        for pair in row[..chroma_width * 2].chunks_exact(2) {
-            u.push(pair[0]);
-            v.push(pair[1]);
+        if bit_depth > 8 {
+            append_chroma_row(row, chroma_width, bit_depth, &mut u, &mut v);
+        } else {
+            for pair in row[..chroma_width * 2].chunks_exact(2) {
+                u.push(pair[0]);
+                v.push(pair[1]);
+            }
         }
     }
     Ok(RawPicture {

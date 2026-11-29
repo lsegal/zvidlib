@@ -1,0 +1,19 @@
+[package]
+name = "zvidlib-h264"
+description = "Pure-Rust H.264/AVC software decoder for zvidlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Tests and their fixtures are not needed to build the crate.
+exclude = ["/tests"]
+
+[dependencies]
+zvidlib-core = { workspace = true }
+zvidlib-color = { workspace = true }
+
+[dev-dependencies]
+zvidlib-container = { path = "../zvidlib-container" }

@@ -4,8 +4,8 @@
 //! The platform decoders decode the chunk; this reads only the start of each frame's
 //! uncompressed header (section 6.2), as far as the frame size, and follows the reference slots
 //! so that `show_existing_frame` and a size taken from a reference resolve as the software
-//! decoder resolves them. It accepts and refuses exactly the profile 0 streams the VP9 decoder
-//! does at that depth.
+//! decoder resolves them. It accepts and refuses exactly the profile 0 and 2 streams the VP9
+//! decoder does at that depth, and follows each frame's bit depth as the decoder does.
 
 use super::bits::BitReader;
 use super::{malformed, read_render_size, read_sync_code, superframe_index, unsupported};
@@ -20,6 +20,8 @@ pub struct FrameShape {
     /// reports it.
     pub color_space: u8,
     pub full_range: bool,
+    /// The sample bit depth: 8, or 10 or 12 for a profile 2 frame.
+    pub bit_depth: u8,
 }
 
 /// What the start of one frame's header says.
@@ -39,12 +41,25 @@ pub struct FrameInfo {
 
 /// Follows a VP9 stream chunk by chunk, as the VP9 decoder would, without
 /// decoding it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ChunkInspector {
     refs: [Option<FrameShape>; 8],
     color_space: u8,
     full_range: bool,
+    bit_depth: u8,
     have_key_frame: bool,
+}
+
+impl Default for ChunkInspector {
+    fn default() -> Self {
+        Self {
+            refs: [None; 8],
+            color_space: 0,
+            full_range: false,
+            bit_depth: 8,
+            have_key_frame: false,
+        }
+    }
 }
 
 impl ChunkInspector {
@@ -77,9 +92,13 @@ impl ChunkInspector {
         if profile > 2 {
             profile += reader.literal(1)?;
         }
-        if profile != 0 {
+        if profile > 3 {
+            return Err(malformed("VP9 frame names an invalid profile"));
+        }
+        if profile == 1 || profile == 3 {
             return Err(unsupported(format!(
-                "VP9 profile {profile} is not supported; the decoder implements profile 0 (8-bit 4:2:0)"
+                "VP9 profile {profile} (4:2:2, 4:4:0 or 4:4:4) is not supported; the decoder \
+                 implements profiles 0 (8-bit 4:2:0) and 2 (10- and 12-bit 4:2:0)"
             )));
         }
         if reader.bit()? {
@@ -101,13 +120,7 @@ impl ChunkInspector {
         let error_resilient = reader.bit()?;
         let (refresh_frame_flags, width, height) = if key_frame {
             read_sync_code(&mut reader)?;
-            self.color_space = reader.literal(3)? as u8;
-            if self.color_space == 7 {
-                return Err(unsupported(
-                    "VP9 sRGB (4:4:4) color is not supported in profile 0",
-                ));
-            }
-            self.full_range = reader.bit()?;
+            self.read_color_config(&mut reader, profile)?;
             let (width, height) = read_frame_size(&mut reader)?;
             self.have_key_frame = true;
             (0xff, width, height)
@@ -118,9 +131,14 @@ impl ChunkInspector {
             }
             if intra_only {
                 read_sync_code(&mut reader)?;
-                // Profile 0 intra-only frames are BT.601 studio-range 4:2:0.
-                self.color_space = 1;
-                self.full_range = false;
+                if profile > 0 {
+                    self.read_color_config(&mut reader, profile)?;
+                } else {
+                    // Profile 0 intra-only frames are 8-bit BT.601 studio-range 4:2:0.
+                    self.color_space = 1;
+                    self.full_range = false;
+                    self.bit_depth = 8;
+                }
                 let refresh_frame_flags = reader.literal(8)? as u8;
                 let (width, height) = read_frame_size(&mut reader)?;
                 self.have_key_frame = true;
@@ -137,6 +155,7 @@ impl ChunkInspector {
                     height: 0,
                     color_space: 0,
                     full_range: false,
+                    bit_depth: 0,
                 }; 3];
                 for reference in &mut references {
                     let index = reader.literal(3)? as usize;
@@ -158,6 +177,15 @@ impl ChunkInspector {
                     }
                     None => read_frame_size(&mut reader)?,
                 };
+                // `valid_ref_frame_img_fmt` of `setup_frame_size_with_refs`.
+                if references
+                    .iter()
+                    .any(|reference| reference.bit_depth != self.bit_depth)
+                {
+                    return Err(malformed(
+                        "VP9 frame references a frame of another bit depth",
+                    ));
+                }
                 (refresh_frame_flags, width, height)
             }
         };
@@ -166,6 +194,7 @@ impl ChunkInspector {
             height,
             color_space: self.color_space,
             full_range: self.full_range,
+            bit_depth: self.bit_depth,
         };
         for (slot, reference) in self.refs.iter_mut().enumerate() {
             if refresh_frame_flags & (1 << slot) != 0 {
@@ -179,6 +208,24 @@ impl ChunkInspector {
             existing: None,
             refresh_frame_flags,
         })
+    }
+
+    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2, as the decoder reads it:
+    /// profile 2 starts with the bit depth, and neither codes the subsampling.
+    fn read_color_config(&mut self, reader: &mut BitReader, profile: u32) -> Result<()> {
+        self.bit_depth = if profile >= 2 {
+            if reader.bit()? { 12 } else { 10 }
+        } else {
+            8
+        };
+        self.color_space = reader.literal(3)? as u8;
+        if self.color_space == 7 {
+            return Err(unsupported(format!(
+                "VP9 sRGB (4:4:4) color is not supported in profile {profile}"
+            )));
+        }
+        self.full_range = reader.bit()?;
+        Ok(())
     }
 }
 

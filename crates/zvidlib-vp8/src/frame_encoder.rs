@@ -373,10 +373,13 @@ impl FrameEncoder {
                 choose_chroma_mode(source, frame, quantizer, &probabilities, mb_x, mb_y);
         } else {
             let (mv_x, mv_y) = chroma_mvs(&macroblock.info, false)[0];
-            for plane in 1..3 {
+            for (reference, prediction) in self.reference().planes[1..3]
+                .iter()
+                .zip(&mut frame.planes[1..3])
+            {
                 predict_inter(
-                    &self.reference().planes[plane],
-                    &mut frame.planes[plane],
+                    reference,
+                    prediction,
                     mb_x * 8,
                     mb_y * 8,
                     8,
@@ -738,11 +741,11 @@ fn residual_pays(
         write_block(&mut bits, 1, 0, 0, &macroblock.levels[24]);
     }
     let (y_type, y_first) = if has_y2 { (0, 1) } else { (3, 0) };
-    for block in 0..16 {
-        write_block(&mut bits, y_type, 0, y_first, &macroblock.levels[block]);
+    for levels in &macroblock.levels[..16] {
+        write_block(&mut bits, y_type, 0, y_first, levels);
     }
-    for block in 16..24 {
-        write_block(&mut bits, 2, 0, 0, &macroblock.levels[block]);
+    for levels in &macroblock.levels[16..24] {
+        write_block(&mut bits, 2, 0, 0, levels);
     }
 
     let mut luma = *dequantized;
@@ -824,15 +827,8 @@ fn write_tokens(coded: &[CodedMacroblock], mb_cols: usize, sink: &mut impl Token
         } else {
             (3, 0)
         };
-        for index in 0..16 {
-            block(
-                sink,
-                y_type,
-                index >> 2,
-                index & 3,
-                y_first,
-                &macroblock.levels[index],
-            );
+        for (index, levels) in macroblock.levels[..16].iter().enumerate() {
+            block(sink, y_type, index >> 2, index & 3, y_first, levels);
         }
         for index in 0..8 {
             let plane = index >> 2;

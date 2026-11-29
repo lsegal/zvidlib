@@ -16,7 +16,8 @@ encoders into target/vorbis-ref/. Usage: python3 tools/vorbis_encoder/make_fixtu
 """
 import os
 import struct
-import subprocess
+# Runs only the locally built reference encoder, never a shell.
+import subprocess  # nosec B404
 
 import numpy as np
 
@@ -59,7 +60,8 @@ def run_ref(rate, ch, q, pcm, chunk=1024):
     fin = os.path.join(OUT, "in.f32")
     fout = os.path.join(OUT, "out.pkt")
     pcm.astype("<f4").tofile(fin)
-    subprocess.run([REF, str(rate), str(ch), repr(q), fin, fout, str(chunk)], check=True,
+    # REF is the reference encoder this tool builds; no shell.
+    subprocess.run([REF, str(rate), str(ch), repr(q), fin, fout, str(chunk)], check=True,  # nosec B603
                    stderr=subprocess.DEVNULL)
     b = open(fout, "rb").read()
     pos = 8
@@ -111,7 +113,8 @@ def main():
     lines.append("")
     lines.append("/// (rate, channels, bits/s, quality) from libvorbis' vorbis_encode_setup_managed")
     lines.append("pub(super) const BITRATES: &[(u32, u16, u32, Option<f32>)] = &[")
-    out = subprocess.run([os.path.join(REF_DIR, "ref_bitrate.exe")], check=True,
+    # Local reference tool.
+    out = subprocess.run([os.path.join(REF_DIR, "ref_bitrate.exe")], check=True,  # nosec B603
                          capture_output=True, text=True).stdout
     for ln in out.split("\n"):
         f = ln.split()

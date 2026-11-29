@@ -13,7 +13,6 @@
 use std::sync::MutexGuard;
 
 use super::forward_transform as forward_transform_simd;
-use super::inverse_transform as inverse_transform_simd;
 use super::*;
 use crate::av1_encoder::transform::forward_transform;
 use crate::av1_encoder::wht::{fwht4x4_scalar, iwht4x4_scalar};
@@ -185,146 +184,10 @@ const TX_TYPES: [(Av1TxType, &[usize]); 16] = [
     (Av1TxType::HFlipadst, &[4, 8, 16]),
 ];
 
-#[test]
-fn inverse_transforms_match_the_scalar_reference_at_every_size_and_type() {
-    let mut rng = Lcg(0x5eed_0120_0000_0002);
-    for (tx_type, sizes) in TX_TYPES {
-        for &size in sizes {
-            for _ in 0..40 {
-                let coefficients: Vec<i32> = (0..size * size).map(|_| rng.in_range(600)).collect();
-                let results =
-                    for_each_isa(|_| inverse_transform(&coefficients, size, tx_type, 20, 14));
-                assert_all_match(&results, &format!("{tx_type:?} {size}x{size} output"));
-            }
-        }
-    }
-}
-
-/// The widened accumulators are only worth anything if they stay bit-exact
-/// right up to the documented bound, so this drives every size and type with
-/// coefficients placed exactly at it, in the sign patterns that maximize each
-/// butterfly stage.
-#[test]
-fn inverse_transforms_stay_bit_exact_at_the_documented_input_limit() {
-    let mut rng = Lcg(0x5eed_0120_0000_0003);
-    for (tx_type, sizes) in TX_TYPES {
-        for &size in sizes {
-            let limit = transforms::input_limit(size);
-            // The dequantizer multiplies by `ac_quant`, so feed coefficients
-            // that land exactly on the limit after scaling.
-            let extreme = limit / 4;
-            for pattern in 0..6 {
-                let coefficients: Vec<i32> = (0..size * size)
-                    .map(|index| {
-                        let sign = match pattern {
-                            0 => 1,
-                            1 => -1,
-                            2 => {
-                                if index % 2 == 0 {
-                                    1
-                                } else {
-                                    -1
-                                }
-                            }
-                            3 => {
-                                if (index / size) % 2 == 0 {
-                                    1
-                                } else {
-                                    -1
-                                }
-                            }
-                            4 => {
-                                if index % size < size / 2 {
-                                    1
-                                } else {
-                                    -1
-                                }
-                            }
-                            _ => {
-                                if rng.next() & 1 == 0 {
-                                    1
-                                } else {
-                                    -1
-                                }
-                            }
-                        };
-                        sign * extreme
-                    })
-                    .collect();
-                let results =
-                    for_each_isa(|_| inverse_transform(&coefficients, size, tx_type, 4, 4));
-                assert_all_match(
-                    &results,
-                    &format!("{tx_type:?} {size}x{size} at the input limit"),
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn out_of_range_transform_blocks_fall_back_to_scalar() {
-    for size in [4usize, 8, 16, 32, 64] {
-        let over = transforms::input_limit(size) as i64 + 1;
-        let coefficients: Vec<i32> = (0..size * size)
-            .map(|index| if index == 3 { over as i32 } else { 1 })
-            .collect();
-        let results = for_each_isa(|isa| {
-            let mut out = vec![0i16; size * size];
-            let vectorized = inverse_transform_simd(
-                isa,
-                &coefficients,
-                size,
-                Tx1d::Dct,
-                Tx1d::Dct,
-                false,
-                false,
-                &mut out,
-            );
-            assert!(!vectorized, "the range guard must reject this block");
-            inverse_transform(&coefficients, size, Av1TxType::DctDct, 1, 1)
-        });
-        assert_all_match(&results, "out-of-range inverse transform output");
-    }
-}
-
-/// A bit-exactness comparison passes vacuously if every backend quietly took
-/// the scalar path, so pin down that each size really is dispatched to a
-/// vector kernel for ordinary coefficient magnitudes.
-#[test]
-fn every_transform_size_reaches_a_vector_kernel() {
-    let mut rng = Lcg(0x5eed_0120_0000_0005);
-    for (tx_type, sizes) in TX_TYPES {
-        let (column, row, lr_flip, ud_flip) = tx_type.kernels();
-        for &size in sizes {
-            let coefficients: Vec<i32> = (0..size * size).map(|_| rng.in_range(600)).collect();
-            for (isa, vectorized) in for_each_isa(|isa| {
-                let mut out = vec![0i16; size * size];
-                inverse_transform_simd(
-                    isa,
-                    &coefficients,
-                    size,
-                    column,
-                    row,
-                    lr_flip,
-                    ud_flip,
-                    &mut out,
-                )
-            }) {
-                assert_eq!(
-                    vectorized,
-                    isa != SimdIsa::Scalar,
-                    "{tx_type:?} {size}x{size} on {}",
-                    isa.name()
-                );
-            }
-        }
-    }
-}
-
-/// The fixed-point butterflies must actually compute the transforms they
-/// claim to: `idctN` is the AV1/VP9-lineage DCT-III, `iadst4` is the DST-VII
-/// the `sinpi` constants encode, and `iadst8`/`iadst16` are DST-IV. Checking
+/// The specification's fixed-point butterflies (`crate::av1_itx`) must
+/// compute the transforms they stand for: `idctN` is the DCT-III, `iadst4`
+/// is the DST-VII the `sinpi` constants encode, and `iadst8`/`iadst16` are
+/// DST-IV. Checking
 /// against a direct double-precision evaluation catches a mistranscribed
 /// butterfly or constant that a scalar-versus-SIMD comparison alone cannot.
 #[test]
@@ -332,7 +195,9 @@ fn scalar_kernels_match_the_mathematical_transforms() {
     use std::f64::consts::{PI, SQRT_2};
 
     for size in [4usize, 8, 16, 32, 64] {
-        for basis in 0..size {
+        // Only the first 32 coefficients of a 64-point row can be coded, and §7.13.3 reads no
+        // others.
+        for basis in 0..size.min(32) {
             let mut coefficients = vec![0i32; size * size];
             // A single row coefficient, so the column pass only scales the DC
             // basis and the row pass is what is being measured.
@@ -418,6 +283,121 @@ fn flipped_adst_reverses_the_unflipped_block() {
                         plain[source_row * size + source_column],
                         "{tx_type:?} {size}x{size} at ({row}, {column})"
                     );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Specification-exact inverse transform (issue #740)
+// ---------------------------------------------------------------------
+
+/// The public entry point, which dequantizes and dispatches to the vector
+/// kernel, must produce the same residual under every instruction set for
+/// every size and type the encoder and decoders use.
+#[test]
+fn inverse_transforms_match_the_scalar_reference_at_every_size_and_type() {
+    let mut rng = Lcg(0x5eed_0740_0000_0001);
+    for (tx_type, sizes) in TX_TYPES {
+        for &size in sizes {
+            for (span, dc_quant, ac_quant) in [(40, 20, 14), (600, 300, 240), (4000, 1400, 1800)] {
+                let coefficients: Vec<i32> = (0..size * size).map(|_| rng.in_range(span)).collect();
+                let results = for_each_isa(|_| {
+                    inverse_transform(&coefficients, size, tx_type, dc_quant, ac_quant)
+                });
+                assert_all_match(
+                    &results,
+                    &format!("inverse {tx_type:?} {size}x{size} (span {span}) residual"),
+                );
+            }
+        }
+    }
+}
+
+/// Dequantized coefficients at the dequantizer's `-2^15` / `2^15 - 1` clamp,
+/// in a sign pattern chosen by `pattern`: the inputs that drive the `i32`
+/// lanes closest to their range.
+fn clamped_block(size: usize, pattern: usize, rng: &mut Lcg) -> Vec<i32> {
+    let (low, high) = (-(1 << 15), (1 << 15) - 1);
+    (0..size * size)
+        .map(|index| {
+            let (row, column) = (index / size, index % size);
+            let positive = match pattern {
+                0 => true,
+                1 => false,
+                2 => (row + column) % 2 == 0,
+                3 => row % 2 == 0,
+                4 => column % 2 == 0,
+                5 => column < size / 2,
+                6 => row < size / 2,
+                7 => (column / 2) % 2 == 0,
+                _ => rng.next() & 1 == 0,
+            };
+            if pattern >= 12 {
+                // A random mix of full-range and clamped values.
+                if rng.next() % 3 == 0 {
+                    rng.in_range(high)
+                } else if positive {
+                    high
+                } else {
+                    low
+                }
+            } else if positive {
+                high
+            } else {
+                low
+            }
+        })
+        .collect()
+}
+
+/// The vector kernels against the scalar reference directly, for every size,
+/// every pair of 1-D kernels (a superset of the transform types: a 32- or
+/// 64-point ADST runs the DCT on both paths), and coefficients at the
+/// dequantizer's clamp, for every instruction set the host offers.
+#[test]
+fn inverse_transform_kernels_stay_bit_exact_at_the_dequantizer_clamp() {
+    let kinds = [Tx1d::Dct, Tx1d::Adst, Tx1d::Identity];
+    let mut rng = Lcg(0x5eed_0740_0000_0002);
+    for size in [4usize, 8, 16, 32, 64] {
+        for pattern in 0..20 {
+            let dequantized = clamped_block(size, pattern, &mut rng);
+            for column in kinds {
+                for row in kinds {
+                    let mut expected = vec![0i32; size * size];
+                    crate::av1_intra::inverse_2d_scalar(
+                        &dequantized,
+                        size,
+                        column,
+                        row,
+                        &mut expected,
+                    );
+                    for isa in available_isas() {
+                        let mut residual = vec![i32::MIN; size * size];
+                        let vectorized = super::inverse_transform(
+                            isa,
+                            &dequantized,
+                            size,
+                            column,
+                            row,
+                            &mut residual,
+                        );
+                        assert_eq!(
+                            vectorized,
+                            lanes(isa) != 0,
+                            "{}: unexpected inverse-transform dispatch",
+                            isa.name()
+                        );
+                        if vectorized {
+                            assert_eq!(
+                                residual,
+                                expected,
+                                "{} {size}x{size} {column:?}/{row:?} pattern {pattern}",
+                                isa.name()
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -69,6 +69,10 @@ const DEFAULT_REORDER_DEPTH: usize = 8;
 /// the dependency-free software decoder when acceleration is unavailable; `Avoid` always selects
 /// software. Main 10 tracks with more than 8 bits per sample are always decoded in software, since
 /// none of the accelerated backends is wired for them, so `Require` reports them unavailable.
+///
+/// Frames are `Rgba8` by default. A 10-bit Main 10 track can instead request
+/// `PixelFormat::Yuv420p10` output, which returns the decoded Y, U and V samples unchanged in
+/// FFmpeg's `yuv420p10le` layout; 8- and 9-bit tracks refuse that format.
 pub fn native_hevc_video_decoder_factory() -> impl VideoDecoderFactory {
     HevcDecoderFactory
 }
@@ -204,10 +208,19 @@ impl HevcDecoderFactory {
         ) {
             return CodecSupport::UnsupportedProfile;
         }
-        if configuration.output_format != PixelFormat::Rgba8 {
-            return invalid_configuration("native HEVC decoding currently outputs RGBA8");
+        if !matches!(
+            configuration.output_format,
+            PixelFormat::Rgba8 | PixelFormat::Yuv420p10
+        ) {
+            return invalid_configuration(
+                "native HEVC decoding outputs Rgba8, or Yuv420p10 for 10-bit Main 10 streams",
+            );
         }
-        if configuration.color_range != ColorRange::Limited {
+        // `Yuv420p10` returns the samples unchanged, so only the RGBA conversion depends on the
+        // range.
+        if configuration.output_format == PixelFormat::Rgba8
+            && configuration.color_range != ColorRange::Limited
+        {
             return invalid_configuration("native HEVC RGBA output requires limited-range input");
         }
         CodecSupport::Supported {
@@ -217,23 +230,22 @@ impl HevcDecoderFactory {
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
-    #[cfg(all(
-        feature = "hardware",
-        any(windows, target_os = "linux"),
-        target_pointer_width = "64"
-    ))]
-    if nvdec::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", windows))]
-    if windows_mf::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    #[cfg(all(feature = "hardware", target_os = "macos"))]
-    if videotoolbox::is_available(_configuration.coded_dimensions) {
-        return true;
-    }
-    false
+    // The probes for the backends this target builds, in preference order.
+    let backends: &[fn(VideoDimensions) -> bool] = &[
+        #[cfg(all(
+            feature = "hardware",
+            any(windows, target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        nvdec::is_available,
+        #[cfg(all(feature = "hardware", windows))]
+        windows_mf::is_available,
+        #[cfg(all(feature = "hardware", target_os = "macos"))]
+        videotoolbox::is_available,
+    ];
+    backends
+        .iter()
+        .any(|is_available| is_available(_configuration.coded_dimensions))
 }
 
 fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
@@ -293,6 +305,16 @@ impl ParsedConfiguration {
             || record.bit_depth_chroma_minus8 != 0
             || sps.bit_depth_luma_minus8 != 0
             || sps.bit_depth_chroma_minus8 != 0;
+        if configuration.output_format == PixelFormat::Yuv420p10
+            && (sps.bit_depth_luma_minus8 != 2 || sps.bit_depth_chroma_minus8 != 2)
+        {
+            // Issue #756: the format carries 10-bit samples unchanged; widening 8- or 9-bit
+            // samples would misrepresent them.
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Yuv420p10 output requires a 10-bit HEVC Main 10 stream",
+            ));
+        }
         Ok(Self {
             record,
             high_bit_depth,
@@ -463,7 +485,12 @@ impl HevcDecoder {
         for (presentation_index, picture) in pictures {
             output.push(DecodedVideoFrame {
                 presentation_index,
-                frame: picture_to_rgba(&picture, &self.configuration, &self.limits)?,
+                frame: match self.configuration.output_format {
+                    PixelFormat::Yuv420p10 => {
+                        picture_to_yuv420p10(&picture, &self.configuration, &self.limits)?
+                    }
+                    _ => picture_to_rgba(&picture, &self.configuration, &self.limits)?,
+                },
             });
         }
         Ok(output)
@@ -599,6 +626,83 @@ impl VideoDecoder for HevcDecoder {
     fn set_output_wanted(&mut self, wanted: bool) {
         self.output_wanted = wanted;
     }
+}
+
+/// Issue #756: returns a 10-bit picture's samples unchanged as a `Yuv420p10` frame, each sample
+/// a little-endian 16-bit word in tightly packed rows, cropped to the display dimensions the same
+/// way [`picture_to_rgba`] crops.
+fn picture_to_yuv420p10(
+    picture: &Picture,
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    if picture.chroma_array_type() != 1
+        || picture.bit_depth_luma() != 10
+        || picture.bit_depth_chroma() != 10
+    {
+        return Err(malformed(
+            "Yuv420p10 output requires 10-bit 4:2:0 HEVC pictures, but this picture is not",
+        ));
+    }
+    let width = configuration.coded_dimensions.width as usize;
+    let height = configuration.coded_dimensions.height as usize;
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    let (source_chroma_width, source_chroma_height) = picture.plane_dims(HevcPlane::Cb);
+    if picture.width_luma() < width
+        || picture.height_luma() < height
+        || source_chroma_width < chroma_width
+        || source_chroma_height < chroma_height
+    {
+        return Err(malformed(
+            "decoded HEVC picture is smaller than its display dimensions",
+        ));
+    }
+    let length = (width * height)
+        .checked_add(chroma_width * chroma_height * 2)
+        .and_then(|samples| samples.checked_mul(2))
+        .ok_or_else(|| limit("HEVC Yuv420p10 allocation overflows"))?;
+    if length as u64 > limits.max_allocation_bytes {
+        return Err(limit("HEVC Yuv420p10 output exceeds the allocation limit"));
+    }
+    let plane = |samples: &[i32], source_width: usize, width: usize, height: usize| {
+        let mut data = Vec::with_capacity(width * height * 2);
+        for row in samples.chunks_exact(source_width).take(height) {
+            for &sample in &row[..width] {
+                data.extend_from_slice(&(sample as u16).to_le_bytes());
+            }
+        }
+        Plane {
+            data,
+            stride: width * 2,
+        }
+    };
+    VideoFrame::new(
+        configuration.coded_dimensions,
+        PixelFormat::Yuv420p10,
+        configuration.color_range,
+        vec![
+            plane(
+                picture.plane(HevcPlane::Luma),
+                picture.width_luma(),
+                width,
+                height,
+            ),
+            plane(
+                picture.plane(HevcPlane::Cb),
+                source_chroma_width,
+                chroma_width,
+                chroma_height,
+            ),
+            plane(
+                picture.plane(HevcPlane::Cr),
+                source_chroma_width,
+                chroma_width,
+                chroma_height,
+            ),
+        ],
+        limits,
+    )
 }
 
 /// Issue #189 stage attribution: color conversion is not decoding, but it is
@@ -870,6 +974,121 @@ mod tests {
             .err()
             .expect("HEVC Main is 8-bit");
         assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    /// Issue #756: `Yuv420p10` output is offered for 10-bit Main 10 tracks, always in software,
+    /// whatever their signaled range, and refused for 8-bit tracks before decoding starts.
+    #[test]
+    fn yuv420p10_output_is_offered_only_for_10_bit_tracks() {
+        use crate::Mp4DemuxerOptions;
+        use crate::io::MemorySource;
+        use crate::mp4_demux::Mp4Demuxer;
+
+        let factory = native_hevc_video_decoder_factory();
+        let limits = Limits::default();
+        for (hardware, range) in [
+            (HardwarePreference::Avoid, ColorRange::Limited),
+            (HardwarePreference::Prefer, ColorRange::Full),
+        ] {
+            let (mut configuration, _) = main10_fixture(CodecProfile::HevcMain10, hardware);
+            configuration.output_format = PixelFormat::Yuv420p10;
+            configuration.color_range = range;
+            assert_eq!(
+                factory.capability(&configuration),
+                CodecSupport::Supported {
+                    implementation: CodecImplementation::Software
+                },
+                "{hardware:?} {range:?}"
+            );
+            assert!(factory.create(&configuration, &limits).is_ok());
+        }
+        let (mut configuration, _) =
+            main10_fixture(CodecProfile::HevcMain10, HardwarePreference::Require);
+        configuration.output_format = PixelFormat::Yuv420p10;
+        assert_eq!(
+            factory.capability(&configuration),
+            CodecSupport::HardwareUnavailable
+        );
+
+        // An 8-bit Main track, even under a Main 10 configuration.
+        let source = MemorySource::new(
+            include_bytes!("../tests/fixtures/bbb_hevc_512x288_gop32.mp4").to_vec(),
+        );
+        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let track = &movie.tracks[0];
+        for profile in [CodecProfile::HevcMain, CodecProfile::HevcMain10] {
+            let configuration = VideoDecoderConfig {
+                codec: Codec::Hevc,
+                profile,
+                coded_dimensions: track.dimensions.unwrap(),
+                output_format: PixelFormat::Yuv420p10,
+                color_range: ColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: track.decoder_config.clone(),
+            };
+            assert!(
+                matches!(
+                    factory.capability(&configuration),
+                    CodecSupport::InvalidConfiguration { .. }
+                ),
+                "{profile:?}"
+            );
+            let error = factory
+                .create(&configuration, &limits)
+                .err()
+                .expect("8-bit HEVC has no Yuv420p10 output");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{profile:?}");
+        }
+    }
+
+    /// Issue #756: the samples are copied unchanged and cropped to the display dimensions, and a
+    /// picture that is not 10-bit is refused rather than widened.
+    #[test]
+    fn yuv420p10_output_crops_and_keeps_every_sample() {
+        let limits = Limits::default();
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Hevc,
+            profile: CodecProfile::HevcMain10,
+            coded_dimensions: VideoDimensions::new(6, 2, &limits).unwrap(),
+            output_format: PixelFormat::Yuv420p10,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: Vec::new(),
+        };
+        let mut picture = Picture::new(8, 4, 1, 10, 10);
+        for (plane, offset) in [
+            (HevcPlane::Luma, 0),
+            (HevcPlane::Cb, 500),
+            (HevcPlane::Cr, 1000),
+        ] {
+            let (samples, _) = picture.plane_mut(plane);
+            for (index, sample) in samples.iter_mut().enumerate() {
+                *sample = (offset + index as i32).min(1023);
+            }
+        }
+        let frame = picture_to_yuv420p10(&picture, &configuration, &limits).unwrap();
+        assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10);
+        let words = |plane: &Plane| {
+            plane
+                .data
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            frame.planes.iter().map(|p| p.stride).collect::<Vec<_>>(),
+            [12, 6, 6]
+        );
+        assert_eq!(
+            words(&frame.planes[0]),
+            [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]
+        );
+        assert_eq!(words(&frame.planes[1]), [500, 501, 502]);
+        assert_eq!(words(&frame.planes[2]), [1000, 1001, 1002]);
+
+        let error = picture_to_yuv420p10(&Picture::new(8, 4, 1, 8, 8), &configuration, &limits)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     }
 
     #[test]

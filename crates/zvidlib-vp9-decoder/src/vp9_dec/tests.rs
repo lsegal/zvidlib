@@ -261,6 +261,8 @@ fn libvpx_test_vectors() {
 
 const BBB_256X144: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_256x144.mp4");
 const BBB_250X142: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_250x142.mp4");
+const BBB_160X90_10BIT: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_10bit.mp4");
+const BBB_160X90_12BIT: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_12bit.webm");
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
@@ -327,6 +329,7 @@ fn shape_of(picture: &DecodedPicture) -> FrameShape {
         height: picture.height,
         color_space: picture.color_space,
         full_range: picture.full_range,
+        bit_depth: picture.bit_depth,
     }
 }
 
@@ -567,5 +570,177 @@ fn webm_vp9_track_decodes_like_its_mp4_original() {
         );
         let picture = decoder.decode_chunk(&sample.data).unwrap().unwrap();
         assert_eq!(yuv_digest(&picture), expected[index], "frame {index}");
+    }
+}
+
+/// The SHA-256 of a picture's Y, U and V planes as libvpx writes them out
+/// (two little-endian bytes a sample above 8 bits), the digest the
+/// `*_yuv.sha256` lines of the profile 2 fixtures hold.
+fn planes_sha256(picture: &DecodedPicture) -> String {
+    hex(&zvidlib_container::conformance::sha256(
+        &picture.planes.concat(),
+    ))
+}
+
+fn sha256_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect()
+}
+
+/// Issue #706: both profile 2 fixtures, encoded by libvpx from the bundled
+/// sample, decode to exactly the 10- and 12-bit samples libvpx decodes them
+/// to. The 10-bit MP4 is a two-pass encode whose superframes carry hidden
+/// alternate reference frames; the 12-bit one is a WebM track. 90 rows is not
+/// a multiple of 8. See `tests/fixtures/README.md`.
+#[test]
+fn profile_2_fixtures_decode_bit_exactly_against_libvpx() {
+    let mp4 = mp4_samples(BBB_160X90_10BIT);
+    let webm = webm_frames(BBB_160X90_12BIT);
+    for (chunks, expected, bit_depth) in [
+        (
+            mp4.iter()
+                .map(|sample| sample.data.as_slice())
+                .collect::<Vec<_>>(),
+            include_str!("../../tests/fixtures/vp9_bbb_160x90_10bit_yuv.sha256"),
+            10,
+        ),
+        (
+            webm,
+            include_str!("../../tests/fixtures/vp9_bbb_160x90_12bit_yuv.sha256"),
+            12,
+        ),
+    ] {
+        let expected = sha256_lines(expected);
+        assert_eq!(chunks.len(), expected.len());
+        let mut decoder = Decoder::new(Limits::default());
+        let mut inspector = ChunkInspector::default();
+        let mut superframes_with_hidden_frames = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if superframe_index(chunk)
+                .unwrap()
+                .is_some_and(|sizes| sizes.len() > 1)
+            {
+                superframes_with_hidden_frames += 1;
+            }
+            let shape = inspector.inspect(chunk).unwrap();
+            let picture = decoder.decode_chunk(chunk).unwrap().unwrap();
+            // The hardware backends read the same shape from the headers.
+            assert_eq!(
+                shape,
+                Some(shape_of(&picture)),
+                "{bit_depth}-bit frame {index}"
+            );
+            assert_eq!((picture.width, picture.height), (160, 90));
+            assert_eq!(picture.bit_depth, bit_depth);
+            assert_eq!(picture.planes[0].len(), 160 * 90 * 2);
+            assert_eq!(
+                planes_sha256(&picture),
+                expected[index],
+                "{bit_depth}-bit frame {index}"
+            );
+        }
+        assert_eq!(decoder.bit_depth(), bit_depth);
+        if bit_depth == 10 {
+            assert!(superframes_with_hidden_frames > 0);
+        }
+    }
+}
+
+/// A frame may only reference frames of its own bit depth, as libvpx's
+/// `valid_ref_frame_img_fmt` requires. Key frames refresh every slot, so
+/// only intra-only frames refreshing some can leave slots of another depth
+/// behind; the slots are filled with an 8-bit frame directly here. A 10-bit
+/// inter frame is refused, and the next key frame decodes again.
+#[test]
+fn a_frame_referencing_another_bit_depth_is_refused() {
+    let high = mp4_samples(BBB_160X90_10BIT);
+    let low = mp4_samples(BBB_256X144);
+    let mut low_decoder = Decoder::new(Limits::default());
+    low_decoder.decode_chunk(&low[0].data).unwrap();
+    let mut decoder = Decoder::new(Limits::default());
+    assert_eq!(
+        decoder
+            .decode_chunk(&high[0].data)
+            .unwrap()
+            .unwrap()
+            .bit_depth,
+        10
+    );
+    decoder.refs = low_decoder.refs.clone();
+    assert!(
+        decoder
+            .refs
+            .iter()
+            .all(|slot| slot.as_ref().unwrap().bit_depth() == 8)
+    );
+    let error = decoder.decode_chunk(&high[1].data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    assert!(error.message().contains("bit depth"), "{error:?}");
+    assert_eq!(
+        decoder
+            .decode_chunk(&high[0].data)
+            .unwrap()
+            .unwrap()
+            .bit_depth,
+        10
+    );
+}
+
+/// The inspector the hardware backends read headers with refuses a frame
+/// referencing another bit depth, as the decoder does. A 10-bit key frame
+/// fills every slot, a hand-written profile 0 intra-only frame then refreshes
+/// slot 0 alone and makes the stream 8-bit, and an 8-bit inter frame naming
+/// one of the 10-bit slots is refused.
+#[test]
+fn the_inspector_refuses_a_frame_referencing_another_bit_depth() {
+    fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut used = 0;
+        for &(value, bits) in fields {
+            for bit in (0..bits).rev() {
+                if used % 8 == 0 {
+                    bytes.push(0);
+                }
+                if value >> bit & 1 != 0 {
+                    *bytes.last_mut().unwrap() |= 0x80 >> (used % 8);
+                }
+                used += 1;
+            }
+        }
+        bytes
+    }
+    let high = mp4_samples(BBB_160X90_10BIT);
+    let low = mp4_samples(BBB_256X144);
+    let intra_only = pack(&[
+        (2, 2), // frame_marker
+        (0, 2), // profile 0
+        (0, 1), // show_existing_frame
+        (1, 1), // frame_type: not a key frame
+        (0, 1), // show_frame
+        (0, 1), // error_resilient_mode
+        (1, 1), // intra_only
+        (0, 2), // reset_frame_context
+        (0x49_83_42, 24),
+        (0x01, 8), // refresh_frame_flags: slot 0
+        (255, 16), // frame_width_minus_1
+        (143, 16), // frame_height_minus_1
+        (0, 1),    // render_and_frame_size_different
+    ]);
+
+    let mut inspector = ChunkInspector::default();
+    let key = inspector.inspect(&high[0].data).unwrap().unwrap();
+    assert_eq!(key.bit_depth, 10);
+    assert_eq!(inspector.inspect(&intra_only).unwrap(), None);
+    assert_eq!(inspector.inspect(&[0x88]).unwrap().unwrap().bit_depth, 8);
+    assert_eq!(inspector.inspect(&[0x89]).unwrap(), Some(key));
+    let error = inspector.inspect(&low[1].data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    assert!(error.message().contains("bit depth"), "{error:?}");
+
+    // Profiles 1 and 3 are refused as the decoder refuses them.
+    for marker in [0xa0u8, 0xb0] {
+        let error = inspector.inspect(&[marker, 0, 0]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{marker:#x}");
     }
 }

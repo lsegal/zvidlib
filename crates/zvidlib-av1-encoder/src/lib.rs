@@ -1,15 +1,19 @@
 //! Dependency-free native AV1 encoding.
 //!
-//! The backend is deliberately narrow and honest: all-intra, 8-bit monochrome
-//! AV1 Main profile. Every sample is an independent temporal unit containing a
-//! sequence header and key frame, so MP4 random access does not depend on
-//! encoder-private state.
+//! The backend is deliberately narrow and honest: 8-bit AV1 Main profile,
+//! monochrome for `Gray8` input and 4:2:0 color for `Yuv420p8`, `Rgba8` and
+//! `Bgra8` input (RGB is converted with the BT.601 matrix, which the sequence
+//! header signals). Every key frame is an independent temporal unit containing
+//! a sequence header, so MP4 random access does not depend on encoder-private
+//! state. Between key frames, inter frames predict from the previous frame
+//! (see `inter`).
 //!
-//! Two quantization profiles are available, selected by
-//! [`VideoEncoderConfig::configuration`]: an empty configuration (the default)
-//! encodes losslessly with the 4x4 WHT, and a single-byte configuration
-//! carrying a nonzero `base_q_idx` encodes non-lossless, which is what gives
-//! [`transform::forward_transform`] a caller. See `parse_base_q_idx`.
+//! [`VideoEncoderConfig::configuration`] selects the quantizer and the key
+//! frame interval: an empty configuration (the default) encodes losslessly with
+//! the 4x4 WHT, a single-byte configuration carrying a nonzero `base_q_idx`
+//! encodes non-lossless, which is what gives [`transform::forward_transform`] a
+//! caller, and both code every frame as a key frame; three bytes add a key
+//! frame interval and with it inter frames. See `parse_configuration`.
 
 pub mod bench;
 #[allow(dead_code)]
@@ -17,6 +21,8 @@ mod bitwriter;
 #[allow(dead_code)]
 pub(crate) use zvidlib_av1::av1_encoder::cdf;
 mod headers;
+mod input;
+mod inter;
 #[allow(dead_code)]
 mod leb128;
 #[allow(dead_code)]
@@ -54,8 +60,11 @@ use tile::FrameEncoder;
 
 /// Returns the native software AV1 encoder backend.
 ///
-/// The current backend supports lossless `Gray8` AV1 Main-profile input. Color
-/// and inter-frame tools can be added without changing the factory contract.
+/// The backend encodes 8-bit AV1 Main profile: monochrome from `Gray8` input,
+/// and 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, losslessly or
+/// quantized. Every frame is a key frame unless the configuration names a key
+/// frame interval, which adds inter frames predicted from the previous frame
+/// between the key frames.
 pub fn native_av1_video_encoder_factory() -> impl VideoEncoderFactory {
     NativeAv1EncoderFactory
 }
@@ -84,15 +93,14 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
             configuration.timescale,
             configuration.frame_duration,
         )?;
-        let stream = stream_configuration(configuration.color_range, level);
+        let stream = stream_configuration(
+            configuration.color_range,
+            level,
+            configuration.input_format == PixelFormat::Gray8,
+        );
         let decoder_config = make_av1c(configuration.coded_dimensions, &stream)?;
-        let base_q_idx = parse_base_q_idx(&configuration.configuration).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "the native AV1 encoder's configuration is either empty (lossless) or a single \
-                 base_q_idx byte",
-            )
-        })?;
+        let settings = parse_configuration(&configuration.configuration)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_ERROR))?;
         Ok(Box::new(NativeAv1Encoder {
             declared: EncoderConfig {
                 codec: Codec::Av1,
@@ -101,7 +109,7 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
             },
             format: VideoEncoderFormat {
                 dimensions: configuration.coded_dimensions,
-                pixel_format: PixelFormat::Gray8,
+                pixel_format: configuration.input_format,
             },
             color_range: configuration.color_range,
             frame_duration: configuration.frame_duration,
@@ -109,7 +117,9 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
             next_index: 0,
             finished: false,
             stream,
-            base_q_idx,
+            base_q_idx: settings.base_q_idx,
+            key_frame_interval: u64::from(settings.key_frame_interval),
+            reference: None,
         }))
     }
 }
@@ -127,17 +137,16 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     if configuration.coded_dimensions.width == 0 || configuration.coded_dimensions.height == 0 {
         return invalid_support("AV1 coded dimensions must be nonzero");
     }
-    if configuration.input_format != PixelFormat::Gray8 {
-        return invalid_support("the native AV1 backend currently requires Gray8 input");
+    if !input::is_supported_input(configuration.input_format) {
+        return invalid_support(
+            "the native AV1 backend requires Gray8, Yuv420p8, Rgba8 or Bgra8 input",
+        );
     }
     if configuration.timescale == 0 || configuration.frame_duration == 0 {
         return invalid_support("AV1 timescale and frame duration must be nonzero");
     }
-    if parse_base_q_idx(&configuration.configuration).is_none() {
-        return invalid_support(
-            "the native AV1 encoder's configuration is either empty (lossless) or a single \
-             base_q_idx byte",
-        );
+    if parse_configuration(&configuration.configuration).is_none() {
+        return invalid_support(CONFIGURATION_ERROR);
     }
     if headers::pick_level(
         configuration.coded_dimensions.width,
@@ -154,26 +163,40 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     }
 }
 
-/// The backend-private configuration this encoder accepts, as the frame header's `base_q_idx`
-/// (AV1 §5.9.12), or `None` when the blob is not one this backend understands.
+/// The settings a backend-private configuration selects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Settings {
+    /// The frame header's `base_q_idx` (AV1 §5.9.12); `0` selects the lossless profile.
+    base_q_idx: u8,
+    /// A key frame every this many frames; `1` makes every frame a key frame.
+    key_frame_interval: u16,
+}
+
+/// The backend-private configuration this encoder accepts, or `None` when the blob is not one
+/// this backend understands.
 ///
 /// An empty configuration is `base_q_idx = 0`, the lossless profile every earlier release
-/// emitted. A one-byte configuration is that byte, so `vec![32]` asks for a non-lossless frame at
-/// quantizer index 32; the quantizer index is the only encoder knob the AV1 bitstream needs, and
-/// keeping it a single byte means the whole surface is `configuration.is_empty()` or not.
-///
-/// Non-lossless streams round-trip through [`crate::decode_av1_lossless_intra`], the crate's own
-/// decoder. They are *not* yet interchange-grade: the symbols only a non-lossless frame reads
-/// (`eob_pt` above 16 coefficients, `tx_depth`, `ext_tx`) use this crate's placeholder CDFs
-/// rather than the specification's default tables, and the encoder writes no `delta_q_present`
-/// bit, matching the decoder's parse. Lossless output is unchanged and stays the default.
-fn parse_base_q_idx(configuration: &[u8]) -> Option<u8> {
-    match configuration {
-        [] => Some(0),
-        [base_q_idx] => Some(*base_q_idx),
-        _ => None,
-    }
+/// emitted. A one-byte configuration is that byte, so `vec![32]` asks for non-lossless frames at
+/// quantizer index 32. Both code every frame as a key frame, as earlier releases did. Three bytes
+/// are `base_q_idx` followed by the key frame interval as a big-endian `u16`, the layout the
+/// native VP9 encoder uses: `vec![32, 0, 30]` codes a key frame every 30 frames and inter frames
+/// predicted from the previous frame between them. An interval of 1 is all-intra and 0 is
+/// invalid.
+fn parse_configuration(configuration: &[u8]) -> Option<Settings> {
+    let (base_q_idx, key_frame_interval) = match *configuration {
+        [] => (0, 1),
+        [base_q_idx] => (base_q_idx, 1),
+        [base_q_idx, high, low] => (base_q_idx, u16::from_be_bytes([high, low])),
+        _ => return None,
+    };
+    (key_frame_interval != 0).then_some(Settings {
+        base_q_idx,
+        key_frame_interval,
+    })
 }
+
+const CONFIGURATION_ERROR: &str = "the native AV1 encoder's configuration is empty (lossless), a \
+     single base_q_idx byte, or base_q_idx followed by a nonzero big-endian u16 key frame interval";
 
 fn invalid_support(reason: &str) -> CodecSupport {
     CodecSupport::InvalidConfiguration {
@@ -229,20 +252,24 @@ fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-fn stream_configuration(color_range: ColorRange, level: u8) -> Av1StillConfig {
+/// The sequence configuration for a monochrome (`Gray8`) or 4:2:0 color stream. Monochrome
+/// streams leave the color description unspecified; color streams signal the BT.601 matrix their
+/// RGB input is converted with, and with which a decoder converts back.
+fn stream_configuration(color_range: ColorRange, level: u8, monochrome: bool) -> Av1StillConfig {
     Av1StillConfig {
         seq_profile: 0,
         seq_level_idx_0: level,
         seq_tier_0: 0,
         high_bitdepth: false,
         twelve_bit: false,
-        monochrome: true,
+        monochrome,
         chroma_subsampling_x: 1,
         chroma_subsampling_y: 1,
         chroma_sample_position: 0,
         color_primaries: 2,
         transfer_characteristics: 2,
-        matrix_coefficients: 2,
+        // MC_BT_601 (SMPTE 170M) for color, MC_UNSPECIFIED for monochrome.
+        matrix_coefficients: if monochrome { 2 } else { 6 },
         full_range: color_range == ColorRange::Full,
     }
 }
@@ -295,6 +322,11 @@ struct NativeAv1Encoder {
     stream: Av1StillConfig,
     /// The frame header's `base_q_idx`; `0` selects the lossless WHT profile.
     base_q_idx: u8,
+    /// A key frame every this many frames.
+    key_frame_interval: u64,
+    /// The previous frame's reconstruction, which the next inter frame predicts from. Kept only
+    /// when inter frames are enabled.
+    reference: Option<inter::Picture>,
 }
 
 impl VideoEncoder for NativeAv1Encoder {
@@ -348,7 +380,7 @@ impl NativeAv1Encoder {
         };
         let frame = source.frame;
         if frame.dimensions != self.format.dimensions
-            || frame.pixel_format != PixelFormat::Gray8
+            || frame.pixel_format != self.format.pixel_format
             || frame.color_range != self.color_range
         {
             return Err(Error::new(
@@ -356,68 +388,76 @@ impl NativeAv1Encoder {
                 "AV1 input frame does not match the configured dimensions, format, and range",
             ));
         }
-        let plane = frame.planes.first().ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "AV1 Gray8 input requires one plane",
-            )
-        })?;
         let width = usize::try_from(self.format.dimensions.width)
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 width overflow"))?;
         let height = usize::try_from(self.format.dimensions.height)
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 height overflow"))?;
-        if plane.stride < width {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "AV1 Gray8 plane stride is smaller than the coded width",
-            ));
-        }
-        let required = plane
-            .stride
-            .checked_mul(height)
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 plane size overflow"))?;
-        if plane.data.len() < required {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "AV1 Gray8 plane is shorter than its stride and height",
-            ));
-        }
-
-        let pixels = width
-            .checked_mul(height)
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 pixel count overflow"))?;
-        let mut packed = Vec::with_capacity(pixels);
-        for logical_row in 0..height {
-            let stored_row = match source.orientation {
-                Orientation::TopLeft => logical_row,
-                Orientation::BottomLeft => height - logical_row - 1,
-            };
-            let start = stored_row * plane.stride;
-            packed.extend_from_slice(&plane.data[start..start + width]);
-        }
+        let planes = input::source_planes(frame, source.orientation)?;
 
         let mi_cols = 2 * ((width + 7) >> 3);
         let mi_rows = 2 * ((height + 7) >> 3);
-        let sequence = headers::sequence_header_payload(
-            &self.stream,
-            self.format.dimensions.width,
-            self.format.dimensions.height,
-        );
+        let mi_cols = u32::try_from(mi_cols)
+            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 MI width overflow"))?;
+        let mi_rows = u32::try_from(mi_rows)
+            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 MI height overflow"))?;
         let order_hint = (index.0 % u64::from(1u32 << headers::ORDER_HINT_BITS)) as u32;
-        let mut frame_payload = headers::frame_header_payload(
-            self.format.dimensions.width,
-            self.format.dimensions.height,
-            u32::try_from(mi_cols)
-                .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 MI width overflow"))?,
-            u32::try_from(mi_rows)
-                .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 MI height overflow"))?,
-            order_hint,
-            self.base_q_idx,
-        );
-        frame_payload.extend_from_slice(
-            &FrameEncoder::new(&packed, width, height, self.base_q_idx).encode(),
-        );
-        let data = headers::assemble_temporal_unit(&sequence, &frame_payload);
+        let inter_frames = self.key_frame_interval > 1;
+        let key = index.0 % self.key_frame_interval == 0 || self.reference.is_none();
+        let (data, reconstruction) = if key {
+            let sequence = headers::sequence_header_payload(
+                &self.stream,
+                self.format.dimensions.width,
+                self.format.dimensions.height,
+            );
+            let mut frame_payload = headers::frame_header_payload(
+                self.format.dimensions.width,
+                self.format.dimensions.height,
+                mi_cols,
+                mi_rows,
+                order_hint,
+                self.base_q_idx,
+                self.stream.monochrome,
+            );
+            let mut tile = FrameEncoder::new(&planes.luma, width, height, self.base_q_idx);
+            if let Some([u, v]) = &planes.chroma {
+                tile = tile.with_chroma(tile::ChromaSource { u, v });
+            }
+            let (tile_data, reconstruction) = if inter_frames {
+                let (tile_data, picture) = tile.encode_with_reconstruction();
+                (tile_data, Some(picture))
+            } else {
+                (tile.encode(), None)
+            };
+            frame_payload.extend_from_slice(&tile_data);
+            (
+                headers::assemble_temporal_unit(&sequence, &frame_payload),
+                reconstruction,
+            )
+        } else {
+            let reference = self
+                .reference
+                .as_ref()
+                .expect("an inter frame has a reference");
+            let mut frame_payload = headers::inter_frame_header_payload(
+                mi_cols,
+                mi_rows,
+                order_hint,
+                self.base_q_idx,
+                self.stream.monochrome,
+            );
+            let mut source: Vec<&[u8]> = vec![&planes.luma];
+            if let Some([u, v]) = &planes.chroma {
+                source.extend([u.as_slice(), v.as_slice()]);
+            }
+            let (tile_data, picture) =
+                inter::InterFrameEncoder::new(source, reference, self.base_q_idx).encode();
+            frame_payload.extend_from_slice(&tile_data);
+            // An inter temporal unit carries no sequence header: the key frame that starts its
+            // group already did, and nothing about the sequence changes in between.
+            let mut data = Vec::new();
+            headers::write_obu(&mut data, headers::OBU_FRAME, &frame_payload);
+            (data, Some(picture))
+        };
         if u64::try_from(data.len()).unwrap_or(u64::MAX) > self.limits.max_allocation_bytes {
             return Err(Error::new(
                 ErrorKind::ResourceLimit,
@@ -433,13 +473,20 @@ impl NativeAv1Encoder {
             .next_index
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 frame index overflow"))?;
+        if inter_frames {
+            self.reference = reconstruction;
+        }
         Ok(vec![EncodedSample {
             data,
             dts: timestamp,
             pts: timestamp,
             duration: self.frame_duration,
-            is_sync: true,
-            dependency: SampleDependency::INDEPENDENT,
+            is_sync: key,
+            dependency: if key {
+                SampleDependency::INDEPENDENT
+            } else {
+                SampleDependency::DEPENDENT
+            },
         }])
     }
 }
@@ -501,8 +548,18 @@ mod tests {
         let factory = native_av1_video_encoder_factory();
         assert!(factory.capability(&configuration()).is_supported());
 
+        for color in [
+            PixelFormat::Yuv420p8,
+            PixelFormat::Rgba8,
+            PixelFormat::Bgra8,
+        ] {
+            let mut color_configuration = configuration();
+            color_configuration.input_format = color;
+            assert!(factory.capability(&color_configuration).is_supported());
+        }
+
         let mut invalid = configuration();
-        invalid.input_format = PixelFormat::Rgba8;
+        invalid.input_format = PixelFormat::Rgb8;
         assert!(matches!(
             factory.capability(&invalid),
             CodecSupport::InvalidConfiguration { .. }
@@ -926,6 +983,216 @@ mod nonlossless_tests {
             .collect()
     }
 
+    /// Every later block predicts from the encoder's own reconstruction, so that reconstruction
+    /// has to be exactly what a decoder rebuilds from the same access unit, or the error a single
+    /// block makes spreads to its neighbors. Busy, high-energy content is where a transform that
+    /// is merely close to the specification's gives itself away (issue #738), so this sweeps
+    /// `test_pattern`'s busy half and every content frame across several quantizers and asserts
+    /// the encoder's reconstruction equals the native decoder's output sample for sample.
+    #[test]
+    fn the_reconstruction_is_what_the_decoder_rebuilds() {
+        for (width, height) in [(96_u32, 64_u32), (160, 96)] {
+            let mut frames = content_frames(width, height);
+            frames.push(("test_pattern", test_pattern(width, height)));
+            for (name, pixels) in &frames {
+                for qindex in [20_u8, 60, 120, 200, 255] {
+                    let access_unit = encode(width, height, qindex, pixels);
+                    let report =
+                        tile::FrameEncoder::new(pixels, width as usize, height as usize, qindex)
+                            .encode_with_report();
+                    assert!(
+                        access_unit.ends_with(&report.tile),
+                        "{name} {width}x{height} q{qindex}: the reported tile is not the one \
+                         the encoder emitted"
+                    );
+                    let decoded = decode_luma(&access_unit, width, height);
+                    let reconstruction: Vec<u8> = (0..height as usize)
+                        .flat_map(|row| {
+                            report.reconstruction[row * report.coded_width..][..width as usize]
+                                .to_vec()
+                        })
+                        .collect();
+                    let mismatches = reconstruction
+                        .iter()
+                        .zip(&decoded)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(
+                        mismatches, 0,
+                        "{name} {width}x{height} q{qindex}: {mismatches} reconstructed samples \
+                         differ from the decoder's output"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Encodes one 4:2:0 frame from tightly packed Y, U and V planes and returns its access unit.
+    fn encode_color(width: u32, height: u32, qindex: u8, planes: &[Vec<u8>; 3]) -> Vec<u8> {
+        let limits = Limits::default();
+        let dimensions = VideoDimensions::new(width, height, &limits).unwrap();
+        let configuration = VideoEncoderConfig {
+            coded_dimensions: dimensions,
+            input_format: PixelFormat::Yuv420p8,
+            configuration: vec![qindex],
+            ..super::tests::configuration()
+        };
+        let mut encoder = native_av1_video_encoder_factory()
+            .create(&configuration, &limits)
+            .unwrap();
+        let strides = [
+            width as usize,
+            width.div_ceil(2) as usize,
+            width.div_ceil(2) as usize,
+        ];
+        let frame = VideoFrame::new(
+            dimensions,
+            PixelFormat::Yuv420p8,
+            ColorRange::Full,
+            planes
+                .iter()
+                .zip(strides)
+                .map(|(data, stride)| Plane {
+                    data: data.clone(),
+                    stride,
+                })
+                .collect(),
+            &limits,
+        )
+        .unwrap();
+        block_on(encoder.encode(
+            FrameIndex(0),
+            FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            }),
+        ))
+        .unwrap()
+        .remove(0)
+        .data
+    }
+
+    /// Decodes one access unit through ffmpeg's libdav1d into raw `pix_fmt` frames, or `None`
+    /// when this host's ffmpeg has no libdav1d decoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dav1d(access_unit: &[u8], width: u32, height: u32, pix_fmt: &str) -> Option<Vec<u8>> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let decoders = Command::new("ffmpeg")
+            .args(["-hide_banner", "-decoders"])
+            .output()
+            .ok()?;
+        if !String::from_utf8_lossy(&decoders.stdout)
+            .split_whitespace()
+            .any(|word| word == "libdav1d")
+        {
+            return None;
+        }
+        // A one-frame IVF file.
+        let mut ivf = Vec::new();
+        ivf.extend_from_slice(b"DKIF");
+        ivf.extend_from_slice(&0_u16.to_le_bytes());
+        ivf.extend_from_slice(&32_u16.to_le_bytes());
+        ivf.extend_from_slice(b"AV01");
+        ivf.extend_from_slice(&(width as u16).to_le_bytes());
+        ivf.extend_from_slice(&(height as u16).to_le_bytes());
+        ivf.extend_from_slice(&30_u32.to_le_bytes());
+        ivf.extend_from_slice(&1_u32.to_le_bytes());
+        ivf.extend_from_slice(&1_u32.to_le_bytes());
+        ivf.extend_from_slice(&0_u32.to_le_bytes());
+        ivf.extend_from_slice(&(access_unit.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&0_u64.to_le_bytes());
+        ivf.extend_from_slice(access_unit);
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-c:v", "libdav1d", "-f", "ivf", "-i", "-"])
+            .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&ivf).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "dav1d could not decode the stream: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(output.stdout)
+    }
+
+    /// The first `width x height` samples of a plane stored `stride` samples wide.
+    fn crop(plane: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
+        (0..height)
+            .flat_map(|row| plane[row * stride..][..width].to_vec())
+            .collect()
+    }
+
+    /// The encoder's reconstruction must also be exactly what libdav1d rebuilds, for monochrome
+    /// and 4:2:0 color streams alike, so the chroma transform blocks are covered as well as the
+    /// luma ones (issue #738). Skips itself where ffmpeg has no libdav1d decoder.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_reconstruction_is_what_dav1d_rebuilds() {
+        for (width, height) in [(96_u32, 64_u32), (160, 96)] {
+            let (w, h) = (width as usize, height as usize);
+            let (chroma_w, chroma_h) = (w.div_ceil(2), h.div_ceil(2));
+            let mut frames = content_frames(width, height);
+            frames.push(("test_pattern", test_pattern(width, height)));
+            // Chroma planes with their own high-energy content: two other frames of the set,
+            // subsampled.
+            let subsample = |plane: &[u8]| -> Vec<u8> {
+                (0..chroma_h)
+                    .flat_map(|y| (0..chroma_w).map(move |x| plane[2 * y * w + 2 * x]))
+                    .collect()
+            };
+            for (index, (name, luma)) in frames.iter().enumerate() {
+                let u = subsample(&frames[(index + 1) % frames.len()].1);
+                let v = subsample(&frames[(index + 3) % frames.len()].1);
+                for qindex in [20_u8, 120, 255] {
+                    let context = format!("{name} {width}x{height} q{qindex}");
+                    let access_unit = encode(width, height, qindex, luma);
+                    let report = tile::FrameEncoder::new(luma, w, h, qindex).encode_with_report();
+                    assert!(access_unit.ends_with(&report.tile), "{context}");
+                    let Some(decoded) = dav1d(&access_unit, width, height, "gray") else {
+                        eprintln!("skipping the dav1d decode because ffmpeg has no libdav1d");
+                        return;
+                    };
+                    assert!(
+                        decoded == crop(&report.reconstruction, report.coded_width, w, h),
+                        "{context}: monochrome reconstruction differs from dav1d's output"
+                    );
+
+                    let planes = [luma.clone(), u.clone(), v.clone()];
+                    let access_unit = encode_color(width, height, qindex, &planes);
+                    let report = tile::FrameEncoder::new(luma, w, h, qindex)
+                        .with_chroma(tile::ChromaSource { u: &u, v: &v })
+                        .encode_with_report();
+                    assert!(access_unit.ends_with(&report.tile), "{context} color");
+                    let decoded = dav1d(&access_unit, width, height, "yuv420p").unwrap();
+                    let chroma = report.chroma_reconstruction.as_ref().unwrap();
+                    let chroma_stride = report.coded_width / 2;
+                    let expected = [
+                        crop(&report.reconstruction, report.coded_width, w, h),
+                        crop(&chroma[0], chroma_stride, chroma_w, chroma_h),
+                        crop(&chroma[1], chroma_stride, chroma_w, chroma_h),
+                    ];
+                    let (y_plane, rest) = decoded.split_at(w * h);
+                    let (u_plane, v_plane) = rest.split_at(chroma_w * chroma_h);
+                    for (plane, (got, want)) in ["Y", "U", "V"]
+                        .into_iter()
+                        .zip([y_plane, u_plane, v_plane].into_iter().zip(&expected))
+                    {
+                        assert!(
+                            got == want.as_slice(),
+                            "{context}: color {plane} reconstruction differs from dav1d's output"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The quantizers the determinism tests sweep. The same six the round-trip bound uses, so
     /// the reproducibility assertions cover exactly the operating points that test measures.
     const DETERMINISM_QINDEXES: [u8; 6] = [1, 8, 32, 80, 160, 200];
@@ -1025,12 +1292,12 @@ mod nonlossless_tests {
     /// These are constants of the format, not of the machine that produced them: regenerate them
     /// only alongside a deliberate change to what the encoder emits, never to make a host pass.
     const FIXED_FRAME_DIGESTS: [(usize, u64); 6] = [
-        (6206, 0x190c_962c_83b3_0bbf),
-        (5020, 0x4de7_3d2a_e1fa_ec4e),
-        (3496, 0x809b_f0bd_bfae_d7a0),
-        (2567, 0x2721_ab2e_2cbc_c324),
-        (1525, 0x7144_46e8_0c7d_b4a2),
-        (1018, 0x3795_6db2_ff1f_0400),
+        (6210, 0x976f_491c_0a90_707b),
+        (5020, 0xc730_5549_fcc6_8d70),
+        (3496, 0x92d9_e521_b949_9237),
+        (2565, 0x4667_dff7_5618_9f74),
+        (1525, 0x1c0e_8ad2_d34a_21c9),
+        (1019, 0x3952_81e5_cc14_7e52),
     ];
 
     /// [`one_frame_encodes_identically_under_every_instruction_set`] can only compare the
@@ -3671,8 +3938,9 @@ mod nonlossless_tests {
     /// worth on a probe block of each size, instead of on all five types everywhere - which is an
     /// approximation, so this is the assertion that says how large an approximation it is allowed
     /// to be. Both bounds were loosened for the DCT-only ranking and tightened again once the
-    /// per-size correction landed: the fast search now reconstructs no *worse* than the
-    /// exhaustive one at every quantizer here.
+    /// per-size correction landed. The distortion bound is 0.1 dB since the reconstruction became
+    /// the specification's own inverse transform (issue #738): at `qindex` 1 the fast search
+    /// lands 0.08 dB under the exhaustive one, about 61 dB, and within 0.04 dB everywhere else.
     #[test]
     fn the_search_shortcuts_stay_within_their_rate_and_distortion_bound() {
         let (width, height) = (96_usize, 80_usize);
@@ -3692,7 +3960,7 @@ mod nonlossless_tests {
             };
             let (fast_psnr, exhaustive_psnr) = (quality(&fast), quality(&exhaustive));
             assert!(
-                fast_psnr >= exhaustive_psnr - 0.05,
+                fast_psnr >= exhaustive_psnr - 0.1,
                 "qindex {qindex} reconstructed at {fast_psnr:.3} dB against the exhaustive \
                  search's {exhaustive_psnr:.3} dB"
             );
@@ -3830,16 +4098,30 @@ mod nonlossless_tests {
     }
 
     #[test]
-    fn the_configuration_surface_is_empty_or_one_byte() {
-        assert_eq!(parse_base_q_idx(&[]), Some(0));
-        assert_eq!(parse_base_q_idx(&[40]), Some(40));
-        assert_eq!(parse_base_q_idx(&[1, 2]), None);
+    fn the_configuration_surface_is_empty_one_byte_or_three_bytes() {
+        let settings = |base_q_idx, key_frame_interval| {
+            Some(Settings {
+                base_q_idx,
+                key_frame_interval,
+            })
+        };
+        assert_eq!(parse_configuration(&[]), settings(0, 1));
+        assert_eq!(parse_configuration(&[40]), settings(40, 1));
+        assert_eq!(parse_configuration(&[40, 1, 2]), settings(40, 258));
+        assert_eq!(parse_configuration(&[0, 0, 30]), settings(0, 30));
+        assert_eq!(parse_configuration(&[40, 0, 0]), None);
+        assert_eq!(parse_configuration(&[1, 2]), None);
+        assert_eq!(parse_configuration(&[1, 2, 3, 4]), None);
         let factory = native_av1_video_encoder_factory();
-        let mut invalid = super::tests::configuration();
-        invalid.configuration = vec![1, 2, 3];
-        assert!(matches!(
-            factory.capability(&invalid),
-            CodecSupport::InvalidConfiguration { .. }
-        ));
+        let mut configuration = super::tests::configuration();
+        for invalid in [vec![1, 2], vec![1, 0, 0], vec![1, 2, 3, 4]] {
+            configuration.configuration = invalid;
+            assert!(matches!(
+                factory.capability(&configuration),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
+        }
+        configuration.configuration = vec![1, 0, 30];
+        assert!(factory.capability(&configuration).is_supported());
     }
 }

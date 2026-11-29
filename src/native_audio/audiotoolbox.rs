@@ -1,10 +1,12 @@
-//! macOS AudioToolbox AAC-LC backend for [`super::NativeAacDecoder`].
+//! macOS AudioToolbox AAC backend for [`super::NativeAacDecoder`]: AAC-LC,
+//! HE-AAC v1 and HE-AAC v2.
 //!
 //! Decodes through `AudioConverter`, configured from the track's
 //! `AudioSpecificConfig` as its decompression magic cookie, into interleaved
 //! 32-bit float PCM. Each [`Decoder::decode`] call hands the converter exactly
 //! one access unit, with its `AudioStreamPacketDescription`, through
-//! [`input_proc`], and asks for the 1024 frames it decodes to.
+//! [`input_proc`], and asks for the 1024 frames it decodes to, or 2048 for
+//! HE-AAC.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -19,13 +21,17 @@ use crate::aac_encoder::audiotoolbox::{
 use crate::{AacTrackConfig, Error, ErrorKind, Result};
 
 const K_AUDIO_CONVERTER_DECOMPRESSION_MAGIC_COOKIE: u32 = fourcc(b"dmgc");
-
-/// AAC-LC always decodes 1024 samples per access unit.
-const FRAME_LENGTH: u32 = 1024;
+const K_AUDIO_FORMAT_MPEG4_AAC_HE: u32 = fourcc(b"aach");
+const K_AUDIO_FORMAT_MPEG4_AAC_HE_V2: u32 = fourcc(b"aacp");
 
 pub(super) struct Decoder {
     converter: AudioConverterRef,
     channels: u32,
+    /// The frames each access unit decodes to.
+    frame_length: u32,
+    /// Whether nothing has been decoded since the converter was created or
+    /// reset; see [`Decoder::decode`].
+    fresh: bool,
 }
 
 // The raw `AudioConverterRef` is only ever touched from the thread driving this
@@ -45,12 +51,20 @@ impl Drop for Decoder {
 impl Decoder {
     pub(super) fn new(config: &AacTrackConfig) -> Result<Self> {
         let channels = u32::from(config.channels);
+        let frame_length = config.frame_length();
+        let format_id = if config.has_ps() {
+            K_AUDIO_FORMAT_MPEG4_AAC_HE_V2
+        } else if config.has_sbr() {
+            K_AUDIO_FORMAT_MPEG4_AAC_HE
+        } else {
+            K_AUDIO_FORMAT_MPEG4_AAC
+        };
         let source_format = AudioStreamBasicDescription {
             sample_rate: f64::from(config.sample_rate),
-            format_id: K_AUDIO_FORMAT_MPEG4_AAC,
+            format_id,
             format_flags: 0,
             bytes_per_packet: 0,
-            frames_per_packet: FRAME_LENGTH,
+            frames_per_packet: frame_length,
             bytes_per_frame: 0,
             channels_per_frame: channels,
             bits_per_channel: 0,
@@ -80,6 +94,8 @@ impl Decoder {
         let decoder = Self {
             converter,
             channels,
+            frame_length,
+            fresh: true,
         };
         let cookie = magic_cookie(&config.audio_specific_config);
         let status = unsafe {
@@ -101,6 +117,15 @@ impl Decoder {
 
     /// Decodes one access unit, appending its interleaved PCM to `out`. The
     /// converter keeps its own stream position, so `_position` is unused.
+    ///
+    /// AudioToolbox's HE-AAC decoder drops its own delay, the 962 frames its
+    /// SBR filter banks hold back, so the first access unit after a reset
+    /// comes out that much short and every later one that much early. Other
+    /// decoders, FFmpeg's among them, keep the delay, and an HE-AAC track's
+    /// edit list counts it in the priming it trims. So the missing leading
+    /// frames are given back as the silence a decoder starting from nothing
+    /// produces, which puts every later frame back in its access unit's
+    /// indexed interval.
     pub(super) fn decode(&mut self, data: &[u8], _position: u64, out: &mut Vec<f32>) -> Result<()> {
         let mut input = PendingPacket {
             data: data.as_ptr(),
@@ -115,9 +140,9 @@ impl Decoder {
             consumed: false,
         };
         let start = out.len();
-        let capacity = FRAME_LENGTH as usize * self.channels as usize;
+        let capacity = self.frame_length as usize * self.channels as usize;
         out.resize(start + capacity, 0.0);
-        let mut frames = FRAME_LENGTH;
+        let mut frames = self.frame_length;
         let mut buffer_list = AudioBufferList {
             number_buffers: 1,
             buffers: [AudioBufferStruct {
@@ -144,10 +169,15 @@ impl Decoder {
                 format!("malformed AAC access unit (OSStatus {status})"),
             ));
         }
+        if std::mem::take(&mut self.fresh) && frames < self.frame_length {
+            let missing = (self.frame_length - frames) as usize * self.channels as usize;
+            out.splice(start..start, std::iter::repeat_n(0.0, missing));
+        }
         Ok(())
     }
 
     pub(super) fn reset(&mut self) -> Result<()> {
+        self.fresh = true;
         let status: OSStatus = unsafe { AudioConverterReset(self.converter) };
         if status == 0 {
             Ok(())
