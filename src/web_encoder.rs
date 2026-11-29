@@ -714,7 +714,10 @@ impl WebAudioEncodeSession {
                     .map(|description| js_sys::Uint8Array::new(&description).to_vec());
                 match self.codec {
                     Codec::Opus => Some(opus_dops(description.as_deref(), self.channels)?),
-                    _ => description.map(|bytes| esds_box(&bytes)),
+                    // AAC's `AudioSpecificConfig` is genuinely out-of-band
+                    // (unlike AV1's, see `av1c_from_bitstream`), so the
+                    // `esds` trusts `WebCodecs`' own report of it.
+                    _ => description.map(|bytes| zvidlib_container::esds::esds_box(&bytes)),
                 }
                 .inspect(|_| {
                     self.emitted_config = true;
@@ -777,70 +780,6 @@ fn bytemuck_cast_f32_slice(samples: &[f32]) -> &[u8] {
             std::mem::size_of_val(samples),
         )
     }
-}
-
-/// Writes an MPEG-4 descriptor length, big-endian base-128 with the
-/// continuation bit set on every byte but the last, as `esds` and its nested
-/// descriptors require.
-fn write_descriptor_length(out: &mut Vec<u8>, length: u32) {
-    let mut chunks = [0_u8; 4];
-    let mut remaining = length;
-    let mut count = 0;
-    loop {
-        chunks[count] = (remaining & 0x7f) as u8;
-        remaining >>= 7;
-        count += 1;
-        if remaining == 0 || count == chunks.len() {
-            break;
-        }
-    }
-    for (position, index) in (0..count).rev().enumerate() {
-        let mut byte = chunks[index];
-        if position != count - 1 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-    }
-}
-
-fn write_descriptor(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
-    out.push(tag);
-    write_descriptor_length(out, u32::try_from(content.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(content);
-}
-
-/// Builds the complete `esds` MP4 box declaring an AAC track from the raw
-/// `AudioSpecificConfig` bytes `WebCodecs` reports on its first emitted
-/// chunk's `metadata.decoderConfig.description`: an `ES_Descriptor` wrapping a
-/// `DecoderConfigDescriptor` (object type `0x40`, MPEG-4 audio stream type)
-/// whose `DecoderSpecificInfo` is that `AudioSpecificConfig` verbatim,
-/// followed by the file-format `SLConfigDescriptor`.
-///
-/// Unlike AV1 (see `av1c_from_bitstream`), AAC's decoder configuration is
-/// genuinely out-of-band, so this trusts `WebCodecs`' own report of it rather
-/// than deriving it from the bitstream.
-fn esds_box(audio_specific_config: &[u8]) -> Vec<u8> {
-    let mut decoder_specific_info = Vec::new();
-    write_descriptor(&mut decoder_specific_info, 0x05, audio_specific_config);
-
-    let mut decoder_config_descriptor = vec![
-        0x40, // objectTypeIndication: MPEG-4 Audio
-        0x15, // streamType (5, audio) << 2 | upStream (0) << 1 | reserved (1)
-        0, 0, 0, // bufferSizeDB
-        0, 0, 0, 0, // maxBitrate
-        0, 0, 0, 0, // avgBitrate
-    ];
-    decoder_config_descriptor.extend_from_slice(&decoder_specific_info);
-
-    let mut es_descriptor = vec![0, 0]; // ES_ID
-    es_descriptor.push(0); // no stream dependence, no URL, no OCR stream
-    write_descriptor(&mut es_descriptor, 0x04, &decoder_config_descriptor);
-    write_descriptor(&mut es_descriptor, 0x06, &[0x02]); // SLConfigDescriptor, MP4 predefined
-
-    let mut payload = vec![0, 0, 0, 0]; // FullBox version/flags
-    write_descriptor(&mut payload, 0x03, &es_descriptor);
-
-    wrap_box(b"esds", &payload)
 }
 
 /// Wraps a raw box payload with its 32-bit size and fourcc header.

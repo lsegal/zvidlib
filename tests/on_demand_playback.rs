@@ -12,19 +12,19 @@ mod common;
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use common::audio_backend::Backend;
 use common::{block_on, vp9_opus_webm};
 use zvidlib::io::{ByteSource, CachingByteSource, IoFuture, MemorySource};
 use zvidlib::{
-    AudioBuffer, AudioDecoder, AudioOutputBackend, AudioPacketProvider, AudioSampleReader,
-    AudioTrackTiming, CancellationToken, Codec, CodecProfile, ColorRange, EncodedAudioSample,
-    ErrorKind, ExactFrameReader, FrameIndex, HardwarePreference, IndexedPresentationTimeline,
-    Limits, NativeAudioOutput, OnDemandAudioSource, OnDemandVideoSource, PixelFormat,
-    PlaybackAudioSource, PlaybackController, PlaybackOptions, PrefetchAudioSource, Result,
-    SampleRange, Track, TrackKind, TrackSampleLoader, TrackSampleProvider, VideoDecoderConfig,
-    VideoDecoderFactory, VideoFrame, WebAudioOutput, native_hevc_video_decoder_factory,
+    AudioBuffer, AudioDecoder, AudioPacketProvider, AudioSampleReader, AudioTrackTiming,
+    CancellationToken, Codec, CodecProfile, ColorRange, EncodedAudioSample, ErrorKind,
+    ExactFrameReader, FrameIndex, HardwarePreference, IndexedPresentationTimeline, Limits,
+    NativeAudioOutput, OnDemandAudioSource, OnDemandVideoSource, PixelFormat, PlaybackAudioSource,
+    PlaybackController, PlaybackOptions, PrefetchAudioSource, Result, SampleRange, Track,
+    TrackKind, TrackSampleLoader, TrackSampleProvider, VideoDecoderConfig, VideoDecoderFactory,
+    VideoFrame, WebAudioOutput, native_hevc_video_decoder_factory,
     native_vp9_video_decoder_factory,
 };
 
@@ -103,31 +103,6 @@ impl AudioDecoder for BytesAsAudio {
     }
 
     fn reset(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Default)]
-struct Backend {
-    clock: Arc<Mutex<u64>>,
-    scheduled: Arc<Mutex<Vec<AudioBuffer>>>,
-}
-
-impl AudioOutputBackend for Backend {
-    fn clock_samples(&self) -> u64 {
-        *self.clock.lock().unwrap()
-    }
-    fn start(&mut self, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn schedule(&mut self, buffer: AudioBuffer, _: u64) -> Result<()> {
-        self.scheduled.lock().unwrap().push(buffer);
-        Ok(())
-    }
-    fn cancel_queued(&mut self, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn stop(&mut self) -> Result<()> {
         Ok(())
     }
 }

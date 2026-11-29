@@ -47,16 +47,28 @@ OUTDIR = os.path.join(ROOT, "crates", "zvidlib-vorbis-encoder", "src", "vorbis_e
 # Tokenizer / parser
 # --------------------------------------------------------------------------
 
-TOKEN_RE = re.compile(
-    r"""
-    (?P<num>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fFlLuU]*)
-  | (?P<id>[A-Za-z_][A-Za-z_0-9]*)
-  | (?P<str>"(?:[^"\\]|\\.)*")
-  | (?P<punct>[{}\[\]();,=&*+\-/.])
-  | (?P<ws>\s+)
-    """,
-    re.VERBOSE,
-)
+# Token patterns, tried in order at each position (the first match wins, as
+# with a regex alternation). Only `.` can start two kinds: `num` is tried
+# before `punct` so `.5` is a number.
+NUM_MANTISSA = r"(?:\d+\.\d*|\.\d+|\d+)"
+NUM_EXPONENT = r"(?:[eE][+-]?\d+)?"
+NUM_SUFFIX = r"[fFlLuU]*"
+TOKEN_PATTERNS = [
+    ("num", re.compile(NUM_MANTISSA + NUM_EXPONENT + NUM_SUFFIX)),
+    ("id", re.compile(r"[A-Za-z_][A-Za-z_0-9]*")),
+    ("str", re.compile(r'"(?:[^"\\]|\\.)*"')),
+    ("punct", re.compile(r"[{}\[\]();,=&*+\-/.]")),
+    ("ws", re.compile(r"\s+")),
+]
+
+
+def match_token(text, pos):
+    """Return (kind, match) of the first token pattern matching at `pos`."""
+    for kind, pattern in TOKEN_PATTERNS:
+        m = pattern.match(text, pos)
+        if m:
+            return kind, m
+    raise SyntaxError("cannot tokenize at: %r" % text[pos : pos + 40])
 
 
 def strip_comments_and_pp(text):
@@ -75,14 +87,10 @@ def tokenize(text):
     toks = []
     pos = 0
     while pos < len(text):
-        m = TOKEN_RE.match(text, pos)
-        if not m:
-            raise SyntaxError("cannot tokenize at: %r" % text[pos : pos + 40])
+        kind, m = match_token(text, pos)
         pos = m.end()
-        kind = m.lastgroup
-        if kind == "ws":
-            continue
-        toks.append((kind, m.group(kind)))
+        if kind != "ws":
+            toks.append((kind, m.group()))
     return toks
 
 
@@ -120,6 +128,9 @@ class Ref:
 
 NULL = "NULL"
 
+# Type names that can appear in a cast inside an initializer.
+CAST_TYPES = ("char", "long", "int", "float", "double", "static_codebook")
+
 
 class Parser:
     def __init__(self, toks):
@@ -141,6 +152,12 @@ class Parser:
         if t[1] != v:
             raise SyntaxError("expected %r got %r at token %d" % (v, t, self.i))
         return t
+
+    def skip_past(self, v):
+        """Consume tokens up to and including the next token `v`."""
+        t = self.next()
+        while t[1] != v:
+            t = self.next()
 
     # declarations ---------------------------------------------------------
     def declarations(self):
@@ -178,8 +195,7 @@ class Parser:
             self.expect("]")
         if self.peek()[1] != "=":
             # declaration without initializer (prototype etc.): skip to ';'
-            while self.next()[1] != ";":
-                pass
+            self.skip_past(";")
             return None
         self.expect("=")
         init = self.initializer()
@@ -226,23 +242,26 @@ class Parser:
             name = self.next()[1]
             return Ref(name, True)
         if t[1] == "(":
-            # cast "(type *)expr" or parenthesized expression
-            if self.peek(1)[0] == "id" and self.peek(2)[1] in ("*", ")") and self.peek(1)[1] in (
-                "char",
-                "long",
-                "int",
-                "float",
-                "double",
-                "static_codebook",
-            ):
-                self.next()
-                while self.next()[1] != ")":
-                    pass
-                return self.unary()
+            return self.paren()
+        return self.primary(t)
+
+    def at_cast(self):
+        """Whether the `(` at the cursor opens a cast such as `(type *)`."""
+        kind, name = self.peek(1)
+        return kind == "id" and name in CAST_TYPES and self.peek(2)[1] in ("*", ")")
+
+    def paren(self):
+        # cast "(type *)expr" or parenthesized expression
+        if self.at_cast():
             self.next()
-            v = self.expr()
-            self.expect(")")
-            return v
+            self.skip_past(")")
+            return self.unary()
+        self.next()
+        v = self.expr()
+        self.expect(")")
+        return v
+
+    def primary(self, t):
         if t[0] == "num":
             self.next()
             return parse_num(t[1])
@@ -282,32 +301,37 @@ def binop(op, a, b):
     return Num("int", None, r)
 
 
+def matching_brace(text, j):
+    """Index of the `}` closing the `{` at `text[j]`."""
+    depth = 0
+    while True:
+        c = text[j]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+
+
+def extract_declaration(text, name, path):
+    """Source text of the top-level initialized declaration of `name`."""
+    m = re.search(r"(static\s+(?:const\s+)?\w+\s*\**\s*%s\s*(\[[^\]]*\])*\s*=\s*\{)" % re.escape(name), text)
+    if not m:
+        raise KeyError("%s not found in %s" % (name, path))
+    j = matching_brace(text, m.end() - 1)
+    end = text.index(";", j) + 1
+    return text[m.start() : end]
+
+
 def parse_file(path, only_names=None):
     with open(path, encoding="latin-1") as f:
         text = f.read()
     text = strip_comments_and_pp(text)
     if only_names is not None:
         # extract just the given top-level declarations from a .c file
-        chunks = []
-        for name in only_names:
-            m = re.search(r"(static\s+(?:const\s+)?\w+\s*\**\s*%s\s*(\[[^\]]*\])*\s*=\s*\{)" % re.escape(name), text)
-            if not m:
-                raise KeyError("%s not found in %s" % (name, path))
-            start = m.start()
-            depth = 0
-            j = m.end() - 1
-            while True:
-                c = text[j]
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            end = text.index(";", j) + 1
-            chunks.append(text[start:end])
-        text = "\n".join(chunks)
+        text = "\n".join(extract_declaration(text, name, path) for name in only_names)
     return Parser(tokenize(text)).declarations()
 
 
@@ -468,6 +492,37 @@ def f32_from_fraction(fr):
     return np.float32(best[1])
 
 
+def num_to_int(v):
+    if v.kind == "int":
+        return v.value
+    # C double->int conversion truncates toward zero
+    q = v.value
+    if q >= 0:
+        return int(q)
+    return -int(-q)
+
+
+def num_to_f64(v):
+    if v.kind == "int":
+        return float(v.value)
+    if v.kind == "double":
+        return float(v.text)  # Python float() is correctly rounded
+    return float(f32_from_fraction(v.value))  # float literal promoted
+
+
+def num_to_f32(v):
+    if v.kind == "int":
+        return f32_from_fraction(Fraction(v.value))
+    if v.kind == "double":
+        # literal is a double, then the initializer converts double->float
+        return np.float32(float(v.text))
+    return f32_from_fraction(v.value)
+
+
+def is_negative_zero(v):
+    return v.value == 0 and v.text is not None and v.text.startswith("-")
+
+
 def num_to(kind, v):
     """Convert a parsed constant to the C member type `kind` (i32/u8/f32/f64)."""
     if v is NULL:
@@ -475,28 +530,15 @@ def num_to(kind, v):
     if not isinstance(v, Num):
         raise ValueError("expected number, got %r" % (v,))
     if kind in ("i32", "u8"):
-        if v.kind == "int":
-            r = v.value
-        else:
-            # C double->int conversion truncates toward zero
-            q = v.value
-            r = int(q) if q >= 0 else -int(-q)
-        return r
-    if kind in ("f32", "f64") and v.value == 0 and v.text is not None and v.text.startswith("-"):
-        return np.float32(-0.0) if kind == "f32" else -0.0  # C keeps the sign of -0.f
+        return num_to_int(v)
     if kind == "f64":
-        if v.kind == "int":
-            return float(v.value)
-        if v.kind == "double":
-            return float(v.text)  # Python float() is correctly rounded
-        return float(f32_from_fraction(v.value))  # float literal promoted
+        if is_negative_zero(v):
+            return -0.0  # C keeps the sign of -0.f
+        return num_to_f64(v)
     if kind == "f32":
-        if v.kind == "int":
-            return f32_from_fraction(Fraction(v.value))
-        if v.kind == "double":
-            # literal is a double, then the initializer converts double->float
-            return np.float32(float(v.text))
-        return f32_from_fraction(v.value)
+        if is_negative_zero(v):
+            return np.float32(-0.0)
+        return num_to_f32(v)
     raise ValueError(kind)
 
 
@@ -516,9 +558,17 @@ def members(t):
     return [ft for (_n, ft) in STRUCTS[t[1]][1]]
 
 
+def scalar_zero(t):
+    if t == "f32":
+        return np.float32(0)
+    if t == "f64":
+        return 0.0
+    return 0
+
+
 def zero_of(t):
     if isinstance(t, str):
-        return np.float32(0) if t == "f32" else (0.0 if t == "f64" else 0)
+        return scalar_zero(t)
     k = t[0]
     if k == "arr":
         return [zero_of(t[1]) for _ in range(t[2])]
@@ -542,16 +592,29 @@ def init_scalar(t, item):
     if k == "skip":
         return None
     if k == "opt":
-        if item is NULL or (isinstance(item, Num) and item.kind == "int" and item.value == 0):
-            return None
-        return init_scalar(t[1], item)
+        return init_optional(t, item)
     if k in ("ref", "slice"):
-        if isinstance(item, Ref):
-            return item
-        if item is NULL or (isinstance(item, Num) and item.value == 0):
-            return None
-        raise ValueError("bad pointer initializer %r" % (item,))
+        return init_pointer(item)
     raise ValueError(t)
+
+
+def is_null_pointer(item):
+    """`NULL` or a literal `0` (of any numeric kind)."""
+    return item is NULL or (isinstance(item, Num) and item.value == 0)
+
+
+def init_optional(t, item):
+    if item is NULL or (isinstance(item, Num) and item.kind == "int" and item.value == 0):
+        return None
+    return init_scalar(t[1], item)
+
+
+def init_pointer(item):
+    if isinstance(item, Ref):
+        return item
+    if is_null_pointer(item):
+        return None
+    raise ValueError("bad pointer initializer %r" % (item,))
 
 
 def fill_aggregate(t, items, pos):
@@ -648,24 +711,33 @@ def decl_elem_type(d):
     return t, True
 
 
+def is_pointer_elem(elem_t):
+    return isinstance(elem_t, tuple) and elem_t[0] in ("ptr1", "ptr2")
+
+
+def array_value(d, elem_t):
+    items = d["init"]
+    dim = d["dims"][0]
+    n = dimval(dim) if dim is not None else count_elements(elem_t, items)
+    return init_braced(("arr", elem_t, n), items)
+
+
+def build_object(d, src):
+    elem_t, is_array = decl_elem_type(d)
+    name = d["name"]
+    if is_pointer_elem(elem_t):
+        # arrays of pointers: keep refs, resolved at emission time
+        vals = [None if is_null_pointer(x) else x for x in d["init"]]
+        return Obj(name, elem_t, True, vals, src)
+    if is_array:
+        v = array_value(d, elem_t)
+    else:
+        v = init_braced(elem_t, d["init"])
+    return Obj(name, elem_t, is_array, v, src)
+
+
 def build_objects(decls, src):
-    objs = {}
-    for d in decls:
-        elem_t, is_array = decl_elem_type(d)
-        name = d["name"]
-        if isinstance(elem_t, tuple) and elem_t[0] in ("ptr1", "ptr2"):
-            # arrays of pointers: keep refs, resolved at emission time
-            vals = [None if (x is NULL or (isinstance(x, Num) and x.value == 0)) else x for x in d["init"]]
-            objs[name] = Obj(name, elem_t, True, vals, src)
-            continue
-        if is_array:
-            items = d["init"]
-            n = dimval(d["dims"][0]) if d["dims"][0] is not None else count_elements(elem_t, items)
-            v = init_braced(("arr", elem_t, n), items)
-        else:
-            v = init_braced(elem_t, d["init"])
-        objs[name] = Obj(name, elem_t, is_array, v, src)
-    return objs
+    return {d["name"]: build_object(d, src) for d in decls}
 
 
 # --------------------------------------------------------------------------
@@ -746,21 +818,10 @@ class Emitter:
         if name in self.reachable:
             return
         # Determine the Rust element type for this object.
-        if isinstance(o.elem_t, tuple) and o.elem_t[0] in ("ptr1", "ptr2"):
-            # array of pointers: element type comes from the referencing context
-            if want[0] != "slice":
-                raise ValueError(f"{name}: expected a slice context, got {want!r}")
-            et = want[1]
-            self.reachable[name] = ("slice", et)
-            self.order.append(name)
-            for x in o.value:
-                if x is not None:
-                    self.walk_value(et, x)
+        if is_pointer_elem(o.elem_t):
+            self.mark_pointer_array(name, o, want)
             return
-        if o.is_array:
-            self.reachable[name] = ("slice", o.elem_t)
-        else:
-            self.reachable[name] = ("ref", o.elem_t)
+        self.reachable[name] = ("slice" if o.is_array else "ref", o.elem_t)
         self.order.append(name)
         if o.is_array:
             for v in o.value:
@@ -768,67 +829,96 @@ class Emitter:
         else:
             self.walk_value(o.elem_t, o.value)
 
+    def mark_pointer_array(self, name, o, want):
+        # array of pointers: element type comes from the referencing context
+        if want[0] != "slice":
+            raise ValueError(f"{name}: expected a slice context, got {want!r}")
+        et = want[1]
+        self.reachable[name] = ("slice", et)
+        self.order.append(name)
+        for x in o.value:
+            if x is not None:
+                self.walk_value(et, x)
+
     def walk_value(self, t, v):
-        if v is None:
-            return
-        if isinstance(t, str):
+        if v is None or isinstance(t, str):
             return
         k = t[0]
         if k == "arr":
             for x in v:
                 self.walk_value(t[1], x)
         elif k == "struct":
-            for (fname, ft), x in zip(STRUCTS[t[1]][1], v):
-                if isinstance(ft, tuple) and ft[0] == "skip":
-                    continue
+            for _fname, ft, x in emitted_fields(STRUCTS[t[1]][1], v):
                 self.walk_value(ft, x)
         elif k == "opt":
             self.walk_value(t[1], v)
         elif k in ("ref", "slice"):
-            if not isinstance(v, Ref):
-                raise ValueError("expected reference, got %r" % (v,))
-            self.mark(v.name, t)
+            self.walk_pointer(t, v)
+
+    def walk_pointer(self, t, v):
+        if not isinstance(v, Ref):
+            raise ValueError("expected reference, got %r" % (v,))
+        self.mark(v.name, t)
 
     def value_expr(self, t, v, indent=""):
         if isinstance(t, str):
-            if t == "f32":
-                return fmt_f32(v)
-            if t == "f64":
-                return fmt_f64(v)
-            return str(int(v))
+            return scalar_expr(t, v)
         k = t[0]
         if k == "arr":
-            inner = [self.value_expr(t[1], x, indent + "    ") for x in v]
-            if all("\n" not in s for s in inner):
-                return wrap_list(inner, indent)
-            return "[\n" + "".join(indent + "    " + s + ",\n" for s in inner) + indent + "]"
+            return self.array_expr(t, v, indent)
         if k == "struct":
-            name, fields = STRUCTS[t[1]]
-            parts = []
-            for (fname, ft), x in zip(fields, v):
-                if isinstance(ft, tuple) and ft[0] == "skip":
-                    continue
-                parts.append("%s    %s: %s,\n" % (indent, fname, self.value_expr(ft, x, indent + "    ")))
-            return "%s {\n%s%s}" % (name, "".join(parts), indent)
+            return self.struct_expr(t, v, indent)
         if k == "opt":
             if v is None:
                 return "None"
             return "Some(%s)" % self.value_expr(t[1], v, indent)
         if k in ("ref", "slice"):
-            if v is None:
-                raise ValueError("NULL in non-optional pointer")
-            target = self.reachable[v.name]
-            rn = rust_name(v.name)
-            if k == "ref":
-                if target[0] == "slice":
-                    # pointer to first element of an array (C decay)
-                    return "&%s[0]" % rn
-                return "&%s" % rn
-            # slice
-            if target[0] == "ref":
-                raise ValueError("slice to scalar object %s" % v.name)
-            return "&%s" % rn
+            return self.pointer_expr(k, v)
         raise ValueError(t)
+
+    def array_expr(self, t, v, indent):
+        inner = [self.value_expr(t[1], x, indent + "    ") for x in v]
+        if all("\n" not in s for s in inner):
+            return wrap_list(inner, indent)
+        return "[\n" + "".join(indent + "    " + s + ",\n" for s in inner) + indent + "]"
+
+    def struct_expr(self, t, v, indent):
+        name, fields = STRUCTS[t[1]]
+        parts = [
+            "%s    %s: %s,\n" % (indent, fname, self.value_expr(ft, x, indent + "    "))
+            for fname, ft, x in emitted_fields(fields, v)
+        ]
+        return "%s {\n%s%s}" % (name, "".join(parts), indent)
+
+    def pointer_expr(self, k, v):
+        if v is None:
+            raise ValueError("NULL in non-optional pointer")
+        target = self.reachable[v.name]
+        rn = rust_name(v.name)
+        if k == "ref":
+            if target[0] == "slice":
+                # pointer to first element of an array (C decay)
+                return "&%s[0]" % rn
+            return "&%s" % rn
+        # slice
+        if target[0] == "ref":
+            raise ValueError("slice to scalar object %s" % v.name)
+        return "&%s" % rn
+
+
+def emitted_fields(fields, v):
+    """Yield (name, type, value) of the struct members that are emitted."""
+    for (fname, ft), x in zip(fields, v):
+        if not (isinstance(ft, tuple) and ft[0] == "skip"):
+            yield fname, ft, x
+
+
+def scalar_expr(t, v):
+    if t == "f32":
+        return fmt_f32(v)
+    if t == "f64":
+        return fmt_f64(v)
+    return str(int(v))
 
 
 def wrap_list(items, indent):
@@ -874,10 +964,42 @@ def emit_file(path, em, names, srcs, uses):
             f.write("pub static %s: %s = %s;\n\n" % (rn, ty, val))
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: gen_tables.py path/to/libvorbis-1.3.7")
-    vorbis = sys.argv[1]
+GEN_BOOKS_FLOOR = "gen_books_floor.rs"
+GEN_BOOKS_STEREO = "gen_books_stereo.rs"
+GEN_BOOKS_UNCOUPLED = "gen_books_uncoupled.rs"
+GEN_MODES = "gen_modes.rs"
+GEN_MISC = "gen_misc.rs"
+USE_STATIC_CODEBOOK = "use super::types::StaticCodebook;\n\n"
+
+# Output file of each object, by source path prefix (first match wins).
+GROUP_BY_SRC_PREFIX = [
+    ("lib/books/floor", GEN_BOOKS_FLOOR),
+    ("lib/books/coupled", GEN_BOOKS_STEREO),
+    ("lib/books/uncoupled", GEN_BOOKS_UNCOUPLED),
+    ("lib/modes", GEN_MODES),
+]
+
+# `use` lines at the top of each output file (also fixes the output order).
+FILE_USES = {
+    GEN_BOOKS_FLOOR: USE_STATIC_CODEBOOK,
+    GEN_BOOKS_STEREO: USE_STATIC_CODEBOOK,
+    GEN_BOOKS_UNCOUPLED: USE_STATIC_CODEBOOK,
+    GEN_MODES: "use super::gen_books_floor::*;\nuse super::gen_books_stereo::*;\n"
+    "use super::gen_books_uncoupled::*;\nuse super::types::*;\n\n",
+    GEN_MISC: "",
+}
+
+BOOK_FILES = [
+    "books/floor/floor_books.h",
+    "books/coupled/res_books_stereo.h",
+    "books/uncoupled/res_books_uncoupled.h",
+]
+
+VWINS = ["vwin%d" % (1 << i) for i in range(6, 14)]
+
+
+def load_objects(vorbis):
+    """Parse every libvorbis input into one name -> Obj map."""
     lib = os.path.join(vorbis, "lib")
     objs = {}
 
@@ -888,36 +1010,36 @@ def main():
                 raise ValueError("duplicate %s" % k)
             objs[k] = v
 
-    book_files = [
-        "books/floor/floor_books.h",
-        "books/coupled/res_books_stereo.h",
-        "books/uncoupled/res_books_uncoupled.h",
-    ]
-    for b in book_files:
+    for b in BOOK_FILES:
         add(os.path.join(lib, b))
     for m in sorted(os.listdir(os.path.join(lib, "modes"))):
         if m.endswith(".h") and "p51" not in m:
             add(os.path.join(lib, "modes", m))
     add(os.path.join(lib, "masking.h"))
     add(os.path.join(lib, "vorbisenc.c"), ["_mode_template", "_map_nominal"])
-    vwins = ["vwin%d" % (1 << i) for i in range(6, 14)]
-    add(os.path.join(lib, "window.c"), vwins)
+    add(os.path.join(lib, "window.c"), VWINS)
     add(os.path.join(lib, "floor1.c"), ["FLOOR1_fromdB_LOOKUP"])
+    return objs
 
+
+def check_psy_floor_copy(lib, objs):
     # psy.c carries an identical copy of FLOOR1_fromdB_LOOKUP; make sure.
     psy_copy = build_objects(parse_file(os.path.join(lib, "psy.c"), ["FLOOR1_fromdB_LOOKUP"]), "lib/psy.c")
     if [float(x) for x in psy_copy["FLOOR1_fromdB_LOOKUP"].value] != \
             [float(x) for x in objs["FLOOR1_fromdB_LOOKUP"].value]:
         raise ValueError("lib/psy.c's FLOOR1_fromdB_LOOKUP differs from the shared table")
 
-    # setup_list order from vorbisenc.c
+
+def read_setup_list(lib):
+    """`setup_list` order from vorbisenc.c, without the 5.1 surround template."""
     with open(os.path.join(lib, "vorbisenc.c")) as f:
         venc = strip_comments_and_pp(f.read())
     m = re.search(r"setup_list\[\]\s*=\s*\{(.*?)\};", venc, re.S)
     setup_list = [s.strip().lstrip("&") for s in m.group(1).split(",") if s.strip() and s.strip() != "0"]
-    setup_list = [s for s in setup_list if s != "ve_setup_44_51"]
+    return [s for s in setup_list if s != "ve_setup_44_51"]
 
-    em = Emitter(objs)
+
+def mark_roots(em, setup_list):
     setup_t = ("struct", "ve_setup_data_template")
     for s in setup_list:
         em.mark(s, ("ref", setup_t))
@@ -926,58 +1048,66 @@ def main():
     em.mark("_map_nominal", ("slice", ("struct", "vorbis_info_mapping0")))
     em.mark("ATH", ("slice", "f32"))
     em.mark("tonemasks", ("slice", ("arr", ("arr", "f32", 56), 6)))
-    for w in vwins:
+    for w in VWINS:
         em.mark(w, ("slice", "f32"))
     em.mark("FLOOR1_fromdB_LOOKUP", ("slice", "f32"))
 
-    names = [rust_name(n) for n in em.order]
-    if len(set(names)) != len(names):
-        raise ValueError("rust name collision")
 
-    groups = {
-        "gen_books_floor.rs": [],
-        "gen_books_stereo.rs": [],
-        "gen_books_uncoupled.rs": [],
-        "gen_modes.rs": [],
-        "gen_misc.rs": [],
-    }
-    srcs = {k: set() for k in groups}
+def output_file_for(src):
+    if src == "lib/vorbisenc.c":
+        return GEN_MODES
+    for prefix, g in GROUP_BY_SRC_PREFIX:
+        if src.startswith(prefix):
+            return g
+    return GEN_MISC
+
+
+def group_objects(em, objs):
+    """Split the reachable objects into output files; returns (groups, srcs)."""
+    groups = {k: [] for k in FILE_USES}
+    srcs = {k: set() for k in FILE_USES}
     for cname in em.order:
         src = objs[cname].src
-        if src.startswith("lib/books/floor"):
-            g = "gen_books_floor.rs"
-        elif src.startswith("lib/books/coupled"):
-            g = "gen_books_stereo.rs"
-        elif src.startswith("lib/books/uncoupled"):
-            g = "gen_books_uncoupled.rs"
-        elif src.startswith("lib/modes") or src == "lib/vorbisenc.c":
-            g = "gen_modes.rs"
-        else:
-            g = "gen_misc.rs"
+        g = output_file_for(src)
         groups[g].append(cname)
         srcs[g].add(src)
+    return groups, srcs
 
-    uses = {
-        "gen_books_floor.rs": "use super::types::StaticCodebook;\n\n",
-        "gen_books_stereo.rs": "use super::types::StaticCodebook;\n\n",
-        "gen_books_uncoupled.rs": "use super::types::StaticCodebook;\n\n",
-        "gen_modes.rs": "use super::gen_books_floor::*;\nuse super::gen_books_stereo::*;\n"
-        "use super::gen_books_uncoupled::*;\nuse super::types::*;\n\n",
-        "gen_misc.rs": "",
-    }
-    os.makedirs(OUTDIR, exist_ok=True)
-    for g, names_g in groups.items():
-        # keep a stable, source-order listing
-        names_g.sort(key=lambda n: list(objs).index(n))
-        emit_file(os.path.join(OUTDIR, g), em, names_g, sorted(srcs[g]), uses[g])
 
-    # setup list
-    with open(os.path.join(OUTDIR, "gen_modes.rs"), "a", newline="\n") as f:
+def append_setup_list(setup_list):
+    with open(os.path.join(OUTDIR, GEN_MODES), "a", newline="\n") as f:
         f.write("/// `setup_list` of lib/vorbisenc.c without `ve_setup_44_51` (more than 2 channels).\n")
         f.write("pub static SETUP_LIST: [&SetupDataTemplate; %d] = [\n" % len(setup_list))
         for s in setup_list:
             f.write("    &%s,\n" % rust_name(s))
         f.write("];\n")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: gen_tables.py path/to/libvorbis-1.3.7")
+    vorbis = sys.argv[1]
+    lib = os.path.join(vorbis, "lib")
+    objs = load_objects(vorbis)
+    check_psy_floor_copy(lib, objs)
+    setup_list = read_setup_list(lib)
+
+    em = Emitter(objs)
+    mark_roots(em, setup_list)
+
+    names = [rust_name(n) for n in em.order]
+    if len(set(names)) != len(names):
+        raise ValueError("rust name collision")
+
+    groups, srcs = group_objects(em, objs)
+    os.makedirs(OUTDIR, exist_ok=True)
+    order = list(objs)
+    for g, names_g in groups.items():
+        # keep a stable, source-order listing
+        names_g.sort(key=order.index)
+        emit_file(os.path.join(OUTDIR, g), em, names_g, sorted(srcs[g]), FILE_USES[g])
+
+    append_setup_list(setup_list)
     print("generated %d objects into %s" % (len(em.order), OUTDIR))
 
 

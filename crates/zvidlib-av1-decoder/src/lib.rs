@@ -24,10 +24,10 @@ mod av1_dec;
 use crate::av1_dec::{DecodedPicture, Decoder};
 use crate::{
     Av1CodecConfigurationRecord, Av1SyntaxSupport, CancellationToken, Codec, CodecImplementation,
-    CodecProfile, CodecSupport, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error,
-    ErrorKind, FilterFrame, FilterPlane, HardwarePreference, Limits, MatrixCoefficients,
-    PixelFormat, Result, VideoDecoder, VideoDecoderConfig, VideoDecoderFactory, VideoFrame,
-    convert_to_rgba8,
+    CodecProfile, CodecSupport, CodecSupportMessages, ColorRange, DecodedVideoFrame,
+    EncodedVideoSample, Error, ErrorKind, FilterFrame, FilterPlane, HardwarePreference, Limits,
+    MatrixCoefficients, PixelFormat, Result, VideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
+    VideoFrame, convert_to_rgba8,
 };
 #[allow(unused_imports)]
 use zvidlib_av1_syntax::*;
@@ -68,36 +68,8 @@ impl VideoDecoderFactory for Av1DecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        match self.capability_without_parsing(configuration) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AV1 decoder requires AV1",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AV1 decoder supports the Main profile",
-                ));
-            }
-            CodecSupport::HardwareUnavailable => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AV1 decoder is software-only",
-                ));
-            }
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AV1 decoder does not support this configuration",
-                ));
-            }
-        }
+        self.capability_without_parsing(configuration)
+            .into_result(&SUPPORT_MESSAGES)?;
         ParsedConfiguration::parse(configuration, limits)?;
         if limits.max_av1_blocks_per_frame == 0 {
             return Err(limit("AV1 reconstruction block limit must be nonzero"));
@@ -134,6 +106,12 @@ impl Av1DecoderFactory {
         }
     }
 }
+
+const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "native AV1 decoder requires AV1",
+    unsupported_profile: "native AV1 decoder supports the Main profile",
+    hardware_unavailable: "native AV1 decoder is software-only",
+};
 
 fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
     CodecSupport::InvalidConfiguration {

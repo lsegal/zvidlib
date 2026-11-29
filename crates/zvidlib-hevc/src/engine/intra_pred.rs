@@ -163,6 +163,24 @@ pub struct ReferenceSamples {
     top: Vec<i32>,
 }
 
+/// Validates a reference array's shape: `n_tbs` must be 4 / 8 / 16 / 32
+/// and the left column and top row must each hold `2 * nTbS` samples.
+fn check_reference_shape(n_tbs: usize, left: usize, top: usize) -> Result<(), IntraPredError> {
+    if !is_legal_tbs(n_tbs) {
+        return Err(IntraPredError::InvalidBlockSize(n_tbs));
+    }
+    let want = 2 * n_tbs;
+    for got in [left, top] {
+        if got != want {
+            return Err(IntraPredError::LengthMismatch {
+                expected: want,
+                got,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ReferenceSamples {
     /// Build a reference array from the corner, left-column and top-row
     /// sample values. `left` and `top` must each hold `2 * nTbS`
@@ -177,22 +195,7 @@ impl ReferenceSamples {
         left: Vec<i32>,
         top: Vec<i32>,
     ) -> Result<Self, IntraPredError> {
-        if !is_legal_tbs(n_tbs) {
-            return Err(IntraPredError::InvalidBlockSize(n_tbs));
-        }
-        let want = 2 * n_tbs;
-        if left.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: left.len(),
-            });
-        }
-        if top.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: top.len(),
-            });
-        }
+        check_reference_shape(n_tbs, left.len(), top.len())?;
         Ok(Self {
             n_tbs,
             corner,
@@ -271,22 +274,7 @@ impl MarkedReferenceSamples {
         left: Vec<(i32, bool)>,
         top: Vec<(i32, bool)>,
     ) -> Result<Self, IntraPredError> {
-        if !is_legal_tbs(n_tbs) {
-            return Err(IntraPredError::InvalidBlockSize(n_tbs));
-        }
-        let want = 2 * n_tbs;
-        if left.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: left.len(),
-            });
-        }
-        if top.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: top.len(),
-            });
-        }
+        check_reference_shape(n_tbs, left.len(), top.len())?;
         Ok(Self {
             n_tbs,
             corner,
@@ -468,13 +456,13 @@ fn filter_reference_samples_with_isa(
     }
 
     // biIntFlag (equations 8-36..8-40 gate).
-    let bi_int = strong_intra_smoothing_enabled
-        && cidx.is_luma()
-        && n == 32
-        && (p.top(-1) + p.top(2 * n as i32 - 1) - 2 * p.top(n as i32 - 1)).abs()
-            < (1i32 << (bit_depth_luma - 5))
-        && (p.left(-1) + p.left(2 * n as i32 - 1) - 2 * p.left(n as i32 - 1)).abs()
-            < (1i32 << (bit_depth_luma - 5));
+    let bi_int = strong_intra_smoothing_enabled && cidx.is_luma() && n == 32 && {
+        let threshold = 1i32 << (bit_depth_luma - 5);
+        let (first, last, mid) = (-1, 2 * n as i32 - 1, n as i32 - 1);
+        let flat = |a: i32, b: i32, c: i32| (a + b - 2 * c).abs() < threshold;
+        flat(p.top(first), p.top(last), p.top(mid))
+            && flat(p.left(first), p.left(last), p.left(mid))
+    };
 
     let len = 2 * n;
     let mut left = vec![0i32; len];

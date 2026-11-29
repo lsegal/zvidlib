@@ -54,7 +54,6 @@ pub(crate) mod transforms;
 pub(crate) mod wide;
 
 pub use zvidlib_core::simd::SimdIsa;
-use zvidlib_core::simd::vector;
 
 /// The instruction set the VP9 kernels will actually use: the crate-wide
 /// [`crate::simd::active`] value, so [`crate::simd::set_override`] reaches
@@ -88,45 +87,9 @@ fn narrow(isa: SimdIsa, width: usize) -> SimdIsa {
 // assembly for exactly that, for this module as well as `av1_simd`.
 // ---------------------------------------------------------------------
 
-macro_rules! simd_entry_points {
-    (
-        $(#[$meta:meta])*
-        fn [$sse:ident, $avx:ident, $neon:ident]($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?
-            = $module:ident::$kernel:ident;
-    ) => {
-        simd_entry_points! {
-            $(#[$meta])*
-            fn [$sse, $avx, $neon]($($arg: $ty),*) $(-> $ret)?
-                = $module::$kernel, avx2 = Avx2;
-        }
-    };
-    (
-        $(#[$meta:meta])*
-        fn [$sse:ident, $avx:ident, $neon:ident]($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?
-            = $module:ident::$kernel:ident, avx2 = $avx_vector:ident;
-    ) => {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "sse4.1")]
-        $(#[$meta])*
-        unsafe fn $sse($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::Sse4>($($arg),*) }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2")]
-        $(#[$meta])*
-        unsafe fn $avx($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::$avx_vector>($($arg),*) }
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        #[target_feature(enable = "neon")]
-        $(#[$meta])*
-        unsafe fn $neon($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::Neon>($($arg),*) }
-        }
-    };
-}
+// The wrappers come from `zvidlib_core::simd_entry_points!`, shared with
+// `av1_simd`.
+use zvidlib_core::simd_entry_points;
 
 /// Calls the entry point for `isa`, or evaluates `$fallback` when `isa` is
 /// scalar or not one this build can reach.

@@ -153,10 +153,15 @@ impl Pixel for u8 {
         temp: &mut [Self; 64 * 135],
         _bit_depth: u8,
     ) {
-        recon::convolve(
-            src, origin, src_stride, dest, stride, w, h, kernel, x_frac, x_step, y_frac, y_step,
-            average, temp,
-        );
+        let filter = recon::ConvolveFilter {
+            kernel,
+            x_frac,
+            x_step,
+            y_frac,
+            y_step,
+            average,
+        };
+        recon::convolve(src, origin, src_stride, dest, stride, w, h, filter, temp);
     }
 
     #[inline]

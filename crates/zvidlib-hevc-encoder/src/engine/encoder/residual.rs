@@ -35,13 +35,12 @@ use crate::engine::binarization::{
     coeff_abs_level_remaining_c_max_eq_9_26, coeff_abs_level_remaining_c_rice_param_eq_9_24,
     last_sig_coeff_position, last_sig_coeff_prefix_cmax, last_sig_coeff_prefix_ctx_inc,
     last_sig_coeff_prefix_ctx_offset_shift, last_sig_coeff_suffix_n_bits,
-    sig_coeff_flag_ctx_inc_from_sig_ctx, sig_coeff_flag_sig_ctx_dc, sig_coeff_flag_sig_ctx_general,
-    sig_coeff_flag_sig_ctx_log2_2,
+    sig_coeff_flag_ctx_inc_from_sig_ctx,
 };
 use crate::engine::cabac::ContextModel;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
-use crate::engine::residual::{ResidualContexts, ResidualElement};
+use crate::engine::residual::{CodedSubBlockGrid, ResidualContexts, ResidualElement, SigCtxBlock};
 use crate::engine::scan::{ScanIdx, scan_order};
 
 /// A sink for the bins one `residual_coding( )` invocation produces — the
@@ -209,13 +208,11 @@ pub(crate) fn write_residual_coding<S: ResidualBinSink>(
     }
 
     // coded_sub_block_flag[ xS ][ yS ] grid, row-major by yS.
-    let mut csbf = vec![0u8; num_sb_1d * num_sb_1d];
-    let csbf_at = |grid: &[u8], xs: usize, ys: usize| -> u8 {
-        if xs < num_sb_1d && ys < num_sb_1d {
-            grid[ys * num_sb_1d + xs]
-        } else {
-            0
-        }
+    let mut csbf = CodedSubBlockGrid::new(num_sb_1d);
+    let sig_block = SigCtxBlock {
+        is_chroma,
+        log2,
+        scan_idx: scan_idx_num,
     };
 
     let mut g1_state = Greater1State::new();
@@ -239,8 +236,7 @@ pub(crate) fn write_residual_coding<S: ResidualBinSink>(
         let mut infer_sb_dc_sig = false;
         let sb_coded: u8 = if i < last_sub_block && i > 0 {
             let bin = u8::from(any_nonzero);
-            let right = csbf_at(&csbf, xs as usize + 1, ys as usize);
-            let below = csbf_at(&csbf, xs as usize, ys as usize + 1);
+            let (right, below) = csbf.right_below(xs, ys);
             let ctx_inc =
                 coded_sub_block_flag_ctx_inc_with_edge(is_chroma, xs, ys, log2, right, below);
             sink.decision(ResidualElement::CodedSubBlockFlag, ctx_inc, bin);
@@ -249,7 +245,7 @@ pub(crate) fn write_residual_coding<S: ResidualBinSink>(
         } else {
             1
         };
-        csbf[ys as usize * num_sb_1d + xs as usize] = sb_coded;
+        csbf.set(xs, ys, sb_coded);
 
         // sig_coeff_flag pass, indexed by in-sub-block scan position.
         let mut sig = [0u8; 16];
@@ -266,25 +262,7 @@ pub(crate) fn write_residual_coding<S: ResidualBinSink>(
             let xc = (xs << 2) + u32::from(pos_scan[n].x);
             let yc = (ys << 2) + u32::from(pos_scan[n].y);
             if sb_coded == 1 && (n > 0 || !infer_sb_dc_sig) {
-                let sig_ctx = if log2 == 2 {
-                    sig_coeff_flag_sig_ctx_log2_2(xc & 3, yc & 3)
-                } else if xc + yc == 0 {
-                    sig_coeff_flag_sig_ctx_dc(is_chroma, log2, scan_idx_num)
-                } else {
-                    let right = csbf_at(&csbf, xs as usize + 1, ys as usize);
-                    let below = csbf_at(&csbf, xs as usize, ys as usize + 1);
-                    sig_coeff_flag_sig_ctx_general(
-                        is_chroma,
-                        log2,
-                        xc,
-                        yc,
-                        xs,
-                        ys,
-                        right,
-                        below,
-                        scan_idx_num,
-                    )
-                };
+                let sig_ctx = csbf.sig_ctx(sig_block, (xs, ys), (xc, yc));
                 let ctx_inc = sig_coeff_flag_ctx_inc_from_sig_ctx(sig_ctx, is_chroma);
                 sink.decision(ResidualElement::SigCoeffFlag, ctx_inc, sig[n]);
                 if sig[n] == 1 {

@@ -808,15 +808,18 @@ pub fn convolve(
     stride: usize,
     w: usize,
     h: usize,
-    kernel: &Kernel,
-    x_frac: i32,
-    x_step: i32,
-    y_frac: i32,
-    y_step: i32,
-    average: bool,
+    filter: ConvolveFilter<'_>,
     temp: &mut [u8; 64 * 135],
 ) {
-    if !vp9_simd::convolve(
+    let ConvolveFilter {
+        kernel,
+        x_frac,
+        x_step,
+        y_frac,
+        y_step,
+        average,
+    } = filter;
+    let vectorized = vp9_simd::convolve(
         vp9_simd::active_isa(),
         src,
         origin,
@@ -832,12 +835,24 @@ pub fn convolve(
         y_step,
         average,
         temp,
-    ) {
-        convolve_scalar(
-            src, origin, src_stride, dest, stride, w, h, kernel, x_frac, x_step, y_frac, y_step,
-            average, temp,
-        );
+    );
+    if !vectorized {
+        convolve_scalar(src, origin, src_stride, dest, stride, w, h, filter, temp);
     }
+}
+
+/// The filter, sub-pixel positions and steps of one [`convolve`]: the
+/// `InterpKernel`, `x0_q4`/`x_step_q4` and `y0_q4`/`y_step_q4` of libvpx's
+/// `vpx_convolve8_c` family, in 1/16 pixel, and whether the result is
+/// averaged into `dest` (`vpx_convolve8_avg_c`) rather than stored.
+#[derive(Clone, Copy, Debug)]
+pub struct ConvolveFilter<'a> {
+    pub kernel: &'a Kernel,
+    pub x_frac: i32,
+    pub x_step: i32,
+    pub y_frac: i32,
+    pub y_step: i32,
+    pub average: bool,
 }
 
 /// The scalar reference for [`convolve`].
@@ -850,14 +865,17 @@ pub fn convolve_scalar(
     stride: usize,
     w: usize,
     h: usize,
-    kernel: &Kernel,
-    x_frac: i32,
-    x_step: i32,
-    y_frac: i32,
-    y_step: i32,
-    average: bool,
+    filter: ConvolveFilter<'_>,
     temp: &mut [u8; 64 * 135],
 ) {
+    let ConvolveFilter {
+        kernel,
+        x_frac,
+        x_step,
+        y_frac,
+        y_step,
+        average,
+    } = filter;
     convolve_generic(
         src, origin, src_stride, dest, stride, w, h, kernel, x_frac, x_step, y_frac, y_step,
         average, temp, 8,
@@ -1129,12 +1147,14 @@ mod tests {
             4,
             4,
             4,
-            &kernel,
-            0,
-            16,
-            0,
-            16,
-            false,
+            ConvolveFilter {
+                kernel: &kernel,
+                x_frac: 0,
+                x_step: 16,
+                y_frac: 0,
+                y_step: 16,
+                average: false,
+            },
             &mut [0; 64 * 135],
         );
         for y in 0..4 {

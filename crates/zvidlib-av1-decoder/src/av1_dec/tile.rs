@@ -437,47 +437,11 @@ impl<'a> TileDecoder<'a> {
                 _ => self.sd.symbol(&mut self.cdf.partition_w128[ctx]),
             }
         } else if has_cols {
-            let cdf = self.partition_cdf(r, c, b_size);
-            let mut psum = 0u32;
-            for p in [
-                PARTITION_VERT,
-                PARTITION_SPLIT,
-                PARTITION_HORZ_A,
-                PARTITION_VERT_A,
-                PARTITION_VERT_B,
-            ] {
-                psum += cdf_prob(&cdf, p);
-            }
-            if b_size != BLOCK_128X128 {
-                psum += cdf_prob(&cdf, PARTITION_VERT_4);
-            }
-            let split_or_horz = self.bool_from_psum(psum);
-            if split_or_horz {
-                PARTITION_SPLIT
-            } else {
-                PARTITION_HORZ
-            }
+            // split_or_horz
+            self.read_split_or(r, c, b_size, &SPLIT_OR_HORZ_SYMBOLS, PARTITION_HORZ)
         } else if has_rows {
-            let cdf = self.partition_cdf(r, c, b_size);
-            let mut psum = 0u32;
-            for p in [
-                PARTITION_HORZ,
-                PARTITION_SPLIT,
-                PARTITION_HORZ_A,
-                PARTITION_HORZ_B,
-                PARTITION_VERT_A,
-            ] {
-                psum += cdf_prob(&cdf, p);
-            }
-            if b_size != BLOCK_128X128 {
-                psum += cdf_prob(&cdf, PARTITION_HORZ_4);
-            }
-            let split_or_vert = self.bool_from_psum(psum);
-            if split_or_vert {
-                PARTITION_SPLIT
-            } else {
-                PARTITION_VERT
-            }
+            // split_or_vert
+            self.read_split_or(r, c, b_size, &SPLIT_OR_VERT_SYMBOLS, PARTITION_VERT)
         } else {
             PARTITION_SPLIT
         };
@@ -571,6 +535,28 @@ impl<'a> TileDecoder<'a> {
             _ => out[..8].copy_from_slice(&self.cdf.partition_w128[ctx][..8]),
         }
         out
+    }
+
+    /// Reads `split_or_horz` or `split_or_vert` (spec §8.3.2), whose
+    /// probability is the partition CDF's mass on `symbols`, the last of which
+    /// (a 4-way split) only counts below 128x128. Returns `PARTITION_SPLIT` or
+    /// `otherwise`.
+    fn read_split_or(
+        &mut self,
+        r: usize,
+        c: usize,
+        b_size: usize,
+        symbols: &[usize; 6],
+        otherwise: usize,
+    ) -> usize {
+        let cdf = self.partition_cdf(r, c, b_size);
+        let count = if b_size != BLOCK_128X128 { 6 } else { 5 };
+        let psum = symbols[..count].iter().map(|&p| cdf_prob(&cdf, p)).sum();
+        if self.bool_from_psum(psum) {
+            PARTITION_SPLIT
+        } else {
+            otherwise
+        }
     }
 
     fn bool_from_psum(&mut self, psum: u32) -> bool {
@@ -864,13 +850,11 @@ impl<'a> TileDecoder<'a> {
 
     fn read_skip_mode(&mut self) {
         let seg = &self.fh.segmentation;
-        if seg.feature_active(self.segment_id, SEG_LVL_SKIP)
-            || seg.feature_active(self.segment_id, SEG_LVL_REF_FRAME)
-            || seg.feature_active(self.segment_id, SEG_LVL_GLOBALMV)
-            || !self.fh.skip_mode_present
-            || block_width(self.mi_size) < 8
-            || block_height(self.mi_size) < 8
-        {
+        let seg_forbids = [SEG_LVL_SKIP, SEG_LVL_REF_FRAME, SEG_LVL_GLOBALMV]
+            .into_iter()
+            .any(|feature| seg.feature_active(self.segment_id, feature));
+        let too_small = block_width(self.mi_size) < 8 || block_height(self.mi_size) < 8;
+        if seg_forbids || !self.fh.skip_mode_present || too_small {
             self.skip_mode = false;
         } else {
             let mut ctx = 0;
@@ -1040,12 +1024,9 @@ impl<'a> TileDecoder<'a> {
     fn read_block_tx_size(&mut self) {
         let bw4 = bw4(self.mi_size);
         let bh4 = bh4(self.mi_size);
-        if self.fh.tx_mode == TX_MODE_SELECT
-            && self.mi_size > BLOCK_4X4
-            && self.is_inter
-            && !self.skip
-            && !self.lossless
-        {
+        let inter_block = self.mi_size > BLOCK_4X4 && self.is_inter;
+        let coded = !self.skip && !self.lossless;
+        if self.fh.tx_mode == TX_MODE_SELECT && inter_block && coded {
             let max_tx_sz = MAX_TX_SIZE_RECT[self.mi_size] as usize;
             let tx_w4 = TX_WIDTH[max_tx_sz] as usize / MI_SIZE;
             let tx_h4 = TX_HEIGHT[max_tx_sz] as usize / MI_SIZE;
@@ -1844,12 +1825,8 @@ impl<'a> TileDecoder<'a> {
     }
 
     fn read_interintra_mode(&mut self, is_compound: bool) {
-        if !self.skip_mode
-            && self.seq.enable_interintra_compound
-            && !is_compound
-            && self.mi_size >= BLOCK_8X8
-            && self.mi_size <= BLOCK_32X32
-        {
+        let allowed = self.seq.enable_interintra_compound && !self.skip_mode && !is_compound;
+        if allowed && (BLOCK_8X8..=BLOCK_32X32).contains(&self.mi_size) {
             let ctx = SIZE_GROUP[self.mi_size] as usize - 1;
             self.interintra = self.sd.symbol(&mut self.cdf.inter_intra[ctx]) == 1;
             if self.interintra {
@@ -2245,6 +2222,27 @@ pub(crate) fn find_tx_size(w: usize, h: usize) -> usize {
         .find(|&t| TX_WIDTH[t] as usize == w && TX_HEIGHT[t] as usize == h)
         .unwrap_or(TX_4X4)
 }
+
+/// The partitions whose probability mass makes up `split_or_horz`'s (spec
+/// §8.3.2); the last is only counted below 128x128.
+const SPLIT_OR_HORZ_SYMBOLS: [usize; 6] = [
+    PARTITION_VERT,
+    PARTITION_SPLIT,
+    PARTITION_HORZ_A,
+    PARTITION_VERT_A,
+    PARTITION_VERT_B,
+    PARTITION_VERT_4,
+];
+
+/// As [`SPLIT_OR_HORZ_SYMBOLS`], for `split_or_vert`.
+const SPLIT_OR_VERT_SYMBOLS: [usize; 6] = [
+    PARTITION_HORZ,
+    PARTITION_SPLIT,
+    PARTITION_HORZ_A,
+    PARTITION_HORZ_B,
+    PARTITION_VERT_A,
+    PARTITION_HORZ_4,
+];
 
 /// The probability mass `cdf` assigns to symbol `p` (for p >= 1).
 fn cdf_prob(cdf: &[u16; 11], p: usize) -> u32 {

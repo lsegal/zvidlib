@@ -10,7 +10,8 @@
 use super::*;
 use crate::vp9_dec::loopfilter::{Pixels, thresholds};
 use crate::vp9_dec::recon::{
-    self, DCT_DCT, IntraEdges, convolve_scalar, inverse_transform_add_scalar, predict_intra_scalar,
+    self, ConvolveFilter, DCT_DCT, IntraEdges, convolve_scalar, inverse_transform_add_scalar,
+    predict_intra_scalar,
 };
 use crate::vp9_dec::tables::FILTER_KERNELS;
 
@@ -305,6 +306,14 @@ fn convolution_matches_the_scalar_reference() {
                         let average = rng.next() % 2 == 0;
                         let stride = w + 5;
                         let base: Vec<u8> = (0..stride * h).map(|_| rng.byte()).collect();
+                        let params = ConvolveFilter {
+                            kernel,
+                            x_frac,
+                            x_step,
+                            y_frac,
+                            y_step,
+                            average,
+                        };
                         let mut expected = base.clone();
                         convolve_scalar(
                             &src,
@@ -314,12 +323,7 @@ fn convolution_matches_the_scalar_reference() {
                             stride,
                             w,
                             h,
-                            kernel,
-                            x_frac,
-                            x_step,
-                            y_frac,
-                            y_step,
-                            average,
+                            params,
                             &mut temp,
                         );
                         for isa in vector_isas() {
@@ -350,12 +354,7 @@ fn convolution_matches_the_scalar_reference() {
                                     stride,
                                     w,
                                     h,
-                                    kernel,
-                                    x_frac,
-                                    x_step,
-                                    y_frac,
-                                    y_step,
-                                    average,
+                                    params,
                                     &mut temp,
                                 );
                             }

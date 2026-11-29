@@ -92,6 +92,31 @@ def drop_first_mirror(path: str, runner: Runner) -> None:
         os.unlink(f.name)
 
 
+def _repair_before_retry(attempt: int, attempt_timeout: int, runner: Runner, mirror_list: str) -> None:
+    """Repair what the attempt before retry `attempt` left behind."""
+    if attempt == 2:
+        drop_first_mirror(mirror_list, runner)
+    # An install killed partway leaves packages unpacked but not
+    # configured, which the next `apt-get install` refuses to run past.
+    runner(limited(["dpkg", "--configure", "-a"], attempt_timeout))
+
+
+def _run_commands(commands: dict[str, list[str]], attempt_timeout: int, runner: Runner) -> bool:
+    """Run each apt-get command in order, stopping at the first failure.
+    Returns whether all of them succeeded."""
+    for name, command in commands.items():
+        status = runner(limited(command, attempt_timeout))
+        if status != 0:
+            reason = (
+                f"timed out after {attempt_timeout} s"
+                if status == TIMED_OUT
+                else f"exited with status {status}"
+            )
+            print(f"apt_install: `apt-get {name}` {reason}", flush=True)
+            return False
+    return True
+
+
 def install(
     packages: Sequence[str],
     attempts: int,
@@ -114,23 +139,9 @@ def install(
             pause = 10 * (attempt - 1)
             print(f"apt_install: retrying in {pause} s", flush=True)
             sleep(pause)
-            if attempt == 2:
-                drop_first_mirror(mirror_list, runner)
-            # An install killed partway leaves packages unpacked but not
-            # configured, which the next `apt-get install` refuses to run past.
-            runner(limited(["dpkg", "--configure", "-a"], attempt_timeout))
+            _repair_before_retry(attempt, attempt_timeout, runner, mirror_list)
         print(f"apt_install: attempt {attempt} of {attempts}", flush=True)
-        for name, command in commands.items():
-            status = runner(limited(command, attempt_timeout))
-            if status != 0:
-                reason = (
-                    f"timed out after {attempt_timeout} s"
-                    if status == TIMED_OUT
-                    else f"exited with status {status}"
-                )
-                print(f"apt_install: `apt-get {name}` {reason}", flush=True)
-                break
-        else:
+        if _run_commands(commands, attempt_timeout, runner):
             print(f"apt_install: installed {' '.join(packages)}", flush=True)
             return True
     print(f"apt_install: giving up after {attempts} attempts", flush=True)

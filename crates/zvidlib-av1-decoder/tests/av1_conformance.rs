@@ -32,44 +32,11 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-/// Splits a low-overhead AV1 byte stream into temporal units, delimited by
-/// (and including) each `TemporalDelimiter` OBU (`obu_type == 2`). Mirrors
-/// the parsing `crates/zvidlib-av1/tests/av1_inter_decoder.rs` already uses for this fixture.
-fn av1_temporal_units(stream: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < stream.len() {
-        let start = cursor;
-        let header = stream[cursor];
-        cursor += 1;
-        let obu_type = (header >> 3) & 0x0f;
-        assert_ne!(header & 0x02, 0, "fixture OBU must carry a size field");
-        let mut payload_len = 0usize;
-        let mut shift = 0usize;
-        loop {
-            let byte = stream[cursor];
-            cursor += 1;
-            payload_len |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-        }
-        cursor += payload_len;
-        assert!(cursor <= stream.len(), "fixture OBU length is in bounds");
-        if obu_type == 2 {
-            starts.push(start);
-        }
-    }
-    starts
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = starts.get(index + 1).copied().unwrap_or(stream.len());
-            &stream[start..end]
-        })
-        .collect()
-}
+// The same splitter `crates/zvidlib-av1/tests/av1_inter_decoder.rs` uses for
+// this fixture.
+#[path = "../../zvidlib-av1/tests/support/obu.rs"]
+mod obu;
+use obu::temporal_units as av1_temporal_units;
 
 /// A minimal `av1C` box declaring an 8-bit monochrome Main-profile stream
 /// with no `configOBUs` (AV1 spec §5.9.16 does not require the sequence

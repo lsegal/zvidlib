@@ -53,28 +53,20 @@
 
 use crate::av1_cdf as cdf;
 use crate::av1_filters::{FilterFrame, FilterPlane, LoopFilterParams, TxSizeGrid, deblock_frame};
-use crate::av1_intra::{
-    Av1IntraMode, Av1TxType, get_ac_quant, get_dc_quant, intra_dir_index, inverse_transform,
-};
-use crate::av1_intra_pred::{
-    SmoothMode, add_residual_row, directional_row, paeth_row, smooth_row, sum_samples,
+// The tests below reach these through `use super::*`.
+#[cfg(test)]
+use crate::av1_intra::{Av1TxType, get_ac_quant, get_dc_quant, inverse_transform};
+use crate::av1_luma_tile::{
+    HeaderBits, LumaTile, LumaTileParams, SuperblockDecoder, TxPrediction, read_intra_y_mode,
+    require_bit, tile_log2,
 };
 use crate::av1_mc::{InterpFilter, McContext, RefPlane, blend_average};
 use crate::{
-    Av1FrameType, Av1Obu, Av1Parser, Av1SequenceHeader, Av1SymbolDecoder, Av1SyntaxSupport,
-    ColorRange, Error, ErrorKind, Limits, Result, VideoDimensions, VideoFrame, inverse_wht_4x4,
+    Av1FrameType, Av1Obu, Av1Parser, Av1SequenceHeader, Av1SyntaxSupport, ColorRange, Error,
+    ErrorKind, Limits, Result, VideoDimensions, VideoFrame,
 };
 
 const NUM_REF_FRAMES: usize = 8;
-const NUM_BASE_LEVELS: i32 = 2;
-const COEFF_BASE_PLUS_RANGE: i32 = 14;
-/// The widest square transform this crate's kernels implement
-/// (`TX_64X64`), which is also AV1's largest transform.
-const MAX_TX_WIDTH: usize = 64;
-/// AV1 codes coefficients only inside a transform block's upper-left
-/// 32x32 quadrant (spec §5.11.39 clamps the coded extent to 32 samples);
-/// every position outside it reconstructs as zero.
-const MAX_CODED_TX_WIDTH: usize = 32;
 /// `PRIMARY_REF_NONE` (AV1 §6.8.2).
 const PRIMARY_REF_NONE: u8 = 7;
 
@@ -287,7 +279,7 @@ impl Av1InterDecoder {
             &self.limits,
         )?;
         let mut luma = decoder.decode()?;
-        let tx_sizes = decoder.tx_sizes;
+        let tx_sizes = decoder.luma.tx_sizes;
         if header.base_q_idx != 0 {
             let mut filter_frame = FilterFrame::new_monochrome(FilterPlane::from_samples(
                 width,
@@ -394,20 +386,20 @@ fn luma_to_video_frame(
 }
 
 fn check_sequence_support(sequence: &Av1SequenceHeader) -> Result<()> {
-    if sequence.support != Av1SyntaxSupport::MainProfile
-        || sequence.color_config.bit_depth != 8
-        || !sequence.color_config.monochrome
-        || sequence.reduced_still_picture_header
-        || !sequence.enable_order_hint
-        || sequence.frame_id_numbers_present
-        || sequence.decoder_model_info_present
-        || sequence.enable_warped_motion
+    let main_8bit_monochrome = sequence.support == Av1SyntaxSupport::MainProfile
+        && sequence.color_config.bit_depth == 8
+        && sequence.color_config.monochrome;
+    let plain_framing = !sequence.reduced_still_picture_header
+        && sequence.enable_order_hint
+        && !sequence.frame_id_numbers_present
+        && !sequence.decoder_model_info_present;
+    let motion_tools = sequence.enable_warped_motion
         || sequence.enable_ref_frame_mvs
-        || sequence.enable_interintra_compound
+        || sequence.enable_dual_filter;
+    let compound_tools = sequence.enable_interintra_compound
         || sequence.enable_masked_compound
-        || sequence.enable_dual_filter
-        || sequence.enable_jnt_comp
-    {
+        || sequence.enable_jnt_comp;
+    if !main_8bit_monochrome || !plain_framing || motion_tools || compound_tools {
         return Err(unsupported(
             "AV1 inter decoder supports non-reduced Main-profile 8-bit monochrome streams with order hints, no frame-id numbering, and no warped motion, reference-MV projection, dual filters, interintra, or masked compound prediction",
         ));
@@ -689,56 +681,6 @@ fn parse_tile_info(bits: &mut HeaderBits<'_>, mi_cols: usize, mi_rows: usize) ->
     Ok(())
 }
 
-fn tile_log2(blocks: usize, target: usize) -> usize {
-    let mut value = blocks;
-    let mut log2 = 0;
-    while value < target {
-        value <<= 1;
-        log2 += 1;
-    }
-    log2
-}
-
-fn require_bit(bits: &mut HeaderBits<'_>, expected: bool, name: &str) -> Result<()> {
-    let value = bits.read(1, name)? != 0;
-    if value != expected {
-        Err(unsupported(format!("unsupported AV1 {name} value")))
-    } else {
-        Ok(())
-    }
-}
-
-struct HeaderBits<'a> {
-    data: &'a [u8],
-    bit: usize,
-}
-
-impl<'a> HeaderBits<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit: 0 }
-    }
-
-    fn position(&self) -> usize {
-        self.bit
-    }
-
-    fn read(&mut self, count: usize, name: &str) -> Result<u32> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            let byte = self
-                .data
-                .get(self.bit >> 3)
-                .ok_or_else(|| malformed(format!("AV1 {name} is truncated")))?;
-            value = (value << 1) | u32::from((byte >> (7 - (self.bit & 7))) & 1);
-            self.bit = self
-                .bit
-                .checked_add(1)
-                .ok_or_else(|| resource("AV1 frame header offset overflows"))?;
-        }
-        Ok(value)
-    }
-}
-
 /// The three inter prediction modes this decoder reconstructs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InterMode {
@@ -772,24 +714,7 @@ struct BlockMotion {
 /// syntax for intra blocks and adding translational, integer-pel motion
 /// compensation for inter blocks.
 struct InterTileDecoder<'a> {
-    symbols: Av1SymbolDecoder<'a>,
-    width: usize,
-    height: usize,
-    mi_cols: usize,
-    mi_rows: usize,
-    coded_width: usize,
-    coded_height: usize,
-    pixels: Vec<u8>,
-    above_level: Vec<u8>,
-    above_dc: Vec<u8>,
-    left_level: Vec<u8>,
-    left_dc: Vec<u8>,
-    /// `AboveTxWidth`/`LeftTxHeight` (§9.3's `tx_depth` context).
-    above_tx_width: Vec<u8>,
-    left_tx_height: Vec<u8>,
-    mi_bsl: Vec<u8>,
-    decoded_blocks: u32,
-    max_blocks: u32,
+    luma: LumaTile<'a>,
     frame_type: Av1FrameType,
     references: [Option<&'a RefSlot>; 7],
     reference_select: bool,
@@ -801,10 +726,6 @@ struct InterTileDecoder<'a> {
     /// the blend kernels consume.
     compound: [Vec<i16>; 2],
     motion_grid: Vec<Option<BlockMotion>>,
-    base_q_idx: u8,
-    tx_mode_select: bool,
-    reduced_tx_set: bool,
-    tx_sizes: TxSizeGrid,
 }
 
 impl<'a> InterTileDecoder<'a> {
@@ -819,28 +740,17 @@ impl<'a> InterTileDecoder<'a> {
         refs: &'a [Option<RefSlot>; NUM_REF_FRAMES],
         limits: &Limits,
     ) -> Result<Self> {
-        let coded_width = mi_cols
-            .checked_mul(4)
-            .ok_or_else(|| resource("AV1 coded width overflows"))?;
-        let coded_height = mi_rows
-            .checked_mul(4)
-            .ok_or_else(|| resource("AV1 coded height overflows"))?;
-        let pixels = coded_width
-            .checked_mul(coded_height)
-            .ok_or_else(|| resource("AV1 coded plane size overflows"))?;
-        let contexts = mi_cols
-            .checked_mul(mi_rows)
-            .ok_or_else(|| resource("AV1 partition context size overflows"))?;
-        let allocation = pixels
-            .checked_add(contexts)
-            .and_then(|value| value.checked_add(mi_cols.saturating_mul(2)))
-            .and_then(|value| value.checked_add(mi_rows.saturating_mul(2)))
-            .ok_or_else(|| resource("AV1 reconstruction allocation overflows"))?;
-        if u64::try_from(allocation).map_err(|_| resource("AV1 allocation is not representable"))?
-            > limits.max_allocation_bytes
-        {
-            return Err(resource("AV1 reconstruction exceeds the allocation limit"));
-        }
+        let params = LumaTileParams {
+            width,
+            height,
+            mi_cols,
+            mi_rows,
+            base_q_idx: header.base_q_idx,
+            tx_mode_select: header.tx_mode_select,
+            reduced_tx_set: header.reduced_tx_set,
+            decoder: "inter",
+        };
+        let luma = LumaTile::new(tile, params, limits)?;
         let references = std::array::from_fn(|index| refs[index].as_ref());
         for reference in references.iter().flatten() {
             if reference.mi_cols != mi_cols || reference.mi_rows != mi_rows {
@@ -849,24 +759,9 @@ impl<'a> InterTileDecoder<'a> {
                 ));
             }
         }
+        let contexts = mi_cols * mi_rows;
         Ok(Self {
-            symbols: Av1SymbolDecoder::new(tile)?,
-            width,
-            height,
-            mi_cols,
-            mi_rows,
-            coded_width,
-            coded_height,
-            pixels: vec![0; pixels],
-            above_level: vec![0; mi_cols],
-            above_dc: vec![0; mi_cols],
-            left_level: vec![0; mi_rows],
-            left_dc: vec![0; mi_rows],
-            above_tx_width: vec![0; mi_cols],
-            left_tx_height: vec![0; mi_rows],
-            mi_bsl: vec![0; contexts],
-            decoded_blocks: 0,
-            max_blocks: limits.max_av1_blocks_per_frame,
+            luma,
             frame_type: header.frame_type,
             references,
             reference_select: header.reference_select,
@@ -874,188 +769,22 @@ impl<'a> InterTileDecoder<'a> {
             mc: McContext::new(),
             compound: [Vec::new(), Vec::new()],
             motion_grid: vec![None; contexts],
-            base_q_idx: header.base_q_idx,
-            tx_mode_select: header.tx_mode_select,
-            reduced_tx_set: header.reduced_tx_set,
-            tx_sizes: TxSizeGrid::new(width, height),
         })
     }
 
     fn decode(&mut self) -> Result<Vec<u8>> {
-        const SUPERBLOCK_MI: usize = 16;
-        let mut row = 0;
-        while row < self.mi_rows {
-            self.left_level.fill(0);
-            self.left_dc.fill(0);
-            self.left_tx_height.fill(0);
-            let mut column = 0;
-            while column < self.mi_cols {
-                self.decode_partition(row, column, 64)?;
-                column += SUPERBLOCK_MI;
-            }
-            row += SUPERBLOCK_MI;
-        }
-        let mut cropped = Vec::with_capacity(
-            self.width
-                .checked_mul(self.height)
-                .ok_or_else(|| resource("AV1 cropped plane size overflows"))?,
-        );
-        for row in 0..self.height {
-            let start = row * self.coded_width;
-            cropped.extend_from_slice(&self.pixels[start..start + self.width]);
-        }
-        Ok(cropped)
+        self.decode_superblocks()
     }
 
-    fn decode_partition(&mut self, row: usize, column: usize, block_width: usize) -> Result<()> {
-        if row >= self.mi_rows || column >= self.mi_cols {
-            return Ok(());
-        }
-        let units = block_width / 4;
-        let half = units >> 1;
-        let has_rows = row + half < self.mi_rows;
-        let has_columns = column + half < self.mi_cols;
-        let bsl = units.trailing_zeros() as usize;
-        let split = if block_width < 8 {
-            false
-        } else if has_rows && has_columns {
-            let context = self.partition_context(row, column, bsl);
-            match self.symbols.symbol(partition_cdf(bsl, context))? {
-                0 => false,
-                3 => true,
-                _ => {
-                    return Err(unsupported(
-                        "AV1 inter decoder supports NONE and SPLIT partitions",
-                    ));
-                }
-            }
-        } else if has_columns {
-            let context = self.partition_context(row, column, bsl);
-            if self
-                .symbols
-                .symbol(&split_or_horz_cdf(partition_cdf(bsl, context)))?
-                != 1
-            {
-                return Err(unsupported(
-                    "AV1 horizontal edge partitions are not supported",
-                ));
-            }
-            true
-        } else if has_rows {
-            let context = self.partition_context(row, column, bsl);
-            if self
-                .symbols
-                .symbol(&split_or_vert_cdf(partition_cdf(bsl, context)))?
-                != 1
-            {
-                return Err(unsupported(
-                    "AV1 vertical edge partitions are not supported",
-                ));
-            }
-            true
-        } else {
-            true
-        };
-        if split {
-            let next = block_width / 2;
-            self.decode_partition(row, column, next)?;
-            self.decode_partition(row, column + half, next)?;
-            self.decode_partition(row + half, column, next)?;
-            self.decode_partition(row + half, column + half, next)
-        } else {
-            self.decode_block(row, column, block_width)
-        }
-    }
-
-    fn partition_context(&self, row: usize, column: usize, bsl: usize) -> usize {
-        let above = row > 0 && usize::from(self.mi_bsl[(row - 1) * self.mi_cols + column]) < bsl;
-        let left = column > 0 && usize::from(self.mi_bsl[row * self.mi_cols + column - 1]) < bsl;
-        usize::from(left) * 2 + usize::from(above)
-    }
-
-    fn decode_block(&mut self, row: usize, column: usize, block_width: usize) -> Result<()> {
-        if self.symbols.symbol(&cdf::SKIP[0])? != 0 {
-            return Err(unsupported("AV1 skipped blocks are not supported"));
-        }
-        let is_inter =
-            self.frame_type != Av1FrameType::Key && self.symbols.symbol(&cdf::IS_INTER)? != 0;
-        let prediction = if is_inter {
-            Some(self.decode_inter_mode_and_ref(row, column, block_width)?)
-        } else {
-            None
-        };
-        let intra_mode = if prediction.is_none() {
-            read_intra_y_mode(self.symbols.symbol(&cdf::INTRA_FRAME_Y_MODE_DC_DC)?)?
-        } else {
-            Av1IntraMode::Dc
-        };
-        let units = block_width / 4;
-        let bsl = units.trailing_zeros() as u8;
-        for y in 0..units {
-            for x in 0..units {
-                let (mi_row, mi_column) = (row + y, column + x);
-                if mi_row < self.mi_rows && mi_column < self.mi_cols {
-                    self.mi_bsl[mi_row * self.mi_cols + mi_column] = bsl;
-                }
+    /// Records an inter block's motion on every MI unit it covers inside the
+    /// frame, for later blocks' nearest-MV candidates.
+    fn set_block_motion(&mut self, row: usize, column: usize, units: usize, motion: BlockMotion) {
+        let (mi_rows, mi_cols) = (self.luma.mi_rows, self.luma.mi_cols);
+        for mi_row in row..(row + units).min(mi_rows) {
+            for mi_column in column..(column + units).min(mi_cols) {
+                self.motion_grid[mi_row * mi_cols + mi_column] = Some(motion);
             }
         }
-        if let Some(prediction) = prediction {
-            self.predict_inter_block(row, column, block_width, prediction)?;
-            let block_motion = BlockMotion {
-                reference_indices: prediction.reference_indices,
-                motion_vectors: prediction.motion_vectors,
-                compound: prediction.compound,
-            };
-            for y in 0..units {
-                for x in 0..units {
-                    let (mi_row, mi_column) = (row + y, column + x);
-                    if mi_row < self.mi_rows && mi_column < self.mi_cols {
-                        self.motion_grid[mi_row * self.mi_cols + mi_column] = Some(block_motion);
-                    }
-                }
-            }
-        }
-        let tx_width = self.read_tx_size(row, column, block_width)?;
-        // §9.3 reads an inter neighbor's *block* extent rather than its transform extent, so an
-        // inter block leaves its block width here and an intra block leaves its transform width.
-        let extent = if prediction.is_some() {
-            block_width
-        } else {
-            tx_width
-        };
-        self.set_tx_context(row, column, units, extent);
-        let step = tx_width / 4;
-        let mut transform_y = 0;
-        while transform_y < units {
-            let mut transform_x = 0;
-            while transform_x < units {
-                let x = column * 4 + transform_x * 4;
-                let y = row * 4 + transform_y * 4;
-                if x < self.coded_width && y < self.coded_height {
-                    // Reconstruction writes the whole transform block, and
-                    // this decoder's frame buffer is only MI-aligned rather
-                    // than superblock-aligned, so a transform that would
-                    // hang off the coded frame is rejected instead of
-                    // clipped, mirroring the intra decoder.
-                    if x + tx_width > self.coded_width || y + tx_width > self.coded_height {
-                        return Err(unsupported(
-                            "AV1 transform block extends past the coded frame",
-                        ));
-                    }
-                    self.decode_transform_block(
-                        x,
-                        y,
-                        block_width,
-                        tx_width,
-                        prediction.is_some(),
-                        intra_mode,
-                    )?;
-                }
-                transform_x += step;
-            }
-            transform_y += step;
-        }
-        Ok(())
     }
 
     /// Decodes `is_inter`'s companion syntax (reference selection and mode)
@@ -1067,18 +796,19 @@ impl<'a> InterTileDecoder<'a> {
         column: usize,
         block_width: usize,
     ) -> Result<InterPrediction> {
-        let compound =
-            self.reference_select && block_width >= 8 && self.symbols.symbol(&cdf::COMP_MODE)? != 0;
+        let compound = self.reference_select
+            && block_width >= 8
+            && self.luma.symbols.symbol(&cdf::COMP_MODE)? != 0;
         if compound {
-            if self.symbols.symbol(&cdf::COMP_REF_TYPE)? != 0
-                || self.symbols.symbol(&cdf::UNI_COMP_REF)? != 0
-                || self.symbols.symbol(&cdf::UNI_COMP_REF_P1)? != 0
+            if self.luma.symbols.symbol(&cdf::COMP_REF_TYPE)? != 0
+                || self.luma.symbols.symbol(&cdf::UNI_COMP_REF)? != 0
+                || self.luma.symbols.symbol(&cdf::UNI_COMP_REF_P1)? != 0
             {
                 return Err(unsupported(
                     "AV1 inter decoder supports LAST/LAST2 average compound prediction",
                 ));
             }
-            let compound_mode = self.symbols.symbol(&cdf::COMPOUND_MODE)?;
+            let compound_mode = self.luma.symbols.symbol(&cdf::COMPOUND_MODE)?;
             let motion_vectors = match compound_mode {
                 0 => [
                     self.nearest_motion_vector(row, column, 0),
@@ -1098,21 +828,21 @@ impl<'a> InterTileDecoder<'a> {
             });
         }
 
-        if self.symbols.symbol(&cdf::SINGLE_REF_P1)? != 0
-            || self.symbols.symbol(&cdf::SINGLE_REF_P3)? != 0
-            || self.symbols.symbol(&cdf::SINGLE_REF_P4)? != 0
+        if self.luma.symbols.symbol(&cdf::SINGLE_REF_P1)? != 0
+            || self.luma.symbols.symbol(&cdf::SINGLE_REF_P3)? != 0
+            || self.luma.symbols.symbol(&cdf::SINGLE_REF_P4)? != 0
         {
             return Err(unsupported(
                 "AV1 single prediction currently supports the LAST reference",
             ));
         }
         let predicted = self.nearest_motion_vector(row, column, 0);
-        let mode = if self.symbols.symbol(&cdf::NEW_MV)? == 0 {
+        let mode = if self.luma.symbols.symbol(&cdf::NEW_MV)? == 0 {
             InterMode::New
-        } else if self.symbols.symbol(&cdf::ZERO_MV)? == 0 {
+        } else if self.luma.symbols.symbol(&cdf::ZERO_MV)? == 0 {
             InterMode::Global
         } else {
-            if self.symbols.symbol(&cdf::REF_MV)? != 0 {
+            if self.luma.symbols.symbol(&cdf::REF_MV)? != 0 {
                 return Err(unsupported("AV1 NEARMV prediction is not supported"));
             }
             InterMode::Nearest
@@ -1141,7 +871,7 @@ impl<'a> InterTileDecoder<'a> {
     }
 
     fn decode_new_mv(&mut self) -> Result<MotionVector> {
-        let joint = self.symbols.symbol(&cdf::MV_JOINT)?;
+        let joint = self.luma.symbols.symbol(&cdf::MV_JOINT)?;
         let row = if joint == 1 || joint == 3 {
             self.decode_mv_component(0)?
         } else {
@@ -1161,15 +891,15 @@ impl<'a> InterTileDecoder<'a> {
     /// but `mv_class0_fr`/`mv_fr` remain part of the syntax) and are
     /// consumed but ignored here since every motion vector is integer-pel.
     fn decode_mv_component(&mut self, component: usize) -> Result<i32> {
-        let sign = self.symbols.symbol(&cdf::MV_SIGN)? != 0;
-        let class = self.symbols.symbol(&cdf::MV_CLASS[component])?;
+        let sign = self.luma.symbols.symbol(&cdf::MV_SIGN)? != 0;
+        let class = self.luma.symbols.symbol(&cdf::MV_CLASS[component])?;
         if class != 0 {
             return Err(unsupported(
                 "AV1 motion-vector differences larger than two pixels are not supported",
             ));
         }
-        let class0_bit = self.symbols.symbol(&cdf::MV_CLASS0_BIT)?;
-        let fraction = self.symbols.symbol(&cdf::MV_CLASS0_FR[component])?;
+        let class0_bit = self.luma.symbols.symbol(&cdf::MV_CLASS0_BIT)?;
+        let fraction = self.luma.symbols.symbol(&cdf::MV_CLASS0_FR[component])?;
         if fraction != 3 {
             return Err(unsupported(
                 "AV1 inter decoder requires whole-pel motion vectors",
@@ -1192,8 +922,10 @@ impl<'a> InterTileDecoder<'a> {
     ) -> MotionVector {
         let candidates = [
             row.checked_sub(1)
-                .map(|above| above * self.mi_cols + column),
-            column.checked_sub(1).map(|left| row * self.mi_cols + left),
+                .map(|above| above * self.luma.mi_cols + column),
+            column
+                .checked_sub(1)
+                .map(|left| row * self.luma.mi_cols + left),
         ];
         for index in candidates.into_iter().flatten() {
             let Some(block) = self.motion_grid[index] else {
@@ -1227,15 +959,15 @@ impl<'a> InterTileDecoder<'a> {
     ) -> Result<()> {
         let x = column * 4;
         let y = row * 4;
-        if x >= self.coded_width || y >= self.coded_height {
+        if x >= self.luma.coded_width || y >= self.luma.coded_height {
             return Ok(());
         }
         // Coding blocks may hang off the right or bottom edge of the coded
         // plane; only the visible part is reconstructed.
-        let width = block_width.min(self.coded_width - x);
-        let height = block_width.min(self.coded_height - y);
+        let width = block_width.min(self.luma.coded_width - x);
+        let height = block_width.min(self.luma.coded_height - y);
         let reference_count = if prediction.compound { 2 } else { 1 };
-        let stride = self.coded_width;
+        let stride = self.luma.coded_width;
         let filter = self.interpolation_filter;
         for slot in 0..reference_count {
             let reference = self.references[prediction.reference_indices[slot]]
@@ -1279,7 +1011,7 @@ impl<'a> InterTileDecoder<'a> {
                     0,
                     0,
                     filter,
-                    &mut self.pixels[y * stride + x..],
+                    &mut self.luma.pixels[y * stride + x..],
                     stride,
                 );
             }
@@ -1294,632 +1026,59 @@ impl<'a> InterTileDecoder<'a> {
                 width,
                 width,
                 height,
-                &mut self.pixels[y * stride + x..],
+                &mut self.luma.pixels[y * stride + x..],
                 stride,
             );
         }
         Ok(())
     }
+}
 
-    /// The `tx_depth` context (§9.3): how many of the above and left neighbors already carry a
-    /// transform (or, for an inter neighbor, a block) at least as large as this block's
-    /// `Max_Tx_Size_Rect`. See [`crate::av1_intra_decoder`]'s identically shaped implementation.
-    fn tx_depth_context(&self, row: usize, column: usize, max_tx: usize) -> usize {
-        let above = row > 0 && usize::from(self.above_tx_width[column]) >= max_tx;
-        let left = column > 0 && usize::from(self.left_tx_height[row]) >= max_tx;
-        usize::from(above) + usize::from(left)
+impl<'a> SuperblockDecoder<'a> for InterTileDecoder<'a> {
+    fn tile_mut(&mut self) -> &mut LumaTile<'a> {
+        &mut self.luma
     }
 
-    /// `set_txfm_ctxs`: a coding block leaves its transform extent on every MI column and row it
-    /// covers, for the next block's [`Self::tx_depth_context`].
-    fn set_tx_context(&mut self, row: usize, column: usize, units: usize, extent: usize) {
-        let extent = u8::try_from(extent).unwrap_or(u8::MAX);
-        for mi_column in column..(column + units).min(self.mi_cols) {
-            self.above_tx_width[mi_column] = extent;
+    fn decode_block(&mut self, row: usize, column: usize, block_width: usize) -> Result<()> {
+        if self.luma.symbols.symbol(&cdf::SKIP[0])? != 0 {
+            return Err(unsupported("AV1 skipped blocks are not supported"));
         }
-        for mi_row in row..(row + units).min(self.mi_rows) {
-            self.left_tx_height[mi_row] = extent;
-        }
-    }
-
-    /// `read_tx_size` (spec §5.11.16) for a square `block_width` coding
-    /// block, over the square transform sizes this crate's inverse
-    /// transform kernels implement (`TX_4X4` through `TX_64X64`); see
-    /// [`crate::av1_intra_decoder`]'s identically shaped implementation.
-    fn read_tx_size(&mut self, row: usize, column: usize, block_width: usize) -> Result<usize> {
-        if self.base_q_idx == 0 {
-            return Ok(4);
-        }
-        let largest = block_width.min(MAX_TX_WIDTH);
-        if largest <= 4 || !self.tx_mode_select {
-            return Ok(largest);
-        }
-        let ctx = self.tx_depth_context(row, column, largest);
-        let (depth_cdf, max_depth) = cdf::tx_depth_cdf(block_width, ctx);
-        let depth = self.symbols.symbol(depth_cdf)?;
-        if depth > max_depth {
-            return Err(malformed("AV1 tx_depth exceeds the block maximum"));
-        }
-        Ok((largest >> depth).max(4))
-    }
-
-    fn decode_transform_block(
-        &mut self,
-        x: usize,
-        y: usize,
-        block_width: usize,
-        tx_width: usize,
-        is_inter: bool,
-        intra_mode: Av1IntraMode,
-    ) -> Result<()> {
-        self.decoded_blocks = self
-            .decoded_blocks
-            .checked_add(1)
-            .ok_or_else(|| resource("AV1 reconstruction work counter overflows"))?;
-        if self.decoded_blocks > self.max_blocks {
-            return Err(resource(
-                "AV1 reconstruction exceeds the configured block limit",
-            ));
-        }
-        if self.base_q_idx == 0 {
-            let coefficients = self.decode_coefficients_4x4(x >> 2, y >> 2, block_width)?;
-            let residuals = inverse_wht_4x4(&coefficients);
-            if is_inter {
-                self.add_residuals(x, y, 4, &residuals);
-            } else {
-                self.apply_intra_prediction(x, y, 4, intra_mode, &residuals);
-            }
-            self.tx_sizes.set_block(x, y, 4, 4);
-            return Ok(());
-        }
-        let (coefficients, tx_type) = self.decode_coefficients_nonlossless(
-            x >> 2,
-            y >> 2,
-            block_width,
-            tx_width,
-            is_inter,
-            intra_mode,
-        )?;
-        let dc_quant = get_dc_quant(self.base_q_idx);
-        let ac_quant = get_ac_quant(self.base_q_idx);
-        let residuals = inverse_transform(&coefficients, tx_width, tx_type, dc_quant, ac_quant);
-        if is_inter {
-            self.add_residuals(x, y, tx_width, &residuals);
+        let is_inter =
+            self.frame_type != Av1FrameType::Key && self.luma.symbols.symbol(&cdf::IS_INTER)? != 0;
+        let prediction = if is_inter {
+            Some(self.decode_inter_mode_and_ref(row, column, block_width)?)
         } else {
-            self.apply_intra_prediction(x, y, tx_width, intra_mode, &residuals);
-        }
-        self.tx_sizes.set_block(x, y, tx_width, tx_width);
-        Ok(())
-    }
-
-    /// Writes a uniform intra `prediction` over a `size x size` block and
-    /// adds the inverse-transformed residual through the SIMD kernels.
-    fn apply_prediction(
-        &mut self,
-        x: usize,
-        y: usize,
-        size: usize,
-        prediction: u8,
-        residuals: &[i16],
-    ) {
-        for row in 0..size {
-            let start = (y + row) * self.coded_width + x;
-            let destination = &mut self.pixels[start..start + size];
-            destination.fill(prediction);
-            add_residual_row(&residuals[row * size..row * size + size], destination);
-        }
-    }
-
-    fn apply_intra_prediction(
-        &mut self,
-        x: usize,
-        y: usize,
-        size: usize,
-        mode: Av1IntraMode,
-        residuals: &[i16],
-    ) {
-        if mode == Av1IntraMode::Dc {
-            self.apply_prediction(x, y, size, self.dc_prediction_sized(x, y, size), residuals);
-            return;
-        }
-        let top_left = if x > 0 && y > 0 {
-            self.pixels[(y - 1) * self.coded_width + x - 1]
-        } else {
-            128
+            None
         };
-        let mut top = vec![128; size];
-        let mut left = vec![128; size];
-        if y > 0 {
-            top.copy_from_slice(&self.pixels[(y - 1) * self.coded_width + x..][..size]);
-        }
-        if x > 0 {
-            for (row, sample) in left.iter_mut().enumerate() {
-                *sample = self.pixels[(y + row) * self.coded_width + x - 1];
-            }
-        }
-        let mut prediction = vec![0u8; size];
-        for row in 0..size {
-            match mode {
-                Av1IntraMode::Dc => unreachable!(),
-                Av1IntraMode::Vertical => prediction.copy_from_slice(&top),
-                Av1IntraMode::Horizontal => prediction.fill(left[row]),
-                Av1IntraMode::Paeth => paeth_row(top_left, &top, left[row], &mut prediction),
-                Av1IntraMode::Smooth => {
-                    smooth_row(SmoothMode::Smooth, &top, &left, row, &mut prediction)
-                }
-                Av1IntraMode::SmoothVertical => smooth_row(
-                    SmoothMode::SmoothVertical,
-                    &top,
-                    &left,
-                    row,
-                    &mut prediction,
-                ),
-                Av1IntraMode::SmoothHorizontal => smooth_row(
-                    SmoothMode::SmoothHorizontal,
-                    &top,
-                    &left,
-                    row,
-                    &mut prediction,
-                ),
-                Av1IntraMode::D45 => directional_row(45, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D63 => directional_row(63, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D67 => directional_row(67, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D113 => directional_row(113, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D135 => directional_row(135, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D157 => directional_row(157, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::D203 => directional_row(203, &top, &left, row, true, &mut prediction),
-                Av1IntraMode::Directional {
-                    angle,
-                    filter_edges,
-                } => directional_row(angle, &top, &left, row, filter_edges, &mut prediction),
-            }
-            let start = (y + row) * self.coded_width + x;
-            let destination = &mut self.pixels[start..start + size];
-            destination.copy_from_slice(&prediction);
-            add_residual_row(&residuals[row * size..row * size + size], destination);
-        }
-    }
-
-    /// Adds the inverse-transformed residual of a `size x size` block on top
-    /// of the samples already reconstructed into the plane.
-    fn add_residuals(&mut self, x: usize, y: usize, size: usize, residuals: &[i16]) {
-        for row in 0..size {
-            let start = (y + row) * self.coded_width + x;
-            add_residual_row(
-                &residuals[row * size..row * size + size],
-                &mut self.pixels[start..start + size],
-            );
-        }
-    }
-
-    /// Spec §7.11.2 DC intra prediction, generalized from the original
-    /// fixed 4x4 window to any `size x size` (4 or 8) transform block.
-    fn dc_prediction_sized(&self, x: usize, y: usize, size: usize) -> u8 {
-        match (y > 0, x > 0) {
-            (true, true) => {
-                let above = (y - 1) * self.coded_width + x;
-                let mut sum = sum_samples(&self.pixels[above..above + size]);
-                for offset in 0..size {
-                    sum += u32::from(self.pixels[(y + offset) * self.coded_width + x - 1]);
-                }
-                let count = 2 * size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (false, true) => {
-                let sum = (0..size)
-                    .map(|offset| u32::from(self.pixels[(y + offset) * self.coded_width + x - 1]))
-                    .sum::<u32>();
-                let count = size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (true, false) => {
-                let above = (y - 1) * self.coded_width + x;
-                let sum = sum_samples(&self.pixels[above..above + size]);
-                let count = size as u32;
-                ((sum + count / 2) / count) as u8
-            }
-            (false, false) => 128,
-        }
-    }
-
-    fn decode_coefficients_4x4(
-        &mut self,
-        x4: usize,
-        y4: usize,
-        block_width: usize,
-    ) -> Result<[i32; 16]> {
-        let (coefficients, _skipped, _tx_type) =
-            self.decode_coefficient_levels(x4, y4, block_width, 4, &cdf::DEFAULT_SCAN_4X4, None)?;
-        let mut levels = [0i32; 16];
-        levels.copy_from_slice(&coefficients);
-        Ok(levels)
-    }
-
-    /// Spec §5.11.48 `read_tx_type`: decodes the `tx_type` symbol for the
-    /// set [`cdf::get_tx_set`] derives from the transform size, whether the
-    /// block is inter-predicted, and the frame's `reduced_tx_set`. Intra
-    /// blocks additionally select the CDF by their `YMode`.
-    ///
-    /// `TX_SET_DCTONLY` codes no symbol. Every other entry of every set has
-    /// a kernel, so a symbol only fails here if a future set entry is added
-    /// ahead of its kernel.
-    fn read_tx_type(
-        &mut self,
-        tx_width: usize,
-        is_inter: bool,
-        intra_mode: Av1IntraMode,
-    ) -> Result<Av1TxType> {
-        let set = cdf::get_tx_set(tx_width, is_inter, self.reduced_tx_set);
-        let Some(tx_cdf) = cdf::tx_type_cdf(set, tx_width, intra_dir_index(intra_mode)) else {
-            return Ok(Av1TxType::DctDct);
+        let tx_prediction = match prediction {
+            Some(_) => TxPrediction::Inter,
+            None => TxPrediction::Intra(read_intra_y_mode(
+                self.luma.symbols.symbol(&cdf::INTRA_FRAME_Y_MODE_DC_DC)?,
+                "inter",
+            )?),
         };
-        let index = self.symbols.symbol(tx_cdf)?;
-        let (name, tx_type) = cdf::tx_type_inverse_set(set)[index];
-        tx_type.ok_or_else(|| {
-            unsupported(format!(
-                "AV1 inter decoder does not implement the {name} transform type"
-            ))
-        })
-    }
-
-    /// Decodes one non-lossless transform block's `tx_type` (spec §5.11.48
-    /// [`read_tx_type`](Self::read_tx_type)) and dequantized-domain
-    /// coefficient levels, returning coefficients in row-major order ready
-    /// for [`inverse_transform`].
-    fn decode_coefficients_nonlossless(
-        &mut self,
-        x4: usize,
-        y4: usize,
-        block_width: usize,
-        tx_width: usize,
-        is_inter: bool,
-        intra_mode: Av1IntraMode,
-    ) -> Result<(Vec<i32>, Av1TxType)> {
-        let scan = cdf::up_right_diagonal_scan(tx_width.min(MAX_CODED_TX_WIDTH));
-        // §5.11.39 `coeffs` reads `transform_type()` immediately after `all_zero` and before
-        // `eob_pt`, so the read happens inside the coefficient loop rather than after it. It is
-        // only signaled for a transform block that actually has nonzero coefficients; a fully
-        // skipped block is implicitly DCT_DCT, and its value is irrelevant anyway because the
-        // inverse transform of an all-zero input is zero for every type.
-        let (coefficients, _skipped, tx_type) = self.decode_coefficient_levels(
-            x4,
-            y4,
-            block_width,
-            tx_width,
-            &scan,
-            Some((is_inter, intra_mode)),
-        )?;
-        Ok((coefficients, tx_type.unwrap_or(Av1TxType::DctDct)))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn decode_coefficient_levels(
-        &mut self,
-        x4: usize,
-        y4: usize,
-        block_width: usize,
-        size: usize,
-        scan: &[usize],
-        tx_type_block: Option<(bool, Av1IntraMode)>,
-    ) -> Result<(Vec<i32>, bool, Option<Av1TxType>)> {
-        let plane_type = 0;
-        // The specification selects every coefficient CDF below by a
-        // quantizer context derived from `base_q_idx` and (except for
-        // `dc_sign`) by a transform-size context. A lossless TX_4X4 stream
-        // lands on `qctx = 0`, `txSzCtx = 0`.
-        let qctx = cdf::coeff_qctx(self.base_q_idx);
-        let tx_size_ctx = cdf::coeff_tx_size_ctx(size);
-        let count = size * size;
-        let units = (size / 4).max(1);
-        // Coefficients are coded only in the transform block's upper-left
-        // 32x32 quadrant, so a 64x64 transform reads a 32x32 coefficient
-        // block (with 32x32 scan order and contexts) and zeroes the rest.
-        let coded = size.min(MAX_CODED_TX_WIDTH);
-        let coded_count = coded * coded;
-        debug_assert_eq!(scan.len(), coded_count);
-        let skip_context = self.txb_skip_context(x4, y4, units, block_width, size);
-        if self
-            .symbols
-            .symbol(cdf::txb_skip_cdf(qctx, tx_size_ctx, skip_context))?
-            == 1
-        {
-            self.set_coefficient_context(x4, y4, units, 0, 0);
-            return Ok((vec![0; count], true, None));
-        }
-        // §5.11.39 reads `transform_type()` here: after `all_zero`, before `eob_pt`.
-        let tx_type = match tx_type_block {
-            Some((is_inter, intra_mode)) => Some(self.read_tx_type(size, is_inter, intra_mode)?),
-            None => None,
-        };
-        let eob_point = self
-            .symbols
-            .symbol(cdf::eob_pt_cdf(qctx, coded, plane_type))?
-            + 1;
-        let eob = if eob_point < 2 {
-            eob_point
-        } else {
-            let bit_count = eob_point - 2;
-            let mut extra = 0usize;
-            if eob_point >= 3 {
-                extra = self.symbols.symbol(cdf::eob_extra_cdf(
-                    qctx,
-                    tx_size_ctx,
-                    plane_type,
-                    eob_point - 3,
-                ))? << (bit_count - 1);
-                if bit_count > 1 {
-                    extra |= usize::try_from(self.symbols.literal((bit_count - 1) as u8)?)
-                        .expect("literal is representable as usize");
-                }
-            }
-            (1usize << (eob_point - 2)) + 1 + extra
-        };
-        if eob == 0 || eob > coded_count {
-            return Err(malformed(
-                "AV1 coefficient EOB is outside the transform block",
-            ));
-        }
-        let mut levels = vec![0i32; coded_count];
-        for coefficient in (0..eob).rev() {
-            let position = scan[coefficient];
-            let mut level = if coefficient == eob - 1 {
-                i32::try_from(
-                    self.symbols.symbol(cdf::coeff_base_eob_cdf(
-                        qctx,
-                        tx_size_ctx,
-                        plane_type,
-                        coeff_base_eob_context(coefficient, coded_count),
-                    ))? + 1,
-                )
-                .expect("coefficient base level fits i32")
-            } else {
-                i32::try_from(self.symbols.symbol(cdf::coeff_base_cdf(
-                    qctx,
-                    tx_size_ctx,
-                    plane_type,
-                    coeff_base_context(position, &levels, coded),
-                ))?)
-                .expect("coefficient base level fits i32")
+        let units = block_width / 4;
+        self.luma.set_block_size(row, column, units);
+        if let Some(prediction) = prediction {
+            self.predict_inter_block(row, column, block_width, prediction)?;
+            let block_motion = BlockMotion {
+                reference_indices: prediction.reference_indices,
+                motion_vectors: prediction.motion_vectors,
+                compound: prediction.compound,
             };
-            if level > NUM_BASE_LEVELS {
-                let context = coeff_br_context(position, &levels, coded);
-                for _ in 0..4 {
-                    let value = i32::try_from(self.symbols.symbol(cdf::coeff_br_cdf(
-                        qctx,
-                        tx_size_ctx,
-                        plane_type,
-                        context,
-                    ))?)
-                    .expect("coefficient range value fits i32");
-                    level += value;
-                    if value < 3 {
-                        break;
-                    }
-                }
-            }
-            levels[position] = level;
+            self.set_block_motion(row, column, units, block_motion);
         }
-        for (coefficient, &position) in scan.iter().enumerate().take(eob) {
-            if levels[position] == 0 {
-                continue;
-            }
-            let negative = if coefficient == 0 {
-                self.symbols.symbol(cdf::dc_sign_cdf(
-                    qctx,
-                    plane_type,
-                    self.dc_sign_context(x4, y4, units),
-                ))? != 0
-            } else {
-                self.symbols.literal(1)? != 0
-            };
-            if levels[position] > COEFF_BASE_PLUS_RANGE {
-                levels[position] = COEFF_BASE_PLUS_RANGE
-                    + i32::try_from(self.decode_golomb()?)
-                        .map_err(|_| resource("AV1 coefficient magnitude overflows"))?;
-            }
-            if negative {
-                levels[position] = -levels[position];
-            }
-        }
-        let cumulative = levels.iter().map(|value| value.abs()).sum::<i32>().min(63) as u8;
-        let dc = if levels[0] == 0 {
-            0
-        } else if levels[0] < 0 {
-            1
+        let tx_width = self.luma.read_tx_size(row, column, block_width)?;
+        // §9.3 reads an inter neighbor's *block* extent rather than its transform extent, so an
+        // inter block leaves its block width here and an intra block leaves its transform width.
+        let extent = if prediction.is_some() {
+            block_width
         } else {
-            2
+            tx_width
         };
-        self.set_coefficient_context(x4, y4, units, cumulative, dc);
-        if coded == size {
-            return Ok((levels, false, tx_type));
-        }
-        // Scatter the coded quadrant into the full transform block.
-        let mut coefficients = vec![0i32; count];
-        for row in 0..coded {
-            coefficients[row * size..row * size + coded]
-                .copy_from_slice(&levels[row * coded..(row + 1) * coded]);
-        }
-        Ok((coefficients, false, tx_type))
-    }
-
-    fn decode_golomb(&mut self) -> Result<u32> {
-        let mut leading = 0u8;
-        while self.symbols.literal(1)? == 0 {
-            leading = leading
-                .checked_add(1)
-                .ok_or_else(|| resource("AV1 Golomb prefix overflows"))?;
-            if leading >= 31 {
-                return Err(resource("AV1 Golomb coefficient exceeds 31 bits"));
-            }
-        }
-        let suffix = if leading == 0 {
-            0
-        } else {
-            self.symbols.literal(leading)?
-        };
-        Ok((1u32 << leading) | suffix)
-    }
-
-    /// Spec §5.11.39's trailing context update: a transform block leaves
-    /// its cumulative level and DC sign category behind on *every* 4x4
-    /// column and row it covers, not just its first.
-    fn set_coefficient_context(&mut self, x4: usize, y4: usize, units: usize, level: u8, dc: u8) {
-        for column in x4..(x4 + units).min(self.mi_cols) {
-            self.above_level[column] = level;
-            self.above_dc[column] = dc;
-        }
-        for row in y4..(y4 + units).min(self.mi_rows) {
-            self.left_level[row] = level;
-            self.left_dc[row] = dc;
-        }
-    }
-
-    /// `getTXBSkipCtx` (spec §8.3.2), whose `top`/`left` are the maxima of
-    /// the neighboring level contexts across the transform block's own
-    /// width and height in 4x4 units.
-    ///
-    /// The specification's first case returns context 0 outright when the
-    /// transform covers the whole coding block, without consulting a
-    /// neighbor at all. Every coding block this decoder codes is square,
-    /// so that is exactly `tx_width == block_width`. It cannot fire on a
-    /// lossless stream, whose transforms are all 4x4 while `decode_partition`
-    /// never splits below an 8x8 coding block, but it fires constantly once
-    /// `TX_MODE_LARGEST` gives a block a single block-sized transform.
-    fn txb_skip_context(
-        &self,
-        x4: usize,
-        y4: usize,
-        units: usize,
-        block_width: usize,
-        tx_width: usize,
-    ) -> usize {
-        if tx_width >= block_width {
-            return 0;
-        }
-        let top = self.above_level[x4..(x4 + units).min(self.mi_cols)]
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, i32::from);
-        let left = self.left_level[y4..(y4 + units).min(self.mi_rows)]
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, i32::from);
-        if top == 0 && left == 0 {
-            1
-        } else if top == 0 || left == 0 {
-            2 + usize::from(top.max(left) > 3)
-        } else if top.max(left) <= 3 {
-            4
-        } else if top.min(left) <= 3 {
-            5
-        } else {
-            6
-        }
-    }
-
-    /// `getDcSignCtx` (spec §8.3.2), summed over every 4x4 column and row
-    /// the transform block covers.
-    fn dc_sign_context(&self, x4: usize, y4: usize, units: usize) -> usize {
-        let mut sum = 0i32;
-        let above = &self.above_dc[x4..(x4 + units).min(self.mi_cols)];
-        let left = &self.left_dc[y4..(y4 + units).min(self.mi_rows)];
-        for &category in above.iter().chain(left.iter()) {
-            if category == 1 {
-                sum -= 1;
-            } else if category == 2 {
-                sum += 1;
-            }
-        }
-        if sum < 0 {
-            1
-        } else if sum > 0 {
-            2
-        } else {
-            0
-        }
-    }
-}
-
-fn partition_cdf(bsl: usize, context: usize) -> &'static [u16] {
-    match bsl {
-        1 => &cdf::PARTITION_W8[context],
-        2 => &cdf::PARTITION_W16[context],
-        3 => &cdf::PARTITION_W32[context],
-        _ => &cdf::PARTITION_W64[context],
-    }
-}
-
-fn split_or_horz_cdf(cdf: &[u16]) -> [u16; 2] {
-    let probability = (cdf[2] - cdf[1])
-        + (cdf[3] - cdf[2])
-        + (cdf[4] - cdf[3])
-        + (cdf[6] - cdf[5])
-        + (cdf[7] - cdf[6])
-        + (cdf[9] - cdf[8]);
-    [32_768 - probability, 32_768]
-}
-
-fn split_or_vert_cdf(cdf: &[u16]) -> [u16; 2] {
-    let probability = (cdf[1] - cdf[0])
-        + (cdf[3] - cdf[2])
-        + (cdf[4] - cdf[3])
-        + (cdf[5] - cdf[4])
-        + (cdf[6] - cdf[5])
-        + (cdf[8] - cdf[7]);
-    [32_768 - probability, 32_768]
-}
-
-/// `get_lower_levels_ctx_eob` (spec §8.3.2): the last coded coefficient's
-/// context is chosen by where it falls in the block's scan, so the
-/// thresholds scale with the block's coefficient `count` rather than being
-/// fixed at TX_4X4's 2 and 4.
-fn coeff_base_eob_context(coefficient: usize, count: usize) -> usize {
-    if coefficient == 0 {
-        0
-    } else if coefficient <= count / 8 {
-        1
-    } else if coefficient <= count / 4 {
-        2
-    } else {
-        3
-    }
-}
-
-fn coeff_base_context(position: usize, levels: &[i32], size: usize) -> usize {
-    let (row, column) = (position / size, position % size);
-    let mut magnitude = 0i32;
-    for &(delta_row, delta_column) in &cdf::SIG_REF_DIFF_OFFSET_2D {
-        let (neighbor_row, neighbor_column) = (row + delta_row, column + delta_column);
-        if neighbor_row < size && neighbor_column < size {
-            magnitude += levels[neighbor_row * size + neighbor_column].abs().min(3);
-        }
-    }
-    let context = (((magnitude + 1) >> 1).min(4)) as usize;
-    if row == 0 && column == 0 {
-        0
-    } else {
-        context + cdf::coeff_base_ctx_offset(row, column)
-    }
-}
-
-fn coeff_br_context(position: usize, levels: &[i32], size: usize) -> usize {
-    let (row, column) = (position / size, position % size);
-    let mut magnitude = 0i32;
-    for &(delta_row, delta_column) in &cdf::MAG_REF_OFFSET_2D {
-        let (neighbor_row, neighbor_column) = (row + delta_row, column + delta_column);
-        if neighbor_row < size && neighbor_column < size {
-            magnitude += levels[neighbor_row * size + neighbor_column].abs().min(15);
-        }
-    }
-    let magnitude = (((magnitude + 1) >> 1).min(6)) as usize;
-    if position == 0 {
-        magnitude
-    } else if row < 2 && column < 2 {
-        magnitude + 7
-    } else {
-        magnitude + 14
+        self.luma.set_tx_context(row, column, units, extent);
+        self.luma
+            .decode_transform_blocks(row, column, block_width, tx_width, tx_prediction)
     }
 }
 
@@ -1933,25 +1092,6 @@ fn resource(message: impl Into<String>) -> Error {
 
 fn unsupported(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unsupported, message)
-}
-
-fn read_intra_y_mode(symbol: usize) -> Result<Av1IntraMode> {
-    match symbol {
-        0 => Ok(Av1IntraMode::Dc),
-        1 => Ok(Av1IntraMode::Vertical),
-        2 => Ok(Av1IntraMode::Horizontal),
-        3 => Ok(Av1IntraMode::D45),
-        4 => Ok(Av1IntraMode::D135),
-        5 => Ok(Av1IntraMode::D113),
-        6 => Ok(Av1IntraMode::D157),
-        7 => Ok(Av1IntraMode::D203),
-        8 => Ok(Av1IntraMode::D67),
-        9 => Ok(Av1IntraMode::Smooth),
-        10 => Ok(Av1IntraMode::SmoothVertical),
-        11 => Ok(Av1IntraMode::SmoothHorizontal),
-        12 => Ok(Av1IntraMode::Paeth),
-        _ => Err(unsupported("AV1 inter decoder read an invalid y mode")),
-    }
 }
 
 /// Test-only bitstream construction. Every writer here is the exact
@@ -2872,7 +2012,7 @@ mod tests {
             compound: false,
         };
         tile.predict_inter_block(0, 0, 8, prediction).unwrap();
-        assert_eq!(tile.pixels[0], reference.luma[reference.width]);
+        assert_eq!(tile.luma.pixels[0], reference.luma[reference.width]);
     }
 
     #[test]
@@ -3371,7 +2511,7 @@ mod tests {
         )
         .unwrap();
         let unfiltered_luma = tile_decoder.decode().unwrap();
-        let tx_sizes = tile_decoder.tx_sizes;
+        let tx_sizes = tile_decoder.luma.tx_sizes;
 
         assert_ne!(unfiltered_luma, frame.planes[0].data);
 

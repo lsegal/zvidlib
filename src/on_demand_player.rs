@@ -53,15 +53,14 @@ use crate::on_demand::{
 };
 use crate::on_demand_cues::{
     AudioPackets, AudioWindow, CuedSilence, CuedSpans, CuedTimeline, CuedVideoSource, Opened,
-    PacketAudioSource,
+    PacketAudioSource, TrackOrSilence,
 };
 use crate::playback::{
     AudioOutputBackend, IndexedPresentationTimeline, LazyPresentationTimeline, NativeAudioOutput,
     OnDemandVideoSource, PlaybackAudioOutput, PlaybackAudioSource, PlaybackController,
-    PlaybackOptions, PlaybackVideoSource, PrefetchAudioSource, PrefetchVideoSource,
-    PresentationTimeline,
+    PlaybackOptions, PlaybackVideoSource, PrefetchVideoSource, PresentationTimeline,
 };
-use crate::timeline::{FrameIndex, SampleRange};
+use crate::timeline::FrameIndex;
 use crate::track::Track;
 use crate::{
     AudioBuffer, AudioDecoder, AudioSampleReader, AudioTrackTiming, CancellationToken, Error,
@@ -176,65 +175,13 @@ impl<S: ByteSource> PrefetchVideoSource for PlayerVideo<S> {
 
 /// What the player's audio comes from: the selected audio track, or silence
 /// when the input has none.
-enum PlayerAudio<S> {
-    Track(Box<TrackAudio<S>>),
-    Silent(SilentAudioSource),
-    CuedSilent(CuedSilence<IndexSource<S>>),
-}
+type PlayerAudio<S> = TrackOrSilence<TrackAudio<S>, IndexSource<S>>;
 
 impl<S: ByteSource + Clone> PlayerAudio<S> {
     fn resident_bytes(&self) -> u64 {
         match self {
             Self::Track(audio) => audio.loader().resident_bytes(),
             Self::Silent(_) | Self::CuedSilent(_) => 0,
-        }
-    }
-}
-
-impl<S: ByteSource + Clone> PlaybackAudioSource for PlayerAudio<S> {
-    fn sample_rate(&self) -> u32 {
-        match self {
-            Self::Track(audio) => audio.sample_rate(),
-            Self::Silent(audio) => audio.sample_rate(),
-            Self::CuedSilent(audio) => audio.sample_rate(),
-        }
-    }
-
-    fn presentation_length(&self) -> u64 {
-        match self {
-            Self::Track(audio) => audio.presentation_length(),
-            Self::Silent(audio) => audio.presentation_length(),
-            Self::CuedSilent(audio) => audio.presentation_length(),
-        }
-    }
-
-    fn read(
-        &mut self,
-        range: SampleRange,
-        cancellation: &CancellationToken,
-    ) -> Result<AudioBuffer> {
-        match self {
-            Self::Track(audio) => audio.read(range, cancellation),
-            Self::Silent(audio) => audio.read(range, cancellation),
-            Self::CuedSilent(audio) => audio.read(range, cancellation),
-        }
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::Track(audio) => audio.reset(),
-            Self::Silent(audio) => audio.reset(),
-            Self::CuedSilent(audio) => audio.reset(),
-        }
-    }
-}
-
-impl<S: ByteSource + Clone> PrefetchAudioSource for PlayerAudio<S> {
-    fn prefetch(&mut self, range: SampleRange) -> IoFuture<'_, ()> {
-        match self {
-            Self::Track(audio) => audio.prefetch(range),
-            Self::Silent(audio) => audio.prefetch(range),
-            Self::CuedSilent(audio) => audio.prefetch(range),
         }
     }
 }
@@ -408,11 +355,11 @@ impl<S: ByteSource + Clone + 'static> Input<S> {
             preroll,
             self.limits,
         )?;
-        let audio = PlayerAudio::Track(Box::new(PacketAudioSource::new(
+        let audio = PlayerAudio::Track(PacketAudioSource::new(
             reader,
             packets,
             AUDIO_READAHEAD_PACKETS,
-        )));
+        ));
         let timeline = self.timeline(sample_rate)?;
         let output = open_output(sample_rate, channels)?;
         Ok((audio, output, timeline))

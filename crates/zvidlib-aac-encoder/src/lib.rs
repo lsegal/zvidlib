@@ -300,70 +300,12 @@ fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
     [byte0, byte1]
 }
 
-/// Writes an MPEG-4 descriptor length, big-endian base-128 with the
-/// continuation bit set on every byte but the last, as `esds` and its nested
-/// descriptors require.
-fn write_descriptor_length(out: &mut Vec<u8>, length: u32) {
-    let mut chunks = [0_u8; 4];
-    let mut remaining = length;
-    let mut count = 0;
-    loop {
-        chunks[count] = (remaining & 0x7f) as u8;
-        remaining >>= 7;
-        count += 1;
-        if remaining == 0 || count == chunks.len() {
-            break;
-        }
-    }
-    for (position, index) in (0..count).rev().enumerate() {
-        let mut byte = chunks[index];
-        if position != count - 1 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-    }
-}
-
-fn write_descriptor(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
-    out.push(tag);
-    write_descriptor_length(out, u32::try_from(content.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(content);
-}
-
 /// Builds the complete `esds` MP4 box declaring an AAC-LC track: an
 /// `ES_Descriptor` wrapping a `DecoderConfigDescriptor` (object type `0x40`,
 /// MPEG-4 audio stream type) whose `DecoderSpecificInfo` is the
 /// `AudioSpecificConfig`, followed by the file-format `SLConfigDescriptor`.
 fn esds_box(sample_rate: u32, channels: u16) -> Vec<u8> {
-    let audio_specific_config = audio_specific_config(sample_rate, channels);
-
-    let mut decoder_specific_info = Vec::new();
-    write_descriptor(&mut decoder_specific_info, 0x05, &audio_specific_config);
-
-    let mut decoder_config_descriptor = vec![
-        0x40, // objectTypeIndication: MPEG-4 Audio
-        0x15, // streamType (5, audio) << 2 | upStream (0) << 1 | reserved (1)
-        0, 0, 0, // bufferSizeDB
-        0, 0, 0, 0, // maxBitrate
-        0, 0, 0, 0, // avgBitrate
-    ];
-    decoder_config_descriptor.extend_from_slice(&decoder_specific_info);
-
-    let mut es_descriptor = vec![0, 0]; // ES_ID
-    es_descriptor.push(0); // no stream dependence, no URL, no OCR stream
-    write_descriptor(&mut es_descriptor, 0x04, &decoder_config_descriptor);
-    write_descriptor(&mut es_descriptor, 0x06, &[0x02]); // SLConfigDescriptor, MP4 predefined
-
-    let mut payload = vec![0, 0, 0, 0]; // FullBox version/flags
-    write_descriptor(&mut payload, 0x03, &es_descriptor);
-
-    let mut output = u32::try_from(payload.len() + 8)
-        .unwrap_or(u32::MAX)
-        .to_be_bytes()
-        .to_vec();
-    output.extend_from_slice(b"esds");
-    output.extend_from_slice(&payload);
-    output
+    zvidlib_container::esds::esds_box(&audio_specific_config(sample_rate, channels))
 }
 
 #[cfg(test)]
@@ -392,22 +334,6 @@ mod tests {
         assert_eq!(declared_len, esds.len());
         // ES_Descriptor tag directly follows the 4-byte FullBox version/flags.
         assert_eq!(esds[12], 0x03);
-    }
-
-    #[test]
-    fn write_descriptor_length_uses_continuation_bits_for_large_lengths() {
-        let mut out = Vec::new();
-        write_descriptor_length(&mut out, 0x1234);
-        // 0x1234 = 4660 = 36 * 128 + 52 -> base-128 groups [0x24, 0x34], with
-        // the continuation bit set on every byte but the last.
-        assert_eq!(out, vec![0xa4, 0x34]);
-    }
-
-    #[test]
-    fn write_descriptor_length_handles_a_single_byte_length() {
-        let mut out = Vec::new();
-        write_descriptor_length(&mut out, 0x2a);
-        assert_eq!(out, vec![0x2a]);
     }
 
     #[test]

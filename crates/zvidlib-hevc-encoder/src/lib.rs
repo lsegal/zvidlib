@@ -47,26 +47,12 @@ pub fn simd_sites() -> Vec<(&'static str, zvidlib_core::SimdIsa)> {
     use engine::encoder::{quant_simd, rdcost, recon_simd};
     vec![
         ("hevc_rdcost", from_rdcost_isa(rdcost::isa())),
-        ("hevc_recon", from_recon_isa(recon_simd::isa())),
+        ("hevc_recon", from_rdcost_isa(recon_simd::isa())),
         (
             "hevc_fwd_transform_quant",
             quant_simd::detected().as_simd_isa(),
         ),
     ]
-}
-
-fn from_recon_isa(isa: engine::encoder::recon_simd::Isa) -> zvidlib_core::SimdIsa {
-    use engine::encoder::recon_simd::Isa;
-    use zvidlib_core::SimdIsa;
-    match isa {
-        Isa::Scalar => SimdIsa::Scalar,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Sse41 => SimdIsa::Sse41,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => SimdIsa::Avx2,
-        #[cfg(target_arch = "aarch64")]
-        Isa::Neon => SimdIsa::Neon,
-    }
 }
 
 fn from_rdcost_isa(isa: engine::encoder::rdcost::Isa) -> zvidlib_core::SimdIsa {

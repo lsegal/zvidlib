@@ -27,10 +27,10 @@ pub use avc_config::AvcConfigurationRecord;
 pub use codec::{
     AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, AudioEncoderFormat,
     AudioGapless, CancellationToken, CodecImplementation, CodecProfile, CodecSupport,
-    DecodeStatistics, DecodedVideoFrame, EncodedSample, EncodedVideoSample, EncoderConfig,
-    EncoderFuture, ExactFrameReader, HardwarePreference, SEEK_LATENCY_BUDGET, SampleDependency,
-    Seek, SeekPreviewSource, TrackKind, VideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
-    VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
+    CodecSupportMessages, DecodeStatistics, DecodedVideoFrame, EncodedSample, EncodedVideoSample,
+    EncoderConfig, EncoderFuture, ExactFrameReader, HardwarePreference, SEEK_LATENCY_BUDGET,
+    SampleDependency, Seek, SeekPreviewSource, TrackKind, VideoDecoder, VideoDecoderConfig,
+    VideoDecoderFactory, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
     uncompressed_video_decoder_factory,
 };
 pub use codec_config::Vp9CodecConfig;

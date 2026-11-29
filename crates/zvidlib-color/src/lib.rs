@@ -16,6 +16,7 @@ pub mod color_convert;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod colorconv;
 pub mod frame;
+mod kernel_isa;
 #[doc(hidden)]
 pub mod yuv_to_rgba;
 
@@ -38,39 +39,9 @@ pub fn simd_sites() -> Vec<(&'static str, SimdIsa)> {
         sites.push(("hevc_colorconv", colorconv::isa().as_simd_isa()));
         sites.push((
             "hevc_color_convert",
-            from_color_convert_isa(color_convert::detected_isa()),
+            color_convert::detected_isa().as_simd_isa(),
         ));
     }
-    sites.push((
-        "yuv_to_rgba",
-        from_yuv_to_rgba_isa(yuv_to_rgba::detected_isa()),
-    ));
+    sites.push(("yuv_to_rgba", yuv_to_rgba::detected_isa().as_simd_isa()));
     sites
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn from_color_convert_isa(isa: color_convert::Isa) -> SimdIsa {
-    use color_convert::Isa;
-    match isa {
-        Isa::Scalar => SimdIsa::Scalar,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Sse41 => SimdIsa::Sse41,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => SimdIsa::Avx2,
-        #[cfg(target_arch = "aarch64")]
-        Isa::Neon => SimdIsa::Neon,
-    }
-}
-
-fn from_yuv_to_rgba_isa(isa: yuv_to_rgba::Isa) -> SimdIsa {
-    use yuv_to_rgba::Isa;
-    match isa {
-        Isa::Scalar => SimdIsa::Scalar,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Sse41 => SimdIsa::Sse41,
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => SimdIsa::Avx2,
-        #[cfg(target_arch = "aarch64")]
-        Isa::Neon => SimdIsa::Neon,
-    }
 }

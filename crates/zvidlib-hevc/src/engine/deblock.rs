@@ -700,6 +700,7 @@ pub fn luma_edge_decision(
 ///
 /// The piecewise mapping is identity below `qPi == 30`, a flat-ish run
 /// `29..37` across `qPi 30..43`, then `qPi − 6` for `qPi >= 44`.
+#[inline]
 #[must_use]
 pub fn chroma_qpc_420(qpi: i32) -> i32 {
     match qpi {

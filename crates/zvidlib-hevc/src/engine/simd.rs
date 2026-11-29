@@ -995,6 +995,40 @@ fn filter_taps_narrow_scalar<const N: usize>(
     }
 }
 
+/// One 8-sample step of the narrow `i16` filter at `out[i..i + 8]`,
+/// accumulating in `i16` lanes and widening to `i32` on store. Shared by
+/// the SSE4.1 kernel and the AVX2 kernel's 128-bit remainder;
+/// `#[inline(always)]` keeps it inside each caller's `#[target_feature]`
+/// body.
+///
+/// # Safety
+/// The host must support SSE4.1, and every tap and `out` must hold at
+/// least `i + 8` samples.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn filter_taps_narrow_step8<const N: usize>(
+    taps: &[&[i16]; N],
+    coeffs: &[i16; N],
+    sh: __m128i,
+    out: &mut [i32],
+    i: usize,
+) {
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        for (&c, tap) in coeffs.iter().zip(taps.iter()) {
+            let v = _mm_loadu_si128(tap.as_ptr().add(i).cast());
+            acc = _mm_add_epi16(acc, _mm_mullo_epi16(v, _mm_set1_epi16(c)));
+        }
+        let acc = _mm_sra_epi16(acc, sh);
+        let dst = out.as_mut_ptr().add(i);
+        _mm_storeu_si128(dst.cast(), _mm_cvtepi16_epi32(acc));
+        _mm_storeu_si128(
+            dst.add(4).cast(),
+            _mm_cvtepi16_epi32(_mm_srli_si128(acc, 8)),
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 unsafe fn filter_taps_narrow_sse41<const N: usize>(
@@ -1008,18 +1042,7 @@ unsafe fn filter_taps_narrow_sse41<const N: usize>(
         let sh = _mm_cvtsi32_si128(shift);
         let mut i = 0usize;
         while i + 8 <= count {
-            let mut acc = _mm_setzero_si128();
-            for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                let v = _mm_loadu_si128(tap.as_ptr().add(i).cast());
-                acc = _mm_add_epi16(acc, _mm_mullo_epi16(v, _mm_set1_epi16(c)));
-            }
-            let acc = _mm_sra_epi16(acc, sh);
-            let dst = out.as_mut_ptr().add(i);
-            _mm_storeu_si128(dst.cast(), _mm_cvtepi16_epi32(acc));
-            _mm_storeu_si128(
-                dst.add(4).cast(),
-                _mm_cvtepi16_epi32(_mm_srli_si128(acc, 8)),
-            );
+            filter_taps_narrow_step8(taps, coeffs, sh, out, i);
             i += 8;
         }
         filter_taps_narrow_tail_sse41(taps, coeffs, shift, out, i);
@@ -1087,18 +1110,7 @@ unsafe fn filter_taps_narrow_avx2<const N: usize>(
             i += 16;
         }
         while i + 8 <= count {
-            let mut acc = _mm_setzero_si128();
-            for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                let v = _mm_loadu_si128(tap.as_ptr().add(i).cast());
-                acc = _mm_add_epi16(acc, _mm_mullo_epi16(v, _mm_set1_epi16(c)));
-            }
-            let acc = _mm_sra_epi16(acc, sh);
-            let dst = out.as_mut_ptr().add(i);
-            _mm_storeu_si128(dst.cast(), _mm_cvtepi16_epi32(acc));
-            _mm_storeu_si128(
-                dst.add(4).cast(),
-                _mm_cvtepi16_epi32(_mm_srli_si128(acc, 8)),
-            );
+            filter_taps_narrow_step8(taps, coeffs, sh, out, i);
             i += 8;
         }
         filter_taps_narrow_tail_sse41(taps, coeffs, shift, out, i);

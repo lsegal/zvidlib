@@ -827,13 +827,9 @@ fn apply_bi_to_uni_reduction(out: &mut PuMotion, geom: &PuGeometry, ctx: &PuMvCo
     let no_integer_mv = !(integer_mv(out.mv_l0) || integer_mv(out.mv_l1));
     let identical_mvs = out.mv_l0 == out.mv_l1
         && (ctx.ref_poc)(0, out.ref_idx_l0) == (ctx.ref_poc)(1, out.ref_idx_l1);
-    if out.pred_flag_l0
-        && out.pred_flag_l1
-        && n_pb_sw == 8
-        && n_pb_sh == 8
-        && no_integer_mv
-        && !identical_mvs
-    {
+    let bi_pred = out.pred_flag_l0 && out.pred_flag_l1;
+    let pb_8x8 = n_pb_sw == 8 && n_pb_sh == 8;
+    if bi_pred && pb_8x8 && no_integer_mv && !identical_mvs {
         out.pred_flag_l1 = false;
         out.ref_idx_l1 = -1;
         out.mv_l1 = [0, 0];

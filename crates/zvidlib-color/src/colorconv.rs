@@ -31,38 +31,9 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The instruction set the conversion kernels in this module are running on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Isa {
-    /// Portable fallback used on targets without a vectorized implementation.
-    Scalar,
-    /// x86_64 SSE4.1 (128-bit).
-    #[cfg(target_arch = "x86_64")]
-    Sse41,
-    /// x86_64 AVX2 (256-bit).
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    /// aarch64 Advanced SIMD (128-bit).
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-}
-
-impl Isa {
-    /// This instruction set in the crate-wide vocabulary of `zvidlib::simd`.
-    #[doc(hidden)]
-    pub fn as_simd_isa(self) -> zvidlib_core::SimdIsa {
-        use zvidlib_core::SimdIsa;
-        match self {
-            Isa::Scalar => SimdIsa::Scalar,
-            #[cfg(target_arch = "x86_64")]
-            Isa::Sse41 => SimdIsa::Sse41,
-            #[cfg(target_arch = "x86_64")]
-            Isa::Avx2 => SimdIsa::Avx2,
-            #[cfg(target_arch = "aarch64")]
-            Isa::Neon => SimdIsa::Neon,
-        }
-    }
-}
+/// The instruction set the conversion kernels in this module are running on — the same
+/// backends the crate's other conversion kernels choose between.
+pub use crate::kernel_isa::Isa;
 
 const ISA_UNDETECTED: u8 = 0;
 const ISA_SCALAR: u8 = 1;

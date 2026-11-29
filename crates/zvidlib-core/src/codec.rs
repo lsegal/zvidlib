@@ -231,6 +231,48 @@ impl CodecSupport {
     pub const fn is_supported(&self) -> bool {
         matches!(self, Self::Supported { .. })
     }
+
+    /// The error a codec backend reports for this outcome: `InvalidInput`
+    /// carrying the reason for an invalid configuration, `Unsupported` with
+    /// the matching message from `messages` for the other unsupported
+    /// outcomes, and `Internal` for [`CodecSupport::Supported`], which a
+    /// caller only reaches when a capability changed between two checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_error(self, messages: &CodecSupportMessages) -> Error {
+        let message = match self {
+            Self::InvalidConfiguration { reason } => {
+                return Error::new(ErrorKind::InvalidInput, reason);
+            }
+            Self::Supported { .. } => {
+                return Error::new(ErrorKind::Internal, "codec capability changed unexpectedly");
+            }
+            Self::UnsupportedCodec => messages.unsupported_codec,
+            Self::UnsupportedProfile => messages.unsupported_profile,
+            Self::HardwareUnavailable => messages.hardware_unavailable,
+        };
+        Error::new(ErrorKind::Unsupported, message)
+    }
+
+    /// `Ok(())` when supported, otherwise [`CodecSupport::into_error`].
+    #[doc(hidden)]
+    pub fn into_result(self, messages: &CodecSupportMessages) -> Result<()> {
+        if self.is_supported() {
+            Ok(())
+        } else {
+            Err(self.into_error(messages))
+        }
+    }
+}
+
+/// The messages a codec backend reports for each unsupported
+/// [`CodecSupport`] outcome, for [`CodecSupport::into_error`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct CodecSupportMessages {
+    pub unsupported_codec: &'static str,
+    pub unsupported_profile: &'static str,
+    pub hardware_unavailable: &'static str,
 }
 
 /// Backend-neutral video decoder configuration.

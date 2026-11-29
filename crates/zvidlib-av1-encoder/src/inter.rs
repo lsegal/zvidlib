@@ -35,6 +35,7 @@ use crate::tile::{
 };
 use crate::transform::forward_transform;
 use crate::wht::fwht4x4;
+use zvidlib_av1::av1_coeff_ctx::txb_skip_ctx as luma_txb_ctx;
 
 /// Superblock width in 4x4 units.
 const SB4: usize = 16;
@@ -1203,26 +1204,6 @@ fn mv_cost8(diff: [i32; 2]) -> i64 {
         .into_iter()
         .map(|(symbol, cdf)| cost8(cdf, symbol))
         .sum()
-}
-
-/// `getTXBSkipCtx` (§8.3.2) for luma over a square transform in a square block.
-fn luma_txb_ctx(above: &[u8], left: &[u8], block_width: usize, tx_width: usize) -> usize {
-    if tx_width >= block_width {
-        return 0;
-    }
-    let top = above.iter().copied().max().map_or(0, i32::from);
-    let left = left.iter().copied().max().map_or(0, i32::from);
-    if top == 0 && left == 0 {
-        1
-    } else if top == 0 || left == 0 {
-        2 + usize::from(top.max(left) > 3)
-    } else if top.max(left) <= 3 {
-        4
-    } else if top.min(left) <= 3 {
-        5
-    } else {
-        6
-    }
 }
 
 /// `getTXBSkipCtx` (§8.3.2) for a chroma plane.

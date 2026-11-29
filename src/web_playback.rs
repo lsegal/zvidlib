@@ -60,6 +60,7 @@ use crate::on_demand::{
 };
 use crate::on_demand_cues::{
     AudioPackets, AudioWindow, CuedSilence, CuedSpans, CuedTimeline, CuedVideoSource, Opened,
+    TrackOrSilence,
 };
 use crate::playback::{
     AudioOutputBackend, IndexedPresentationTimeline, LazyPresentationTimeline, OnDemandVideoSource,
@@ -824,59 +825,7 @@ impl PrefetchVideoSource for PlaybackVideo {
 
 /// What a playback's audio comes from: the input's audio track, or silence
 /// when it has none.
-pub(crate) enum PlaybackAudio {
-    Track(BrowserAudioSource),
-    Silent(SilentAudioSource),
-    CuedSilent(CuedSilence<PageSource>),
-}
-
-impl PlaybackAudioSource for PlaybackAudio {
-    fn sample_rate(&self) -> u32 {
-        match self {
-            Self::Track(audio) => audio.sample_rate(),
-            Self::Silent(audio) => audio.sample_rate(),
-            Self::CuedSilent(audio) => audio.sample_rate(),
-        }
-    }
-
-    fn presentation_length(&self) -> u64 {
-        match self {
-            Self::Track(audio) => audio.presentation_length(),
-            Self::Silent(audio) => audio.presentation_length(),
-            Self::CuedSilent(audio) => audio.presentation_length(),
-        }
-    }
-
-    fn read(
-        &mut self,
-        range: SampleRange,
-        cancellation: &CancellationToken,
-    ) -> Result<AudioBuffer> {
-        match self {
-            Self::Track(audio) => audio.read(range, cancellation),
-            Self::Silent(audio) => audio.read(range, cancellation),
-            Self::CuedSilent(audio) => audio.read(range, cancellation),
-        }
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::Track(audio) => audio.reset(),
-            Self::Silent(audio) => audio.reset(),
-            Self::CuedSilent(audio) => audio.reset(),
-        }
-    }
-}
-
-impl PrefetchAudioSource for PlaybackAudio {
-    fn prefetch(&mut self, range: SampleRange) -> IoFuture<'_, ()> {
-        match self {
-            Self::Track(audio) => audio.prefetch(range),
-            Self::Silent(audio) => audio.prefetch(range),
-            Self::CuedSilent(audio) => audio.prefetch(range),
-        }
-    }
-}
+pub(crate) type PlaybackAudio = TrackOrSilence<BrowserAudioSource, PageSource>;
 
 /// The clock that times playback of an input with no audio track.
 pub(crate) enum Clock {

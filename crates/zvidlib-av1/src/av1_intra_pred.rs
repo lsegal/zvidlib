@@ -23,6 +23,7 @@
 use std::sync::OnceLock;
 
 use crate::simd::SimdIsa;
+use zvidlib_av1_syntax::intra_edge::{intra_edge_filter_strength, intra_edge_upsample};
 
 /// The kernel implementation selected for this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,7 +288,7 @@ fn directional_row_scalar(
     let mut upsample_above = false;
     let mut upsample_left = false;
     if filter_edges {
-        let filter_type = 0;
+        let filter_type = false;
         if angle > 90 && angle < 180 && width + height >= 24 {
             let corner = ((u16::from(left[0]) * 5
                 + u16::from(above.get(-1)) * 6
@@ -298,11 +299,13 @@ fn directional_row_scalar(
             left_edge.set(-1, corner);
         }
         if angle < 180 {
-            let strength = intra_edge_filter_strength(width, height, 0, i32::from(angle) - 90);
+            let strength =
+                intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 90);
             above.filter(width + usize::from(angle < 90) * height + 1, strength);
         }
         if angle > 90 {
-            let strength = intra_edge_filter_strength(width, height, 0, i32::from(angle) - 180);
+            let strength =
+                intra_edge_filter_strength(width, height, filter_type, i32::from(angle) - 180);
             left_edge.filter(height + usize::from(angle > 180) * width + 1, strength);
         }
         upsample_above = intra_edge_upsample(width, height, filter_type, i32::from(angle) - 90);
@@ -379,75 +382,6 @@ fn dr_intra_derivative(angle: i16) -> i32 {
         0, 0, 0, 11, 0, 0, 7, 0, 0, 3, 0, 0,
     ];
     DERIVATIVE.get(angle as usize).copied().unwrap_or(0)
-}
-
-fn intra_edge_filter_strength(w: usize, h: usize, filter_type: usize, delta: i32) -> usize {
-    let d = delta.unsigned_abs();
-    let blk_wh = w + h;
-    let mut strength = 0;
-    if filter_type == 0 {
-        if blk_wh <= 8 {
-            if d >= 56 {
-                strength = 1;
-            }
-        } else if blk_wh <= 16 {
-            if d >= 40 {
-                strength = 1;
-            }
-        } else if blk_wh <= 24 {
-            if d >= 8 {
-                strength = 1;
-            }
-            if d >= 16 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else if blk_wh <= 32 {
-            strength = 1;
-            if d >= 4 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else {
-            strength = 3;
-        }
-    } else if blk_wh <= 8 {
-        if d >= 40 {
-            strength = 1;
-        }
-        if d >= 64 {
-            strength = 2;
-        }
-    } else if blk_wh <= 16 {
-        if d >= 20 {
-            strength = 1;
-        }
-        if d >= 48 {
-            strength = 2;
-        }
-    } else if blk_wh <= 24 {
-        if d >= 4 {
-            strength = 3;
-        }
-    } else {
-        strength = 3;
-    }
-    strength
-}
-
-fn intra_edge_upsample(w: usize, h: usize, filter_type: usize, delta: i32) -> bool {
-    let d = delta.unsigned_abs();
-    if d == 0 || d >= 40 {
-        false
-    } else if filter_type == 0 {
-        w + h <= 16
-    } else {
-        w + h <= 8
-    }
 }
 
 struct Edge {

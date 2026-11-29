@@ -9,7 +9,11 @@
 
 #[doc(hidden)]
 pub mod av1_cdf;
+#[cfg(test)]
+mod av1_cdf_previous_slices;
 mod av1_cdf_tables;
+#[doc(hidden)]
+pub mod av1_coeff_ctx;
 /// The encoder-side transform and coefficient-context pieces the SIMD kernels
 /// in [`av1_simd`] vectorize; the rest of the encoder is `zvidlib-av1-encoder`.
 #[doc(hidden)]
@@ -25,6 +29,7 @@ pub mod av1_intra;
 pub mod av1_intra_decoder;
 pub mod av1_intra_pred;
 mod av1_itx;
+mod av1_luma_tile;
 pub mod av1_mc;
 pub mod av1_simd;
 

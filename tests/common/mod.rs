@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod audio_backend;
+
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 

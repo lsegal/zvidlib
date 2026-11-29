@@ -114,34 +114,8 @@ pub fn set_active_isa(isa: Option<SimdIsa>) {
 // x86_64 job.
 // ---------------------------------------------------------------------
 
-macro_rules! simd_entry_points {
-    (
-        $(#[$meta:meta])*
-        fn [$sse:ident, $avx:ident, $neon:ident]($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?
-            = $module:ident::$kernel:ident, avx2 = $avx_vector:ident;
-    ) => {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "sse4.1")]
-        $(#[$meta])*
-        unsafe fn $sse($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::Sse4>($($arg),*) }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2")]
-        $(#[$meta])*
-        unsafe fn $avx($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::$avx_vector>($($arg),*) }
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        #[target_feature(enable = "neon")]
-        $(#[$meta])*
-        unsafe fn $neon($($arg: $ty),*) $(-> $ret)? {
-            unsafe { $module::$kernel::<vector::Neon>($($arg),*) }
-        }
-    };
-}
+// The wrappers come from `zvidlib_core::simd_entry_points!`.
+use zvidlib_core::simd_entry_points;
 
 simd_entry_points! {
     fn [iwht4x4_sse41, iwht4x4_avx2, iwht4x4_neon](quant: &[i32; 16]) -> [i32; 16]

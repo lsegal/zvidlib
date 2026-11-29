@@ -296,11 +296,10 @@ pub fn decode_transform_tree(
         // Leaf: §7.3.8.8 cbf_luma presence condition.
         //   CuPredMode == MODE_INTRA || trafoDepth != 0 || cbf_cb || cbf_cr
         //   || ( ChromaArrayType == 2 && ( cbf_cb_lower || cbf_cr_lower ) )
-        let cbf_luma_present = params.cu_pred_mode == CuPredMode::Intra
-            || trafo_depth != 0
-            || cbf_cb
-            || cbf_cr
-            || (params.chroma_array_type == 2 && (cbf_cb_lower || cbf_cr_lower));
+        let lower_cbf = params.chroma_array_type == 2 && (cbf_cb_lower || cbf_cr_lower);
+        let chroma_cbf = cbf_cb || cbf_cr || lower_cbf;
+        let cbf_luma_present =
+            params.cu_pred_mode == CuPredMode::Intra || trafo_depth != 0 || chroma_cbf;
         let cbf_luma = if cbf_luma_present {
             let inc = cbf_luma_ctx_inc(trafo_depth) as usize;
             decode_cbf_luma(engine, &mut ctx.cbf_luma[inc])? != 0

@@ -251,29 +251,6 @@ fn fallback_qp_y(params: &ReconParams, cu_qp_delta_val: i32) -> i32 {
     (params.slice_qp_y + cu_qp_delta_val + 52 + 2 * qp_bd).rem_euclid(modulus) - qp_bd
 }
 
-/// Table 8-10 — `ChromaArrayType == 1` chroma-QP mapping `QpC = f(qPi)`.
-#[inline]
-fn qpc_420(qpi: i32) -> i32 {
-    match qpi {
-        x if x < 30 => x,
-        30 => 29,
-        31 => 30,
-        32 => 31,
-        33 => 32,
-        34 => 33,
-        35 => 33,
-        36 => 34,
-        37 => 34,
-        38 => 35,
-        39 => 35,
-        40 => 36,
-        41 => 36,
-        42 => 37,
-        43 => 37,
-        x => x - 6,
-    }
-}
-
 /// §8.6.1 — derive `Qp′Cb` / `Qp′Cr` for a chroma transform block.
 ///
 /// `qPiCx = Clip3( −QpBdOffsetC, 57, QpY + cQpOffset )`; for
@@ -305,7 +282,8 @@ fn chroma_qp_act(params: &ReconParams, qp_y: i32, cidx: TfComponent, act: bool) 
     };
     let qpi = (qpy + offset).clamp(-qp_bd_c, 57);
     let qpc = if params.chroma_array_type == 1 {
-        qpc_420(qpi)
+        // Table 8-10.
+        crate::engine::deblock::chroma_qpc_420(qpi)
     } else {
         qpi.min(51)
     };
@@ -333,11 +311,8 @@ fn gather_reference_samples(
         Plane::Cb | Plane::Cr => sub_wh_c(pic.chroma_array_type()),
     };
     let avail = |x: i64, y: i64| -> bool {
-        x >= 0
-            && y >= 0
-            && (x as usize) < pw
-            && (y as usize) < ph
-            && ctx.ref_sample_available(xb, yb, x, y, sub_w, sub_h)
+        let inside = x >= 0 && y >= 0 && (x as usize) < pw && (y as usize) < ph;
+        inside && ctx.ref_sample_available(xb, yb, x, y, sub_w, sub_h)
     };
     let read = |x: i64, y: i64| -> (i32, bool) {
         if avail(x, y) {

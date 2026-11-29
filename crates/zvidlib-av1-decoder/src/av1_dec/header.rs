@@ -743,12 +743,14 @@ impl Decoder {
         fh.coded_lossless = true;
         for segment_id in 0..MAX_SEGMENTS {
             let qindex = fh.get_qindex(true, segment_id, 0);
-            let lossless = qindex == 0
-                && fh.delta_q_y_dc == 0
-                && fh.delta_q_u_ac == 0
-                && fh.delta_q_u_dc == 0
-                && fh.delta_q_v_ac == 0
-                && fh.delta_q_v_dc == 0;
+            let deltas = [
+                fh.delta_q_y_dc,
+                fh.delta_q_u_ac,
+                fh.delta_q_u_dc,
+                fh.delta_q_v_ac,
+                fh.delta_q_v_dc,
+            ];
+            let lossless = qindex == 0 && deltas.iter().all(|&delta| delta == 0);
             fh.lossless_array[segment_id] = lossless;
             if !lossless {
                 fh.coded_lossless = false;

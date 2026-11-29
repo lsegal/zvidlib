@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 use libloading::Library;
 
 use super::avc;
-use super::engine::hvcc::{HvccRecord, split_length_prefixed};
+use super::decode_worker::Command;
+use super::engine::hvcc::HvccRecord;
+use super::hevc_annexb::{annex_b_parameter_sets, annex_b_sample};
 use super::p016::p016_to_planar;
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
@@ -244,26 +246,6 @@ impl Bitstream {
             Self::H264 { .. } | Self::Hevc { .. } | Self::Vp8 { .. } => 8,
         }
     }
-}
-
-enum Command {
-    Submit {
-        sample: EncodedVideoSample,
-        cancellation: CancellationToken,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Drain {
-        cancellation: CancellationToken,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Reset {
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    SetOutputWanted {
-        wanted: bool,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Stop,
 }
 
 struct NvDecoder {
@@ -788,14 +770,13 @@ impl NvRuntime {
         // Drivers older than the mask report it as zero; the decoder's creation is then what
         // finds out whether the surface format is supported.
         let output_format = output_format_for(bit_depth);
-        if caps.is_supported == 0
-            || (caps.output_format_mask != 0 && caps.output_format_mask & (1 << output_format) == 0)
-            || dimensions.width < u32::from(caps.min_width)
-            || dimensions.height < u32::from(caps.min_height)
-            || dimensions.width > caps.max_width
-            || dimensions.height > caps.max_height
-            || macroblocks > u64::from(caps.max_mb_count)
-        {
+        let format_unsupported =
+            caps.output_format_mask != 0 && caps.output_format_mask & (1 << output_format) == 0;
+        let width_fits = (u32::from(caps.min_width)..=caps.max_width).contains(&dimensions.width);
+        let height_fits =
+            (u32::from(caps.min_height)..=caps.max_height).contains(&dimensions.height);
+        let size_fits = width_fits && height_fits && macroblocks <= u64::from(caps.max_mb_count);
+        if caps.is_supported == 0 || format_unsupported || !size_fits {
             return Err(unsupported(format!(
                 "NVIDIA adapter does not support this {name} configuration"
             )));
@@ -1013,10 +994,12 @@ unsafe extern "system" fn sequence_callback(
         let matches = if state.crop_on_readback {
             // The VP8 parser rounds an odd display size down to even, but the coded surface it
             // decodes still holds every row and column of the frame, which is what is cropped.
-            (display_width == width as i32 || display_width == (width & !1) as i32)
-                && (display_height == height as i32 || display_height == (height & !1) as i32)
-                && format.coded_width >= width
-                && format.coded_height >= height
+            let display_matches =
+                |display: i32, size: u32| display == size as i32 || display == (size & !1) as i32;
+            let coded_covers = format.coded_width >= width && format.coded_height >= height;
+            display_matches(display_width, width)
+                && display_matches(display_height, height)
+                && coded_covers
         } else {
             display_width == width as i32 && display_height == height as i32
         };
@@ -1293,59 +1276,6 @@ fn nv12_to_rgba(
         vec![Plane { data: rgba, stride }],
         limits,
     )
-}
-
-fn annex_b_parameter_sets(record: &HvccRecord) -> Vec<u8> {
-    let mut output = Vec::new();
-    for unit in &record.nal_units {
-        append_annex_b_unit(&mut output, unit);
-    }
-    output
-}
-
-fn annex_b_sample(
-    sample: &EncodedVideoSample,
-    nal_length_size: usize,
-    parameter_sets: &[u8],
-    max_allocation_bytes: u64,
-) -> Result<Vec<u8>> {
-    let units = split_length_prefixed(&sample.data, nal_length_size).map_err(|error| {
-        Error::new(
-            ErrorKind::MalformedMedia,
-            format!("invalid HEVC access unit: {error}"),
-        )
-    })?;
-    let estimated = sample
-        .data
-        .len()
-        .checked_add(if sample.random_access {
-            parameter_sets.len()
-        } else {
-            0
-        })
-        .and_then(|size| size.checked_add(units.len() * 4))
-        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "HEVC access unit size overflows"))?;
-    if estimated as u64 > max_allocation_bytes {
-        return Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "HEVC access unit exceeds the allocation limit",
-        ));
-    }
-    let mut output = Vec::with_capacity(estimated);
-    if sample.random_access {
-        output.extend_from_slice(parameter_sets);
-    }
-    for unit in &units {
-        append_annex_b_unit(&mut output, unit);
-    }
-    Ok(output)
-}
-
-fn append_annex_b_unit(output: &mut Vec<u8>, unit: &super::engine::nal::NalUnit) {
-    output.extend_from_slice(&[0, 0, 0, 1]);
-    output.push((unit.header.nal_unit_type << 1) | (unit.header.nuh_layer_id >> 5));
-    output.push(((unit.header.nuh_layer_id & 0x1f) << 3) | (unit.header.temporal_id + 1));
-    output.extend_from_slice(&unit.escaped);
 }
 
 fn check_canceled(cancellation: &CancellationToken) -> Result<()> {

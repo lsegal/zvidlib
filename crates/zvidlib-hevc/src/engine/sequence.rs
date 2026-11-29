@@ -1610,13 +1610,13 @@ fn decode_slice_segment_data(
         // CTB of a CTU row of a tile: CtbAddrInRs % PicWidthInCtbsY
         // == 1, or CtbAddrInRs > 1 and the CTB two to the raster-left
         // lies in a different tile.
-        if wpp
-            && (rx == 1
-                || (ctb_addr_rs > 1
-                    && tiles_on
-                    && tiling.tile_id(ctb_addr_ts)
-                        != tiling.tile_id(tiling.ctb_addr_rs_to_ts(ctb_addr_rs - 2))))
-        {
+        let left2_in_other_tile = || {
+            ctb_addr_rs > 1
+                && tiles_on
+                && tiling.tile_id(ctb_addr_ts)
+                    != tiling.tile_id(tiling.ctb_addr_rs_to_ts(ctb_addr_rs - 2))
+        };
+        if wpp && (rx == 1 || left2_in_other_tile()) {
             *wpp_stored = Some(ctx.clone());
         }
 

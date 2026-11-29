@@ -476,18 +476,17 @@ impl PictureTiling {
         M: Fn(u32, u32) -> u8,
     {
         // sameCb: does the neighbor cover the current coding block?
-        let same_cb = x_nb_y >= 0
-            && y_nb_y >= 0
-            && x_cb <= x_nb_y as u32
-            && y_cb <= y_nb_y as u32
-            && (x_cb + n_cb_s) > x_nb_y as u32
-            && (y_cb + n_cb_s) > y_nb_y as u32;
+        let same_cb = x_nb_y >= 0 && y_nb_y >= 0 && {
+            let (x_nb, y_nb) = (x_nb_y as u32, y_nb_y as u32);
+            (x_cb..x_cb + n_cb_s).contains(&x_nb) && (y_cb..y_cb + n_cb_s).contains(&y_nb)
+        };
+        // Second NxN-sized partition (partIdx 1) of a split CU.
+        let second_half_partition =
+            (n_pb_w << 1) == n_cb_s && (n_pb_h << 1) == n_cb_s && part_idx == 1;
 
         let mut available_n = if !same_cb {
             self.z_scan_availability(x_pb, y_pb, x_nb_y, y_nb_y, slice_addr_rs)
-        } else if (n_pb_w << 1) == n_cb_s
-            && (n_pb_h << 1) == n_cb_s
-            && part_idx == 1
+        } else if second_half_partition
             && (y_cb + n_pb_h) <= y_nb_y as u32
             && (x_cb + n_pb_w) > x_nb_y as u32
         {

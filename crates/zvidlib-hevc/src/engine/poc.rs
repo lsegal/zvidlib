@@ -133,11 +133,9 @@ impl NalKind {
     #[inline]
     #[must_use]
     pub fn is_slnr(self) -> bool {
-        self.0 <= Self::RADL_R && self.0 % 2 == 0
-            || self.0 == 10
-            || self.0 == 12
-            || self.0 == 14
-            || self.0 == Self::RASL_N
+        let even_trail_to_radl = self.0 <= Self::RADL_R && self.0 % 2 == 0;
+        let reserved_vcl_n = matches!(self.0, 10 | 12 | 14);
+        even_trail_to_radl || reserved_vcl_n || self.0 == Self::RASL_N
     }
 }
 

@@ -35,105 +35,19 @@
 //! SIMD therefore changes only how fast a picture reconstructs, never the
 //! reconstruction itself or which SAO parameters the encoder signals.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-
 /// The bit depth the reconstruction kernel clips to, matching the encoder's
 /// fixed 8-bit geometry.
 const BIT_DEPTH_MAX: i32 = 255;
 
-/// The instruction set the reconstruction kernels in this module are running on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum Isa {
-    /// Portable fallback used on targets without a vectorized implementation.
-    Scalar,
-    /// x86_64 SSE4.1 (128-bit).
-    #[cfg(target_arch = "x86_64")]
-    Sse41,
-    /// x86_64 AVX2 (256-bit).
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    /// aarch64 Advanced SIMD (128-bit).
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-}
-
-const ISA_UNDETECTED: u8 = 0;
-const ISA_SCALAR: u8 = 1;
-#[cfg(target_arch = "x86_64")]
-const ISA_SSE41: u8 = 2;
-#[cfg(target_arch = "x86_64")]
-const ISA_AVX2: u8 = 3;
+// The instruction set the reconstruction kernels run on, and its cached, override-aware
+// detection, are the distortion metrics' in `rdcost`: both modules vectorize over the same
+// backends.
 #[cfg(target_arch = "aarch64")]
-const ISA_NEON: u8 = 4;
-
-static DETECTED_ISA: AtomicU8 = AtomicU8::new(ISA_UNDETECTED);
-
-fn detect_isa() -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            return ISA_AVX2;
-        }
-        if is_x86_feature_detected!("sse4.1") {
-            return ISA_SSE41;
-        }
-    }
-    // NEON is part of the aarch64 baseline, so no runtime probe is needed there.
-    #[cfg(target_arch = "aarch64")]
-    {
-        return ISA_NEON;
-    }
-    #[allow(unreachable_code)]
-    ISA_SCALAR
-}
-
-/// Maps the crate-wide SIMD override, if any, onto this module's ISA codes.
-#[inline]
-fn overridden_isa_code() -> Option<u8> {
-    use crate::simd::SimdIsa;
-    Some(match crate::simd::override_isa()? {
-        SimdIsa::Scalar => ISA_SCALAR,
-        #[cfg(target_arch = "x86_64")]
-        SimdIsa::Sse41 => ISA_SSE41,
-        #[cfg(target_arch = "x86_64")]
-        SimdIsa::Avx2 => ISA_AVX2,
-        #[cfg(target_arch = "aarch64")]
-        SimdIsa::Neon => ISA_NEON,
-        #[allow(unreachable_patterns)]
-        _ => ISA_SCALAR,
-    })
-}
-
-/// The cached ISA code, with any [`crate::simd::set_override`] override taking
-/// precedence so it applies even after detection has resolved.
-#[inline]
-fn isa_code() -> u8 {
-    if let Some(code) = overridden_isa_code() {
-        return code;
-    }
-    let cached = DETECTED_ISA.load(Ordering::Relaxed);
-    if cached != ISA_UNDETECTED {
-        return cached;
-    }
-    let detected = detect_isa();
-    DETECTED_ISA.store(detected, Ordering::Relaxed);
-    detected
-}
-
-/// Returns the instruction set the reconstruction kernels will use on this machine.
-#[doc(hidden)]
-pub fn isa() -> Isa {
-    match isa_code() {
-        #[cfg(target_arch = "x86_64")]
-        ISA_AVX2 => Isa::Avx2,
-        #[cfg(target_arch = "x86_64")]
-        ISA_SSE41 => Isa::Sse41,
-        #[cfg(target_arch = "aarch64")]
-        ISA_NEON => Isa::Neon,
-        _ => Isa::Scalar,
-    }
-}
+use super::rdcost::ISA_NEON;
+use super::rdcost::isa_code;
+#[cfg(target_arch = "x86_64")]
+use super::rdcost::{ISA_AVX2, ISA_SSE41};
+pub use super::rdcost::{Isa, isa};
 
 /// One row of §8.6.6 reconstruction: `dst = Clip1( pred + (src − pred) )`.
 ///
