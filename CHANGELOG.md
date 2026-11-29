@@ -6,6 +6,10 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder now splits P-frame macroblocks into 16x8, 8x16 and 8x8 partitions, and each 8x8 further into 8x4, 4x8 or 4x4, each with its own motion vector (issue #745). Scenes where different parts of a macroblock move differently now look sharper at the same bit rate. Encoding is somewhat slower: little on uniform motion, up to about four times on scenes where every macroblock splits.
 
+## 0.5.19 - 2026-11-29
+
+- The pure-Rust H.264 encoder's Main profile streams now have B-frames (issue #747). With `CodecProfile::H264Main`, `native_h264_video_encoder_factory`'s software encoder puts two B-frames between each pair of anchor frames. At the same bit rate they reach a higher quality than P frames alone, by about 0.6 to 1.2 dB PSNR on the tests' moving content. Samples come out in decoding order with each frame's own presentation time, so `put(n)` writes an MP4 track that records composition offsets and still starts at zero with the audio aligned; FFmpeg and QuickTime show the frames in order. The encoder holds up to two frames until the frame after them is encoded, so `encode` can return no samples or several, and `finish` returns any still held. Baseline streams are unchanged.
+
 ## 0.5.18 - 2026-11-29
 
 ## 0.5.17 - 2026-11-29

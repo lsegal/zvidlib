@@ -67,9 +67,12 @@ const TC0: [[u8; 3]; 35] = [
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MbEdgeInfo {
     pub(crate) intra: bool,
-    /// Quarter-sample luma motion vector of each 4x4 block of an inter
-    /// macroblock, in raster order of the blocks.
-    pub(crate) mvs: [(i32, i32); 16],
+    /// Which lists an inter macroblock predicts from. Each list holds one
+    /// reference picture, and in a B picture the two lists' pictures differ.
+    pub(crate) uses: [bool; 2],
+    /// Quarter-sample luma motion vector of each 4x4 block, in raster
+    /// order, for each list used.
+    pub(crate) mvs: [[(i32, i32); 16]; 2],
     /// Whether each 4x4 luma block, in raster order, has nonzero
     /// coefficients.
     pub(crate) coded: [bool; 16],
@@ -110,9 +113,15 @@ fn strength(mb_p: &MbEdgeInfo, p: usize, mb_q: &MbEdgeInfo, q: usize, mb_edge: b
     if mb_p.coded[p] || mb_q.coded[q] {
         return 2;
     }
-    // Every inter macroblock refers to the one reference picture.
-    let (a, b) = (mb_p.mvs[p], mb_q.mvs[q]);
-    u8::from((a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4)
+    // Different reference pictures, or a different number of motion
+    // vectors, filter at 1. Otherwise each list's picture is distinct, so
+    // the vectors for the same picture are those of the same list, and any
+    // pair a sample or more apart filters at 1 too.
+    if mb_p.uses != mb_q.uses {
+        return 1;
+    }
+    let apart = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4;
+    u8::from((0..2).any(|list| mb_p.uses[list] && apart(mb_p.mvs[list][p], mb_q.mvs[list][q])))
 }
 
 /// Filters one line of samples across an edge (section 8.7.2.3 and 8.7.2.4):
@@ -290,7 +299,8 @@ mod tests {
 
     fn inter(mv: (i32, i32), coded: &[usize]) -> MbEdgeInfo {
         let mut info = MbEdgeInfo {
-            mvs: [mv; 16],
+            uses: [true, false],
+            mvs: [[mv; 16], [(0, 0); 16]],
             ..MbEdgeInfo::default()
         };
         for &block in coded {
@@ -310,13 +320,49 @@ mod tests {
         assert_eq!(strength(&intra, 0, &intra, 1, false), 3);
         assert_eq!(strength(&inter((0, 0), &[3]), 3, &still, 0, true), 2);
         assert_eq!(strength(&inter((4, 0), &[]), 3, &still, 0, true), 1);
-        assert_eq!(strength(&inter((3, -3), &[]), 3, &still, 0, true), 0);
         // Inside a partitioned macroblock, blocks on either side of an edge
         // compare their own vectors.
         let mut split = still;
-        split.mvs[1] = (0, 4);
+        split.mvs[0][1] = (0, 4);
         assert_eq!(strength(&split, 0, &split, 1, false), 1);
         assert_eq!(strength(&split, 2, &split, 3, false), 0);
+        assert_eq!(strength(&inter((3, -3), &[]), 3, &still, 0, true), 0);
+    }
+
+    #[test]
+    fn b_picture_strength_compares_reference_pictures_then_vectors() {
+        let motion = |uses: [bool; 2], mv0: (i32, i32), mv1: (i32, i32)| MbEdgeInfo {
+            uses,
+            mvs: [[mv0; 16], [mv1; 16]],
+            ..MbEdgeInfo::default()
+        };
+        let bi = motion([true, true], (8, 0), (-8, 0));
+        // Different pictures, or one vector against two, filter at 1 even
+        // with equal vectors.
+        let backward = motion([false, true], (8, 0), (-8, 0));
+        let forward = motion([true, false], (8, 0), (-8, 0));
+        assert_eq!(strength(&forward, 3, &backward, 0, true), 1);
+        assert_eq!(strength(&bi, 3, &forward, 0, true), 1);
+        // The same pictures compare each list's vectors, ignoring a list
+        // neither uses.
+        assert_eq!(
+            strength(&bi, 3, &motion([true, true], (11, 3), (-5, -3)), 0, true),
+            0
+        );
+        assert_eq!(
+            strength(&bi, 3, &motion([true, true], (8, 0), (-8, 4)), 0, true),
+            1
+        );
+        assert_eq!(
+            strength(
+                &backward,
+                3,
+                &motion([false, true], (90, 9), (-8, 0)),
+                0,
+                true
+            ),
+            0
+        );
     }
 
     #[test]
