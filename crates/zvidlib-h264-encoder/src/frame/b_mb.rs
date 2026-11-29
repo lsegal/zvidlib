@@ -14,7 +14,9 @@ use super::{
     field_uses, satd, se_bits,
 };
 use crate::cabac::ctx;
-use crate::inter::{Mv, Neighbor, Partition, Shape, SubMbType, sub_partitions, ue_bits};
+use crate::inter::{
+    MotionSearch, Mv, Neighbor, Partition, Shape, SubMbType, sub_partitions, ue_bits,
+};
 use crate::tables::INTER_CBP_TO_CODE;
 
 /// Which lists a B partition predicts from.
@@ -76,7 +78,10 @@ impl BType {
             Self::Direct => 0,
             Self::Whole(pred) => 1 + pred.index() as u32,
             Self::Halves { across, preds } => {
-                let pair = HALVES.iter().position(|&p| p == preds).expect("a listed pair");
+                let pair = HALVES
+                    .iter()
+                    .position(|&p| p == preds)
+                    .expect("a listed pair");
                 4 + 2 * pair as u32 + u32::from(!across)
             }
             Self::Eighths(_) => 22,
@@ -84,6 +89,7 @@ impl BType {
     }
 
     /// The type of B slice `mb_type` 0 to 21, with `subs` for B_8x8.
+    #[cfg(test)]
     fn from_mb_type(mb_type: u32, subs: [Option<Pred>; 4]) -> Self {
         match mb_type {
             0 => Self::Direct,
@@ -226,7 +232,13 @@ impl PictureCoder<'_> {
         let direct = self.direct_field(mbx, mby);
         #[cfg(test)]
         if let Some(cycle) = self.cycle_b_types {
-            return self.cycled_b(mbx, mby, &source, &direct, cycle + mby * self.mb_width + mbx);
+            return self.cycled_b(
+                mbx,
+                mby,
+                &source,
+                &direct,
+                cycle + mby * self.mb_width + mbx,
+            );
         }
         if self.predicts_without_residual(mbx, mby, &direct) {
             return MbChoice::Skip(direct);
@@ -324,17 +336,10 @@ impl PictureCoder<'_> {
         // and B_L1_16x16 take three, B_Bi_16x16 five.
         let (mv0, cost0) = self.motion_search(mbx, mby, source, 0, hint(0));
         let (mv1, cost1) = self.motion_search(mbx, mby, source, 1, hint(1));
-        let bi = uniform([Some(mv0), Some(mv1)]);
-        let (bi_luma, _) = self.field_prediction(mbx, mby, &bi);
-        let rate = |list: usize, mv: Mv| {
-            let predictor = self.mv_predictor(mbx, mby, list);
-            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
-        };
-        let costs = [
-            cost0 + lambda * 2,
-            cost1 + lambda * 2,
-            satd(source, &bi_luma, 16) + rate(0, mv0) + rate(1, mv1) + lambda * 5,
-        ];
+        let predictors = [0, 1].map(|list| self.mv_predictor(mbx, mby, list));
+        let whole = Shape::P16x16.partitions()[0];
+        let (bi, bi_cost) = self.bi_pair((mbx, mby), source, whole, [mv0, mv1], predictors);
+        let costs = [cost0 + lambda * 2, cost1 + lambda * 2, bi_cost + lambda * 5];
         let pred = forced.unwrap_or_else(|| {
             *Pred::ALL
                 .iter()
@@ -342,7 +347,8 @@ impl PictureCoder<'_> {
                 .expect("three predictions")
         });
         let uses = pred.uses();
-        let field = uniform([uses[0].then_some(mv0), uses[1].then_some(mv1)]);
+        let mvs = if pred == Pred::Bi { bi } else { [mv0, mv1] };
+        let field = uniform([uses[0].then_some(mvs[0]), uses[1].then_some(mvs[1])]);
         let candidate = Candidate {
             cost: costs[pred.index()],
             kind: BType::Whole(pred),
@@ -382,33 +388,8 @@ impl PictureCoder<'_> {
             )
         });
         let mvs = searched.map(|(mv, _)| mv);
-        let (w, h, x, y) = (p.w * 4, p.h * 4, p.x * 4, p.y * 4);
-        let mut block = [0u8; 256];
-        for row in 0..h {
-            block[row * w..][..w].copy_from_slice(&source[(y + row) * 16 + x..][..w]);
-        }
-        let mut predictions = [[0u8; 256]; 2];
-        for (list, prediction) in predictions.iter_mut().enumerate() {
-            self.luma_references[list]
-                .expect("a reference has interpolated luma")
-                .predict_block(
-                    (mbx * 16 + x, mby * 16 + y),
-                    (w, h),
-                    mvs[list],
-                    prediction,
-                );
-        }
-        let [mut bi, other] = predictions;
-        super::average(&mut bi[..w * h], &other[..w * h]);
-        let rate = |list: usize| {
-            let (mv, predictor) = (mvs[list], predictors[list]);
-            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
-        };
-        let costs = [
-            searched[0].1,
-            searched[1].1,
-            satd(&block[..w * h], &bi[..w * h], w) + rate(0) + rate(1),
-        ];
+        let (bi, bi_cost) = self.bi_pair((mbx, mby), source, p, mvs, predictors);
+        let costs = [searched[0].1, searched[1].1, bi_cost];
         let cost = |pred: Pred| costs[pred.index()] + lambda * pred_bits[pred.index()];
         let pred = forced.unwrap_or_else(|| {
             *Pred::ALL
@@ -416,7 +397,68 @@ impl PictureCoder<'_> {
                 .min_by_key(|&&pred| cost(pred))
                 .expect("three predictions")
         });
+        let mvs = if pred == Pred::Bi { bi } else { mvs };
         (cost(pred), pred, mvs)
+    }
+
+    /// Refines the vectors `mvs` searched separately into each list for a
+    /// bi-predicted partition `p`: with one list's prediction fixed, the
+    /// average matches the source best where the other list's prediction
+    /// matches twice the source minus the fixed one. Returns the pair with
+    /// the SATD of its average plus the vector differences' rates.
+    fn bi_pair(
+        &self,
+        (mbx, mby): (usize, usize),
+        source: &[u8; 256],
+        p: Partition,
+        mut mvs: [Mv; 2],
+        predictors: [Mv; 2],
+    ) -> ([Mv; 2], u32) {
+        let lambda = self.lambda;
+        let (w, h, x, y) = (p.w * 4, p.h * 4, p.x * 4, p.y * 4);
+        let origin = (mbx * 16 + x, mby * 16 + y);
+        let mut block = [0u8; 256];
+        for row in 0..h {
+            block[row * w..][..w].copy_from_slice(&source[(y + row) * 16 + x..][..w]);
+        }
+        let block = &block[..w * h];
+        let predict = |list: usize, mv: Mv| {
+            let mut prediction = [0u8; 256];
+            self.luma_references[list]
+                .expect("a reference has interpolated luma")
+                .predict_block(origin, (w, h), mv, &mut prediction);
+            prediction
+        };
+        for list in [1, 0] {
+            let fixed = predict(1 - list, mvs[1 - list]);
+            let target: Vec<u8> = block
+                .iter()
+                .zip(&fixed)
+                .map(|(&s, &f)| (2 * i32::from(s) - i32::from(f)).clamp(0, 255) as u8)
+                .collect();
+            // Errors against the target are twice those of the average.
+            let search = MotionSearch {
+                reference: self.luma_references[list].expect("motion search needs a reference"),
+                lambda: lambda * 2,
+            };
+            mvs[list] = search
+                .search(
+                    origin,
+                    (w, h),
+                    &target,
+                    predictors[list],
+                    &[mvs[list]],
+                    &[4],
+                )
+                .0;
+        }
+        let mut bi = predict(0, mvs[0]);
+        super::average(&mut bi[..w * h], &predict(1, mvs[1])[..w * h]);
+        let rate = |list: usize| {
+            let (mv, predictor) = (mvs[list], predictors[list]);
+            lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1))
+        };
+        (mvs, satd(block, &bi[..w * h], w) + rate(0) + rate(1))
     }
 
     /// B_8x8, each sub-macroblock B_Direct_8x8 or the cheapest 8x8

@@ -82,7 +82,32 @@ pub(crate) fn detailed_picture(width: usize, height: usize, index: usize) -> Pic
 /// splits a different way: halves across or down, quadrants, 8x4 or 4x8
 /// stripes, or a 4x4 checkerboard.
 pub(crate) fn split_motion_picture(width: usize, height: usize, index: usize) -> Picture {
-    const VELOCITIES: [(f64, f64); 4] = [(1.25, 0.0), (-1.0, 0.75), (0.5, -1.5), (-1.75, -0.5)];
+    split_motion_with(
+        [(1.25, 0.0), (-1.0, 0.75), (0.5, -1.5), (-1.75, -0.5)],
+        width,
+        height,
+        index,
+    )
+}
+
+/// [`split_motion_picture`] with one of the four regions still, so that
+/// spatial direct prediction zeroes some quarters of a macroblock and not
+/// others.
+pub(crate) fn partly_still_picture(width: usize, height: usize, index: usize) -> Picture {
+    split_motion_with(
+        [(1.25, 0.0), (0.0, 0.0), (0.5, -1.5), (-1.75, -0.5)],
+        width,
+        height,
+        index,
+    )
+}
+
+fn split_motion_with(
+    velocities: [(f64, f64); 4],
+    width: usize,
+    height: usize,
+    index: usize,
+) -> Picture {
     let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
     let (pw, ph) = (picture.y.width, picture.y.height);
     let t = index as f64;
@@ -98,7 +123,7 @@ pub(crate) fn split_motion_picture(width: usize, height: usize, index: usize) ->
             4 => bx % 2,
             _ => (bx + by) % 2 + 2 * (by / 2),
         };
-        VELOCITIES[(base + part) % 4]
+        velocities[(base + part) % 4]
     };
     let texture = |fx: f64, fy: f64| {
         128.0
@@ -463,9 +488,8 @@ fn luma_psnr(picture: &Picture, source: &Picture, width: usize, height: usize) -
 }
 
 /// Total bits and mean luma PSNR of a stream of moving pictures, B pictures
-/// two steps coarser than anchors as the encoder codes them. B macroblocks
-/// are 16x16 partitions, so P macroblocks are too: the comparison measures
-/// what B pictures add, not partitioning.
+/// two steps coarser than anchors as the encoder codes them, with P and B
+/// macroblocks partitioned.
 fn rate_and_quality(b_pictures: usize, cabac: bool, qp: u8) -> (f64, f64) {
     let (width, height, frames) = (96, 64, 31);
     let (units, reconstructions) = encode_pictures(
@@ -476,7 +500,7 @@ fn rate_and_quality(b_pictures: usize, cabac: bool, qp: u8) -> (f64, f64) {
         30,
         b_pictures,
         cabac,
-        false,
+        true,
         |kind| if kind == PictureType::B { qp + 2 } else { qp },
         &mut Intra4x4Counts::default(),
     );
@@ -521,8 +545,11 @@ fn b_pictures_improve_quality_at_equal_bitrate() {
                 "qp {qp} (CABAC {cabac}): {bits} bits, {psnr:.2} dB with B pictures, \
                  {p_only:.2} dB without"
             );
+            // P-only streams gain more from partitions than anchors three
+            // pictures apart do, so the margin is smaller than with 16x16
+            // macroblocks alone.
             assert!(
-                psnr > p_only + 0.3,
+                psnr > p_only + 0.1,
                 "qp {qp} (CABAC {cabac}): B pictures reach {psnr:.2} dB at {bits} bits, P \
                  pictures alone {p_only:.2} dB"
             );
@@ -693,7 +720,8 @@ fn intra4x4_improves_quality_at_equal_bitrate_on_detailed_content() {
 /// Encodes `frames` pictures with uneven motion after one key frame, with
 /// `b_pictures` B pictures before each anchor, at `level_idc`; checks FFmpeg
 /// decodes exactly the reconstruction; and returns which partition shapes
-/// the encoder used.
+/// the encoder used. With `cycle`, B macroblocks take every `mb_type` in
+/// turn rather than the cheapest.
 fn compare_split_motion(
     (width, height): (usize, usize),
     frames: usize,
@@ -701,6 +729,29 @@ fn compare_split_motion(
     level_idc: u8,
     cabac: bool,
     b_pictures: usize,
+) -> ShapeCounts {
+    compare_split_motion_with(
+        split_motion_picture,
+        (width, height),
+        frames,
+        qp,
+        level_idc,
+        cabac,
+        b_pictures,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_split_motion_with(
+    picture: fn(usize, usize, usize) -> Picture,
+    (width, height): (usize, usize),
+    frames: usize,
+    qp: u8,
+    level_idc: u8,
+    cabac: bool,
+    b_pictures: usize,
+    cycle: bool,
 ) -> ShapeCounts {
     let parameters = StreamParameters {
         width: width as u32,
@@ -716,10 +767,13 @@ fn compare_split_motion(
         b_pictures > 0,
     )
     .with_level(level_idc);
+    if cycle {
+        encoder = encoder.cycle_b_types();
+    }
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut expected = vec![Vec::new(); frames];
     for (index, kind) in coding_order(frames, frames, b_pictures) {
-        let source = split_motion_picture(width, height, index);
+        let source = picture(width, height, index);
         let (nal, coded) = encoder.encode(&source, kind, index as u64, qp);
         assert_eq!(coded, kind, "frame {index}");
         units.push(nal);
@@ -763,6 +817,60 @@ fn ffmpeg_reproduces_every_partition_shape_exactly() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn ffmpeg_reproduces_every_b_macroblock_type_exactly() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // Every B mb_type and sub_mb_type in turn, with partitioned anchors
+    // whose colocated quarters disagree, at a fine and a coarse quantizer
+    // and a cropped size, CAVLC then CABAC.
+    for cabac in [false, true] {
+        let mut total = ShapeCounts::default();
+        for (size, qp) in [((96, 64), 22), ((88, 54), 34)] {
+            let counts =
+                compare_split_motion_with(partly_still_picture, size, 10, qp, 40, cabac, 2, true);
+            for (sum, n) in total.b_mb_types.iter_mut().zip(counts.b_mb_types) {
+                *sum += n;
+            }
+            for (sum, n) in total.b_sub_mb_types.iter_mut().zip(counts.b_sub_mb_types) {
+                *sum += n;
+            }
+            total.split_direct += counts.split_direct;
+        }
+        assert!(
+            total.b_mb_types.iter().all(|&n| n > 0) && total.b_sub_mb_types.iter().all(|&n| n > 0),
+            "CABAC {cabac}: a B type went unused: {:?} {:?}",
+            total.b_mb_types,
+            total.b_sub_mb_types
+        );
+        assert!(
+            total.split_direct > 0,
+            "CABAC {cabac}: no direct macroblock with quarters moving differently"
+        );
+    }
+}
+
+#[test]
+fn b_pictures_choose_partitions_under_uneven_motion() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // Chosen by cost, B macroblocks under uneven motion use 16x8, 8x16 and
+    // B_8x8 partitions, B_8x8 with direct sub-macroblocks among them.
+    for cabac in [false, true] {
+        let counts =
+            compare_split_motion_with(partly_still_picture, (96, 64), 10, 26, 40, cabac, 2, false);
+        let halves: usize = counts.b_mb_types[4..22].iter().sum();
+        assert!(
+            halves > 0 && counts.b_mb_types[22] > 0 && counts.b_sub_mb_types[0] > 0,
+            "CABAC {cabac}: {counts:?}"
+        );
     }
 }
 

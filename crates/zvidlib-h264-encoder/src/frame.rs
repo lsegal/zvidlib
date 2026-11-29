@@ -30,12 +30,12 @@ use crate::predict::{
 };
 mod b_mb;
 
-use b_mb::BType;
 use crate::tables::{INTER_CBP_TO_CODE, INTRA_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, chroma_qp};
 use crate::transform::{
     dequantize_4x4, dequantize_chroma_dc, dequantize_luma_dc, forward_4x4, hadamard_2x2,
     hadamard_4x4, inverse_4x4, quantize_4x4, quantize_dc,
 };
+use b_mb::BType;
 
 /// A 4:2:0 picture whose dimensions are whole macroblocks.
 #[derive(Clone, Debug)]
@@ -1029,8 +1029,15 @@ impl PictureCoder<'_> {
     /// rounded average of both (default weighted prediction, section
     /// 8.4.2.3.1). Samples are interpolated one at a time, so predicting a
     /// uniform field whole gives the same samples.
-    fn field_prediction(&self, mbx: usize, mby: usize, field: &Field) -> ([u8; 256], [[u8; 64]; 2]) {
-        let uniform = field.iter().all(|list| list.iter().all(|&mv| mv == list[0]));
+    fn field_prediction(
+        &self,
+        mbx: usize,
+        mby: usize,
+        field: &Field,
+    ) -> ([u8; 256], [[u8; 64]; 2]) {
+        let uniform = field
+            .iter()
+            .all(|list| list.iter().all(|&mv| mv == list[0]));
         let parts: Vec<Partition> = if uniform {
             Shape::P16x16.partitions()
         } else {
@@ -1044,8 +1051,10 @@ impl PictureCoder<'_> {
         let mut chroma1 = [[0u8; 64]; 2];
         for p in parts {
             let block = p.y * 4 + p.x;
-            debug_assert!(p.blocks().all(|b| field[0][b] == field[0][block]
-                && field[1][b] == field[1][block]));
+            debug_assert!(
+                p.blocks()
+                    .all(|b| field[0][b] == field[0][block] && field[1][b] == field[1][block])
+            );
             match (field[0][block], field[1][block]) {
                 (Some(mv0), Some(mv1)) => {
                     self.predict_partition(mbx, mby, p, 0, mv0, &mut luma, &mut chroma);
