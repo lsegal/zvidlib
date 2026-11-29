@@ -69,6 +69,10 @@ const DEFAULT_REORDER_DEPTH: usize = 8;
 /// the dependency-free software decoder when acceleration is unavailable; `Avoid` always selects
 /// software. Main 10 tracks with more than 8 bits per sample are always decoded in software, since
 /// none of the accelerated backends is wired for them, so `Require` reports them unavailable.
+///
+/// Frames are `Rgba8` by default. A 10-bit Main 10 track can instead request
+/// `PixelFormat::Yuv420p10` output, which returns the decoded Y, U and V samples unchanged in
+/// FFmpeg's `yuv420p10le` layout; 8- and 9-bit tracks refuse that format.
 pub fn native_hevc_video_decoder_factory() -> impl VideoDecoderFactory {
     HevcDecoderFactory
 }

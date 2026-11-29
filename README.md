@@ -283,7 +283,7 @@ The native HEVC Main backends each factory can select, in the order it tries the
 
 The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-bit 4:2:0) on every platform, always in pure Rust, and the VP9 decoder takes VP9 profile 2 (`CodecProfile::Vp9Profile2`, 10- and 12-bit 4:2:0) the same way.
 
-Decoders return `Rgba8` frames by default. For 10-bit AV1, set `output_format: PixelFormat::Yuv420p10` and `native_av1_video_decoder_factory()` returns the decoded Y, U and V samples unchanged, each in a little-endian 16-bit word (FFmpeg's `yuv420p10le` layout), so HDR and other 10-bit video keeps its full precision. Only 10-bit AV1 tracks accept that format.
+Decoders return `Rgba8` frames by default. For 10-bit AV1 or HEVC Main 10, set `output_format: PixelFormat::Yuv420p10` and `native_av1_video_decoder_factory()` or `native_hevc_video_decoder_factory()` returns the decoded Y, U and V samples unchanged, each in a little-endian 16-bit word (FFmpeg's `yuv420p10le` layout), so HDR and other 10-bit video keeps its full precision. Only 10-bit AV1 and 10-bit HEVC Main 10 tracks accept that format, and HEVC decodes them in software.
 
 | Decode | Windows | macOS | Linux |
 | --- | --- | --- | --- |
