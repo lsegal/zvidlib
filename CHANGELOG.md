@@ -6,6 +6,8 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder's B-frames now split macroblocks into 16x8, 8x16 and 8x8 partitions, each predicted from the frame before, the frame after, or both, and an 8x8 partition can also use direct prediction (issue #758). Where neighboring frames' macroblocks were split, B-frames can now skip or use direct prediction for those macroblocks too. Main profile streams with B-frames come out sharper at the same bit rate on scenes where parts of a macroblock move differently. B-frames take up to about twice as long to encode on such scenes.
 
+## 0.5.36 - 2026-11-29
+
 ## 0.5.35 - 2026-11-29
 
 ## 0.5.34 - 2026-11-29
