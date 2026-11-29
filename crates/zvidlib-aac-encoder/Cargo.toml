@@ -1,6 +1,6 @@
 [package]
 name = "zvidlib-aac-encoder"
-description = "Platform AAC encoding (AudioToolbox, Media Foundation) for zvidlib"
+description = "AAC-LC encoding for zvidlib: AudioToolbox, Media Foundation, or a pure-Rust encoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
