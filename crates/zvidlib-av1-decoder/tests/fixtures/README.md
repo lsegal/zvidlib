@@ -144,6 +144,8 @@ ffmpeg -c:v libdav1d -i av1_main10_tools.mp4 -fps_mode passthrough \
 `crates/zvidlib-av1-decoder/src/av1_dec/tests.rs` compares the decoder's
 10-bit samples with them, so the 10-bit decode is checked before any
 conversion to 8 bits.
+`tests/av1_conformance.rs` compares them with the factory's `Yuv420p10`
+output, whose tightly packed planes, laid end to end, are the same bytes.
 
 Each `vp9_bbb_*_yuv420.sha256` holds one `FrameDigest` per presentation
 frame of libvpx's own decode of the fixture, hashed as

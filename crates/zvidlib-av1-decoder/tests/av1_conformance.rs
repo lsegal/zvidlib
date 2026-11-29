@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use zvidlib_av1_decoder::native_av1_video_decoder_factory;
+use zvidlib_container::conformance::sha256;
 use zvidlib_container::{
     ExpectedVideoFrame, FrameDigest, Mp4DemuxerOptions, VideoDecoderConformanceVector,
     verify_video_decoder_conformance,
@@ -236,5 +237,75 @@ fn native_av1_decoder_matches_an_independent_decode_of_the_color_sample() {
             expected[index as usize],
             "frame {index}"
         );
+    }
+}
+
+/// Issue #731: 10-bit AV1 decoded with `Yuv420p10` output carries the
+/// decoder's samples unchanged, so every frame of each 10-bit fixture matches
+/// FFmpeg/libdav1d's `yuv420p10le` output byte for byte. Those digests are the
+/// SHA-256 of each frame's raw Y, U and V words, which is exactly a
+/// tightly packed `Yuv420p10` frame's planes laid end to end.
+#[test]
+fn native_av1_decoder_outputs_10_bit_samples_matching_libdav1d() {
+    let fixtures: [(&str, &[u8], &str); 4] = [
+        (
+            "av1_main10_tools",
+            include_bytes!("fixtures/av1_main10_tools.mp4"),
+            include_str!("fixtures/av1_main10_tools_yuv420p10le.sha256"),
+        ),
+        (
+            "av1_main10_film_grain",
+            include_bytes!("fixtures/av1_main10_film_grain.mp4"),
+            include_str!("fixtures/av1_main10_film_grain_yuv420p10le.sha256"),
+        ),
+        (
+            "av1_main10_palette_intrabc",
+            include_bytes!("fixtures/av1_main10_palette_intrabc.mp4"),
+            include_str!("fixtures/av1_main10_palette_intrabc_yuv420p10le.sha256"),
+        ),
+        (
+            "av1_main10_superres",
+            include_bytes!("fixtures/av1_main10_superres.mp4"),
+            include_str!("fixtures/av1_main10_superres_yuv420p10le.sha256"),
+        ),
+    ];
+    let limits = Limits::default();
+    let factory = native_av1_video_decoder_factory();
+    let cancellation = CancellationToken::new();
+    for (name, mp4, digests) in fixtures {
+        let expected = digests
+            .lines()
+            .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
+            .collect::<Vec<_>>();
+        let source = MemorySource::new(mp4.to_vec());
+        let movie = block_on(zvidlib_container::Mp4Demuxer::open(
+            &source,
+            Mp4DemuxerOptions::default(),
+        ))
+        .unwrap();
+        let track = movie.track(1).unwrap();
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Av1,
+            profile: CodecProfile::Av1Main,
+            coded_dimensions: VideoDimensions::new(256, 144, &limits).unwrap(),
+            output_format: PixelFormat::Yuv420p10,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: track.decoder_config.clone(),
+        };
+        assert!(factory.capability(&configuration).is_supported(), "{name}");
+        let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+        let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
+        for (index, digest) in expected.iter().enumerate() {
+            let frame = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+            assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10, "{name}");
+            assert_eq!(frame.color_range, ColorRange::Limited, "{name}");
+            let mut bytes = Vec::new();
+            for plane in &frame.planes {
+                assert_eq!(plane.data.len() % plane.stride, 0, "{name}");
+                bytes.extend_from_slice(&plane.data);
+            }
+            assert_eq!(FrameDigest(sha256(&bytes)), *digest, "{name} frame {index}");
+        }
     }
 }
