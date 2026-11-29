@@ -1,10 +1,12 @@
 //! Macroblock decisions, reconstruction and slice coding for one picture.
 //!
-//! Every picture is one slice. Key frames are IDR pictures of Intra16x16
-//! macroblocks; anchor pictures after them are P pictures predicted from the
-//! previous anchor, whose macroblocks are skipped, split into 16x16, 16x8,
-//! 8x16 or 8x8 partitions (each 8x8 further into 8x4, 4x8 or 4x4) with a
-//! quarter-sample motion vector each, or intra coded where that is cheaper. With B pictures, those between two anchors predict from both:
+//! Every picture is one slice. Key frames are IDR pictures of intra
+//! macroblocks, each predicted as one 16x16 block or as sixteen 4x4 blocks,
+//! whichever costs less; anchor pictures after them are P pictures predicted
+//! from the previous anchor, whose macroblocks are skipped, split into 16x16,
+//! 16x8, 8x16 or 8x8 partitions (each 8x8 further into 8x4, 4x8 or 4x4) with
+//! a quarter-sample motion vector each, or intra coded where that is cheaper.
+//! With B pictures, those between two anchors predict from both:
 //! their macroblocks are skipped or coded with spatial direct prediction, as
 //! one 16x16 partition from either anchor or the average of both, or intra.
 //! B pictures are not references. Once every macroblock is coded, the in-loop
@@ -22,9 +24,10 @@ use crate::inter::{
 };
 use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
 use crate::predict::{
-    ChromaMode, Intra16Mode, LumaReference, Neighbors, Plane, chroma_mc, intra_chroma, intra16,
+    ChromaMode, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4, Plane, chroma_mc,
+    intra_chroma, intra4, intra16,
 };
-use crate::tables::{INTER_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, chroma_qp};
+use crate::tables::{INTER_CBP_TO_CODE, INTRA_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, chroma_qp};
 use crate::transform::{
     dequantize_4x4, dequantize_chroma_dc, dequantize_luma_dc, forward_4x4, hadamard_2x2,
     hadamard_4x4, inverse_4x4, quantize_4x4, quantize_dc,
@@ -74,6 +77,9 @@ struct MbState {
     /// Which DC blocks have nonzero levels: luma (bit 0), Cb (bit 1) and Cr
     /// (bit 2).
     coded_dc: u8,
+    /// `Intra4x4PredMode` of each 4x4 luma block of an Intra4x4 macroblock,
+    /// in raster order of the blocks.
+    intra4: Option<[u8; 16]>,
     /// `TotalCoeff` of each 4x4 luma block, in raster order of the blocks.
     luma: [u8; 16],
     /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order.
@@ -91,6 +97,33 @@ struct LumaResidual {
     /// for Intra16x16.
     cbp: u8,
     recon: [u8; 256],
+}
+
+/// The Intra4x4 coding of a macroblock's luma: each block's mode, the mode
+/// it was predicted to have, its levels, and the reconstruction.
+#[derive(Clone)]
+struct Intra4Luma {
+    /// `Intra4x4PredMode` of each block, raster order.
+    modes: [u8; 16],
+    /// `predIntra4x4PredMode` of each block, raster order.
+    predicted: [u8; 16],
+    /// Levels of each block in raster order, coefficients in raster order.
+    blocks: [[i32; 16]; 16],
+    /// One bit per 8x8.
+    cbp: u8,
+    recon: [u8; 256],
+    /// Summed SATD of each block's prediction plus the mode's rate, the
+    /// measure inter macroblocks are compared by.
+    cost: u32,
+    /// Squared error of the reconstruction plus the rate of the modes and
+    /// levels, the measure Intra16x16 is compared by.
+    rd_cost: f64,
+}
+
+/// How an intra macroblock predicts its luma.
+enum IntraLuma {
+    Intra16(Intra16Mode),
+    Intra4(Box<Intra4Luma>),
 }
 
 /// Quantized chroma residual of a macroblock and its reconstruction.
@@ -157,9 +190,7 @@ enum MbChoice {
         shape: Shape,
         mvs: [Mv; 16],
     },
-    Intra {
-        mode: Intra16Mode,
-    },
+    Intra(IntraLuma),
 }
 
 /// How a picture is coded.
@@ -205,6 +236,11 @@ pub(crate) struct FrameEncoder {
     max_mvs_per_2mb: Option<usize>,
     /// Whether P macroblocks may use partitions smaller than 16x16.
     partitions: bool,
+    /// Whether intra macroblocks may use Intra4x4 prediction.
+    intra4x4: bool,
+    /// Intra4x4 macroblocks in the last picture.
+    #[cfg(test)]
+    intra4x4_macroblocks: usize,
     #[cfg(test)]
     reconstruction: Option<Picture>,
     /// How many P slice inter macroblocks used each `mb_type` (16x16, 16x8,
@@ -237,6 +273,9 @@ impl FrameEncoder {
             // Until a level says otherwise, the strictest limit.
             max_mvs_per_2mb: Some(16),
             partitions: true,
+            intra4x4: true,
+            #[cfg(test)]
+            intra4x4_macroblocks: 0,
             #[cfg(test)]
             reconstruction: None,
             #[cfg(test)]
@@ -256,6 +295,19 @@ impl FrameEncoder {
     #[cfg(test)]
     pub(crate) fn set_partitions(&mut self, enabled: bool) {
         self.partitions = enabled;
+    }
+
+    /// Turns Intra4x4 prediction off, so intra macroblocks are Intra16x16.
+    #[cfg(test)]
+    pub(crate) fn without_intra4x4(mut self) -> Self {
+        self.intra4x4 = false;
+        self
+    }
+
+    /// How many macroblocks of the last picture were Intra4x4.
+    #[cfg(test)]
+    pub(crate) fn intra4x4_macroblocks(&self) -> usize {
+        self.intra4x4_macroblocks
     }
 
     /// Turns the in-loop deblocking filter off, signaling that in every slice.
@@ -312,6 +364,9 @@ impl FrameEncoder {
             mb_height: self.mb_height,
             qp,
             lambda: lambda(qp),
+            rd_lambda: rd_lambda(qp),
+            intra4x4: self.intra4x4,
+            intra4x4_macroblocks: 0,
             writer: BitWriter::new(),
             cabac: self.cabac.then(|| CabacWriter::new(qp, idr)),
             max_mvs_per_2mb: self.max_mvs_per_2mb,
@@ -328,6 +383,7 @@ impl FrameEncoder {
         #[cfg(test)]
         {
             self.shape_counts = picture.shape_counts;
+            self.intra4x4_macroblocks = picture.intra4x4_macroblocks;
         }
         let PictureCoder {
             mut recon,
@@ -410,6 +466,39 @@ fn se_bits(value: i32) -> u32 {
     2 * (32 - (code + 1).leading_zeros() - 1) + 1
 }
 
+/// The rate-distortion multiplier for squared-error costs at `qp`.
+fn rd_lambda(qp: u8) -> f64 {
+    0.85 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
+}
+
+/// Sum of squared differences.
+fn ssd(source: &[u8], recon: &[u8]) -> u64 {
+    source
+        .iter()
+        .zip(recon)
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+        .sum()
+}
+
+/// The CAVLC bits and `TotalCoeff` of a 16-coefficient luma block's levels,
+/// in raster order, at `nC`.
+fn block_bits(levels: &[i32; 16], nc: u32) -> (u32, u8) {
+    let scan: [i32; 16] = std::array::from_fn(|k| levels[ZIGZAG_4X4[k]]);
+    let mut writer = BitWriter::new();
+    let total = write_block(&mut writer, &scan, Some(nc));
+    (writer.bit_len() as u32, total)
+}
+
+/// One Intra4x4 mode tried on a block.
+struct Intra4Trial {
+    mode: Intra4Mode,
+    satd: u32,
+    rd_cost: f64,
+    levels: [i32; 16],
+    total: u8,
+    recon: [u8; 16],
+}
+
 /// Sum of absolute Hadamard-transformed differences over 4x4 blocks.
 pub(crate) fn satd(source: &[u8], prediction: &[u8], width: usize) -> u32 {
     let height = source.len() / width;
@@ -440,9 +529,15 @@ fn read_block<const N: usize, const S: usize>(plane: &Plane, x0: usize, y0: usiz
 }
 
 fn write_block_samples<const N: usize>(plane: &mut Plane, x0: usize, y0: usize, block: &[u8]) {
-    for y in 0..N {
-        let start = (y0 + y) * plane.width + x0;
-        plane.data[start..start + N].copy_from_slice(&block[y * N..y * N + N]);
+    write_samples(&mut plane.data, plane.width, x0, y0, block, N);
+}
+
+/// Copies the `size`-wide square `block` into `out`, `width` samples a row,
+/// at `(x0, y0)`.
+fn write_samples(out: &mut [u8], width: usize, x0: usize, y0: usize, block: &[u8], size: usize) {
+    for y in 0..size {
+        let start = (y0 + y) * width + x0;
+        out[start..start + size].copy_from_slice(&block[y * size..y * size + size]);
     }
 }
 
@@ -611,6 +706,9 @@ struct PictureCoder<'a> {
     mb_height: usize,
     qp: u8,
     lambda: u32,
+    rd_lambda: f64,
+    intra4x4: bool,
+    intra4x4_macroblocks: usize,
     /// The slice header, and the slice data when it is CAVLC coded.
     writer: BitWriter,
     /// The slice data when it is CABAC coded.
@@ -824,7 +922,7 @@ impl PictureCoder<'_> {
                     let choice = self.choose(mbx, mby, budget);
                     previous_mvs = match &choice {
                         MbChoice::Partitioned { shape, .. } => shape.mv_count(),
-                        MbChoice::Intra { .. } => 0,
+                        MbChoice::Intra(_) => 0,
                         _ => 1,
                     };
                     let skip = matches!(choice, MbChoice::Skip(_));
@@ -850,10 +948,12 @@ impl PictureCoder<'_> {
                         MbChoice::Partitioned { shape, mvs } => {
                             self.code_partitioned_mb(mbx, mby, shape, &mvs);
                         }
-                        MbChoice::Intra { mode } => self.code_intra_mb_with(mbx, mby, mode),
+                        MbChoice::Intra(luma) => self.code_intra_mb(mbx, mby, luma),
                     }
                 } else {
-                    self.code_intra_mb(mbx, mby);
+                    let source = self.source_luma(mbx, mby);
+                    let (luma, _) = self.best_intra(mbx, mby, &source);
+                    self.code_intra_mb(mbx, mby, luma);
                 }
                 if let Some(cabac) = &mut self.cabac {
                     let last = mby + 1 == self.mb_height && mbx + 1 == self.mb_width;
@@ -1025,6 +1125,196 @@ impl PictureCoder<'_> {
         best
     }
 
+    /// `predIntra4x4PredMode` of the block at `(bx, by)` of the macroblock at
+    /// `(mbx, mby)`, given the modes chosen so far in it (section 8.3.1.1).
+    fn predicted_intra4_mode(
+        &self,
+        modes: &[u8; 16],
+        mbx: usize,
+        mby: usize,
+        bx: usize,
+        by: usize,
+    ) -> u8 {
+        let (x, y) = (mbx as isize, mby as isize);
+        // A neighbor's mode, or `None` when it is outside the picture; blocks
+        // of macroblocks that are not Intra4x4 count as DC.
+        let mode_of = |state: Option<&MbState>, index: usize| {
+            state.map(|s| s.intra4.map_or(Intra4Mode::Dc as u8, |m| m[index]))
+        };
+        let left = if bx > 0 {
+            Some(modes[by * 4 + bx - 1])
+        } else {
+            mode_of(self.state(x - 1, y), by * 4 + 3)
+        };
+        let top = if by > 0 {
+            Some(modes[(by - 1) * 4 + bx])
+        } else {
+            mode_of(self.state(x, y - 1), 12 + bx)
+        };
+        match (left, top) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => Intra4Mode::Dc as u8,
+        }
+    }
+
+    /// Chooses each 4x4 block's mode by SATD plus the mode's rate and codes
+    /// the blocks in decoding order, each predicted from the reconstruction
+    /// of the ones before it.
+    fn intra4_luma(&self, mbx: usize, mby: usize, source: &[u8; 256]) -> Intra4Luma {
+        let mut result = Intra4Luma {
+            modes: [Intra4Mode::Dc as u8; 16],
+            predicted: [Intra4Mode::Dc as u8; 16],
+            blocks: [[0; 16]; 16],
+            cbp: 0,
+            recon: [0; 256],
+            cost: 0,
+            rd_cost: 0.0,
+        };
+        // Coefficient counts of the blocks coded so far, for `nC`.
+        let mut totals = MbState::default();
+        let plane = &self.recon.y;
+        let (x0, y0) = (mbx * 16, mby * 16);
+        // Decoding order of each block, raster order.
+        let mut order = [0usize; 16];
+        for (index, &(bx, by)) in LUMA_BLOCK_XY.iter().enumerate() {
+            order[by * 4 + bx] = index;
+        }
+        for (index, &(bx, by)) in LUMA_BLOCK_XY.iter().enumerate() {
+            let raster = by * 4 + bx;
+            // A sample at offset `(dx, dy)` from the macroblock's corner,
+            // from this macroblock's reconstruction when inside it.
+            let sample = |dx: isize, dy: isize, recon: &[u8; 256]| {
+                if dx >= 0 && dy >= 0 {
+                    recon[dy as usize * 16 + dx as usize]
+                } else {
+                    plane.at((x0 as isize + dx) as usize, (y0 as isize + dy) as usize)
+                }
+            };
+            let (bx0, by0) = (bx as isize * 4, by as isize * 4);
+            let has_top = by > 0 || mby > 0;
+            let has_left = bx > 0 || mbx > 0;
+            let has_top_right = if by == 0 {
+                mby > 0 && (bx < 3 || mbx + 1 < self.mb_width)
+            } else {
+                bx < 3 && order[(by - 1) * 4 + bx + 1] < index
+            };
+            let recon = &result.recon;
+            let row = |dx: isize| -> [u8; 4] {
+                std::array::from_fn(|i| sample(bx0 + dx + i as isize, by0 - 1, recon))
+            };
+            let neighbors = Neighbors4::new(
+                has_top.then(|| row(0)),
+                has_top_right.then(|| row(4)),
+                has_left.then(|| std::array::from_fn(|i| sample(bx0 - 1, by0 + i as isize, recon))),
+                (has_top && has_left).then(|| sample(bx0 - 1, by0 - 1, recon)),
+            );
+            let predicted = self.predicted_intra4_mode(&result.modes, mbx, mby, bx, by);
+            let source_block: [u8; 16] =
+                std::array::from_fn(|i| source[(by * 4 + i / 4) * 16 + bx * 4 + i % 4]);
+            let (left, top) = self.luma_neighbors(&totals, mbx, mby, bx, by);
+            let nc = combine_nc(left, top);
+            // Each mode coded in full, judged by squared error plus the rate
+            // of its mode and levels.
+            let mut best: Option<Intra4Trial> = None;
+            let mut prediction = [0u8; 16];
+            for mode in Intra4Mode::ALL {
+                if !mode.available(&neighbors) {
+                    continue;
+                }
+                intra4(mode, &neighbors, &mut prediction);
+                let mode_bits = if mode as u8 == predicted { 1 } else { 4 };
+                let mut levels = residual_4x4(&source_block, &prediction, 4, 0, 0);
+                forward_4x4(&mut levels);
+                quantize_4x4(&mut levels, self.qp, true, false);
+                let (level_bits, total) = block_bits(&levels, nc);
+                let mut block = levels;
+                dequantize_4x4(&mut block, self.qp, false);
+                let mut recon = [0u8; 16];
+                reconstruct_4x4(&mut block, &prediction, &mut recon, 4, 0, 0);
+                let rd_cost = ssd(&source_block, &recon) as f64
+                    + self.rd_lambda * f64::from(mode_bits + level_bits);
+                if best.as_ref().is_none_or(|b| rd_cost < b.rd_cost) {
+                    best = Some(Intra4Trial {
+                        mode,
+                        satd: satd(&source_block, &prediction, 4) + self.lambda * mode_bits,
+                        rd_cost,
+                        levels,
+                        total,
+                        recon,
+                    });
+                }
+            }
+            let best = best.expect("DC prediction is always available");
+            result.modes[raster] = best.mode as u8;
+            result.predicted[raster] = predicted;
+            result.cost += best.satd;
+            result.rd_cost += best.rd_cost;
+            if best.total != 0 {
+                result.cbp |= 1 << ((by / 2) * 2 + bx / 2);
+            }
+            totals.luma[raster] = best.total;
+            result.blocks[raster] = best.levels;
+            let recon = best.recon;
+            write_samples(&mut result.recon, 16, bx * 4, by * 4, &recon, 4);
+        }
+        result
+    }
+
+    /// The cheaper of the best Intra16x16 mode and Intra4x4 coding, with its
+    /// cost.
+    fn best_intra(&self, mbx: usize, mby: usize, source: &[u8; 256]) -> (IntraLuma, u32) {
+        let (mode, satd) = self.best_intra16(mbx, mby, source);
+        let intra16_cost = satd + self.lambda * 4;
+        if !self.intra4x4 {
+            return (IntraLuma::Intra16(mode), intra16_cost);
+        }
+        let intra4 = self.intra4_luma(mbx, mby, source);
+        // Both codings judged by squared error plus rate. Intra16x16's
+        // `mb_type` carries its coded block pattern, which Intra4x4 codes
+        // separately; the chroma costs both the same.
+        let intra16_rd = self.intra16_rd_cost(mbx, mby, mode, source);
+        let cbp_bits = ue_bits(u32::from(INTRA_CBP_TO_CODE[usize::from(intra4.cbp)]));
+        let intra4_rd = intra4.rd_cost + self.rd_lambda * f64::from(1 + cbp_bits);
+        if intra4_rd < intra16_rd {
+            let cost = intra4.cost;
+            (IntraLuma::Intra4(Box::new(intra4)), cost)
+        } else {
+            (IntraLuma::Intra16(mode), intra16_cost)
+        }
+    }
+
+    /// Squared error plus rate of coding the luma as Intra16x16 in `mode`.
+    fn intra16_rd_cost(
+        &self,
+        mbx: usize,
+        mby: usize,
+        mode: Intra16Mode,
+        source: &[u8; 256],
+    ) -> f64 {
+        let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
+        let mut prediction = [0u8; 256];
+        intra16(mode, &neighbors, &mut prediction);
+        let luma = code_luma_intra16(source, &prediction, self.qp);
+        let mut totals = MbState::default();
+        let (left, top) = self.luma_neighbors(&totals, mbx, mby, 0, 0);
+        let nc = combine_nc(left, top);
+        let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
+        let mut writer = BitWriter::new();
+        write_block(&mut writer, &scan, Some(nc));
+        if luma.cbp != 0 {
+            for &(bx, by) in &LUMA_BLOCK_XY {
+                let (left, top) = self.luma_neighbors(&totals, mbx, mby, bx, by);
+                let nc = combine_nc(left, top);
+                let block = &luma.blocks[by * 4 + bx];
+                let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
+                totals.luma[by * 4 + bx] = write_block(&mut writer, &scan, Some(nc));
+            }
+        }
+        // `mb_type`, a few bits for the mode and the pattern.
+        let bits = writer.bit_len() as f64 + 5.0;
+        ssd(source, &luma.recon) as f64 + self.rd_lambda * bits
+    }
+
     /// Decides how to code macroblock `(mbx, mby)`; a P macroblock carries
     /// at most `budget` motion vectors.
     fn choose(&self, mbx: usize, mby: usize, budget: usize) -> MbChoice {
@@ -1037,10 +1327,10 @@ impl PictureCoder<'_> {
             return MbChoice::Skip(Motion::list0(skip_mv));
         }
         let (shape, mvs, inter_cost) = self.best_inter(mbx, mby, &source, skip_mv, budget);
-        let (mode, intra_satd) = self.best_intra16(mbx, mby, &source);
-        let intra_cost = intra_satd + self.lambda * 8;
+        let (luma, intra_cost) = self.best_intra(mbx, mby, &source);
+        let intra_cost = intra_cost + self.lambda * 8;
         if intra_cost < inter_cost {
-            MbChoice::Intra { mode }
+            MbChoice::Intra(luma)
         } else {
             MbChoice::Partitioned { shape, mvs }
         }
@@ -1117,10 +1407,10 @@ impl PictureCoder<'_> {
                 best = (cost, Some(choice));
             }
         }
-        let (mode, intra_satd) = self.best_intra16(mbx, mby, &source);
+        let (luma, intra_cost) = self.best_intra(mbx, mby, &source);
         match best.1 {
-            Some(choice) if intra_satd + lambda * 10 >= best.0 => choice,
-            _ => MbChoice::Intra { mode },
+            Some(choice) if intra_cost + lambda * 10 >= best.0 => choice,
+            _ => MbChoice::Intra(luma),
         }
     }
 
@@ -1484,20 +1774,8 @@ impl PictureCoder<'_> {
         }
     }
 
-    fn code_intra_mb(&mut self, mbx: usize, mby: usize) {
-        let source = self.source_luma(mbx, mby);
-        let (mode, _) = self.best_intra16(mbx, mby, &source);
-        self.code_intra_mb_with(mbx, mby, mode);
-    }
-
-    fn code_intra_mb_with(&mut self, mbx: usize, mby: usize, mode: Intra16Mode) {
-        let source = self.source_luma(mbx, mby);
+    fn code_intra_mb(&mut self, mbx: usize, mby: usize, luma: IntraLuma) {
         let source_chroma = self.source_chroma(mbx, mby);
-        let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
-        let mut prediction = [0u8; 256];
-        intra16(mode, &neighbors, &mut prediction);
-        let luma = code_luma_intra16(&source, &prediction, self.qp);
-
         let cb_neighbors = Neighbors::<8>::gather(&self.recon.cb, mbx * 8, mby * 8);
         let cr_neighbors = Neighbors::<8>::gather(&self.recon.cr, mbx * 8, mby * 8);
         let mut best = (ChromaMode::Dc, u32::MAX, [[0u8; 64]; 2]);
@@ -1523,67 +1801,122 @@ impl PictureCoder<'_> {
         );
 
         let kind = self.kind;
-        if self.cabac.is_some() {
-            // Every macroblock is Intra16x16, so every available neighbor
-            // counts towards an I slice's first mb_type bin, and coded intra
-            // neighbors with a nonzero chroma mode towards the chroma mode's.
-            // A B slice's first prefix bin counts the neighbors that are
-            // neither B_Skip nor B_Direct_16x16.
-            let type_inc = match kind {
-                PictureType::B => self.neighbor_count(mbx, mby, |s| !s.skip && !s.direct),
-                _ => self.neighbor_count(mbx, mby, |_| true),
-            };
-            let chroma_inc = self.neighbor_count(mbx, mby, |s| s.intra && s.chroma_mode != 0);
-            let cabac = self.cabac_writer();
-            let suffix = match kind {
-                PictureType::Idr => MbTypeSuffix::I(type_inc),
-                PictureType::P => {
-                    cabac.decision(ctx::MB_TYPE_P, true); // the intra prefix
-                    MbTypeSuffix::P
-                }
-                PictureType::B => {
-                    cabac.b_mb_type(type_inc, &B_INTRA_PREFIX);
-                    MbTypeSuffix::B
-                }
-            };
-            cabac.intra16_mb_type(suffix, mode as u8, chroma.cbp, luma.cbp != 0);
-            cabac.intra_chroma_pred_mode(chroma_inc, chroma_mode as u8);
-            cabac.zero_mb_qp_delta();
-        } else {
-            let mb_type =
-                1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
-            // Intra types follow the 5 inter types of a P slice and the 23 of
-            // a B slice.
-            self.writer.ue(mb_type
-                + match kind {
-                    PictureType::Idr => 0,
-                    PictureType::P => 5,
-                    PictureType::B => 23,
-                });
-            self.writer.ue(chroma_mode as u32);
-            self.writer.se(0); // mb_qp_delta
-        }
+        // Intra types follow the 5 inter types of a P slice and the 23 of a
+        // B slice.
+        let type_offset = match kind {
+            PictureType::Idr => 0,
+            PictureType::P => 5,
+            PictureType::B => 23,
+        };
         let mut state = MbState {
             intra: true,
-            cbp: luma.cbp | (chroma.cbp << 4),
             chroma_mode: chroma_mode as u8,
             ..MbState::default()
         };
-        // The DC block's own count is not one any neighbor predicts from.
-        let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
-        if self.write_residual(Block::LumaDc, &state, mbx, mby, &scan) != 0 {
-            state.coded_dc |= 1;
-        }
-        if luma.cbp != 0 {
-            for &(bx, by) in &LUMA_BLOCK_XY {
-                let block = &luma.blocks[by * 4 + bx];
-                let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
-                let block = Block::Luma { bx, by, ac: true };
-                state.luma[by * 4 + bx] = self.write_residual(block, &state, mbx, mby, &scan);
+        let recon = match luma {
+            IntraLuma::Intra16(mode) => {
+                let source = self.source_luma(mbx, mby);
+                let neighbors = Neighbors::<16>::gather(&self.recon.y, mbx * 16, mby * 16);
+                let mut prediction = [0u8; 256];
+                intra16(mode, &neighbors, &mut prediction);
+                let luma = code_luma_intra16(&source, &prediction, self.qp);
+                if self.cabac.is_some() {
+                    let type_inc = self.intra_mb_type_inc(mbx, mby);
+                    let chroma_inc = self.chroma_mode_inc(mbx, mby);
+                    let cabac = self.cabac_writer();
+                    let suffix = match kind {
+                        PictureType::Idr => MbTypeSuffix::I(type_inc),
+                        PictureType::P => {
+                            cabac.decision(ctx::MB_TYPE_P, true); // the intra prefix
+                            MbTypeSuffix::P
+                        }
+                        PictureType::B => {
+                            cabac.b_mb_type(type_inc, &B_INTRA_PREFIX);
+                            MbTypeSuffix::B
+                        }
+                    };
+                    cabac.intra16_mb_type(suffix, mode as u8, chroma.cbp, luma.cbp != 0);
+                    cabac.intra_chroma_pred_mode(chroma_inc, chroma_mode as u8);
+                    cabac.zero_mb_qp_delta();
+                } else {
+                    let mb_type = 1
+                        + mode as u32
+                        + 4 * u32::from(chroma.cbp)
+                        + if luma.cbp != 0 { 12 } else { 0 };
+                    self.writer.ue(mb_type + type_offset);
+                    self.writer.ue(chroma_mode as u32);
+                    self.writer.se(0); // mb_qp_delta
+                }
+                state.cbp = luma.cbp | (chroma.cbp << 4);
+                // The DC block's own count is not one any neighbor predicts
+                // from.
+                let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
+                if self.write_residual(Block::LumaDc, &state, mbx, mby, &scan) != 0 {
+                    state.coded_dc |= 1;
+                }
+                if luma.cbp != 0 {
+                    for &(bx, by) in &LUMA_BLOCK_XY {
+                        let block = &luma.blocks[by * 4 + bx];
+                        let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
+                        let block = Block::Luma { bx, by, ac: true };
+                        state.luma[by * 4 + bx] =
+                            self.write_residual(block, &state, mbx, mby, &scan);
+                    }
+                }
+                luma.recon
             }
-        }
+            IntraLuma::Intra4(luma) => {
+                self.intra4x4_macroblocks += 1;
+                let cbp = luma.cbp | (chroma.cbp << 4);
+                if self.cabac.is_some() {
+                    self.write_cabac_intra4_header(mbx, mby, &luma, chroma_mode as u8, cbp);
+                } else {
+                    self.writer.ue(type_offset); // mb_type: I_NxN
+                    for &(bx, by) in &LUMA_BLOCK_XY {
+                        let raster = by * 4 + bx;
+                        let (mode, predicted) = (luma.modes[raster], luma.predicted[raster]);
+                        self.writer.flag(mode == predicted); // prev_intra4x4_pred_mode_flag
+                        if mode != predicted {
+                            // rem_intra4x4_pred_mode
+                            self.writer
+                                .bits(3, u32::from(if mode < predicted { mode } else { mode - 1 }));
+                        }
+                    }
+                    self.writer.ue(chroma_mode as u32);
+                    self.writer
+                        .ue(u32::from(INTRA_CBP_TO_CODE[usize::from(cbp)]));
+                    if cbp != 0 {
+                        self.writer.se(0); // mb_qp_delta
+                    }
+                }
+                state.cbp = cbp;
+                state.intra4 = Some(luma.modes);
+                self.write_luma_4x4(&luma.blocks, luma.cbp, &mut state, mbx, mby);
+                luma.recon
+            }
+        };
         self.write_chroma(&chroma, &mut state, mbx, mby);
-        self.store(mbx, mby, &luma.recon, &chroma.recon, state);
+        self.store(mbx, mby, &recon, &chroma.recon, state);
+    }
+
+    /// Writes the 16-coefficient luma blocks of the 8x8s `cbp` marks coded.
+    fn write_luma_4x4(
+        &mut self,
+        blocks: &[[i32; 16]; 16],
+        cbp: u8,
+        state: &mut MbState,
+        mbx: usize,
+        mby: usize,
+    ) {
+        for &(bx, by) in &LUMA_BLOCK_XY {
+            if cbp & (1 << ((by / 2) * 2 + bx / 2)) == 0 {
+                continue;
+            }
+            let block = &blocks[by * 4 + bx];
+            let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
+            let block = Block::Luma { bx, by, ac: false };
+            state.luma[by * 4 + bx] = self.write_residual(block, state, mbx, mby, &scan);
+        }
     }
 
     fn code_inter_mb(&mut self, mbx: usize, mby: usize, mb_type: u32, motion: Motion) {
@@ -1636,15 +1969,7 @@ impl PictureCoder<'_> {
             cbp,
             ..MbState::default()
         };
-        for &(bx, by) in &LUMA_BLOCK_XY {
-            if luma.cbp & (1 << ((by / 2) * 2 + bx / 2)) == 0 {
-                continue;
-            }
-            let block = &luma.blocks[by * 4 + bx];
-            let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
-            let block = Block::Luma { bx, by, ac: false };
-            state.luma[by * 4 + bx] = self.write_residual(block, &state, mbx, mby, &scan);
-        }
+        self.write_luma_4x4(&luma.blocks, luma.cbp, &mut state, mbx, mby);
         self.write_chroma(&chroma, &mut state, mbx, mby);
         self.store(mbx, mby, &luma.recon, &chroma.recon, state);
     }
@@ -1863,14 +2188,6 @@ impl PictureCoder<'_> {
         };
         let b_type_inc = self.neighbor_count(mbx, mby, |s| !s.skip && !s.direct);
         let kind = self.kind;
-        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
-        // available, not skipped and has no residual.
-        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
-            neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
-        };
-        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
-            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
-        };
         let incs: [(usize, usize); 2] = std::array::from_fn(|list| {
             (
                 mvd_inc(&|s: &MbState, block| s.mvds[list][block].0),
@@ -1891,6 +2208,88 @@ impl PictureCoder<'_> {
                 cabac.mvd(ctx::MVD_Y, incs[list].1, my);
             }
         }
+        self.write_cabac_cbp(mbx, mby, cbp);
+        if cbp != 0 {
+            self.cabac_writer().zero_mb_qp_delta();
+        }
+    }
+
+    /// The CABAC `mb_type`, prediction modes, `intra_chroma_pred_mode` and
+    /// `coded_block_pattern` of an I_NxN macroblock, and its `mb_qp_delta`
+    /// when it has residual (sections 9.3.2.5 and 9.3.3.1.1.3).
+    fn write_cabac_intra4_header(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        luma: &Intra4Luma,
+        chroma_mode: u8,
+        cbp: u8,
+    ) {
+        let type_inc = self.intra_mb_type_inc(mbx, mby);
+        let chroma_inc = self.chroma_mode_inc(mbx, mby);
+        let kind = self.kind;
+        let cabac = self.cabac_writer();
+        match kind {
+            PictureType::Idr => cabac.decision(ctx::MB_TYPE_I + type_inc, false), // I_NxN
+            PictureType::P => {
+                cabac.decision(ctx::MB_TYPE_P, true); // the intra prefix
+                cabac.decision(ctx::MB_TYPE_P_INTRA, false); // I_NxN
+            }
+            PictureType::B => {
+                cabac.b_mb_type(type_inc, &B_INTRA_PREFIX);
+                cabac.decision(ctx::MB_TYPE_B_INTRA, false); // I_NxN
+            }
+        }
+        for &(bx, by) in &LUMA_BLOCK_XY {
+            let raster = by * 4 + bx;
+            let (mode, predicted) = (luma.modes[raster], luma.predicted[raster]);
+            cabac.decision(ctx::PREV_INTRA4X4_PRED_MODE, mode == predicted);
+            if mode != predicted {
+                // rem_intra4x4_pred_mode: three fixed-length bins, least
+                // significant first.
+                let rem = if mode < predicted { mode } else { mode - 1 };
+                for bit in 0..3 {
+                    cabac.decision(ctx::REM_INTRA4X4_PRED_MODE, (rem >> bit) & 1 != 0);
+                }
+            }
+        }
+        cabac.intra_chroma_pred_mode(chroma_inc, chroma_mode);
+        self.write_cabac_cbp(mbx, mby, cbp);
+        if cbp != 0 {
+            self.cabac_writer().zero_mb_qp_delta();
+        }
+    }
+
+    /// The increment of the first bin of an intra `mb_type` (section
+    /// 9.3.3.1.1.3): in an I slice the available neighbors that are not
+    /// I_NxN, in a B slice those that are neither B_Skip nor B_Direct_16x16.
+    /// P slices code intra types with fixed contexts.
+    fn intra_mb_type_inc(&self, mbx: usize, mby: usize) -> usize {
+        match self.kind {
+            PictureType::B => self.neighbor_count(mbx, mby, |s| !s.skip && !s.direct),
+            _ => self.neighbor_count(mbx, mby, |s| s.intra4.is_none()),
+        }
+    }
+
+    /// The increment of `intra_chroma_pred_mode`'s first bin: the intra
+    /// neighbors with a nonzero chroma mode (section 9.3.3.1.1.8).
+    fn chroma_mode_inc(&self, mbx: usize, mby: usize) -> usize {
+        self.neighbor_count(mbx, mby, |s| s.intra && s.chroma_mode != 0)
+    }
+
+    /// The CABAC `coded_block_pattern` (section 9.3.3.1.1.4).
+    fn write_cabac_cbp(&mut self, mbx: usize, mby: usize, cbp: u8) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
+        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
+        // available, not skipped and has no residual.
+        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
+            neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
+        };
+        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
+            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
+        };
+        let cabac = self.cabac_writer();
         for b8 in 0..4 {
             let empty_left = if b8 % 2 == 1 {
                 (cbp >> (b8 - 1)) & 1 == 0
@@ -1911,9 +2310,6 @@ impl PictureCoder<'_> {
         if chroma != 0 {
             let inc = usize::from(chroma_coded(left, 2)) + 2 * usize::from(chroma_coded(top, 2));
             cabac.decision(ctx::CBP_CHROMA + 4 + inc, chroma == 2);
-        }
-        if cbp != 0 {
-            cabac.zero_mb_qp_delta();
         }
     }
 }

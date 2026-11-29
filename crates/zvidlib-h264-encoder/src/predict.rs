@@ -143,6 +143,173 @@ pub(crate) fn intra16(mode: Intra16Mode, n: &Neighbors<16>, out: &mut [u8; 256])
     }
 }
 
+/// `Intra4x4PredMode`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Intra4Mode {
+    Vertical = 0,
+    Horizontal = 1,
+    Dc = 2,
+    DiagonalDownLeft = 3,
+    DiagonalDownRight = 4,
+    VerticalRight = 5,
+    HorizontalDown = 6,
+    VerticalLeft = 7,
+    HorizontalUp = 8,
+}
+
+impl Intra4Mode {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Vertical,
+        Self::Horizontal,
+        Self::Dc,
+        Self::DiagonalDownLeft,
+        Self::DiagonalDownRight,
+        Self::VerticalRight,
+        Self::HorizontalDown,
+        Self::VerticalLeft,
+        Self::HorizontalUp,
+    ];
+
+    /// Whether the samples `mode` predicts from are available (section
+    /// 8.3.1.2): the top row includes the top-right samples, which
+    /// [`Neighbors4::new`] substitutes when they are not.
+    pub(crate) fn available(self, n: &Neighbors4) -> bool {
+        let all = n.top.is_some() && n.left.is_some() && n.top_left.is_some();
+        match self {
+            Self::Vertical | Self::DiagonalDownLeft | Self::VerticalLeft => n.top.is_some(),
+            Self::Horizontal | Self::HorizontalUp => n.left.is_some(),
+            Self::Dc => true,
+            Self::DiagonalDownRight | Self::VerticalRight | Self::HorizontalDown => all,
+        }
+    }
+}
+
+/// The neighboring samples a 4x4 luma block is intra predicted from: eight
+/// above (the block's own four and the four to its top right), four to its
+/// left and the corner.
+pub(crate) struct Neighbors4 {
+    pub(crate) top: Option<[u8; 8]>,
+    pub(crate) left: Option<[u8; 4]>,
+    pub(crate) top_left: Option<u8>,
+}
+
+impl Neighbors4 {
+    /// Builds the neighbors from the available samples, repeating the last
+    /// top sample over the top-right ones when those are unavailable but the
+    /// top row is (section 8.3.1.2).
+    pub(crate) fn new(
+        top: Option<[u8; 4]>,
+        top_right: Option<[u8; 4]>,
+        left: Option<[u8; 4]>,
+        top_left: Option<u8>,
+    ) -> Self {
+        let top = top.map(|top| {
+            let right = top_right.unwrap_or([top[3]; 4]);
+            std::array::from_fn(|i| if i < 4 { top[i] } else { right[i - 4] })
+        });
+        Self {
+            top,
+            left,
+            top_left,
+        }
+    }
+}
+
+/// Forms the 4x4 luma prediction for `mode`, which must be available
+/// (equations 8-46 to 8-84).
+pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, out: &mut [u8; 16]) {
+    // `p[x, -1]` for x in -1..8 and `p[-1, y]` for y in -1..4, with the
+    // corner at index -1 of both; unavailable samples read as zero and are
+    // never used by an available mode.
+    let top = n.top.unwrap_or([0; 8]);
+    let left = n.left.unwrap_or([0; 4]);
+    let corner = i32::from(n.top_left.unwrap_or(0));
+    let t = |x: i32| {
+        if x < 0 {
+            corner
+        } else {
+            i32::from(top[x as usize])
+        }
+    };
+    let l = |y: i32| {
+        if y < 0 {
+            corner
+        } else {
+            i32::from(left[y as usize])
+        }
+    };
+    let three = |a: i32, b: i32, c: i32| ((a + 2 * b + c + 2) >> 2) as u8;
+    let two = |a: i32, b: i32| ((a + b + 1) >> 1) as u8;
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            out[(y * 4 + x) as usize] = match mode {
+                Intra4Mode::Vertical => t(x) as u8,
+                Intra4Mode::Horizontal => l(y) as u8,
+                Intra4Mode::Dc => {
+                    let sum_top = (0..4).map(t).sum::<i32>();
+                    let sum_left = (0..4).map(l).sum::<i32>();
+                    match (n.top.is_some(), n.left.is_some()) {
+                        (true, true) => ((sum_top + sum_left + 4) >> 3) as u8,
+                        (false, true) => ((sum_left + 2) >> 2) as u8,
+                        (true, false) => ((sum_top + 2) >> 2) as u8,
+                        (false, false) => 128,
+                    }
+                }
+                Intra4Mode::DiagonalDownLeft => {
+                    if x == 3 && y == 3 {
+                        ((t(6) + 3 * t(7) + 2) >> 2) as u8
+                    } else {
+                        three(t(x + y), t(x + y + 1), t(x + y + 2))
+                    }
+                }
+                Intra4Mode::DiagonalDownRight => match x.cmp(&y) {
+                    std::cmp::Ordering::Greater => three(t(x - y - 2), t(x - y - 1), t(x - y)),
+                    std::cmp::Ordering::Less => three(l(y - x - 2), l(y - x - 1), l(y - x)),
+                    std::cmp::Ordering::Equal => three(t(0), corner, l(0)),
+                },
+                Intra4Mode::VerticalRight => {
+                    let z = 2 * x - y;
+                    let x = x - (y >> 1);
+                    match z {
+                        0 | 2 | 4 | 6 => two(t(x - 1), t(x)),
+                        1 | 3 | 5 => three(t(x - 2), t(x - 1), t(x)),
+                        -1 => three(l(0), corner, t(0)),
+                        _ => three(l(y - 1), l(y - 2), l(y - 3)),
+                    }
+                }
+                Intra4Mode::HorizontalDown => {
+                    let z = 2 * y - x;
+                    let y = y - (x >> 1);
+                    match z {
+                        0 | 2 | 4 | 6 => two(l(y - 1), l(y)),
+                        1 | 3 | 5 => three(l(y - 2), l(y - 1), l(y)),
+                        -1 => three(l(0), corner, t(0)),
+                        _ => three(t(x - 1), t(x - 2), t(x - 3)),
+                    }
+                }
+                Intra4Mode::VerticalLeft => {
+                    let x = x + (y >> 1);
+                    if y % 2 == 0 {
+                        two(t(x), t(x + 1))
+                    } else {
+                        three(t(x), t(x + 1), t(x + 2))
+                    }
+                }
+                Intra4Mode::HorizontalUp => {
+                    let z = x + 2 * y;
+                    let y = y + (x >> 1);
+                    match z {
+                        0 | 2 | 4 => two(l(y), l(y + 1)),
+                        1 | 3 => three(l(y), l(y + 1), l(y + 2)),
+                        5 => ((l(2) + 3 * l(3) + 2) >> 2) as u8,
+                        _ => l(3) as u8,
+                    }
+                }
+            };
+        }
+    }
+}
+
 /// `intra_chroma_pred_mode`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChromaMode {

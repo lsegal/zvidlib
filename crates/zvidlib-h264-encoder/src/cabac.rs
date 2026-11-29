@@ -31,6 +31,8 @@ pub(crate) mod ctx {
     pub(crate) const MVD_Y: usize = 47;
     pub(crate) const MB_QP_DELTA: usize = 60;
     pub(crate) const INTRA_CHROMA_PRED_MODE: usize = 64;
+    pub(crate) const PREV_INTRA4X4_PRED_MODE: usize = 68;
+    pub(crate) const REM_INTRA4X4_PRED_MODE: usize = 69;
     pub(crate) const CBP_LUMA: usize = 73;
     pub(crate) const CBP_CHROMA: usize = 77;
     pub(crate) const CODED_BLOCK_FLAG: usize = 85;
