@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
+use zvidlib_container::conformance::sha256;
 use zvidlib_container::{
     FrameDigest, Mp4DemuxerOptions, VideoDecoderConformanceVector, verify_video_decoder_conformance,
 };
@@ -152,6 +153,56 @@ fn native_hevc_decoder_conforms_for_main10() {
             .unwrap();
     assert_eq!(report.frames_verified, 36);
     assert_eq!(report.access_patterns_verified, 3);
+}
+
+/// Issue #756: HEVC Main 10 decoded with `Yuv420p10` output carries the decoder's 10-bit samples
+/// unchanged, so every frame matches FFmpeg's `yuv420p10le` decode byte for byte, in order and
+/// after seeks. Those digests are the SHA-256 of each frame's raw Y, U and V words, which is
+/// exactly a tightly packed `Yuv420p10` frame's planes laid end to end.
+#[test]
+fn native_hevc_decoder_outputs_10_bit_samples_matching_ffmpeg() {
+    let expected = include_str!("fixtures/bbb_hevc_main10_128x72_yuv420p10le.sha256")
+        .lines()
+        .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 12);
+    let limits = Limits::default();
+    let source = MemorySource::new(include_bytes!("fixtures/bbb_hevc_main10_128x72.mp4").to_vec());
+    let movie = block_on(zvidlib_container::Mp4Demuxer::open(
+        &source,
+        Mp4DemuxerOptions::default(),
+    ))
+    .unwrap();
+    let track = movie.track(1).unwrap();
+    let configuration = VideoDecoderConfig {
+        codec: Codec::Hevc,
+        profile: CodecProfile::HevcMain10,
+        coded_dimensions: VideoDimensions::new(128, 72, &limits).unwrap(),
+        output_format: PixelFormat::Yuv420p10,
+        color_range: ColorRange::Limited,
+        hardware: HardwarePreference::Prefer,
+        configuration: track.decoder_config.clone(),
+    };
+    let factory = native_hevc_video_decoder_factory();
+    assert!(factory.capability(&configuration).is_supported());
+    let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+    let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
+    let cancellation = CancellationToken::new();
+    for index in (0..12).chain([7, 2, 11, 0]) {
+        let frame = reader.get(FrameIndex(index), &cancellation).unwrap();
+        assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10);
+        assert_eq!(frame.color_range, ColorRange::Limited);
+        let mut bytes = Vec::new();
+        for plane in &frame.planes {
+            assert_eq!(plane.data.len() % plane.stride, 0);
+            bytes.extend_from_slice(&plane.data);
+        }
+        assert_eq!(
+            FrameDigest(sha256(&bytes)),
+            expected[index as usize],
+            "frame {index}"
+        );
+    }
 }
 
 /// A frame in the middle of the bundled sample's single group of pictures can only be reached by

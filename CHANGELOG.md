@@ -37,6 +37,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.23 - 2026-11-29
 
 - Get 10-bit AV1 samples at full precision (issue #731). The new `PixelFormat::Yuv420p10` holds planar 4:2:0 Y, U and V with each 10-bit sample in a little-endian 16-bit word, FFmpeg's `yuv420p10le` layout, so each plane's row is two bytes per sample. `native_av1_video_decoder_factory()` accepts it as `output_format` for 10-bit (`high_bitdepth`) AV1 Main tracks and returns the decoder's samples unchanged, instead of rounding them to 8 bits for `Rgba8`; a monochrome track's chroma planes hold the neutral value 512. Its output matches libdav1d's `yuv420p10le` output frame for frame. 8-bit tracks still decode to `Rgba8` only, and `Rgba8` output is unchanged. `FrameDigest` fingerprints `Yuv420p10` frames with format tag 5. `PixelFormat` is non-exhaustive, so existing matches are unaffected.
+- Get 10-bit HEVC Main 10 samples at full precision (issue #756). `native_hevc_video_decoder_factory()` now accepts `PixelFormat::Yuv420p10` as `output_format` for 10-bit Main 10 tracks and returns the decoder's samples unchanged, instead of rounding them to 8 bits for `Rgba8`; its output matches FFmpeg's `yuv420p10le` decode frame for frame. These tracks are decoded in software, as Main 10 already was. 8- and 9-bit tracks are refused that format when the decoder is checked or created, and `Rgba8` output is unchanged.
 
 ## 0.5.22 - 2026-11-29
 
