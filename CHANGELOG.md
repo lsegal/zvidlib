@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.30 - 2026-11-29
+
 - H.264 now decodes in pure Rust where no hardware decoder takes it (issue #708): on Linux and other hosts without a backend, with `HardwarePreference::Avoid`, in builds without the `hardware` feature, and in the browser when `WebCodecs` cannot decode the track. `native_h264_video_decoder_factory` falls back to the new software decoder, so `ExactFrameReader::get(n)` returns exactly frame `n` of an H.264 track on every target. It decodes frame-coded 8-bit 4:2:0 Constrained Baseline, Main and High streams - CAVLC and CABAC, B-frames, multiple and long-term references, direct and weighted prediction, the 8x8 transform and scaling matrices - and its pictures match FFmpeg's on every such stream of the ITU-T H.264.1 conformance suite. Interlaced streams, 4:2:2, 4:4:4 and high bit depth streams, slice groups and SP/SI slices are refused with `Unsupported` when the track opens. Its RGBA output uses the hardware backends' BT.601 conversion, so the pixels are the same whichever backend decodes.
 
 ## 0.5.29 - 2026-11-29
