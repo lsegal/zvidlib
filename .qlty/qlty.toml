@@ -40,12 +40,14 @@ exclude_patterns = [
   "**/templates/**",
   "**/testdata/**",
   "**/vendor/**",
-  # Pure static data transcribed from the AV1 specification (default CDFs and
-  # lookup tables). Each table repeats one shape per quantizer or transform
-  # context with different values, which Qlty reports as similar code. These
-  # files hold no logic, so exclude them instead of reshaping spec data.
+  # Pure static data transcribed from the AV1 specification: default CDFs,
+  # lookup tables, and the CDF slices the av1_cdf tests pin. Each table repeats
+  # one shape per quantizer or transform context with different values, which
+  # Qlty reports as similar code. These files hold no logic, so exclude them
+  # instead of reshaping spec data.
   "crates/zvidlib-av1-decoder/src/av1_dec/tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_tables.rs",
+  "crates/zvidlib-av1/src/av1_cdf_previous_slices.rs",
 ]
 
 test_patterns = [

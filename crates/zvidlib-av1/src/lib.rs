@@ -9,6 +9,8 @@
 
 #[doc(hidden)]
 pub mod av1_cdf;
+#[cfg(test)]
+mod av1_cdf_previous_slices;
 mod av1_cdf_tables;
 #[doc(hidden)]
 pub mod av1_coeff_ctx;
