@@ -133,6 +133,11 @@ impl AudioSpecificConfig {
     /// Resolves this configuration, parsed from `asc`, against its `mp4a`
     /// sample entry's sample rate and channel count into the stream zvidlib
     /// decodes. The core must be AAC-LC.
+    ///
+    /// An `entry_rate` of 0 means the sample entry does not signal the rate:
+    /// its 16.16 `samplerate` field cannot hold rates above 65,535 Hz, so
+    /// muxers write 0 there for 88.2 and 96 kHz and the configuration's own
+    /// rate is used.
     pub(crate) fn resolve(
         mut self,
         asc: &[u8],
@@ -141,7 +146,8 @@ impl AudioSpecificConfig {
     ) -> Result<AacTrackConfig> {
         let core_channels = u16::from(self.channel_config);
         let mut audio_specific_config = asc.to_vec();
-        if self.sbr_sample_rate.is_none()
+        if entry_rate != 0
+            && self.sbr_sample_rate.is_none()
             && self.core_sample_rate <= MAX_IMPLICIT_SBR_CORE_RATE
             && Some(entry_rate) == self.core_sample_rate.checked_mul(2)
         {
@@ -153,7 +159,7 @@ impl AudioSpecificConfig {
         self.ps &= core_channels == 1;
         let sample_rate = self.sbr_sample_rate.unwrap_or(self.core_sample_rate);
         let channels = if self.ps { 2 } else { core_channels };
-        if entry_rate != sample_rate && entry_rate != self.core_sample_rate {
+        if entry_rate != 0 && entry_rate != sample_rate && entry_rate != self.core_sample_rate {
             return Err(malformed(
                 "AAC AudioSpecificConfig sample rate disagrees with mp4a",
             ));

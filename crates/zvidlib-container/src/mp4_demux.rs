@@ -727,6 +727,15 @@ fn parse_stsd(
         .ok_or_else(|| malformed("codec configuration box is missing"))?;
     track.decoder_config = config.whole.to_vec();
     track.codec = Some(codec);
+    // A sample entry rate of 0 means the rate is above what its 16.16 field
+    // holds (88.2 or 96 kHz), so report the AudioSpecificConfig's instead.
+    if codec == Codec::Aac
+        && track.sample_rate == Some(0)
+        && let Some(channels) = track.channels
+        && let Ok(aac) = parse_aac_config(&track.decoder_config, 0, channels)
+    {
+        track.sample_rate = Some(aac.sample_rate);
+    }
     Ok(())
 }
 
@@ -2645,6 +2654,101 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// An AAC-LC `esds` box whose AudioSpecificConfig declares `rate` with
+    /// sampling-frequency index `index`, stereo.
+    fn aac_esds(index: u8) -> Vec<u8> {
+        let asc = [0x10 | (index >> 1), (index << 7) | 0x10];
+        let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2];
+        dcd.extend_from_slice(&asc);
+        let mut es = vec![0, 0, 0, 0x04, dcd.len() as u8];
+        es.extend_from_slice(&dcd);
+        es.extend_from_slice(&[0x06, 1, 0x02]);
+        let mut payload = vec![0x03, es.len() as u8];
+        payload.extend_from_slice(&es);
+        full_box(b"esds", 0, 0, &payload)
+    }
+
+    fn mux_aac(timescale: u32, esds: Vec<u8>) -> Vec<u8> {
+        use crate::io::MemorySink;
+        use crate::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
+        block_on(async {
+            let mut muxer = Mp4Muxer::new(
+                MemorySink::new(),
+                vec![Mp4TrackConfig {
+                    encoder: crate::EncoderConfig {
+                        codec: Codec::Aac,
+                        timescale,
+                        decoder_config: esds,
+                    },
+                    format: Mp4TrackFormat::Audio { channels: 2 },
+                }],
+                16,
+            )
+            .await
+            .unwrap();
+            for index in 0..3_u8 {
+                let sample = crate::EncodedSample {
+                    data: vec![index + 1; 8],
+                    dts: i64::from(index) * 1_024,
+                    pts: i64::from(index) * 1_024,
+                    duration: 1_024,
+                    is_sync: true,
+                    dependency: SampleDependency::INDEPENDENT,
+                };
+                muxer.write_sample(0, sample).await.unwrap();
+            }
+            muxer.finish().await.unwrap().into_inner()
+        })
+    }
+
+    /// The `samplerate` field of the file's only `mp4a` sample entry.
+    fn mp4a_entry_rate(bytes: &[u8]) -> u32 {
+        let at = bytes
+            .windows(4)
+            .position(|window| window == b"mp4a")
+            .expect("an mp4a sample entry");
+        u32::from_be_bytes(bytes[at + 28..at + 32].try_into().unwrap())
+    }
+
+    /// Issue #760: the sample entry's 16.16 rate cannot hold 88.2 or 96 kHz,
+    /// so the muxer writes 0 instead of wrapping the rate (96,000 << 16 used
+    /// to come out as 30,464 Hz), and the demuxer takes the rate from the
+    /// AudioSpecificConfig.
+    #[test]
+    fn aac_tracks_above_65535_hz_round_trip_through_the_muxer_and_demuxer() {
+        for (rate, index) in [(88_200, 1), (96_000, 0), (64_000, 2), (48_000, 3)] {
+            let bytes = mux_aac(rate, aac_esds(index));
+            let expected_entry = if rate > 65_535 { 0 } else { rate << 16 };
+            assert_eq!(mp4a_entry_rate(&bytes), expected_entry, "{rate} Hz");
+
+            let source = MemorySource::new(bytes);
+            let demuxer =
+                block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+            let track = &demuxer.tracks[0];
+            assert_eq!(track.timescale, rate);
+            assert_eq!(track.sample_rate, Some(rate), "{rate} Hz");
+            let config = track.aac_config().unwrap();
+            assert_eq!((config.sample_rate, config.channels), (rate, 2));
+            assert_eq!(track.audio_sample_rate().unwrap(), rate);
+            let packets =
+                block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+            assert_eq!(packets.len(), 3);
+        }
+    }
+
+    /// A sample entry rate of 0 still has to agree with nothing else: an
+    /// explicit, mismatched rate is rejected as before.
+    #[test]
+    fn a_wrapped_aac_sample_entry_rate_is_still_rejected() {
+        let mut bytes = mux_aac(96_000, aac_esds(0));
+        let at = bytes.windows(4).position(|window| window == b"mp4a").unwrap();
+        bytes[at + 28..at + 32].copy_from_slice(&(30_464_u32 << 16).to_be_bytes());
+        let source = MemorySource::new(bytes);
+        let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let error = demuxer.tracks[0].aac_config().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     }
 
     #[test]

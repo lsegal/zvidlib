@@ -620,15 +620,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
     body.extend_from_slice(&16_u16.to_be_bytes());
     body.extend_from_slice(&0_u16.to_be_bytes());
     body.extend_from_slice(&0_u16.to_be_bytes());
-    body.extend_from_slice(
-        &track
-            .config
-            .encoder
-            .timescale
-            .checked_shl(16)
-            .ok_or_else(|| limit("MP4 audio sample rate overflow"))?
-            .to_be_bytes(),
-    );
+    body.extend_from_slice(&sample_entry_rate(track)?.to_be_bytes());
     body.extend_from_slice(&track.config.encoder.decoder_config);
     make_box(
         match track.config.encoder.codec {
@@ -642,6 +634,21 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
         },
         body,
     )
+}
+
+/// The audio sample entry's 16.16 fixed-point `samplerate` field. It holds
+/// at most 65,535 Hz, so a higher AAC rate (88.2 or 96 kHz) is written as 0,
+/// as FFmpeg does, and the real rate is carried by the AudioSpecificConfig.
+/// Shifting it into the field would wrap it to an unrelated rate.
+fn sample_entry_rate(track: &TrackState) -> Result<u32> {
+    let rate = track.config.encoder.timescale;
+    match u16::try_from(rate) {
+        Ok(rate) => Ok(u32::from(rate) << 16),
+        Err(_) if track.config.encoder.codec == Codec::Aac => Ok(0),
+        Err(_) => Err(limit(format!(
+            "MP4 audio sample rate {rate} does not fit the sample entry"
+        ))),
+    }
 }
 
 fn stts_box(track: &TrackState) -> Result<Vec<u8>> {
