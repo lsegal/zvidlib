@@ -1,11 +1,13 @@
-//! H.264/AVC decoding through the platform hardware decoders.
+//! H.264/AVC decoding through the platform hardware decoders, with the pure-Rust decoder of
+//! `zvidlib-h264` behind them.
 //!
 //! The factory tries the same backends, in the same order, as the HEVC factory: NVIDIA NVDEC on
 //! 64-bit Windows and Linux, D3D11-aware Media Foundation on Windows, and VideoToolbox on macOS.
 //! Each is configured from the track's `avcC` record. A backend that is unavailable falls
-//! through to the next; when none is, H.264 is reported unavailable, since zvidlib has no
-//! software H.264 decoder yet (#708). In the browser, WebCodecs decodes H.264 directly from the
-//! same `avcC` record and `avc1.*` codec string (see `zvidlib::derive_codec_string`).
+//! through to the next, and the software decoder (#708) takes the track when none is, when
+//! hardware is avoided, and in builds without the `hardware` feature. In the browser, WebCodecs
+//! decodes H.264 directly from the same `avcC` record and `avc1.*` codec string (see
+//! `zvidlib::derive_codec_string`), and the software decoder takes over where it cannot.
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
 //! Depend on `zvidlib` rather than on this crate directly.
@@ -23,9 +25,10 @@ use crate::{
 ///
 /// 8-bit 4:2:0 streams decode on NVIDIA NVDEC on supported 64-bit Windows/Linux hosts,
 /// D3D11-aware Media Foundation on Windows, or VideoToolbox on macOS, whichever is available
-/// first. There is no software decoder, so with no backend available - or with
-/// `HardwarePreference::Avoid`, or with the `hardware` feature off - every configuration reports
-/// [`CodecSupport::HardwareUnavailable`] and `create` fails with [`ErrorKind::Unsupported`].
+/// first. `Prefer` falls back to the pure-Rust decoder when none is, `Require` reports
+/// [`CodecSupport::HardwareUnavailable`] there, and `Avoid` always decodes in pure Rust. The
+/// software decoder decodes frame-coded streams only, so an interlaced stream needs a hardware
+/// backend. Every backend returns the same pixels.
 pub fn native_h264_video_decoder_factory() -> impl VideoDecoderFactory {
     H264DecoderFactory
 }
@@ -47,11 +50,20 @@ impl VideoDecoderFactory for H264DecoderFactory {
         }
         if configuration.hardware != HardwarePreference::Avoid && hardware_available(configuration)
         {
-            CodecSupport::Supported {
+            return CodecSupport::Supported {
                 implementation: CodecImplementation::Hardware,
-            }
-        } else {
-            CodecSupport::HardwareUnavailable
+            };
+        }
+        if configuration.hardware == HardwarePreference::Require {
+            return CodecSupport::HardwareUnavailable;
+        }
+        match zvidlib_h264::supports(configuration) {
+            Ok(()) => CodecSupport::Supported {
+                implementation: CodecImplementation::Software,
+            },
+            Err(error) => CodecSupport::InvalidConfiguration {
+                reason: error.message().to_owned(),
+            },
         }
     }
 
@@ -77,10 +89,7 @@ impl VideoDecoderFactory for H264DecoderFactory {
             Err(Rejection::Configuration(error)) => return Err(error),
         };
         if configuration.hardware == HardwarePreference::Avoid {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "H.264 has no software decoder, and hardware decoding was avoided",
-            ));
+            return zvidlib_h264::create_video_decoder(configuration, limits);
         }
         #[cfg_attr(
             any(target_arch = "wasm32", not(feature = "hardware")),
@@ -105,6 +114,9 @@ impl VideoDecoderFactory for H264DecoderFactory {
         match zvidlib_hardware::videotoolbox::create_h264(configuration, limits, &_record) {
             Ok(decoder) => return Ok(decoder),
             Err(error) => hardware_errors.push(format!("VideoToolbox: {}", error.message())),
+        }
+        if configuration.hardware == HardwarePreference::Prefer {
+            return zvidlib_h264::create_video_decoder(configuration, limits);
         }
         let detail = if hardware_errors.is_empty() {
             "no accelerated backend exists for this target".to_owned()

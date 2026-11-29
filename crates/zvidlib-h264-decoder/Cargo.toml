@@ -1,6 +1,6 @@
 [package]
 name = "zvidlib-h264-decoder"
-description = "H.264/AVC decoding through the platform hardware decoders for zvidlib"
+description = "H.264/AVC decoding for zvidlib: the platform hardware decoders and the pure-Rust decoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ zvidlib-build = { workspace = true }
 
 [dependencies]
 zvidlib-core = { workspace = true }
+zvidlib-h264 = { workspace = true }
 zvidlib-hardware = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -24,7 +25,6 @@ zvidlib-container = { path = "../zvidlib-container" }
 [features]
 default = ["hardware"]
 # The platform hardware backends (NVDEC, Media Foundation, VideoToolbox). With
-# it off the crate has no decoder: every configuration reports
-# `HardwareUnavailable`, as it does on a host without a backend, until the
-# pure-Rust H.264 decoder lands (#708).
+# it off the crate is pure Rust, and `HardwarePreference::Require` reports
+# `HardwareUnavailable` as it does on a host without a backend.
 hardware = ["dep:zvidlib-hardware"]

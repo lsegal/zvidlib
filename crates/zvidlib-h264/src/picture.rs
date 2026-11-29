@@ -1,0 +1,149 @@
+//! Decoded sample planes and the per-macroblock state kept for prediction,
+//! deblocking and co-located motion.
+
+use std::sync::Arc;
+
+/// A decoded 4:2:0 frame, uncropped: `planes[0]` is `width` x `height` luma,
+/// `planes[1]` and `planes[2]` half that in each direction.
+#[derive(Clone, Debug)]
+pub(crate) struct Frame {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) planes: [Vec<u8>; 3],
+}
+
+impl Frame {
+    pub(crate) fn new(width: usize, height: usize) -> Self {
+        let chroma = (width / 2) * (height / 2);
+        Self {
+            width,
+            height,
+            planes: [
+                vec![0; width * height],
+                vec![128; chroma],
+                vec![128; chroma],
+            ],
+        }
+    }
+
+    pub(crate) fn stride(&self, plane: usize) -> usize {
+        if plane == 0 {
+            self.width
+        } else {
+            self.width / 2
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MbKind {
+    /// Not decoded (yet) in this picture.
+    #[default]
+    None,
+    I4x4,
+    I8x8,
+    I16x16,
+    IPcm,
+    PSkip,
+    BSkip,
+    BDirect,
+    Inter,
+}
+
+impl MbKind {
+    pub(crate) fn is_intra(self) -> bool {
+        matches!(self, Self::I4x4 | Self::I8x8 | Self::I16x16 | Self::IPcm)
+    }
+
+    pub(crate) fn is_skip(self) -> bool {
+        matches!(self, Self::PSkip | Self::BSkip)
+    }
+}
+
+/// What later macroblocks of the same picture read about a macroblock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MbInfo {
+    /// The 1-based number of the slice that coded it; 0 when not decoded.
+    pub(crate) slice: u32,
+    pub(crate) kind: MbKind,
+    pub(crate) transform8x8: bool,
+    /// `coded_block_pattern`: luma in bits 0-3, chroma in bits 4-5.
+    pub(crate) cbp: u8,
+    pub(crate) qp: u8,
+    pub(crate) chroma_pred_mode: u8,
+    /// Intra 4x4/8x8 prediction modes per 4x4 block, in raster order.
+    pub(crate) intra_modes: [u8; 16],
+    /// `TotalCoeff` per 4x4 block: 16 luma (raster), then Cb and Cr 2x2.
+    pub(crate) total_coeff: [u8; 24],
+    /// `coded_block_flag` of the DC blocks: bit 0 luma, bits 1-2 Cb, Cr.
+    pub(crate) cbf_dc: u8,
+    /// Luma 4x4 blocks (raster bits) whose transform block has coefficients,
+    /// for deblocking.
+    pub(crate) nonzero: u16,
+    /// |mvd| per 4x4 block and list, saturated, for CABAC contexts.
+    pub(crate) mvd: [[[u8; 2]; 16]; 2],
+    /// 8x8 blocks predicted in direct mode (bits 0-3).
+    pub(crate) direct: u8,
+}
+
+impl Default for MbInfo {
+    fn default() -> Self {
+        Self {
+            slice: 0,
+            kind: MbKind::None,
+            transform8x8: false,
+            cbp: 0,
+            qp: 0,
+            chroma_pred_mode: 0,
+            intra_modes: [2; 16],
+            total_coeff: [0; 24],
+            cbf_dc: 0,
+            nonzero: 0,
+            mvd: [[[0; 2]; 16]; 2],
+            direct: 0,
+        }
+    }
+}
+
+/// The motion of one macroblock, kept with its picture for temporal direct
+/// prediction and used by deblocking.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MbMotion {
+    pub(crate) intra: bool,
+    /// `refIdxLX` per 8x8 block, -1 when the list is unused.
+    pub(crate) ref_idx: [[i8; 4]; 2],
+    /// The picture each 8x8 block references per list, -1 when unused.
+    pub(crate) ref_id: [[i32; 4]; 2],
+    /// Motion vectors per 4x4 block (raster) and list, quarter samples.
+    pub(crate) mv: [[[i16; 2]; 16]; 2],
+}
+
+impl Default for MbMotion {
+    fn default() -> Self {
+        Self {
+            intra: true,
+            ref_idx: [[-1; 4]; 2],
+            ref_id: [[-1; 4]; 2],
+            mv: [[[0; 2]; 16]; 2],
+        }
+    }
+}
+
+/// A reference picture as one list entry sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct RefPic {
+    pub(crate) id: i32,
+    pub(crate) poc: i32,
+    pub(crate) long_term: bool,
+    pub(crate) frame: Arc<Frame>,
+    pub(crate) motion: Arc<Vec<MbMotion>>,
+}
+
+/// The deblocking parameters of one slice.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SliceParams {
+    pub(crate) disable_deblocking_filter_idc: u32,
+    pub(crate) alpha_offset: i32,
+    pub(crate) beta_offset: i32,
+    pub(crate) chroma_qp_offset: [i32; 2],
+}
