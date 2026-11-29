@@ -49,7 +49,9 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, Interface};
 
 use super::avc;
-use super::engine::hvcc::{HvccRecord, split_length_prefixed};
+use super::decode_worker::Command;
+use super::engine::hvcc::HvccRecord;
+use super::hevc_annexb::{annex_b_parameter_sets, annex_b_sample};
 use super::p016::p016_to_planar;
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
@@ -284,26 +286,6 @@ impl Bitstream {
             }
         }
     }
-}
-
-enum Command {
-    Submit {
-        sample: EncodedVideoSample,
-        cancellation: CancellationToken,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Drain {
-        cancellation: CancellationToken,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Reset {
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    SetOutputWanted {
-        wanted: bool,
-        response: SyncSender<Result<Vec<DecodedVideoFrame>>>,
-    },
-    Stop,
 }
 
 struct HardwareDecoder {
@@ -1312,63 +1294,6 @@ fn copy_nv12_to_rgba(
         vec![Plane { data: rgba, stride }],
         limits,
     )
-}
-
-fn annex_b_parameter_sets(record: &HvccRecord) -> Vec<u8> {
-    let mut output = Vec::new();
-    for unit in &record.nal_units {
-        append_annex_b_unit(&mut output, unit);
-    }
-    output
-}
-
-fn annex_b_sample(
-    sample: &EncodedVideoSample,
-    nal_length_size: usize,
-    parameter_sets: &[u8],
-    max_allocation_bytes: u64,
-) -> Result<Vec<u8>> {
-    let units = split_length_prefixed(&sample.data, nal_length_size).map_err(|error| {
-        Error::new(
-            ErrorKind::MalformedMedia,
-            format!("invalid HEVC access unit: {error}"),
-        )
-    })?;
-    let estimated = sample
-        .data
-        .len()
-        .checked_add(if sample.random_access {
-            parameter_sets.len()
-        } else {
-            0
-        })
-        .and_then(|size| size.checked_add(units.len() * 4))
-        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "HEVC access unit size overflows"))?;
-    if estimated as u64 > max_allocation_bytes {
-        return Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "HEVC access unit exceeds the allocation limit",
-        ));
-    }
-    let mut output = Vec::with_capacity(estimated);
-    if sample.random_access {
-        output.extend_from_slice(parameter_sets);
-    }
-    for unit in &units {
-        append_annex_b_unit(&mut output, unit);
-    }
-    Ok(output)
-}
-
-fn append_annex_b_unit(output: &mut Vec<u8>, unit: &super::engine::nal::NalUnit) {
-    output.extend_from_slice(&[0, 0, 0, 1]);
-    output.push((unit.header.nal_unit_type << 1) | (unit.header.nuh_layer_id >> 5));
-    output.push(((unit.header.nuh_layer_id & 0x1f) << 3) | (unit.header.temporal_id + 1));
-    output.extend_from_slice(&unit.escaped);
-}
-
-fn frame_size(dimensions: VideoDimensions) -> u64 {
-    (u64::from(dimensions.width) << 32) | u64::from(dimensions.height)
 }
 
 fn check_canceled(cancellation: &CancellationToken) -> Result<()> {

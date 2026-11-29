@@ -140,6 +140,79 @@ def _group_of(identifier: str) -> str:
     return head or tail
 
 
+def _compare_entry(
+    identifier: str, before: float | None, after: float | None, threshold: float
+) -> tuple[tuple[str, str, str, str, str], str | None]:
+    """One `compare` row for `identifier`, and its regression message if any."""
+    arm = identifier.rpartition("/")[2]
+    if before is None:
+        return (arm, "—", _duration(after), "new", "🆕"), None
+    if after is None:
+        return (arm, _duration(before), "—", "gone", "⚠️"), (
+            f"`{identifier}` disappeared from the suite"
+        )
+    delta = (after - before) / before * 100.0 if before else 0.0
+    regression = None
+    if delta > threshold:
+        marker = "🔴"
+        regression = f"`{identifier}` is {delta:+.1f}% slower"
+    elif delta < -threshold:
+        marker = "🟢"
+    else:
+        marker = ""
+    return (arm, _duration(before), _duration(after), f"{delta:+.1f}%", marker), regression
+
+
+def _compare_rows(
+    old: dict, new: dict, threshold: float
+) -> tuple[dict[str, list[tuple[str, str, str, str, str]]], list[str]]:
+    """Every benchmark's `compare` row by group, and the regressions found."""
+    regressions: list[str] = []
+    rows: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    for identifier in sorted(set(old) | set(new)):
+        before = old.get(identifier, {}).get("median_ns")
+        after = new.get(identifier, {}).get("median_ns")
+        row, regression = _compare_entry(identifier, before, after, threshold)
+        rows.setdefault(_group_of(identifier), []).append(row)
+        if regression:
+            regressions.append(regression)
+    return rows, regressions
+
+
+def _compare_group_tables(rows: dict[str, list[tuple[str, str, str, str, str]]]) -> list[str]:
+    lines: list[str] = []
+    for group in sorted(rows):
+        lines += [
+            f"### `{group}`",
+            "",
+            "| Arm | Previous | Current | Delta | |",
+            "| --- | ---: | ---: | ---: | --- |",
+        ]
+        for arm, before, after, delta, marker in rows[group]:
+            lines.append(f"| `{arm}` | {before} | {after} | {delta} | {marker} |")
+        lines.append("")
+    return lines
+
+
+def _regression_summary(regressions: list[str], threshold: float) -> list[str]:
+    if not regressions:
+        return [f"No benchmark moved by more than {threshold:g}%.", ""]
+    lines = [
+        f"### ⚠️ {len(regressions)} regression(s) past {threshold:g}%",
+        "",
+    ]
+    lines += [f"- {item}" for item in regressions]
+    lines += [
+        "",
+        "This is a report, not a gate. Shared CI runners have a noise floor "
+        "well above a few percent, so a single crossing here is a prompt to "
+        "look, not a verdict. Reproduce on a quiet host before treating it "
+        "as real.",
+        "",
+    ]
+    return lines
+
+
 def compare(args: argparse.Namespace) -> int:
     current = json.loads(pathlib.Path(args.current).read_text())
     lines: list[str] = ["## Benchmark deltas", ""]
@@ -157,38 +230,9 @@ def compare(args: argparse.Namespace) -> int:
         return 0
 
     previous = json.loads(previous_path.read_text())
-    old = previous.get("benchmarks", {})
-    new = current.get("benchmarks", {})
-
-    regressions: list[str] = []
-    rows: dict[str, list[tuple[str, str, str, str, str]]] = {}
-    for identifier in sorted(set(old) | set(new)):
-        before = old.get(identifier, {}).get("median_ns")
-        after = new.get(identifier, {}).get("median_ns")
-        group = _group_of(identifier)
-        arm = identifier.rpartition("/")[2]
-        if before is None:
-            rows.setdefault(group, []).append(
-                (arm, "—", _duration(after), "new", "🆕")
-            )
-            continue
-        if after is None:
-            rows.setdefault(group, []).append(
-                (arm, _duration(before), "—", "gone", "⚠️")
-            )
-            regressions.append(f"`{identifier}` disappeared from the suite")
-            continue
-        delta = (after - before) / before * 100.0 if before else 0.0
-        if delta > args.threshold:
-            marker = "🔴"
-            regressions.append(f"`{identifier}` is {delta:+.1f}% slower")
-        elif delta < -args.threshold:
-            marker = "🟢"
-        else:
-            marker = ""
-        rows.setdefault(group, []).append(
-            (arm, _duration(before), _duration(after), f"{delta:+.1f}%", marker)
-        )
+    rows, regressions = _compare_rows(
+        previous.get("benchmarks", {}), current.get("benchmarks", {}), args.threshold
+    )
 
     lines += [
         f"Comparing `{current.get('commit') or 'this run'}` against "
@@ -200,33 +244,8 @@ def compare(args: argparse.Namespace) -> int:
         f"Threshold: **{args.threshold:g}%**.",
         "",
     ]
-    for group in sorted(rows):
-        lines += [
-            f"### `{group}`",
-            "",
-            "| Arm | Previous | Current | Delta | |",
-            "| --- | ---: | ---: | ---: | --- |",
-        ]
-        for arm, before, after, delta, marker in rows[group]:
-            lines.append(f"| `{arm}` | {before} | {after} | {delta} | {marker} |")
-        lines.append("")
-
-    if regressions:
-        lines += [
-            f"### ⚠️ {len(regressions)} regression(s) past {args.threshold:g}%",
-            "",
-        ]
-        lines += [f"- {item}" for item in regressions]
-        lines += [
-            "",
-            "This is a report, not a gate. Shared CI runners have a noise floor "
-            "well above a few percent, so a single crossing here is a prompt to "
-            "look, not a verdict. Reproduce on a quiet host before treating it "
-            "as real.",
-            "",
-        ]
-    else:
-        lines += [f"No benchmark moved by more than {args.threshold:g}%.", ""]
+    lines += _compare_group_tables(rows)
+    lines += _regression_summary(regressions, args.threshold)
 
     _write(args.out, lines)
     if regressions and args.fail_on_regression:
@@ -234,26 +253,21 @@ def compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def table(args: argparse.Namespace) -> int:
-    """Render the committed scalar-vs-ISA table from one or more baselines.
+def _append_new(items: list[str], value: str | None) -> None:
+    if value and value not in items:
+        items.append(value)
 
-    Only the groups whose arms are instruction sets are in scope: those are the
-    ones `bench_across_isas` builds, and they are the only ones for which
-    "scalar vs each ISA" is a question. Everything else in the suite is a single
-    arm with nothing to compare it against, and listing it here would suggest a
-    comparison that does not exist.
-    """
+
+def _merge_baselines(paths: list[str]) -> tuple[dict[str, float], list[str], list[str]]:
+    """The fastest median per benchmark across `paths`, and the distinct hosts
+    and commits they record, in first-seen order."""
     merged: dict[str, float] = {}
     hosts: list[str] = []
     commits: list[str] = []
-    for path in args.baseline:
+    for path in paths:
         baseline = json.loads(pathlib.Path(path).read_text())
-        recorded = baseline.get("host")
-        if recorded and recorded not in hosts:
-            hosts.append(recorded)
-        commit = baseline.get("commit")
-        if commit and commit not in commits:
-            commits.append(commit)
+        _append_new(hosts, baseline.get("host"))
+        _append_new(commits, baseline.get("commit"))
         for identifier, entry in baseline.get("benchmarks", {}).items():
             median = entry.get("median_ns")
             if not isinstance(median, (int, float)):
@@ -262,7 +276,10 @@ def table(args: argparse.Namespace) -> int:
             # observation is the least contaminated one.
             if identifier not in merged or median < merged[identifier]:
                 merged[identifier] = float(median)
+    return merged, hosts, commits
 
+
+def _isa_groups(merged: dict[str, float]) -> dict[str, dict[str, float]]:
     # Which arms are instruction sets is read off the data rather than kept in a
     # list here. The arm names come from `SimdIsa`'s `Display` on the Rust side
     # ("sse4.1", not "sse41"), and a hardcoded allowlist that drifts from it
@@ -277,63 +294,83 @@ def table(args: argparse.Namespace) -> int:
         group, _, arm = identifier.rpartition("/")
         if group:
             groups.setdefault(group, {})[arm] = median
-    groups = {group: arms for group, arms in groups.items() if "scalar" in arms}
+    return {group: arms for group, arms in groups.items() if "scalar" in arms}
+
+
+# Scalar is the reference every other column is a ratio against, so it leads.
+# The rest are ordered narrowest-first where the width is known, so the
+# columns read as a progression, and alphabetically after that so an
+# unrecognized instruction set still lands somewhere stable instead of
+# moving between runs.
+_ISA_WIDTH_ORDER = ["sse4.1", "avx2", "avx512", "neon"]
+
+
+def _isa_sort_key(isa: str) -> tuple[int, str]:
+    if isa in _ISA_WIDTH_ORDER:
+        return (_ISA_WIDTH_ORDER.index(isa), "")
+    return (len(_ISA_WIDTH_ORDER), isa)
+
+
+def _provenance(host: str, commits: list[str]) -> str:
+    # The commit is part of the measurement, not decoration: kernels land often
+    # enough that a table without one cannot be told from a stale table.
+    if len(commits) == 1:
+        return f"Measured on **{host}**, at `{commits[0][:12]}`."
+    if commits:
+        return (
+            f"Measured on **{host}**, across {len(commits)} commits "
+            f"(newest `{commits[-1][:12]}`)."
+        )
+    return f"Measured on **{host}**."
+
+
+def _isa_cell(median: float | None, scalar: float | None, is_scalar: bool) -> str:
+    if median is None:
+        return "—"
+    if is_scalar or scalar is None:
+        return _duration(median)
+    return f"{_duration(median)} ({scalar / median:.2f}x)"
+
+
+def _isa_table_row(group: str, arms: dict[str, float], present: list[str]) -> str:
+    scalar = arms.get("scalar")
+    cells = [_isa_cell(arms.get(isa), scalar, isa == "scalar") for isa in present]
+    vector = {isa: arms[isa] for isa in present if isa != "scalar" and isa in arms}
+    if scalar and vector:
+        fastest = min(vector, key=vector.__getitem__)
+        best = f"{scalar / vector[fastest]:.2f}x `{fastest}`"
+    else:
+        best = "—"
+    return f"| `{group}` | " + " | ".join(cells) + f" | {best} |"
+
+
+def table(args: argparse.Namespace) -> int:
+    """Render the committed scalar-vs-ISA table from one or more baselines.
+
+    Only the groups whose arms are instruction sets are in scope: those are the
+    ones `bench_across_isas` builds, and they are the only ones for which
+    "scalar vs each ISA" is a question. Everything else in the suite is a single
+    arm with nothing to compare it against, and listing it here would suggest a
+    comparison that does not exist.
+    """
+    merged, hosts, commits = _merge_baselines(args.baseline)
+    groups = _isa_groups(merged)
 
     if not groups:
         print("error: no per-instruction-set groups in the given baselines", file=sys.stderr)
         return 1
 
-    # Scalar is the reference every other column is a ratio against, so it leads.
-    # The rest are ordered narrowest-first where the width is known, so the
-    # columns read as a progression, and alphabetically after that so an
-    # unrecognized instruction set still lands somewhere stable instead of
-    # moving between runs.
-    width_order = ["sse4.1", "avx2", "avx512", "neon"]
-
-    def isa_sort_key(isa: str) -> tuple[int, str]:
-        return (width_order.index(isa), "") if isa in width_order else (len(width_order), isa)
-
     found = {isa for arms in groups.values() for isa in arms if isa != "scalar"}
-    present = ["scalar"] + sorted(found, key=isa_sort_key)
+    present = ["scalar"] + sorted(found, key=_isa_sort_key)
     host = args.host or (hosts[0] if hosts else "unknown host")
 
-    # The commit is part of the measurement, not decoration: kernels land often
-    # enough that a table without one cannot be told from a stale table.
-    if len(commits) == 1:
-        provenance = f"Measured on **{host}**, at `{commits[0][:12]}`."
-    elif commits:
-        provenance = (
-            f"Measured on **{host}**, across {len(commits)} commits "
-            f"(newest `{commits[-1][:12]}`)."
-        )
-    else:
-        provenance = f"Measured on **{host}**."
-
     lines = [
-        provenance,
+        _provenance(host, commits),
         "",
         "| Group | " + " | ".join(f"`{isa}`" for isa in present) + " | Best |",
         "| --- | " + " | ".join("---:" for _ in present) + " | ---: |",
     ]
-    for group in sorted(groups):
-        arms = groups[group]
-        scalar = arms.get("scalar")
-        cells = []
-        for isa in present:
-            median = arms.get(isa)
-            if median is None:
-                cells.append("—")
-            elif isa == "scalar" or scalar is None:
-                cells.append(_duration(median))
-            else:
-                cells.append(f"{_duration(median)} ({scalar / median:.2f}x)")
-        vector = {isa: arms[isa] for isa in present if isa != "scalar" and isa in arms}
-        if scalar and vector:
-            fastest = min(vector, key=lambda isa: vector[isa])
-            best = f"{scalar / vector[fastest]:.2f}x `{fastest}`"
-        else:
-            best = "—"
-        lines.append(f"| `{group}` | " + " | ".join(cells) + f" | {best} |")
+    lines.extend(_isa_table_row(group, groups[group], present) for group in sorted(groups))
     lines.append("")
 
     _write(args.out, lines)
@@ -370,27 +407,21 @@ def _suggested_threshold(worst: float) -> int:
     return int(math.floor(worst / 5.0) + 1) * 5
 
 
-def variance(args: argparse.Namespace) -> int:
-    """Report the per-group run-to-run spread across successive baselines.
-
-    Every consecutive pair of baselines contributes one delta per benchmark
-    present in both, which is exactly the quantity `compare` measures a
-    threshold against. Taking the absolute value folds the two directions
-    together on purpose: the threshold is symmetric, and a group that swings
-    -20% between two runs of the same code will swing +20% just as readily.
-    """
-    if len(args.baseline) < 2:
-        print("error: variance needs at least two baselines to form a pair", file=sys.stderr)
-        return 1
-
+def _load_baselines(paths: list[str]) -> list[dict] | None:
+    """Every baseline in `paths`, or None after reporting one that fails to load."""
     loaded: list[dict] = []
-    for path in args.baseline:
+    for path in paths:
         try:
             loaded.append(json.loads(pathlib.Path(path).read_text()))
         except (OSError, ValueError) as error:
             print(f"error: could not read {path}: {error}", file=sys.stderr)
-            return 1
+            return None
+    return loaded
 
+
+def _pair_deltas(loaded: list[dict]) -> tuple[dict[str, list[float]], dict[str, set[str]], int]:
+    """Absolute per-group deltas across consecutive baselines, the arms that
+    came or went, and the number of pairs."""
     # Arms that come and go are not deltas and must not be averaged into one.
     # They are reported separately because an arm that vanished when the runner
     # pool changed is the one thing a percentage cannot express, and it settles
@@ -410,7 +441,101 @@ def variance(args: argparse.Namespace) -> int:
                 unstable.setdefault(group, set()).add(identifier)
                 continue
             deltas.setdefault(group, []).append(abs((after - before) / before * 100.0))
+    return deltas, unstable, pairs
 
+
+def _variance_rows(deltas: dict[str, list[float]], everything: list[float]) -> list[str]:
+    lines = [
+        "| Group | n | Median | p95 | Max | Suggested threshold |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for group in sorted(deltas):
+        values = sorted(deltas[group])
+        worst = values[-1]
+        lines.append(
+            f"| `{group}` | {len(values)} | {_percentile(values, 50):.1f}% | "
+            f"{_percentile(values, 95):.1f}% | {worst:.1f}% | "
+            f"{_suggested_threshold(worst)}% |"
+        )
+    lines += [
+        f"| **whole suite** | {len(everything)} | {_percentile(everything, 50):.1f}% | "
+        f"{_percentile(everything, 95):.1f}% | {everything[-1]:.1f}% | "
+        f"{_suggested_threshold(everything[-1])}% |",
+        "",
+        "The suggested threshold is the smallest whole 5% step above the worst "
+        "delta observed for that group, so nothing in this sample would have "
+        "been flagged. It is a floor on a defensible threshold, not a "
+        "recommendation on its own: a sample that never saw a bad run suggests "
+        "a number a bad run will cross.",
+        "",
+    ]
+    return lines
+
+
+def _gateable_section(
+    deltas: dict[str, list[float]], unstable: dict[str, set[str]], gate_at: float
+) -> list[str]:
+    # A group can only be gated on if its own noise fits under the gate, so this
+    # is the whole answer to "is anything stable enough for --fail-on-regression".
+    gateable = [
+        group
+        for group in sorted(deltas)
+        if group not in unstable and max(deltas[group]) < gate_at
+    ]
+    lines = [f"### Groups whose spread fits under {gate_at:g}%", ""]
+    if gateable:
+        lines += [f"- `{group}`" for group in gateable]
+        lines += [
+            "",
+            "Fitting under the gate in this sample is a precondition for "
+            "`--fail-on-regression`, not a reason to enable it.",
+            "",
+        ]
+    else:
+        lines += [
+            f"None. No group stayed inside {gate_at:g}% across every pair "
+            "in this sample, so nothing here is a candidate for gating yet.",
+            "",
+        ]
+    return lines
+
+
+def _unstable_section(unstable: dict[str, set[str]]) -> list[str]:
+    if not unstable:
+        return []
+    lines = [
+        "### Arms that appeared or disappeared",
+        "",
+        "These contribute no delta. An arm present in one run and absent "
+        "from the next usually means the runner pool changed instruction "
+        "sets, not that anything regressed — but a group that does this "
+        "cannot be gated on.",
+        "",
+    ]
+    for group in sorted(unstable):
+        lines.extend(f"- `{identifier}`" for identifier in sorted(unstable[group]))
+    lines.append("")
+    return lines
+
+
+def variance(args: argparse.Namespace) -> int:
+    """Report the per-group run-to-run spread across successive baselines.
+
+    Every consecutive pair of baselines contributes one delta per benchmark
+    present in both, which is exactly the quantity `compare` measures a
+    threshold against. Taking the absolute value folds the two directions
+    together on purpose: the threshold is symmetric, and a group that swings
+    -20% between two runs of the same code will swing +20% just as readily.
+    """
+    if len(args.baseline) < 2:
+        print("error: variance needs at least two baselines to form a pair", file=sys.stderr)
+        return 1
+
+    loaded = _load_baselines(args.baseline)
+    if loaded is None:
+        return 1
+
+    deltas, unstable, pairs = _pair_deltas(loaded)
     if not deltas:
         print("error: no benchmark appears in two consecutive baselines", file=sys.stderr)
         return 1
@@ -436,68 +561,9 @@ def variance(args: argparse.Namespace) -> int:
             "",
         ]
 
-    lines += [
-        "| Group | n | Median | p95 | Max | Suggested threshold |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    for group in sorted(deltas):
-        values = sorted(deltas[group])
-        worst = values[-1]
-        lines.append(
-            f"| `{group}` | {len(values)} | {_percentile(values, 50):.1f}% | "
-            f"{_percentile(values, 95):.1f}% | {worst:.1f}% | "
-            f"{_suggested_threshold(worst)}% |"
-        )
-    lines += [
-        f"| **whole suite** | {len(everything)} | {_percentile(everything, 50):.1f}% | "
-        f"{_percentile(everything, 95):.1f}% | {everything[-1]:.1f}% | "
-        f"{_suggested_threshold(everything[-1])}% |",
-        "",
-        "The suggested threshold is the smallest whole 5% step above the worst "
-        "delta observed for that group, so nothing in this sample would have "
-        "been flagged. It is a floor on a defensible threshold, not a "
-        "recommendation on its own: a sample that never saw a bad run suggests "
-        "a number a bad run will cross.",
-        "",
-    ]
-
-    # A group can only be gated on if its own noise fits under the gate, so this
-    # is the whole answer to "is anything stable enough for --fail-on-regression".
-    gateable = [
-        group
-        for group in sorted(deltas)
-        if group not in unstable and max(deltas[group]) < args.gate_at
-    ]
-    lines += [f"### Groups whose spread fits under {args.gate_at:g}%", ""]
-    if gateable:
-        lines += [f"- `{group}`" for group in gateable]
-        lines += [
-            "",
-            "Fitting under the gate in this sample is a precondition for "
-            "`--fail-on-regression`, not a reason to enable it.",
-            "",
-        ]
-    else:
-        lines += [
-            f"None. No group stayed inside {args.gate_at:g}% across every pair "
-            "in this sample, so nothing here is a candidate for gating yet.",
-            "",
-        ]
-
-    if unstable:
-        lines += [
-            "### Arms that appeared or disappeared",
-            "",
-            "These contribute no delta. An arm present in one run and absent "
-            "from the next usually means the runner pool changed instruction "
-            "sets, not that anything regressed — but a group that does this "
-            "cannot be gated on.",
-            "",
-        ]
-        for group in sorted(unstable):
-            for identifier in sorted(unstable[group]):
-                lines.append(f"- `{identifier}`")
-        lines.append("")
+    lines += _variance_rows(deltas, everything)
+    lines += _gateable_section(deltas, unstable, args.gate_at)
+    lines += _unstable_section(unstable)
 
     _write(args.out, lines)
     return 0
@@ -675,6 +741,70 @@ def _repository_slug(repo_root: pathlib.Path) -> str | None:
     return match.group("slug") if match else None
 
 
+def _landed_section(landed: list[str], groups: list[str]) -> tuple[list[str], int]:
+    """The report for dispatch sites that landed after a table's stamp, and
+    how many of its rows they flag."""
+    lines = [
+        f"{len(landed)} dispatch site(s) landed after this table was "
+        "measured: " + ", ".join(f"`{site}`" for site in landed) + ".",
+        "",
+    ]
+    affected = [
+        (group, site)
+        for group in groups
+        for site in landed
+        if _group_matches_site(group, site)
+    ]
+    if affected:
+        lines.append("| Row | Dispatch site that landed after the stamp |")
+        lines.append("| --- | --- |")
+        lines.extend(f"| `{group}` | `{site}` |" for group, site in affected)
+    else:
+        lines.append(
+            "No row of this table is attributed to any of them, so the "
+            "rows it does have still describe the crate."
+        )
+    lines.append("")
+    return lines, len(affected)
+
+
+def _table_staleness(
+    entry: dict, head_sites: list[str], then: list[str] | None
+) -> tuple[list[str], int]:
+    """The report for one stamped table, and how many of its rows are flagged."""
+    commit = entry["commit"]
+    if then is None:
+        return [
+            f"Could not read `{SIMD_SOURCE}` at `{commit}`: neither this "
+            "clone nor the GitHub contents API has that commit. The table "
+            "is unverified rather than clean.",
+            "",
+        ], 0
+
+    landed = [site for site in head_sites if site not in then]
+    retired = [site for site in then if site not in head_sites]
+    if not landed and not retired:
+        return [
+            f"Clean: the same {len(then)} dispatch sites are registered now "
+            "as when this table was measured.",
+            "",
+        ], 0
+
+    lines: list[str] = []
+    if retired:
+        lines.append(
+            "Dispatch sites present at the stamp and gone now: "
+            + ", ".join(f"`{site}`" for site in retired)
+            + "."
+        )
+        lines.append("")
+    flagged = 0
+    if landed:
+        landed_lines, flagged = _landed_section(landed, entry["groups"])
+        lines += landed_lines
+    return lines, flagged
+
+
 def staleness(args: argparse.Namespace) -> int:
     """Report committed baseline rows whose dispatch site postdates the table.
 
@@ -708,55 +838,9 @@ def staleness(args: argparse.Namespace) -> int:
         lines.append(f"### {host} — `{commit}`")
         lines.append("")
         then = _sites_at_commit(commit, repo_root, slug)
-        if then is None:
-            lines.append(
-                f"Could not read `{SIMD_SOURCE}` at `{commit}`: neither this "
-                "clone nor the GitHub contents API has that commit. The table "
-                "is unverified rather than clean."
-            )
-            lines.append("")
-            continue
-
-        landed = [site for site in head_sites if site not in then]
-        retired = [site for site in then if site not in head_sites]
-        if not landed and not retired:
-            lines.append(
-                f"Clean: the same {len(then)} dispatch sites are registered now "
-                "as when this table was measured."
-            )
-            lines.append("")
-            continue
-
-        if retired:
-            lines.append(
-                "Dispatch sites present at the stamp and gone now: "
-                + ", ".join(f"`{site}`" for site in retired)
-                + "."
-            )
-            lines.append("")
-        if landed:
-            lines.append(
-                f"{len(landed)} dispatch site(s) landed after this table was "
-                "measured: " + ", ".join(f"`{site}`" for site in landed) + "."
-            )
-            lines.append("")
-            affected = [
-                (group, site)
-                for group in entry["groups"]
-                for site in landed
-                if _group_matches_site(group, site)
-            ]
-            if affected:
-                flagged += len(affected)
-                lines.append("| Row | Dispatch site that landed after the stamp |")
-                lines.append("| --- | --- |")
-                lines.extend(f"| `{group}` | `{site}` |" for group, site in affected)
-            else:
-                lines.append(
-                    "No row of this table is attributed to any of them, so the "
-                    "rows it does have still describe the crate."
-                )
-            lines.append("")
+        section, count = _table_staleness(entry, head_sites, then)
+        lines += section
+        flagged += count
 
     lines.append(
         f"{flagged} row(s) flagged. A flagged row was measured before the "

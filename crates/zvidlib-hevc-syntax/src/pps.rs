@@ -265,11 +265,14 @@ impl PpsExtensionFlags {
     /// PPS therefore carries an opaque tail starting at the first
     /// body's bit position.
     pub fn has_body(&self) -> bool {
-        self.pps_range_extension_flag
-            || self.pps_multilayer_extension_flag
-            || self.pps_3d_extension_flag
-            || self.pps_scc_extension_flag
-            || self.pps_extension_4bits != 0
+        let any_flag = [
+            self.pps_range_extension_flag,
+            self.pps_multilayer_extension_flag,
+            self.pps_3d_extension_flag,
+            self.pps_scc_extension_flag,
+        ]
+        .contains(&true);
+        any_flag || self.pps_extension_4bits != 0
     }
 
     /// True when the `pps_scc_extension()` body can be decoded in

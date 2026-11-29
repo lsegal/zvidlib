@@ -113,6 +113,40 @@ LEGACY_HASH = re.compile(r"^h[0-9a-f]{16}$")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _is_length_start(trimmed: str, index: int) -> bool:
+    """True if `trimmed[index]` could begin an identifier's length prefix."""
+    if not trimmed[index].isdigit() or trimmed[index] == "0":
+        return False
+    # `B4_` is a backreference to a path already spelled out earlier in the
+    # symbol, not a length-prefixed identifier; reading its base-62 index as
+    # a length produces a fragment of the following component.
+    return not (index and trimmed[index - 1] == "B")
+
+
+def _identifier_at(trimmed: str, index: int) -> tuple[str | None, int]:
+    """Read the length-prefixed identifier at `index`.
+
+    Returns the identifier and the index just past it, or `None` and the
+    next index to try when no identifier starts at `index`.
+    """
+    if not _is_length_start(trimmed, index):
+        return None, index + 1
+    end = index
+    while end < len(trimmed) and trimmed[end].isdigit():
+        end += 1
+    length = int(trimmed[index:end])
+    # v0 separates the length from an identifier that would otherwise start
+    # with a digit or run into it with an underscore, and that underscore is
+    # part of neither. `17__mm256_slli_epi32` is 17 bytes of
+    # `_mm256_slli_epi32`.
+    if trimmed[end : end + 1] == "_":
+        end += 1
+    name = trimmed[end : end + length]
+    if len(name) != length or not IDENTIFIER.match(name):
+        return None, index + 1
+    return name, end + length
+
+
 def readable(symbol: str) -> str:
     """Render `symbol`'s path components as `a::b::c`, or return it unchanged.
 
@@ -125,32 +159,9 @@ def readable(symbol: str) -> str:
     parts = []
     index = 0
     while index < len(trimmed):
-        if not trimmed[index].isdigit() or trimmed[index] == "0":
-            index += 1
-            continue
-        # `B4_` is a backreference to a path already spelled out earlier in the
-        # symbol, not a length-prefixed identifier; reading its base-62 index as
-        # a length produces a fragment of the following component.
-        if index and trimmed[index - 1] == "B":
-            index += 1
-            continue
-        end = index
-        while end < len(trimmed) and trimmed[end].isdigit():
-            end += 1
-        length = int(trimmed[index:end])
-        # v0 separates the length from an identifier that would otherwise start
-        # with a digit or run into it with an underscore, and that underscore is
-        # part of neither. `17__mm256_slli_epi32` is 17 bytes of
-        # `_mm256_slli_epi32`.
-        if trimmed[end : end + 1] == "_":
-            end += 1
-        name = trimmed[end : end + length]
-        if len(name) != length or not IDENTIFIER.match(name):
-            index += 1
-            continue
-        if not LEGACY_HASH.match(name):
+        name, index = _identifier_at(trimmed, index)
+        if name and not LEGACY_HASH.match(name):
             parts.append(name)
-        index = end + length
     if not parts:
         return symbol
     return "::".join(parts)
@@ -181,6 +192,44 @@ def is_outlined_kernel(symbol: str) -> bool:
     return bool(GENERIC_KERNEL_MODULE.search(symbol) and VECTOR_TYPE.search(symbol))
 
 
+def _definition_violation(symbol: str) -> str | None:
+    """The violation a definition of `symbol` represents, if any."""
+    if is_outlined_kernel(symbol):
+        return (
+            f"outlined generic kernel: {readable(symbol)}\n"
+            f"    a kernel the `#[target_feature]` wrapper did not absorb, so its "
+            f"body was compiled at the baseline instruction set"
+        )
+    if is_core_arch(symbol):
+        return (
+            f"out-of-line intrinsic: {readable(symbol)}\n"
+            f"    an intrinsic emitted as a real function instead of an instruction"
+        )
+    return None
+
+
+def _flagged_branch_target(line: str) -> str | None:
+    """The intrinsic or outlined kernel `line` branches to, if it is one."""
+    branch = BRANCH.match(line)
+    if not branch:
+        return None
+    target = _clean(branch.group(2))
+    if is_core_arch(target) or is_outlined_kernel(target):
+        return target
+    return None
+
+
+def _branch_violations(intrinsic_calls: dict[tuple[str, str], int]) -> list[str]:
+    violations = []
+    for (caller, callee), count in sorted(intrinsic_calls.items()):
+        plural = "" if count == 1 else "s"
+        violations.append(
+            f"{readable(caller)}\n"
+            f"    branches to {readable(callee)} {count} time{plural}"
+        )
+    return violations
+
+
 def analyze(lines) -> tuple[list[str], int]:
     """Return (violations, number of `av1_simd` symbols seen).
 
@@ -197,40 +246,23 @@ def analyze(lines) -> tuple[list[str], int]:
 
     for line in lines:
         definition = SYMBOL_DEF.match(line)
-        if definition:
-            symbol = definition.group(1)
-            if symbol.startswith("L"):
-                continue
-            enclosing = symbol
-            if AV1_SIMD.search(symbol):
-                av1_symbols += 1
-            if is_outlined_kernel(symbol):
-                violations.append(
-                    f"outlined generic kernel: {readable(symbol)}\n"
-                    f"    a kernel the `#[target_feature]` wrapper did not absorb, so its "
-                    f"body was compiled at the baseline instruction set"
-                )
-            elif is_core_arch(symbol):
-                violations.append(
-                    f"out-of-line intrinsic: {readable(symbol)}\n"
-                    f"    an intrinsic emitted as a real function instead of an instruction"
-                )
-            continue
-
-        branch = BRANCH.match(line)
-        if branch:
-            target = _clean(branch.group(2))
-            if is_core_arch(target) or is_outlined_kernel(target):
+        if not definition:
+            target = _flagged_branch_target(line)
+            if target:
                 key = (enclosing, target)
                 intrinsic_calls[key] = intrinsic_calls.get(key, 0) + 1
+            continue
+        symbol = definition.group(1)
+        if symbol.startswith("L"):
+            continue
+        enclosing = symbol
+        if AV1_SIMD.search(symbol):
+            av1_symbols += 1
+        violation = _definition_violation(symbol)
+        if violation:
+            violations.append(violation)
 
-    for (caller, callee), count in sorted(intrinsic_calls.items()):
-        plural = "" if count == 1 else "s"
-        violations.append(
-            f"{readable(caller)}\n"
-            f"    branches to {readable(callee)} {count} time{plural}"
-        )
-
+    violations.extend(_branch_violations(intrinsic_calls))
     return violations, av1_symbols
 
 

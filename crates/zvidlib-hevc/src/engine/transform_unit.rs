@@ -263,13 +263,13 @@ pub fn decode_transform_unit(
         // an intra CU whose four MinCb-quadrant
         // intra_chroma_pred_mode[ xP.. ][ yP.. ] values are ALL 4 (the
         // PART_NxN derived-mode case).
+        let derived_chroma = (params.part_mode_2nx2n && params.intra_chroma_pred_mode == 4)
+            || params
+                .intra_chroma_pred_mode_corners
+                .iter()
+                .all(|&m| m == 4);
         let act_gate = params.residual_adaptive_color_transform_enabled_flag
-            && (params.cu_pred_mode == CuPredMode::Inter
-                || (params.part_mode_2nx2n && params.intra_chroma_pred_mode == 4)
-                || params
-                    .intra_chroma_pred_mode_corners
-                    .iter()
-                    .all(|&m| m == 4));
+            && (params.cu_pred_mode == CuPredMode::Inter || derived_chroma);
         tu.tu_residual_act_flag = if act_gate {
             decode_tu_residual_act_flag(engine, &mut ctx.tu_residual_act_flag[0])?
         } else {

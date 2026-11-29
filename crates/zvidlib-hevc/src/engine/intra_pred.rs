@@ -468,13 +468,13 @@ fn filter_reference_samples_with_isa(
     }
 
     // biIntFlag (equations 8-36..8-40 gate).
-    let bi_int = strong_intra_smoothing_enabled
-        && cidx.is_luma()
-        && n == 32
-        && (p.top(-1) + p.top(2 * n as i32 - 1) - 2 * p.top(n as i32 - 1)).abs()
-            < (1i32 << (bit_depth_luma - 5))
-        && (p.left(-1) + p.left(2 * n as i32 - 1) - 2 * p.left(n as i32 - 1)).abs()
-            < (1i32 << (bit_depth_luma - 5));
+    let bi_int = strong_intra_smoothing_enabled && cidx.is_luma() && n == 32 && {
+        let threshold = 1i32 << (bit_depth_luma - 5);
+        let (first, last, mid) = (-1, 2 * n as i32 - 1, n as i32 - 1);
+        let flat = |a: i32, b: i32, c: i32| (a + b - 2 * c).abs() < threshold;
+        flat(p.top(first), p.top(last), p.top(mid))
+            && flat(p.left(first), p.left(last), p.left(mid))
+    };
 
     let len = 2 * n;
     let mut left = vec![0i32; len];

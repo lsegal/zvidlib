@@ -664,11 +664,14 @@ impl SpsExtensionFlags {
     /// SPS therefore carries an opaque tail starting at the first
     /// body's bit position.
     pub fn has_body(&self) -> bool {
-        self.sps_range_extension_flag
-            || self.sps_multilayer_extension_flag
-            || self.sps_3d_extension_flag
-            || self.sps_scc_extension_flag
-            || self.sps_extension_4bits != 0
+        let any_flag = [
+            self.sps_range_extension_flag,
+            self.sps_multilayer_extension_flag,
+            self.sps_3d_extension_flag,
+            self.sps_scc_extension_flag,
+        ]
+        .contains(&true);
+        any_flag || self.sps_extension_4bits != 0
     }
 
     /// True when the `sps_scc_extension()` body can be decoded in

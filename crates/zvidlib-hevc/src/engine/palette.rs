@@ -542,11 +542,20 @@ pub fn decode_palette_coding(
                     continue;
                 }
                 // §7.3.8.13 per-component sample-presence gate.
+                let (x_even, y_even) = (x_c % 2 == 0, y_c % 2 == 0);
                 let present = c == 0
-                    || (x_c % 2 == 0 && y_c % 2 == 0 && params.chroma_array_type == 1)
-                    || (x_c % 2 == 0 && !transpose && params.chroma_array_type == 2)
-                    || (y_c % 2 == 0 && transpose && params.chroma_array_type == 2)
-                    || params.chroma_array_type == 3;
+                    || match params.chroma_array_type {
+                        1 => x_even && y_even,
+                        2 => {
+                            if transpose {
+                                y_even
+                            } else {
+                                x_even
+                            }
+                        }
+                        3 => true,
+                        _ => false,
+                    };
                 if present {
                     let v =
                         decode_palette_escape_val(engine, params.cu_transquant_bypass_flag, bd)?;

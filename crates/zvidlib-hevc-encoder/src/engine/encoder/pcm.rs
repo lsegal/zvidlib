@@ -808,15 +808,10 @@ fn encode_au(
     // bootstrap's scope).
     if let Some((cols, rows)) = opts.tiles {
         let sao = opts.sao_luma_band || opts.sao_luma_eo_vertical;
-        if cols == 0
-            || rows == 0
-            || cols * rows < 2
-            || cols as usize > width / CTB
-            || rows as usize > height / CTB
-            || segments != 1
-            || !opts.independent_slices.is_empty()
-            || sao
-        {
+        let too_few_tiles = cols == 0 || rows == 0 || cols * rows < 2;
+        let grid_too_fine = cols as usize > width / CTB || rows as usize > height / CTB;
+        let unsupported_layout = segments != 1 || !opts.independent_slices.is_empty() || sao;
+        if too_few_tiles || grid_too_fine || unsupported_layout {
             return Err(PcmEncodeError::BadDimensions { width, height });
         }
     }

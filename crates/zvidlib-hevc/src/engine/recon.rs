@@ -333,11 +333,8 @@ fn gather_reference_samples(
         Plane::Cb | Plane::Cr => sub_wh_c(pic.chroma_array_type()),
     };
     let avail = |x: i64, y: i64| -> bool {
-        x >= 0
-            && y >= 0
-            && (x as usize) < pw
-            && (y as usize) < ph
-            && ctx.ref_sample_available(xb, yb, x, y, sub_w, sub_h)
+        let inside = x >= 0 && y >= 0 && (x as usize) < pw && (y as usize) < ph;
+        inside && ctx.ref_sample_available(xb, yb, x, y, sub_w, sub_h)
     };
     let read = |x: i64, y: i64| -> (i32, bool) {
         if avail(x, y) {
