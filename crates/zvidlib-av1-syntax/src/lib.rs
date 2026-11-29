@@ -11,6 +11,11 @@
 
 use zvidlib_core::{Error, ErrorKind, Limits, Result};
 
+#[doc(hidden)]
+pub mod film_grain;
+#[doc(hidden)]
+pub mod intra_edge;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Av1SyntaxSupport {

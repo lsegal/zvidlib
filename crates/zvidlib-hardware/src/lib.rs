@@ -19,6 +19,12 @@ pub mod annexb;
 ))]
 #[doc(hidden)]
 pub mod avc;
+// The worker-thread request shared by the NVDEC and Media Foundation decoders.
+#[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
+mod decode_worker;
+// Annex B reframing of HEVC access units for NVDEC and Media Foundation.
+#[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
+mod hevc_annexb;
 #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
 #[doc(hidden)]
 pub mod nvdec;

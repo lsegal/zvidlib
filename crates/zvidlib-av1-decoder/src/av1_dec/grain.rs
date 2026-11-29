@@ -2,7 +2,7 @@
 //! picture after decoding.
 
 use super::header::FilmGrainParams;
-use super::tables::GAUSSIAN_SEQUENCE;
+use zvidlib_av1_syntax::film_grain::GAUSSIAN_SEQUENCE;
 
 #[inline(always)]
 fn round2(x: i32, n: u32) -> i32 {

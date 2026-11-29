@@ -1296,6 +1296,10 @@ fn copy_nv12_to_rgba(
     )
 }
 
+fn frame_size(dimensions: VideoDimensions) -> u64 {
+    (u64::from(dimensions.width) << 32) | u64::from(dimensions.height)
+}
+
 fn check_canceled(cancellation: &CancellationToken) -> Result<()> {
     if cancellation.is_canceled() {
         Err(Error::new(ErrorKind::Canceled, "codec operation canceled"))
