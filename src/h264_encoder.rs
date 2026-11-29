@@ -30,15 +30,16 @@ use crate::{
 /// zvidlib's own pure-Rust encoder (`zvidlib-h264-encoder`) is the last
 /// fallback: `Prefer` uses it where no platform encoder takes a configuration,
 /// as on Linux, and `Avoid` uses it first. It takes
-/// [`CodecProfile::H264Baseline`], for a Constrained Baseline stream, and
-/// [`CodecProfile::H264Main`], for a Main stream with two B-frames between
-/// anchor frames, with limited-range `Rgba8` or `Bgra8` input at even
-/// dimensions, and besides the target-bitrate forms it takes an empty
-/// configuration (QP 26) or one byte of fixed QP from 0 to 51. Main samples
-/// come in decoding order, with DTS counting up from zero and each frame's own
-/// PTS, so an MP4 track records signed composition offsets and still starts at
-/// zero; the encoder holds up to two frames until the frame they predict from
-/// is encoded or [`VideoEncoder::finish`] is called.
+/// [`CodecProfile::H264Baseline`], which it writes as Constrained Baseline
+/// with CAVLC, and [`CodecProfile::H264Main`], which it writes with CABAC and
+/// two B-frames between anchor frames, but not [`CodecProfile::H264High`],
+/// with limited-range `Rgba8` or `Bgra8` input at even dimensions, and
+/// besides the target-bitrate forms it takes an empty configuration (QP 26)
+/// or one byte of fixed QP from 0 to 51. Main samples come in decoding order,
+/// with DTS counting up from zero and each frame's own PTS, so an MP4 track
+/// records signed composition offsets and still starts at zero; the encoder
+/// holds up to two frames until the frame they predict from is encoded or
+/// [`VideoEncoder::finish`] is called.
 /// `Avoid` falls back to Windows' software Media Foundation encoder for what
 /// the pure-Rust encoder does not take. Where nothing accepts a
 /// configuration, `Require` reports [`CodecSupport::HardwareUnavailable`] and

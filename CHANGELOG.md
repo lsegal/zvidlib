@@ -4,7 +4,14 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
-- The pure-Rust H.264 encoder now writes Main profile streams with B-frames (issue #747). `native_h264_video_encoder_factory`'s software fallback takes `CodecProfile::H264Main`, so `put(n)` with `Codec::H264`, `CodecProfile::H264Main` and `HardwarePreference::Avoid` (or `Prefer` where no platform encoder takes it, as on Linux) writes an MP4 with two B-frames between each pair of anchor frames, which reach a higher quality than P frames alone at the same bit rate. Samples come out in decoding order with each frame's own presentation time, so the MP4 track records composition offsets and still starts at zero with the audio aligned; FFmpeg and QuickTime show the frames in order. The encoder holds up to two frames until the frame after them is encoded, so `encode` can return no samples or several, and `finish` returns any still held. Baseline output is unchanged, and Windows now falls back to Media Foundation's software encoder under `Avoid` only for High.
+- The pure-Rust H.264 encoder's Main profile streams now have B-frames (issue #747). With `CodecProfile::H264Main`, `native_h264_video_encoder_factory`'s software encoder puts two B-frames between each pair of anchor frames. At the same bit rate they reach a higher quality than P frames alone, by about 0.6 to 1.2 dB PSNR on the tests' moving content. Samples come out in decoding order with each frame's own presentation time, so `put(n)` writes an MP4 track that records composition offsets and still starts at zero with the audio aligned; FFmpeg and QuickTime show the frames in order. The encoder holds up to two frames until the frame after them is encoded, so `encode` can return no samples or several, and `finish` returns any still held. Baseline streams are unchanged.
+
+## 0.5.12 - 2026-11-28
+
+## 0.5.11 - 2026-11-28
+
+- The pure-Rust H.264 encoder now writes Main profile streams with CABAC entropy coding (issue #746). `native_h264_video_encoder_factory` takes `CodecProfile::H264Main` in its software fallback and, for it, codes the same pictures as for `H264Baseline` with CABAC instead of CAVLC, so the stream is 14 to 20% smaller at the same quality. `H264Baseline` still writes Constrained Baseline with CAVLC. Under `HardwarePreference::Avoid`, Windows now encodes Main with the pure-Rust encoder rather than Media Foundation's software encoder, which it still uses for High.
+- The README shows Qlty's maintainability and code coverage badges under its title, each linking to the project's Qlty page (issue #753).
 
 ## 0.5.10 - 2026-11-28
 

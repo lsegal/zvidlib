@@ -41,11 +41,12 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// `avc1` track. Frames are converted to YCbCr with the BT.601 matrix, which
 /// the stream signals.
 ///
-/// Baseline configurations get a Constrained Baseline stream, which every
-/// H.264 decoder plays, coded in the order frames are given, so every
-/// sample's decode and presentation times are equal. Main configurations get
-/// a Main stream with two B pictures between consecutive anchor (I or P)
-/// pictures: each anchor is coded before the B pictures shown ahead of it,
+/// Baseline configurations get a Constrained Baseline stream with CAVLC
+/// entropy coding, which every H.264 decoder plays, coded in the order frames
+/// are given, so every sample's decode and presentation times are equal.
+/// Main configurations get a Main stream entropy coded with CABAC, which
+/// costs fewer bits at the same quality, with two B pictures between
+/// consecutive anchor (I or P) pictures: each anchor is coded before the B pictures shown ahead of it,
 /// so samples come out in decoding order. Their decode times count up one
 /// frame duration a sample from zero and their presentation times are the
 /// input frames' own, so the MP4 muxer writes a `ctts` box of signed
@@ -53,8 +54,8 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// audio. A Main encoder holds up to two frames back until the anchor after
 /// them arrives, a key frame starts, or [`VideoEncoder::finish`].
 ///
-/// It is a dependency-free, pure-Rust implementation: CAVLC entropy coding,
-/// IDR key frames of Intra16x16 macroblocks, P pictures predicted from the
+/// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
+/// coding, IDR key frames of Intra16x16 macroblocks, P pictures predicted from the
 /// previous anchor, and B pictures predicted from the anchors either side,
 /// with skipped macroblocks, spatial direct prediction, 16x16 partitions with
 /// quarter-sample motion compensation from either anchor or both, and intra
@@ -253,7 +254,8 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 frames_per_second,
                 target,
             ),
-            main,
+            cabac: main,
+            b_pictures: main,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -271,7 +273,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             next_index: 0,
             next_decode: 0,
             finished: false,
-            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main),
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main),
             main,
             pending: Vec::new(),
             rate,
@@ -756,6 +758,25 @@ mod tests {
             .filter_map(|(i, s)| s.is_sync.then_some(i))
             .collect();
         assert_eq!(keys, [0, 7, 14]);
+    }
+
+    #[test]
+    fn the_main_profile_declares_main_and_spends_fewer_bits() {
+        let baseline = configuration(64, 48, vec![26]);
+        let mut main = baseline.clone();
+        main.profile = CodecProfile::H264Main;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&main, &Limits::default())
+            .unwrap();
+        assert_eq!(&encoder.config().decoder_config[8..11], &[1, 77, 0x40]);
+        let size = |config: &VideoEncoderConfig| -> usize {
+            encode_all(config, 10, false, false)
+                .iter()
+                .map(|s| s.data.len())
+                .sum()
+        };
+        let (cavlc, cabac) = (size(&baseline), size(&main));
+        assert!(cabac < cavlc, "CABAC {cabac} bytes, CAVLC {cavlc}");
     }
 
     #[test]

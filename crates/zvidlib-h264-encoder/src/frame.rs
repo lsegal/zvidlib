@@ -4,14 +4,16 @@
 //! macroblocks; anchor pictures after them are P pictures predicted from the
 //! previous anchor, whose macroblocks are skipped, coded as one 16x16
 //! partition with a quarter-sample motion vector, or intra coded where that is
-//! cheaper. In a Main stream, B pictures between two anchors predict from
-//! both: their macroblocks are skipped or coded with spatial direct
-//! prediction, as one 16x16 partition from either anchor or the average of
-//! both, or intra. B pictures are not references. Once every macroblock is
-//! coded, the in-loop deblocking filter runs over the reconstruction, which
-//! is then exactly the decoder's output and what later pictures predict from.
+//! cheaper. With B pictures, those between two anchors predict from both:
+//! their macroblocks are skipped or coded with spatial direct prediction, as
+//! one 16x16 partition from either anchor or the average of both, or intra.
+//! B pictures are not references. Once every macroblock is coded, the in-loop
+//! deblocking filter runs over the reconstruction, which is then exactly the
+//! decoder's output and what later pictures predict from. The slice data is
+//! entropy coded with CAVLC or, for Main profile streams, CABAC.
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
+use crate::cabac::{BlockCat, CabacWriter, MbTypeSuffix, cabac_zero_words, ctx};
 use crate::cavlc::write_block;
 use crate::deblock::{MbEdgeInfo, deblock_picture};
 use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
@@ -51,8 +53,22 @@ const MV_LIMIT: i32 = 255;
 #[derive(Clone, Copy, Debug, Default)]
 struct MbState {
     intra: bool,
+    skip: bool,
+    /// B_Direct_16x16, which a B slice's first `mb_type` bin counts like a
+    /// skipped macroblock.
+    direct: bool,
     /// The inter prediction of a macroblock that is not intra.
     motion: Motion,
+    /// Magnitudes of each list's coded motion vector difference, zero for
+    /// skipped, direct and intra macroblocks and for a list not used.
+    mvd: [(u32, u32); 2],
+    /// `coded_block_pattern`: luma 8x8 bits, then the chroma value << 4.
+    cbp: u8,
+    /// `intra_chroma_pred_mode` of an intra macroblock.
+    chroma_mode: u8,
+    /// Which DC blocks have nonzero levels: luma (bit 0), Cb (bit 1) and Cr
+    /// (bit 2).
+    coded_dc: u8,
     /// `TotalCoeff` of each 4x4 luma block, in raster order of the blocks.
     luma: [u8; 16],
     /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order.
@@ -78,6 +94,27 @@ struct ChromaResidual {
     ac: [[[i32; 16]; 4]; 2],
     cbp: u8,
     recon: [[u8; 64]; 2],
+}
+
+/// A residual block of the current macroblock, for its neighbor-dependent
+/// entropy coding.
+#[derive(Clone, Copy)]
+enum Block {
+    LumaDc,
+    /// The 4x4 luma block at `(bx, by)`, Intra16x16 AC when `ac`.
+    Luma {
+        bx: usize,
+        by: usize,
+        ac: bool,
+    },
+    ChromaDc {
+        component: usize,
+    },
+    ChromaAc {
+        component: usize,
+        bx: usize,
+        by: usize,
+    },
 }
 
 /// Which lists an inter macroblock predicts from, list 0 (the previous
@@ -136,9 +173,9 @@ struct Anchor {
 pub(crate) struct FrameEncoder {
     mb_width: usize,
     mb_height: usize,
-    /// Whether the stream is Main, whose slices carry their output order and
-    /// whose B pictures predict from the two latest anchors.
-    main: bool,
+    /// Whether the stream has B pictures, whose slices carry their output
+    /// order and predict from the two latest anchors.
+    b_pictures: bool,
     /// The anchor before `latest`, kept for B pictures.
     previous: Option<Anchor>,
     latest: Option<Anchor>,
@@ -146,6 +183,8 @@ pub(crate) struct FrameEncoder {
     idr_pic_id: u32,
     /// The input index of the last IDR picture, where output order restarts.
     idr_index: u64,
+    /// Whether slices are CABAC coded, as the picture parameter set signals.
+    cabac: bool,
     /// Whether the in-loop deblocking filter is on; tests compare against
     /// pictures coded without it.
     deblocking: bool,
@@ -154,16 +193,17 @@ pub(crate) struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    pub(crate) fn new(mb_width: usize, mb_height: usize, main: bool) -> Self {
+    pub(crate) fn new(mb_width: usize, mb_height: usize, cabac: bool, b_pictures: bool) -> Self {
         Self {
             mb_width,
             mb_height,
-            main,
+            b_pictures,
             previous: None,
             latest: None,
             frame_num: 0,
             idr_pic_id: 0,
             idr_index: 0,
+            cabac,
             deblocking: true,
             #[cfg(test)]
             reconstruction: None,
@@ -186,8 +226,8 @@ impl FrameEncoder {
     /// Codes `source`, input frame `index`, as one slice NAL unit at quantizer
     /// `qp`, returning the unit and the type it was coded as: `kind`, except
     /// that a picture with no anchor to predict from is an IDR picture, and a
-    /// B picture with only one anchor a P picture. B pictures are for Main
-    /// streams only.
+    /// B picture with only one anchor, or in a stream without B pictures, a P
+    /// picture.
     pub(crate) fn encode(
         &mut self,
         source: &Picture,
@@ -197,10 +237,11 @@ impl FrameEncoder {
     ) -> (Vec<u8>, PictureType) {
         let kind = match kind {
             _ if self.latest.is_none() => PictureType::Idr,
-            PictureType::B if self.previous.is_none() || !self.main => PictureType::P,
+            PictureType::B if self.previous.is_none() || !self.b_pictures => PictureType::P,
             kind => kind,
         };
-        if kind == PictureType::Idr {
+        let idr = kind == PictureType::Idr;
+        if idr {
             self.frame_num = 0;
             self.idr_index = index;
             self.previous = None;
@@ -224,8 +265,9 @@ impl FrameEncoder {
             qp,
             lambda: lambda(qp),
             writer: BitWriter::new(),
+            cabac: self.cabac.then(|| CabacWriter::new(qp, idr)),
         };
-        let poc_lsb = self.main.then(|| {
+        let poc_lsb = self.b_pictures.then(|| {
             let order = 2 * (index - self.idr_index);
             (order % (1 << LOG2_MAX_POC_LSB)) as u32
         });
@@ -233,8 +275,9 @@ impl FrameEncoder {
         picture.slice_data();
         let PictureCoder {
             mut recon,
+            mut writer,
+            cabac,
             states,
-            writer,
             ..
         } = picture;
         if self.deblocking {
@@ -254,12 +297,30 @@ impl FrameEncoder {
             PictureType::P => (NalType::NonIdrSlice, 3),
             PictureType::B => (NalType::NonIdrSlice, 0),
         };
-        let nal = nal_unit(nal_type, ref_idc, &writer.finish_rbsp());
+        let nal = match cabac {
+            None => nal_unit(nal_type, ref_idc, &writer.finish_rbsp()),
+            Some(cabac) => {
+                writer.align_with_ones();
+                let mut rbsp = writer.finish_aligned();
+                let (data, bins) = cabac.finish();
+                rbsp.extend_from_slice(&data);
+                let mut nal = nal_unit(nal_type, ref_idc, &rbsp);
+                let macroblocks = (self.mb_width * self.mb_height) as u64;
+                let words = cabac_zero_words(bins, nal.len() as u64, macroblocks);
+                if words > 0 {
+                    rbsp.resize(rbsp.len() + 2 * words as usize, 0);
+                    nal = nal_unit(nal_type, ref_idc, &rbsp);
+                    // A NAL unit never ends in a zero byte (section 7.4.1).
+                    nal.push(3);
+                }
+                nal
+            }
+        };
         #[cfg(test)]
         {
             self.reconstruction = Some(recon.clone());
         }
-        if kind == PictureType::Idr {
+        if idr {
             self.idr_pic_id = (self.idr_pic_id + 1) % 2;
         }
         if kind != PictureType::B {
@@ -272,7 +333,7 @@ impl FrameEncoder {
                 states,
             };
             let latest = self.latest.replace(anchor);
-            self.previous = if self.main { latest } else { None };
+            self.previous = if self.b_pictures { latest } else { None };
         }
         (nal, kind)
     }
@@ -494,12 +555,15 @@ struct PictureCoder<'a> {
     mb_height: usize,
     qp: u8,
     lambda: u32,
+    /// The slice header, and the slice data when it is CAVLC coded.
     writer: BitWriter,
+    /// The slice data when it is CABAC coded.
+    cabac: Option<CabacWriter>,
 }
 
 impl PictureCoder<'_> {
-    /// Writes the slice header; `poc_lsb` is `pic_order_cnt_lsb` in a Main
-    /// stream and `None` in a Constrained Baseline one.
+    /// Writes the slice header; `poc_lsb` is `pic_order_cnt_lsb` in a stream
+    /// with B pictures and `None` in one without.
     fn slice_header(
         &mut self,
         frame_num: u32,
@@ -508,6 +572,7 @@ impl PictureCoder<'_> {
         deblocking: bool,
     ) {
         let kind = self.kind;
+        let cabac = self.cabac.is_some();
         let w = &mut self.writer;
         w.ue(0); // first_mb_in_slice
         // slice_type: I, P or B, every slice alike.
@@ -544,6 +609,9 @@ impl PictureCoder<'_> {
             }
             // A non-reference picture has no dec_ref_pic_marking.
             PictureType::B => {}
+        }
+        if cabac && kind != PictureType::Idr {
+            w.ue(0); // cabac_init_idc
         }
         w.se(i32::from(self.qp) - 26); // slice_qp_delta
         if deblocking {
@@ -663,34 +731,62 @@ impl PictureCoder<'_> {
         let mut skip_run = 0;
         for mby in 0..self.mb_height {
             for mbx in 0..self.mb_width {
-                if self.kind == PictureType::Idr {
-                    self.code_intra_mb(mbx, mby);
-                    continue;
-                }
-                match self.choose(mbx, mby) {
-                    MbChoice::Skip(motion) => {
-                        self.code_skip_mb(mbx, mby, motion);
+                if self.kind != PictureType::Idr {
+                    let choice = self.choose(mbx, mby);
+                    let skip = matches!(choice, MbChoice::Skip(_));
+                    if self.cabac.is_some() {
+                        let inc = self.neighbor_count(mbx, mby, |s| !s.skip);
+                        let offset = if self.kind == PictureType::B {
+                            ctx::MB_SKIP_B
+                        } else {
+                            ctx::MB_SKIP_P
+                        };
+                        self.cabac_writer().decision(offset + inc, skip);
+                    } else if skip {
                         skip_run += 1;
-                    }
-                    choice => {
+                    } else {
                         self.writer.ue(skip_run);
                         skip_run = 0;
-                        match choice {
-                            MbChoice::Inter { mb_type, motion } => {
-                                self.code_inter_mb(mbx, mby, mb_type, motion);
-                            }
-                            MbChoice::Intra { mode } => {
-                                self.code_intra_mb_with(mbx, mby, mode);
-                            }
-                            MbChoice::Skip(_) => unreachable!(),
-                        }
                     }
+                    match choice {
+                        MbChoice::Skip(motion) => self.code_skip_mb(mbx, mby, motion),
+                        MbChoice::Inter { mb_type, motion } => {
+                            self.code_inter_mb(mbx, mby, mb_type, motion);
+                        }
+                        MbChoice::Intra { mode } => self.code_intra_mb_with(mbx, mby, mode),
+                    }
+                } else {
+                    self.code_intra_mb(mbx, mby);
+                }
+                if let Some(cabac) = &mut self.cabac {
+                    let last = mby + 1 == self.mb_height && mbx + 1 == self.mb_width;
+                    cabac.terminate(last); // end_of_slice_flag
                 }
             }
         }
         if skip_run > 0 {
             self.writer.ue(skip_run);
         }
+    }
+
+    fn cabac_writer(&mut self) -> &mut CabacWriter {
+        self.cabac.as_mut().expect("the slice is CABAC coded")
+    }
+
+    /// How many of the left and top neighbors are available and satisfy
+    /// `condition`: the `ctxIdxInc` of several macroblock-level flags.
+    fn neighbor_count(
+        &self,
+        mbx: usize,
+        mby: usize,
+        condition: impl Fn(&MbState) -> bool,
+    ) -> usize {
+        let (x, y) = (mbx as isize, mby as isize);
+        [self.state(x - 1, y), self.state(x, y - 1)]
+            .into_iter()
+            .flatten()
+            .filter(|s| condition(s))
+            .count()
     }
 
     fn source_luma(&self, mbx: usize, mby: usize) -> [u8; 256] {
@@ -982,15 +1078,23 @@ impl PictureCoder<'_> {
     fn code_skip_mb(&mut self, mbx: usize, mby: usize, motion: Motion) {
         let (luma, chroma) = self.inter_prediction(mbx, mby, motion);
         let state = MbState {
-            intra: false,
+            skip: true,
             motion,
             ..MbState::default()
         };
         self.store(mbx, mby, &luma, &chroma, state);
     }
 
-    /// The predicted `TotalCoeff` of the luma block at `(bx, by)`.
-    fn luma_nc(&self, current: &MbState, mbx: usize, mby: usize, bx: usize, by: usize) -> u32 {
+    /// The coefficient counts of the left and top neighbors of the luma
+    /// block at `(bx, by)`, `None` where they are outside the picture.
+    fn luma_neighbors(
+        &self,
+        current: &MbState,
+        mbx: usize,
+        mby: usize,
+        bx: usize,
+        by: usize,
+    ) -> (Option<u8>, Option<u8>) {
         let (x, y) = (mbx as isize, mby as isize);
         let left = if bx > 0 {
             Some(current.luma[by * 4 + bx - 1])
@@ -1002,10 +1106,11 @@ impl PictureCoder<'_> {
         } else {
             self.state(x, y - 1).map(|s| s.luma[12 + bx])
         };
-        combine_nc(left, top)
+        (left, top)
     }
 
-    fn chroma_nc(
+    /// The same for the chroma AC block at `(bx, by)` of `component`.
+    fn chroma_neighbors(
         &self,
         current: &MbState,
         component: usize,
@@ -1013,7 +1118,7 @@ impl PictureCoder<'_> {
         mby: usize,
         bx: usize,
         by: usize,
-    ) -> u32 {
+    ) -> (Option<u8>, Option<u8>) {
         let (x, y) = (mbx as isize, mby as isize);
         let left = if bx > 0 {
             Some(current.chroma[component][by * 2])
@@ -1026,7 +1131,63 @@ impl PictureCoder<'_> {
         } else {
             self.state(x, y - 1).map(|s| s.chroma[component][2 + bx])
         };
-        combine_nc(left, top)
+        (left, top)
+    }
+
+    /// Writes `block`'s levels `scan`, in scan order, returning its number of
+    /// nonzero levels. CAVLC predicts the coefficient token from the
+    /// neighbors' counts (section 9.2.1); CABAC selects `coded_block_flag`'s
+    /// context from whether they have nonzero levels (section 9.3.3.1.1.9).
+    fn write_residual(
+        &mut self,
+        block: Block,
+        current: &MbState,
+        mbx: usize,
+        mby: usize,
+        scan: &[i32],
+    ) -> u8 {
+        let (x, y) = (mbx as isize, mby as isize);
+        let dc_neighbors = |bit: u8| {
+            let flag = |s: &MbState| u8::from(s.coded_dc & bit != 0);
+            (
+                self.state(x - 1, y).map(flag),
+                self.state(x, y - 1).map(flag),
+            )
+        };
+        let (cat, (left, top)) = match block {
+            Block::LumaDc if self.cabac.is_some() => (BlockCat::LumaDc, dc_neighbors(1)),
+            // CAVLC predicts the DC block from block 0's neighbors.
+            Block::LumaDc => (
+                BlockCat::LumaDc,
+                self.luma_neighbors(current, mbx, mby, 0, 0),
+            ),
+            Block::Luma { bx, by, ac } => (
+                if ac {
+                    BlockCat::LumaAc
+                } else {
+                    BlockCat::Luma4x4
+                },
+                self.luma_neighbors(current, mbx, mby, bx, by),
+            ),
+            Block::ChromaDc { component } => (BlockCat::ChromaDc, dc_neighbors(2 << component)),
+            Block::ChromaAc { component, bx, by } => (
+                BlockCat::ChromaAc,
+                self.chroma_neighbors(current, component, mbx, mby, bx, by),
+            ),
+        };
+        let intra = current.intra;
+        match &mut self.cabac {
+            None => {
+                let nc = (cat != BlockCat::ChromaDc).then(|| combine_nc(left, top));
+                write_block(&mut self.writer, scan, nc)
+            }
+            Some(cabac) => {
+                // A neighbor outside the picture counts as coded for an intra
+                // macroblock and as empty for an inter one.
+                let flag = |n: Option<u8>| usize::from(n.map_or(intra, |count| count != 0));
+                cabac.residual_block(cat, flag(left) + 2 * flag(top), scan)
+            }
+        }
     }
 
     fn write_chroma(
@@ -1039,16 +1200,20 @@ impl PictureCoder<'_> {
         if residual.cbp == 0 {
             return;
         }
-        for dc in &residual.dc {
-            write_block(&mut self.writer, dc, None);
+        for (component, dc) in residual.dc.iter().enumerate() {
+            if self.write_residual(Block::ChromaDc { component }, state, mbx, mby, dc) != 0 {
+                state.coded_dc |= 2 << component;
+            }
         }
         if residual.cbp == 2 {
             for component in 0..2 {
                 for index in 0..4 {
-                    let nc = self.chroma_nc(state, component, mbx, mby, index % 2, index / 2);
+                    let (bx, by) = (index % 2, index / 2);
                     let block = &residual.ac[component][index];
                     let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
-                    state.chroma[component][index] = write_block(&mut self.writer, &scan, Some(nc));
+                    let block = Block::ChromaAc { component, bx, by };
+                    state.chroma[component][index] =
+                        self.write_residual(block, state, mbx, mby, &scan);
                 }
             }
         }
@@ -1092,33 +1257,64 @@ impl PictureCoder<'_> {
             true,
         );
 
-        let mb_type =
-            1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
-        // Intra types follow the 5 inter types of a P slice and the 23 of a B
-        // slice.
-        self.writer.ue(mb_type
-            + match self.kind {
-                PictureType::Idr => 0,
-                PictureType::P => 5,
-                PictureType::B => 23,
-            });
-        self.writer.ue(chroma_mode as u32);
-        self.writer.se(0); // mb_qp_delta
+        let kind = self.kind;
+        if self.cabac.is_some() {
+            // Every macroblock is Intra16x16, so every available neighbor
+            // counts towards an I slice's first mb_type bin, and coded intra
+            // neighbors with a nonzero chroma mode towards the chroma mode's.
+            // A B slice's first prefix bin counts the neighbors that are
+            // neither B_Skip nor B_Direct_16x16.
+            let type_inc = match kind {
+                PictureType::B => self.neighbor_count(mbx, mby, |s| !s.skip && !s.direct),
+                _ => self.neighbor_count(mbx, mby, |_| true),
+            };
+            let chroma_inc = self.neighbor_count(mbx, mby, |s| s.intra && s.chroma_mode != 0);
+            let cabac = self.cabac_writer();
+            let suffix = match kind {
+                PictureType::Idr => MbTypeSuffix::I(type_inc),
+                PictureType::P => {
+                    cabac.decision(ctx::MB_TYPE_P, true); // the intra prefix
+                    MbTypeSuffix::P
+                }
+                PictureType::B => {
+                    cabac.b_mb_type(type_inc, &B_INTRA_PREFIX);
+                    MbTypeSuffix::B
+                }
+            };
+            cabac.intra16_mb_type(suffix, mode as u8, chroma.cbp, luma.cbp != 0);
+            cabac.intra_chroma_pred_mode(chroma_inc, chroma_mode as u8);
+            cabac.zero_mb_qp_delta();
+        } else {
+            let mb_type =
+                1 + mode as u32 + 4 * u32::from(chroma.cbp) + if luma.cbp != 0 { 12 } else { 0 };
+            // Intra types follow the 5 inter types of a P slice and the 23 of
+            // a B slice.
+            self.writer.ue(mb_type
+                + match kind {
+                    PictureType::Idr => 0,
+                    PictureType::P => 5,
+                    PictureType::B => 23,
+                });
+            self.writer.ue(chroma_mode as u32);
+            self.writer.se(0); // mb_qp_delta
+        }
         let mut state = MbState {
             intra: true,
+            cbp: luma.cbp | (chroma.cbp << 4),
+            chroma_mode: chroma_mode as u8,
             ..MbState::default()
         };
-        // The DC block predicts its count from block 0's neighbors, and its
-        // own count is not one any neighbor predicts from.
-        let nc = self.luma_nc(&state, mbx, mby, 0, 0);
+        // The DC block's own count is not one any neighbor predicts from.
         let scan: [i32; 16] = std::array::from_fn(|k| luma.dc[ZIGZAG_4X4[k]]);
-        write_block(&mut self.writer, &scan, Some(nc));
+        if self.write_residual(Block::LumaDc, &state, mbx, mby, &scan) != 0 {
+            state.coded_dc |= 1;
+        }
         if luma.cbp != 0 {
             for &(bx, by) in &LUMA_BLOCK_XY {
-                let nc = self.luma_nc(&state, mbx, mby, bx, by);
                 let block = &luma.blocks[by * 4 + bx];
                 let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
-                state.luma[by * 4 + bx] = write_block(&mut self.writer, &scan, Some(nc));
+                let block = Block::Luma { bx, by, ac: true };
+                state.luma[by * 4 + bx] = self.write_residual(block, &state, mbx, mby, &scan);
             }
         }
         self.write_chroma(&chroma, &mut state, mbx, mby);
@@ -1136,43 +1332,152 @@ impl PictureCoder<'_> {
             self.qp,
             false,
         );
-        self.writer.ue(mb_type);
-        // B_Direct_16x16 infers its motion; the others send each list's
+        // B_Direct_16x16 infers its motion; the others send each used list's
         // vector difference, list 0 first.
         let direct = self.kind == PictureType::B && mb_type == 0;
+        let mut mvds: [Option<(i32, i32)>; 2] = [None; 2];
         if !direct {
-            for list in 0..2 {
+            for (list, mvd) in mvds.iter_mut().enumerate() {
                 if motion.uses[list] {
                     let predictor = self.mv_predictor(mbx, mby, list);
-                    self.writer.se(motion.mv[list].0 - predictor.0);
-                    self.writer.se(motion.mv[list].1 - predictor.1);
+                    let mv = motion.mv[list];
+                    *mvd = Some((mv.0 - predictor.0, mv.1 - predictor.1));
                 }
             }
         }
         let cbp = luma.cbp | (chroma.cbp << 4);
-        self.writer
-            .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
-        if cbp != 0 {
-            self.writer.se(0); // mb_qp_delta
+        if self.cabac.is_some() {
+            self.write_cabac_inter_header(mbx, mby, mb_type, mvds, cbp);
+        } else {
+            self.writer.ue(mb_type);
+            for (x, y) in mvds.into_iter().flatten() {
+                self.writer.se(x);
+                self.writer.se(y);
+            }
+            self.writer
+                .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
+            if cbp != 0 {
+                self.writer.se(0); // mb_qp_delta
+            }
         }
+        let magnitude = |mvd: Option<(i32, i32)>| {
+            mvd.map_or((0, 0), |(x, y)| (x.unsigned_abs(), y.unsigned_abs()))
+        };
         let mut state = MbState {
-            intra: false,
+            direct,
             motion,
+            mvd: [magnitude(mvds[0]), magnitude(mvds[1])],
+            cbp,
             ..MbState::default()
         };
         for &(bx, by) in &LUMA_BLOCK_XY {
             if luma.cbp & (1 << ((by / 2) * 2 + bx / 2)) == 0 {
                 continue;
             }
-            let nc = self.luma_nc(&state, mbx, mby, bx, by);
             let block = &luma.blocks[by * 4 + bx];
             let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
-            state.luma[by * 4 + bx] = write_block(&mut self.writer, &scan, Some(nc));
+            let block = Block::Luma { bx, by, ac: false };
+            state.luma[by * 4 + bx] = self.write_residual(block, &state, mbx, mby, &scan);
         }
         self.write_chroma(&chroma, &mut state, mbx, mby);
         self.store(mbx, mby, &luma.recon, &chroma.recon, state);
     }
 }
+
+impl PictureCoder<'_> {
+    /// The CABAC `mb_type`, `mvd_l0`, `mvd_l1` and `coded_block_pattern` of
+    /// an inter macroblock with residual, and its `mb_qp_delta` when it has
+    /// residual (sections 9.3.2.5, 9.3.3.1.1.3, 9.3.3.1.1.4 and 9.3.3.1.1.7).
+    /// `mvds` holds each list's vector difference, `None` for a list not
+    /// used or for B_Direct_16x16.
+    fn write_cabac_inter_header(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        mb_type: u32,
+        mvds: [Option<(i32, i32)>; 2],
+        cbp: u8,
+    ) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
+        // A neighbor's vector difference for the same list counts; skipped,
+        // direct and intra neighbors, and those not using the list, store 0.
+        let mvd_inc = |component: &dyn Fn(&MbState) -> u32| {
+            let sum: u32 = [left, top].iter().flatten().map(component).sum();
+            match sum {
+                0..3 => 0,
+                3..=32 => 1,
+                _ => 2,
+            }
+        };
+        let b_type_inc = self.neighbor_count(mbx, mby, |s| !s.skip && !s.direct);
+        let kind = self.kind;
+        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
+        // available, not skipped and has no residual.
+        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
+            neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
+        };
+        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
+            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
+        };
+        let incs: [(usize, usize); 2] = std::array::from_fn(|list| {
+            (
+                mvd_inc(&|s: &MbState| s.mvd[list].0),
+                mvd_inc(&|s: &MbState| s.mvd[list].1),
+            )
+        });
+        let cabac = self.cabac_writer();
+        if kind == PictureType::B {
+            cabac.b_mb_type(b_type_inc, B_MB_TYPE_BINS[mb_type as usize]);
+        } else {
+            for (bin, offset) in [(false, 0), (false, 1), (false, 2)] {
+                cabac.decision(ctx::MB_TYPE_P + offset, bin); // P_L0_16x16
+            }
+        }
+        for (list, mvd) in mvds.iter().enumerate() {
+            if let Some((mx, my)) = *mvd {
+                cabac.mvd(ctx::MVD_X, incs[list].0, mx);
+                cabac.mvd(ctx::MVD_Y, incs[list].1, my);
+            }
+        }
+        for b8 in 0..4 {
+            let empty_left = if b8 % 2 == 1 {
+                (cbp >> (b8 - 1)) & 1 == 0
+            } else {
+                luma_empty(left, b8 + 1)
+            };
+            let empty_top = if b8 >= 2 {
+                (cbp >> (b8 - 2)) & 1 == 0
+            } else {
+                luma_empty(top, b8 + 2)
+            };
+            let inc = usize::from(empty_left) + 2 * usize::from(empty_top);
+            cabac.decision(ctx::CBP_LUMA + inc, (cbp >> b8) & 1 != 0);
+        }
+        let chroma = cbp >> 4;
+        let inc = usize::from(chroma_coded(left, 1)) + 2 * usize::from(chroma_coded(top, 1));
+        cabac.decision(ctx::CBP_CHROMA + inc, chroma != 0);
+        if chroma != 0 {
+            let inc = usize::from(chroma_coded(left, 2)) + 2 * usize::from(chroma_coded(top, 2));
+            cabac.decision(ctx::CBP_CHROMA + 4 + inc, chroma == 2);
+        }
+        if cbp != 0 {
+            cabac.zero_mb_qp_delta();
+        }
+    }
+}
+
+/// The bins of the B slice `mb_type`s the encoder writes (table 9-37):
+/// B_Direct_16x16, B_L0_16x16, B_L1_16x16 and B_Bi_16x16.
+const B_MB_TYPE_BINS: [&[bool]; 4] = [
+    &[false],
+    &[true, false, false],
+    &[true, false, true],
+    &[true, true, false, false, false, false],
+];
+
+/// The prefix of an intra `mb_type` in a B slice (table 9-37).
+const B_INTRA_PREFIX: [bool; 6] = [true, true, true, true, false, true];
 
 /// Replaces each sample of `a` with its rounded average with `b`'s.
 fn average(a: &mut [u8], b: &[u8]) {

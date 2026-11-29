@@ -1,9 +1,9 @@
 //! `put(n)` through the native H.264 encoder under `HardwarePreference::Avoid`
-//! writes an MP4 that FFmpeg plays: a Constrained Baseline `avc1` track, or a
-//! Main one with B-frames, that decodes close to the source frames in
-//! presentation order, with the Opus audio beside it covering the same span.
-//! On macOS AVFoundation has to decode the Main track's B-frames in
-//! presentation order too.
+//! writes an MP4 that FFmpeg plays: a Constrained Baseline (CAVLC) `avc1`
+//! track, or a Main (CABAC) one with B-frames, that decodes close to the
+//! source frames in presentation order, with the Opus audio beside it
+//! covering the same span. On macOS AVFoundation has to decode the Main
+//! track's B-frames in presentation order too.
 
 use std::future::Future;
 use std::process::{Command, Stdio};
@@ -275,24 +275,27 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     // The default quality, then a fine fixed QP, each with its own bound. RGB
     // PSNR tops out near 39 dB even at fine quantizers, because 4:2:0 halves
     // the chroma resolution.
-    for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
-        let path = write_temp(
-            &record(CodecProfile::H264Baseline, configuration.clone()),
-            "h264.mp4",
-        );
-        let video = ffprobe(&path, "v:0", "codec_name,profile,width,height,nb_frames");
-        assert_eq!(
-            video,
-            ["h264", "Constrained Baseline", "100", "58", "45"],
-            "{configuration:?}"
-        );
-        let psnr = decoded_psnr(&path);
-        let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            worst >= bound,
-            "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
-        );
-        std::fs::remove_file(&path).unwrap();
+    // Baseline streams are CAVLC coded and Main streams CABAC coded.
+    for (profile, name) in [
+        (CodecProfile::H264Baseline, "Constrained Baseline"),
+        (CodecProfile::H264Main, "Main"),
+    ] {
+        for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
+            let path = write_temp(&record(profile, configuration.clone()), "h264.mp4");
+            let video = ffprobe(&path, "v:0", "codec_name,profile,width,height,nb_frames");
+            assert_eq!(
+                video,
+                ["h264", name, "100", "58", "45"],
+                "{profile:?} {configuration:?}"
+            );
+            let psnr = decoded_psnr(&path);
+            let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(
+                worst >= bound,
+                "{profile:?} {configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
 
