@@ -6,6 +6,20 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder's B-frames now split macroblocks into 16x8, 8x16 and 8x8 partitions, each predicted from the frame before, the frame after, or both, and an 8x8 partition can also use direct prediction (issue #758). Where neighboring frames' macroblocks were split, B-frames can now skip or use direct prediction for those macroblocks too. Main profile streams with B-frames come out sharper at the same bit rate on scenes where parts of a macroblock move differently. B-frames take up to about twice as long to encode on such scenes.
 
+## 0.5.33 - 2026-11-29
+
+## 0.5.32 - 2026-11-29
+
+## 0.5.31 - 2026-11-29
+
+## 0.5.30 - 2026-11-29
+
+- H.264 now decodes in pure Rust where no hardware decoder takes it (issue #708): on Linux and other hosts without a backend, with `HardwarePreference::Avoid`, in builds without the `hardware` feature, and in the browser when `WebCodecs` cannot decode the track. `native_h264_video_decoder_factory` falls back to the new software decoder, so `ExactFrameReader::get(n)` returns exactly frame `n` of an H.264 track on every target. It decodes frame-coded 8-bit 4:2:0 Constrained Baseline, Main and High streams - CAVLC and CABAC, B-frames, multiple and long-term references, direct and weighted prediction, the 8x8 transform and scaling matrices - and its pictures match FFmpeg's on every such stream of the ITU-T H.264.1 conformance suite. Interlaced streams, 4:2:2, 4:4:4 and high bit depth streams, slice groups and SP/SI slices are refused with `Unsupported` when the track opens. Its RGBA output uses the hardware backends' BT.601 conversion, so the pixels are the same whichever backend decodes.
+
+## 0.5.29 - 2026-11-29
+
+## 0.5.28 - 2026-11-29
+
 ## 0.5.27 - 2026-11-29
 
 ## 0.5.26 - 2026-11-29

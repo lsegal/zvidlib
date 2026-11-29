@@ -99,18 +99,16 @@ fn capability_classifies_codec_profile_and_configuration() {
     other.profile = CodecProfile::H264Main;
     assert!(invalid(&other));
 
-    // There is no software decoder to avoid hardware with.
+    // Avoiding hardware selects the pure-Rust decoder.
     let mut avoid = base.clone();
     avoid.hardware = HardwarePreference::Avoid;
     assert_eq!(
         factory.capability(&avoid),
-        CodecSupport::HardwareUnavailable
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software
+        }
     );
-    let error = factory
-        .create(&avoid, &Limits::default())
-        .err()
-        .expect("H.264 has no software decoder");
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(factory.create(&avoid, &Limits::default()).is_ok());
 
     // Whatever the host, `Prefer` and `Require` agree with what `create` does.
     for hardware in [HardwarePreference::Prefer, HardwarePreference::Require] {
@@ -121,7 +119,14 @@ fn capability_classifies_codec_profile_and_configuration() {
             CodecSupport::Supported {
                 implementation: CodecImplementation::Hardware,
             } => assert!(created.is_ok(), "{hardware:?}: {:?}", created.err()),
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Software,
+            } => {
+                assert_eq!(hardware, HardwarePreference::Prefer);
+                assert!(created.is_ok(), "{hardware:?}: {:?}", created.err());
+            }
             CodecSupport::HardwareUnavailable => {
+                assert_eq!(hardware, HardwarePreference::Require);
                 assert_eq!(
                     created.err().expect("no backend").kind(),
                     ErrorKind::Unsupported
@@ -258,4 +263,23 @@ fn each_hardware_backend_matches_ffmpeg_and_seeks_exactly() {
         }
         eprintln!("{name}: every H.264 frame matches FFmpeg");
     }
+}
+
+/// The pure-Rust decoder, reached through the factory with hardware avoided,
+/// returns the fixture's FFmpeg-derived frames under every access pattern.
+#[test]
+fn software_decoder_matches_ffmpeg_and_seeks_exactly() {
+    use zvidlib_container::verify_video_decoder_conformance;
+
+    let limits = Limits::default();
+    let vector = fixture_vector(HardwarePreference::Avoid);
+    let factory = native_h264_video_decoder_factory();
+    assert_eq!(
+        factory.capability(&vector.configuration),
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software
+        }
+    );
+    let report = verify_video_decoder_conformance(&factory, &vector, limits).unwrap();
+    assert_eq!(report.frames_verified, 3 * 48);
 }
