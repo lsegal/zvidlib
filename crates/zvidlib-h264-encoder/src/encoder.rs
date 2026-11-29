@@ -275,7 +275,8 @@ impl VideoEncoderFactory for H264EncoderFactory {
             next_index: 0,
             next_decode: 0,
             finished: false,
-            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main),
+            frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main)
+                .with_level(parameters.level_idc),
             main,
             pending: Vec::new(),
             rate,

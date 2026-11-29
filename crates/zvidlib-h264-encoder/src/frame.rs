@@ -2,10 +2,11 @@
 //!
 //! Every picture is one slice. Key frames are IDR pictures of intra
 //! macroblocks, each predicted as one 16x16 block or as sixteen 4x4 blocks,
-//! whichever costs less; anchor pictures after them are P pictures predicted from the
-//! previous anchor, whose macroblocks are skipped, coded as one 16x16
-//! partition with a quarter-sample motion vector, or intra coded where that is
-//! cheaper. With B pictures, those between two anchors predict from both:
+//! whichever costs less; anchor pictures after them are P pictures predicted
+//! from the previous anchor, whose macroblocks are skipped, split into 16x16,
+//! 16x8, 8x16 or 8x8 partitions (each 8x8 further into 8x4, 4x8 or 4x4) with
+//! a quarter-sample motion vector each, or intra coded where that is cheaper.
+//! With B pictures, those between two anchors predict from both:
 //! their macroblocks are skipped or coded with spatial direct prediction, as
 //! one 16x16 partition from either anchor or the average of both, or intra.
 //! B pictures are not references. Once every macroblock is coded, the in-loop
@@ -17,6 +18,10 @@ use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cabac::{BlockCat, CabacWriter, MbTypeSuffix, cabac_zero_words, ctx};
 use crate::cavlc::write_block;
 use crate::deblock::{MbEdgeInfo, deblock_picture};
+use crate::inter::{
+    MotionSearch, Mv, Neighbor, Partition, Shape, SubMbType, mv_predictor, skip_mv, sub_partitions,
+    ue_bits,
+};
 use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
 use crate::predict::{
     ChromaMode, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4, Plane, chroma_mc,
@@ -46,10 +51,6 @@ impl Picture {
     }
 }
 
-/// The largest motion vector component searched, in quarter samples: 64
-/// samples either way, inside every level's vertical range.
-const MV_LIMIT: i32 = 255;
-
 /// What later macroblocks, and the B pictures that take this picture as
 /// their colocated one, need to know about a coded macroblock.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,11 +60,16 @@ struct MbState {
     /// B_Direct_16x16, which a B slice's first `mb_type` bin counts like a
     /// skipped macroblock.
     direct: bool,
-    /// The inter prediction of a macroblock that is not intra.
+    /// Which lists an inter macroblock predicts from; for a 16x16 one, its
+    /// motion.
     motion: Motion,
-    /// Magnitudes of each list's coded motion vector difference, zero for
-    /// skipped, direct and intra macroblocks and for a list not used.
-    mvd: [(u32, u32); 2],
+    /// Each list's quarter-sample luma motion vector of each 4x4 block, in
+    /// raster order of the blocks.
+    mvs: [[Mv; 16]; 2],
+    /// Magnitudes of each list's coded motion vector difference of each 4x4
+    /// block, zero for skipped, direct and intra macroblocks and for a list
+    /// not used.
+    mvds: [[(u32, u32); 16]; 2],
     /// `coded_block_pattern`: luma 8x8 bits, then the chroma value << 4.
     cbp: u8,
     /// `intra_chroma_pred_mode` of an intra macroblock.
@@ -178,6 +184,12 @@ enum MbChoice {
         mb_type: u32,
         motion: Motion,
     },
+    /// A P slice inter macroblock with its partitioning and the list 0
+    /// motion vector of each 4x4 block.
+    Partitioned {
+        shape: Shape,
+        mvs: [Mv; 16],
+    },
     Intra(IntraLuma),
 }
 
@@ -218,6 +230,12 @@ pub(crate) struct FrameEncoder {
     /// Whether the in-loop deblocking filter is on; tests compare against
     /// pictures coded without it.
     deblocking: bool,
+    /// The most motion vectors two consecutive macroblocks may carry
+    /// (`MaxMvsPer2Mb`, table A-1), or `None` when the level sets no limit
+    /// that partitioning can reach.
+    max_mvs_per_2mb: Option<usize>,
+    /// Whether P macroblocks may use partitions smaller than 16x16.
+    partitions: bool,
     /// Whether intra macroblocks may use Intra4x4 prediction.
     intra4x4: bool,
     /// Intra4x4 macroblocks in the last picture.
@@ -225,6 +243,18 @@ pub(crate) struct FrameEncoder {
     intra4x4_macroblocks: usize,
     #[cfg(test)]
     reconstruction: Option<Picture>,
+    /// How many P slice inter macroblocks used each `mb_type` (16x16, 16x8,
+    /// 8x16, 8x8) and each `sub_mb_type`, for tests.
+    #[cfg(test)]
+    pub(crate) shape_counts: ShapeCounts,
+}
+
+/// Inter macroblock shape statistics.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShapeCounts {
+    pub(crate) mb_types: [usize; 4],
+    pub(crate) sub_mb_types: [usize; 4],
 }
 
 impl FrameEncoder {
@@ -240,12 +270,31 @@ impl FrameEncoder {
             idr_index: 0,
             cabac,
             deblocking: true,
+            // Until a level says otherwise, the strictest limit.
+            max_mvs_per_2mb: Some(16),
+            partitions: true,
             intra4x4: true,
             #[cfg(test)]
             intra4x4_macroblocks: 0,
             #[cfg(test)]
             reconstruction: None,
+            #[cfg(test)]
+            shape_counts: ShapeCounts::default(),
         }
+    }
+
+    /// Applies the motion vector limits of `level_idc`: levels 1 to 3 allow
+    /// 32 or more for two consecutive macroblocks, which no pair reaches;
+    /// higher levels allow 16.
+    pub(crate) fn with_level(mut self, level_idc: u8) -> Self {
+        self.max_mvs_per_2mb = (level_idc >= 31).then_some(16);
+        self
+    }
+
+    /// Restricts P macroblocks to 16x16 partitions, for comparisons.
+    #[cfg(test)]
+    pub(crate) fn set_partitions(&mut self, enabled: bool) {
+        self.partitions = enabled;
     }
 
     /// Turns Intra4x4 prediction off, so intra macroblocks are Intra16x16.
@@ -320,6 +369,10 @@ impl FrameEncoder {
             intra4x4_macroblocks: 0,
             writer: BitWriter::new(),
             cabac: self.cabac.then(|| CabacWriter::new(qp, idr)),
+            max_mvs_per_2mb: self.max_mvs_per_2mb,
+            partitions: self.partitions,
+            #[cfg(test)]
+            shape_counts: self.shape_counts,
         };
         let poc_lsb = self.b_pictures.then(|| {
             let order = 2 * (index - self.idr_index);
@@ -329,6 +382,7 @@ impl FrameEncoder {
         picture.slice_data();
         #[cfg(test)]
         {
+            self.shape_counts = picture.shape_counts;
             self.intra4x4_macroblocks = picture.intra4x4_macroblocks;
         }
         let PictureCoder {
@@ -344,7 +398,7 @@ impl FrameEncoder {
                 .map(|state| MbEdgeInfo {
                     intra: state.intra,
                     uses: state.motion.uses,
-                    mv: state.motion.mv,
+                    mvs: state.mvs,
                     coded: state.luma.map(|count| count != 0),
                 })
                 .collect();
@@ -417,11 +471,6 @@ fn rd_lambda(qp: u8) -> f64 {
     0.85 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
 }
 
-/// Bits of `ue(v)` for `value`.
-fn ue_bits(value: u32) -> u32 {
-    2 * (32 - (value + 1).leading_zeros() - 1) + 1
-}
-
 /// Sum of squared differences.
 fn ssd(source: &[u8], recon: &[u8]) -> u64 {
     source
@@ -451,7 +500,7 @@ struct Intra4Trial {
 }
 
 /// Sum of absolute Hadamard-transformed differences over 4x4 blocks.
-fn satd(source: &[u8], prediction: &[u8], width: usize) -> u32 {
+pub(crate) fn satd(source: &[u8], prediction: &[u8], width: usize) -> u32 {
     let height = source.len() / width;
     let mut total = 0;
     for by in (0..height).step_by(4) {
@@ -664,6 +713,10 @@ struct PictureCoder<'a> {
     writer: BitWriter,
     /// The slice data when it is CABAC coded.
     cabac: Option<CabacWriter>,
+    max_mvs_per_2mb: Option<usize>,
+    partitions: bool,
+    #[cfg(test)]
+    shape_counts: ShapeCounts,
 }
 
 impl PictureCoder<'_> {
@@ -737,88 +790,107 @@ impl PictureCoder<'_> {
         Some(&self.states[mby as usize * self.mb_width + mbx as usize])
     }
 
+    /// The 4x4 block at `(bx, by)`, in 4x4 units relative to the top-left
+    /// block of macroblock `(mbx, mby)`, for motion vector prediction from
+    /// `list`. Blocks of the current macroblock come from `current`, where
+    /// `None` marks a block not decoded yet. Every list holds one reference,
+    /// so a neighbor refers to the same picture whenever it uses the list.
+    fn neighbor(
+        &self,
+        (mbx, mby): (usize, usize),
+        list: usize,
+        current: &[Option<Mv>; 16],
+        bx: isize,
+        by: isize,
+    ) -> Neighbor {
+        if (0..4).contains(&bx) && (0..4).contains(&by) {
+            return current[by as usize * 4 + bx as usize]
+                .map_or(Neighbor::Unavailable, Neighbor::Inter);
+        }
+        if by >= 0 && bx >= 4 {
+            // The macroblock to the right is not decoded yet.
+            return Neighbor::Unavailable;
+        }
+        let (dx, dy) = (bx.div_euclid(4), by.div_euclid(4));
+        match self.state(mbx as isize + dx, mby as isize + dy) {
+            None => Neighbor::Unavailable,
+            Some(s) if s.intra || !s.motion.uses[list] => Neighbor::Intra,
+            Some(s) => Neighbor::Inter(
+                s.mvs[list][by.rem_euclid(4) as usize * 4 + bx.rem_euclid(4) as usize],
+            ),
+        }
+    }
+
+    /// The motion vector predictor from `list` of `partition`, with the
+    /// current macroblock's decoded blocks in `current` (section 8.4.1.3).
+    fn predictor(
+        &self,
+        mb: (usize, usize),
+        list: usize,
+        current: &[Option<Mv>; 16],
+        partition: Partition,
+    ) -> Mv {
+        mv_predictor(partition, |bx, by| self.neighbor(mb, list, current, bx, by))
+    }
+
     /// The motion vector predictor of a 16x16 partition predicting from
-    /// `list` (section 8.4.1.3). Every list holds one reference, so a
-    /// neighbor refers to the same picture whenever it uses the list.
-    fn mv_predictor(&self, mbx: usize, mby: usize, list: usize) -> (i32, i32) {
-        let (x, y) = (mbx as isize, mby as isize);
-        let a = self.state(x - 1, y);
-        let b = self.state(x, y - 1);
-        let c = self
-            .state(x + 1, y - 1)
-            .or_else(|| self.state(x - 1, y - 1));
-        let info = |n: Option<&MbState>| match n {
-            Some(s) if !s.intra && s.motion.uses[list] => (true, s.motion.mv[list]),
-            _ => (false, (0, 0)),
-        };
-        let (mut ia, mut ib, mut ic) = (info(a), info(b), info(c));
-        if b.is_none() && c.is_none() && a.is_some() {
-            ib = ia;
-            ic = ia;
-        }
-        let matching = [ia, ib, ic].iter().filter(|(refers, _)| *refers).count();
-        if matching == 1 {
-            for candidate in [&mut ia, &mut ib, &mut ic] {
-                if candidate.0 {
-                    return candidate.1;
-                }
-            }
-        }
-        let median = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
-        (
-            median(ia.1.0, ib.1.0, ic.1.0),
-            median(ia.1.1, ib.1.1, ic.1.1),
-        )
+    /// `list`.
+    fn mv_predictor(&self, mbx: usize, mby: usize, list: usize) -> Mv {
+        let whole = Shape::P16x16.partitions()[0];
+        self.predictor((mbx, mby), list, &[None; 16], whole)
     }
 
     /// The motion vector of a P_Skip macroblock (section 8.4.1.1).
-    fn skip_mv(&self, mbx: usize, mby: usize) -> (i32, i32) {
-        let (x, y) = (mbx as isize, mby as isize);
-        let (Some(a), Some(b)) = (self.state(x - 1, y), self.state(x, y - 1)) else {
-            return (0, 0);
-        };
-        let zero = |s: &MbState| !s.intra && s.motion.mv[0] == (0, 0);
-        if zero(a) || zero(b) {
-            return (0, 0);
-        }
-        self.mv_predictor(mbx, mby, 0)
+    fn skip_mv(&self, mbx: usize, mby: usize) -> Mv {
+        skip_mv(|bx, by| self.neighbor((mbx, mby), 0, &[None; 16], bx, by))
     }
 
     /// The motion of a B_Skip or B_Direct_16x16 macroblock under spatial
-    /// direct prediction (section 8.4.1.2.2). Every macroblock of both
-    /// pictures moves as one 16x16 block, so the prediction is the same for
-    /// each 8x8 quarter and is one 16x16 motion.
-    fn direct_motion(&self, mbx: usize, mby: usize) -> Motion {
-        let (x, y) = (mbx as isize, mby as isize);
-        let a = self.state(x - 1, y);
-        let b = self.state(x, y - 1);
-        let c = self
-            .state(x + 1, y - 1)
-            .or_else(|| self.state(x - 1, y - 1));
+    /// direct prediction (section 8.4.1.2.2), when it is one 16x16 motion.
+    /// B picture macroblocks move as one 16x16 block, so the neighbors give
+    /// every 8x8 quarter the same reference indices and predictors; whether
+    /// a quarter's vectors are zeroed depends on the corner 4x4 block of the
+    /// colocated macroblock (`direct_8x8_inference_flag`), which a
+    /// partitioned anchor macroblock can set differently per quarter. Then
+    /// direct prediction is not one 16x16 motion and this returns `None`.
+    fn direct_motion(&self, mbx: usize, mby: usize) -> Option<Motion> {
+        let mb = (mbx, mby);
+        let none = [None; 16];
+        let mut c = (4, -1);
+        if self.neighbor(mb, 0, &none, 4, -1) == Neighbor::Unavailable {
+            c = (-1, -1);
+        }
         // With one reference a list, the smallest nonnegative reference
         // index among the neighbors is 0 whenever any of them uses the list.
         let refers = |list: usize| {
-            [a, b, c]
-                .into_iter()
-                .flatten()
-                .any(|s| !s.intra && s.motion.uses[list])
+            [(-1, 0), (0, -1), c].into_iter().any(|(bx, by)| {
+                matches!(self.neighbor(mb, list, &none, bx, by), Neighbor::Inter(_))
+            })
         };
         let uses = [refers(0), refers(1)];
         if !uses[0] && !uses[1] {
-            return Motion {
+            return Some(Motion {
                 uses: [true, true],
                 mv: [(0, 0); 2],
-            };
+            });
         }
-        // colZeroFlag: the colocated macroblock of list 1's picture, an
-        // anchor whose inter macroblocks use list 0 at index 0, barely moves.
+        // colZeroFlag of each quarter: the colocated corner block of list
+        // 1's picture, an anchor whose inter macroblocks use list 0 at index
+        // 0, barely moves.
         let colocated =
             self.colocated.expect("B pictures have a colocated picture")[mby * self.mb_width + mbx];
-        let (cx, cy) = colocated.motion.mv[0];
-        let col_zero = !colocated.intra
-            && colocated.motion.uses[0]
-            && (-1..=1).contains(&cx)
-            && (-1..=1).contains(&cy);
+        let col_zero = |block: usize| {
+            let (cx, cy) = colocated.mvs[0][block];
+            !colocated.intra
+                && colocated.motion.uses[0]
+                && (-1..=1).contains(&cx)
+                && (-1..=1).contains(&cy)
+        };
+        let quarters = [0, 3, 12, 15].map(col_zero);
+        if quarters.iter().any(|&q| q != quarters[0]) {
+            return None;
+        }
+        let col_zero = quarters[0];
         let mv = |list: usize| {
             if uses[list] && !col_zero {
                 self.mv_predictor(mbx, mby, list)
@@ -826,18 +898,33 @@ impl PictureCoder<'_> {
                 (0, 0)
             }
         };
-        Motion {
+        Some(Motion {
             uses,
             mv: [mv(0), mv(1)],
-        }
+        })
     }
 
     fn slice_data(&mut self) {
         let mut skip_run = 0;
+        // Motion vectors of the previous macroblock in decoding order.
+        let mut previous_mvs = 0;
         for mby in 0..self.mb_height {
             for mbx in 0..self.mb_width {
                 if self.kind != PictureType::Idr {
-                    let choice = self.choose(mbx, mby);
+                    // Every P macroblock keeps at least one vector free for
+                    // the next, so a skipped or 16x16 macroblock always fits.
+                    // B macroblocks carry at most eight.
+                    let budget = match (self.partitions, self.max_mvs_per_2mb) {
+                        (false, _) => 1,
+                        (true, None) => 16,
+                        (true, Some(limit)) => (limit - previous_mvs).min(limit - 1),
+                    };
+                    let choice = self.choose(mbx, mby, budget);
+                    previous_mvs = match &choice {
+                        MbChoice::Partitioned { shape, .. } => shape.mv_count(),
+                        MbChoice::Intra(_) => 0,
+                        _ => 1,
+                    };
                     let skip = matches!(choice, MbChoice::Skip(_));
                     if self.cabac.is_some() {
                         let inc = self.neighbor_count(mbx, mby, |s| !s.skip);
@@ -857,6 +944,9 @@ impl PictureCoder<'_> {
                         MbChoice::Skip(motion) => self.code_skip_mb(mbx, mby, motion),
                         MbChoice::Inter { mb_type, motion } => {
                             self.code_inter_mb(mbx, mby, mb_type, motion);
+                        }
+                        MbChoice::Partitioned { shape, mvs } => {
+                            self.code_partitioned_mb(mbx, mby, shape, &mvs);
                         }
                         MbChoice::Intra(luma) => self.code_intra_mb(mbx, mby, luma),
                     }
@@ -919,10 +1009,61 @@ impl PictureCoder<'_> {
         let mut luma = [0u8; 256];
         self.luma_references[list]
             .expect("a reference has interpolated luma")
-            .predict(mbx * 16, mby * 16, mv, &mut luma);
+            .predict_block((mbx * 16, mby * 16), (16, 16), mv, &mut luma);
         let mut chroma = [[0u8; 64]; 2];
-        chroma_mc(&reference.cb, mbx * 8, mby * 8, mv, &mut chroma[0]);
-        chroma_mc(&reference.cr, mbx * 8, mby * 8, mv, &mut chroma[1]);
+        chroma_mc(
+            &reference.cb,
+            (mbx * 8, mby * 8),
+            (8, 8),
+            mv,
+            &mut chroma[0],
+        );
+        chroma_mc(
+            &reference.cr,
+            (mbx * 8, mby * 8),
+            (8, 8),
+            mv,
+            &mut chroma[1],
+        );
+        (luma, chroma)
+    }
+
+    /// The list 0 prediction of macroblock `(mbx, mby)` with the motion
+    /// vector of each 4x4 block in `mvs`, partitioned as `shape`.
+    fn partition_prediction(
+        &self,
+        mbx: usize,
+        mby: usize,
+        shape: Shape,
+        mvs: &[Mv; 16],
+    ) -> ([u8; 256], [[u8; 64]; 2]) {
+        let reference = self.references[0].expect("inter prediction needs a reference");
+        let luma_reference = self.luma_references[0].expect("a reference has interpolated luma");
+        let mut luma = [0u8; 256];
+        let mut chroma = [[0u8; 64]; 2];
+        let mut block = [0u8; 256];
+        for p in shape.partitions() {
+            let mv = mvs[p.y * 4 + p.x];
+            let (w, h) = (p.w * 4, p.h * 4);
+            let (x, y) = (p.x * 4, p.y * 4);
+            luma_reference.predict_block((mbx * 16 + x, mby * 16 + y), (w, h), mv, &mut block);
+            for row in 0..h {
+                luma[(y + row) * 16 + x..][..w].copy_from_slice(&block[row * w..][..w]);
+            }
+            let (cw, ch, cx, cy) = (w / 2, h / 2, x / 2, y / 2);
+            for (plane, out) in [&reference.cb, &reference.cr].into_iter().zip(&mut chroma) {
+                chroma_mc(
+                    plane,
+                    (mbx * 8 + cx, mby * 8 + cy),
+                    (cw, ch),
+                    mv,
+                    &mut block,
+                );
+                for row in 0..ch {
+                    out[(cy + row) * 8 + cx..][..cw].copy_from_slice(&block[row * cw..][..cw]);
+                }
+            }
+        }
         (luma, chroma)
     }
 
@@ -1174,7 +1315,9 @@ impl PictureCoder<'_> {
         ssd(source, &luma.recon) as f64 + self.rd_lambda * bits
     }
 
-    fn choose(&self, mbx: usize, mby: usize) -> MbChoice {
+    /// Decides how to code macroblock `(mbx, mby)`; a P macroblock carries
+    /// at most `budget` motion vectors.
+    fn choose(&self, mbx: usize, mby: usize, budget: usize) -> MbChoice {
         if self.kind == PictureType::B {
             return self.choose_b(mbx, mby);
         }
@@ -1183,16 +1326,13 @@ impl PictureCoder<'_> {
         if self.predicts_without_residual(mbx, mby, Motion::list0(skip_mv)) {
             return MbChoice::Skip(Motion::list0(skip_mv));
         }
-        let (mv, inter_cost) = self.motion_search(mbx, mby, &source, 0, skip_mv);
+        let (shape, mvs, inter_cost) = self.best_inter(mbx, mby, &source, skip_mv, budget);
         let (luma, intra_cost) = self.best_intra(mbx, mby, &source);
         let intra_cost = intra_cost + self.lambda * 8;
         if intra_cost < inter_cost {
             MbChoice::Intra(luma)
         } else {
-            MbChoice::Inter {
-                mb_type: 0,
-                motion: Motion::list0(mv),
-            }
+            MbChoice::Partitioned { shape, mvs }
         }
     }
 
@@ -1202,22 +1342,28 @@ impl PictureCoder<'_> {
     fn choose_b(&self, mbx: usize, mby: usize) -> MbChoice {
         let source = self.source_luma(mbx, mby);
         let direct = self.direct_motion(mbx, mby);
-        if self.predicts_without_residual(mbx, mby, direct) {
+        if let Some(direct) = direct
+            && self.predicts_without_residual(mbx, mby, direct)
+        {
             return MbChoice::Skip(direct);
         }
         let lambda = self.lambda;
-        let (direct_luma, _) = self.inter_prediction(mbx, mby, direct);
-        let mut best = (
-            satd(&source, &direct_luma, 16) + lambda,
-            MbChoice::Inter {
-                mb_type: 0,
-                motion: direct,
-            },
-        );
+        let mut best = (u32::MAX, None);
+        if let Some(direct) = direct {
+            let (direct_luma, _) = self.inter_prediction(mbx, mby, direct);
+            best = (
+                satd(&source, &direct_luma, 16) + lambda,
+                Some(MbChoice::Inter {
+                    mb_type: 0,
+                    motion: direct,
+                }),
+            );
+        }
+        let hint = |list: usize| direct.map_or((0, 0), |d| d.mv[list]);
         // Each search's cost includes one bit of macroblock type; B_L0_16x16
         // and B_L1_16x16 take three, B_Bi_16x16 five.
-        let (mv0, cost0) = self.motion_search(mbx, mby, &source, 0, direct.mv[0]);
-        let (mv1, cost1) = self.motion_search(mbx, mby, &source, 1, direct.mv[1]);
+        let (mv0, cost0) = self.motion_search(mbx, mby, &source, 0, hint(0));
+        let (mv1, cost1) = self.motion_search(mbx, mby, &source, 1, hint(1));
         let bi = Motion {
             uses: [true, true],
             mv: [mv0, mv1],
@@ -1258,19 +1404,20 @@ impl PictureCoder<'_> {
             ),
         ] {
             if cost < best.0 {
-                best = (cost, choice);
+                best = (cost, Some(choice));
             }
         }
         let (luma, intra_cost) = self.best_intra(mbx, mby, &source);
-        if intra_cost + lambda * 10 < best.0 {
-            return MbChoice::Intra(luma);
+        match best.1 {
+            Some(choice) if intra_cost + lambda * 10 >= best.0 => choice,
+            _ => MbChoice::Intra(luma),
         }
-        best.1
     }
 
-    /// Finds the motion vector into `list`'s reference minimizing SATD plus
-    /// the predicted cost of its difference from the predictor, starting from
-    /// the neighbors' vectors and `hint`, returning it with that cost.
+    /// Finds the 16x16 motion vector into `list`'s reference minimizing SATD
+    /// plus the predicted cost of its difference from the predictor, starting
+    /// from the neighbors' vectors and `hint`, returning it with that cost
+    /// and one bit of macroblock type.
     fn motion_search(
         &self,
         mbx: usize,
@@ -1280,82 +1427,192 @@ impl PictureCoder<'_> {
         hint: (i32, i32),
     ) -> ((i32, i32), u32) {
         let predictor = self.mv_predictor(mbx, mby, list);
-        let reference = self.luma_references[list].expect("motion search needs a reference");
-        let lambda = self.lambda;
-        let mut prediction = [0u8; 256];
-        let rate =
-            |mv: (i32, i32)| lambda * (se_bits(mv.0 - predictor.0) + se_bits(mv.1 - predictor.1));
-        let clamp = |mv: (i32, i32)| {
-            (
-                mv.0.clamp(-MV_LIMIT, MV_LIMIT),
-                mv.1.clamp(-MV_LIMIT, MV_LIMIT),
-            )
+        let search = MotionSearch {
+            reference: self.luma_references[list].expect("motion search needs a reference"),
+            lambda: self.lambda,
         };
-        let integer_cost =
-            |mv: (i32, i32)| reference.integer_sad(mbx * 16, mby * 16, mv, source) + rate(mv);
-        let round = |v: i32| ((v + 2) >> 2) << 2;
+        let mb = (mbx, mby);
+        let mut seeds = vec![(0, 0), hint];
+        for (bx, by) in [(-1, 0), (0, -1), (4, -1)] {
+            if let Neighbor::Inter(mv) = self.neighbor(mb, list, &[None; 16], bx, by) {
+                seeds.push(mv);
+            }
+        }
+        let (mv, cost) = search.search(
+            (mbx * 16, mby * 16),
+            (16, 16),
+            source,
+            predictor,
+            &seeds,
+            &[32, 16, 8, 4],
+        );
+        (mv, cost + self.lambda)
+    }
+
+    fn best_inter(
+        &self,
+        mbx: usize,
+        mby: usize,
+        source: &[u8; 256],
+        skip_mv: Mv,
+        budget: usize,
+    ) -> (Shape, [Mv; 16], u32) {
+        let lambda = self.lambda;
+        let type_cost = |shape: Shape| lambda * ue_bits(shape.mb_type());
+        let mut current = [None; 16];
+        // The 16x16 search starts from the vectors around the macroblock.
         let (x, y) = (mbx as isize, mby as isize);
-        let mut candidates = vec![(0, 0), hint, predictor];
+        let mut seeds = vec![(0, 0), skip_mv];
         for neighbor in [
-            self.state(x - 1, y),
-            self.state(x, y - 1),
-            self.state(x + 1, y - 1),
+            self.state(x - 1, y).map(|s| (s, 3)),
+            self.state(x, y - 1).map(|s| (s, 12)),
+            self.state(x + 1, y - 1).map(|s| (s, 12)),
         ]
         .into_iter()
         .flatten()
         {
-            if !neighbor.intra && neighbor.motion.uses[list] {
-                candidates.push(neighbor.motion.mv[list]);
+            if !neighbor.0.intra {
+                seeds.push(neighbor.0.mvs[0][neighbor.1]);
             }
         }
-        let mut best = ((0, 0), u32::MAX);
-        for candidate in candidates {
-            let mv = clamp((round(candidate.0), round(candidate.1)));
-            let mv = (mv.0 & !3, mv.1 & !3);
-            let cost = integer_cost(mv);
-            if cost < best.1 {
-                best = (mv, cost);
-            }
+        let whole = Shape::P16x16.partitions()[0];
+        let cost = self.search_partition(
+            mbx,
+            mby,
+            source,
+            &mut current,
+            whole,
+            &seeds,
+            &[32, 16, 8, 4],
+        );
+        let mv16 = current[0].expect("searched");
+        let mut best = (Shape::P16x16, [mv16; 16], cost + type_cost(Shape::P16x16));
+        let finish =
+            |current: &[Option<Mv>; 16]| current.map(|mv| mv.expect("every block searched"));
+        if budget < 2 {
+            return best;
         }
-        // A diamond search at shrinking integer steps.
-        for step in [32, 16, 8, 4] {
-            for _ in 0..16 {
-                let center = best.0;
-                for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
-                    let mv = clamp((center.0 + dx, center.1 + dy));
-                    let mv = (mv.0 & !3, mv.1 & !3);
-                    let cost = integer_cost(mv);
-                    if cost < best.1 {
-                        best = (mv, cost);
-                    }
-                }
-                if best.0 == center {
-                    break;
-                }
+        let seeds = [mv16, skip_mv, (0, 0)];
+        // Four 8x8 sub-macroblocks first. Where they do not beat 16x16 the
+        // motion is uniform enough that no other split is tried; where they
+        // do, their vectors seed the 16x8, 8x16 and sub-8x8 searches.
+        let eighths = if budget >= 4 {
+            let mut current = [None; 16];
+            let mut cost = type_cost(Shape::P8x8([SubMbType::P8x8; 4]));
+            for index in 0..4 {
+                let p = sub_partitions(index, SubMbType::P8x8)
+                    .next()
+                    .expect("one partition");
+                cost += lambda * ue_bits(SubMbType::P8x8 as u32);
+                cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, &[8, 4]);
             }
-        }
-        // Half- then quarter-sample refinement, judged by SATD.
-        let subpel_cost = |mv: (i32, i32), prediction: &mut [u8; 256]| {
-            reference.predict(mbx * 16, mby * 16, mv, prediction);
-            satd(source, prediction, 16) + rate(mv)
+            if cost >= best.2 {
+                return best;
+            }
+            best = (Shape::P8x8([SubMbType::P8x8; 4]), finish(&current), cost);
+            Some(best.1)
+        } else {
+            None
         };
-        let mut best = (best.0, subpel_cost(best.0, &mut prediction));
-        for step in [2, 1] {
-            let center = best.0;
-            for dy in [-step, 0, step] {
-                for dx in [-step, 0, step] {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let mv = clamp((center.0 + dx, center.1 + dy));
-                    let cost = subpel_cost(mv, &mut prediction);
-                    if cost < best.1 {
-                        best = (mv, cost);
-                    }
-                }
+        let eighth = |index: usize| eighths.map(|e| e[(index / 2) * 8 + (index % 2) * 2]);
+        for (shape, halves) in [
+            (Shape::P16x8, [[0, 1], [2, 3]]),
+            (Shape::P8x16, [[0, 2], [1, 3]]),
+        ] {
+            let mut current = [None; 16];
+            let mut cost = type_cost(shape);
+            for (p, half) in shape.partitions().into_iter().zip(halves) {
+                let (seeds, steps): (Vec<Mv>, &[i32]) = match (eighth(half[0]), eighth(half[1])) {
+                    (Some(first), Some(second)) => (vec![first, second, mv16], &[4]),
+                    _ => (seeds.to_vec(), &[16, 8, 4]),
+                };
+                cost += self.search_partition(mbx, mby, source, &mut current, p, &seeds, steps);
+            }
+            if cost < best.2 {
+                best = (shape, finish(&current), cost);
             }
         }
-        (best.0, best.1 + lambda)
+        let Some(eighths) = eighths else {
+            return best;
+        };
+        if budget == 4 {
+            return best;
+        }
+        // Smaller sub-macroblock partitions, one sub-macroblock at a time.
+        // 4x4 is tried only where 8x4 or 4x8 beats 8x8.
+        let mut current = [None; 16];
+        let mut types = [SubMbType::P8x8; 4];
+        let mut cost = type_cost(Shape::P8x8(types));
+        let mut used = 0;
+        for index in 0..4 {
+            // Leave one vector for each remaining sub-macroblock.
+            let room = budget - used - (3 - index);
+            let mut choice: Option<(SubMbType, [Option<Mv>; 16], u32)> = None;
+            let seeds = [eighths[(index / 2) * 8 + (index % 2) * 2], mv16];
+            for sub in SubMbType::ALL {
+                if sub.count() > room
+                    || (sub == SubMbType::P4x4 && choice.is_some_and(|c| c.0 == SubMbType::P8x8))
+                {
+                    continue;
+                }
+                let mut trial = current;
+                let mut sub_cost = lambda * ue_bits(sub as u32);
+                for p in sub_partitions(index, sub) {
+                    sub_cost +=
+                        self.search_partition(mbx, mby, source, &mut trial, p, &seeds, &[4]);
+                }
+                if choice.is_none_or(|c| sub_cost < c.2) {
+                    choice = Some((sub, trial, sub_cost));
+                }
+            }
+            let (sub, trial, sub_cost) = choice.expect("8x8 always fits");
+            types[index] = sub;
+            current = trial;
+            cost += sub_cost;
+            used += sub.count();
+        }
+        if cost < best.2 {
+            best = (Shape::P8x8(types), finish(&current), cost);
+        }
+        best
+    }
+
+    /// Searches the motion vector of `partition`, predicted from the blocks
+    /// decoded so far in `current`, records it there and returns its cost.
+    #[allow(clippy::too_many_arguments)]
+    fn search_partition(
+        &self,
+        mbx: usize,
+        mby: usize,
+        source: &[u8; 256],
+        current: &mut [Option<Mv>; 16],
+        partition: Partition,
+        seeds: &[Mv],
+        steps: &[i32],
+    ) -> u32 {
+        let search = MotionSearch {
+            reference: self.luma_references[0].expect("motion search needs a reference"),
+            lambda: self.lambda,
+        };
+        let predictor = self.predictor((mbx, mby), 0, current, partition);
+        let (w, h) = (partition.w * 4, partition.h * 4);
+        let (x, y) = (partition.x * 4, partition.y * 4);
+        let mut block = [0u8; 256];
+        for row in 0..h {
+            block[row * w..][..w].copy_from_slice(&source[(y + row) * 16 + x..][..w]);
+        }
+        let (mv, cost) = search.search(
+            (mbx * 16 + x, mby * 16 + y),
+            (w, h),
+            &block[..w * h],
+            predictor,
+            seeds,
+            steps,
+        );
+        for index in partition.blocks() {
+            current[index] = Some(mv);
+        }
+        cost
     }
 
     fn store(
@@ -1377,6 +1634,7 @@ impl PictureCoder<'_> {
         let state = MbState {
             skip: true,
             motion,
+            mvs: motion.mv.map(|mv| [mv; 16]),
             ..MbState::default()
         };
         self.store(mbx, mby, &luma, &chroma, state);
@@ -1706,7 +1964,8 @@ impl PictureCoder<'_> {
         let mut state = MbState {
             direct,
             motion,
-            mvd: [magnitude(mvds[0]), magnitude(mvds[1])],
+            mvs: motion.mv.map(|mv| [mv; 16]),
+            mvds: [magnitude(mvds[0]), magnitude(mvds[1])].map(|m| [m; 16]),
             cbp,
             ..MbState::default()
         };
@@ -1717,6 +1976,185 @@ impl PictureCoder<'_> {
 }
 
 impl PictureCoder<'_> {
+    /// Codes a P slice inter macroblock partitioned as `shape`.
+    fn code_partitioned_mb(&mut self, mbx: usize, mby: usize, shape: Shape, mvs: &[Mv; 16]) {
+        let source = self.source_luma(mbx, mby);
+        let source_chroma = self.source_chroma(mbx, mby);
+        let (prediction, chroma_prediction) = self.partition_prediction(mbx, mby, shape, mvs);
+        let luma = code_luma_inter(&source, &prediction, self.qp);
+        let chroma = code_chroma(
+            [&source_chroma[0], &source_chroma[1]],
+            [&chroma_prediction[0], &chroma_prediction[1]],
+            self.qp,
+            false,
+        );
+        // With one reference picture there are no `ref_idx_l0` elements;
+        // the vector differences follow in decoding order.
+        let mut current = [None; 16];
+        let mut mvds = Vec::new();
+        for p in shape.partitions() {
+            let predictor = self.predictor((mbx, mby), 0, &current, p);
+            let mv = mvs[p.y * 4 + p.x];
+            mvds.push((p, (mv.0 - predictor.0, mv.1 - predictor.1)));
+            for index in p.blocks() {
+                current[index] = Some(mv);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.shape_counts.mb_types[shape.mb_type() as usize] += 1;
+            if let Shape::P8x8(sub) = shape {
+                for sub in sub {
+                    self.shape_counts.sub_mb_types[sub as usize] += 1;
+                }
+            }
+        }
+        let cbp = luma.cbp | (chroma.cbp << 4);
+        let mut state = MbState {
+            motion: Motion::list0(mvs[0]),
+            mvs: [*mvs, [(0, 0); 16]],
+            cbp,
+            ..MbState::default()
+        };
+        if self.cabac.is_some() {
+            self.write_cabac_p_header(mbx, mby, shape, &mvds, &mut state);
+        } else {
+            self.writer.ue(shape.mb_type());
+            if let Shape::P8x8(sub) = shape {
+                for sub in sub {
+                    self.writer.ue(sub as u32);
+                }
+            }
+            for &(_, mvd) in &mvds {
+                self.writer.se(mvd.0);
+                self.writer.se(mvd.1);
+            }
+            self.writer
+                .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
+            if cbp != 0 {
+                self.writer.se(0); // mb_qp_delta
+            }
+        }
+        for &(bx, by) in &LUMA_BLOCK_XY {
+            if luma.cbp & (1 << ((by / 2) * 2 + bx / 2)) == 0 {
+                continue;
+            }
+            let block = &luma.blocks[by * 4 + bx];
+            let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
+            let block = Block::Luma { bx, by, ac: false };
+            state.luma[by * 4 + bx] = self.write_residual(block, &state, mbx, mby, &scan);
+        }
+        self.write_chroma(&chroma, &mut state, mbx, mby);
+        self.store(mbx, mby, &luma.recon, &chroma.recon, state);
+    }
+
+    /// The CABAC `mb_type`, `sub_mb_type`, `mvd_l0` and `coded_block_pattern`
+    /// of a P slice inter macroblock, and its `mb_qp_delta` when it has residual
+    /// (sections 9.3.2.5, 9.3.3.1.1.4, 9.3.3.1.1.7 and 9.3.3.1.2), recording
+    /// each 4x4 block's vector difference in `state`.
+    fn write_cabac_p_header(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        shape: Shape,
+        mvds: &[(Partition, Mv)],
+        state: &mut MbState,
+    ) {
+        let cbp = state.cbp;
+        let (x, y) = (mbx as isize, mby as isize);
+        let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
+        // P mb_type bins (table 9-37), the third bin's context chosen by the
+        // second (section 9.3.3.1.2).
+        let bins: [bool; 3] = match shape {
+            Shape::P16x16 => [false, false, false],
+            Shape::P16x8 => [false, true, true],
+            Shape::P8x16 => [false, true, false],
+            Shape::P8x8(_) => [false, false, true],
+        };
+        {
+            let cabac = self.cabac_writer();
+            cabac.decision(ctx::MB_TYPE_P, bins[0]);
+            cabac.decision(ctx::MB_TYPE_P + 1, bins[1]);
+            cabac.decision(ctx::MB_TYPE_P + if bins[1] { 3 } else { 2 }, bins[2]);
+            if let Shape::P8x8(sub) = shape {
+                // P sub_mb_type bins (table 9-38).
+                for sub in sub {
+                    let bins: &[bool] = match sub {
+                        SubMbType::P8x8 => &[true],
+                        SubMbType::P8x4 => &[false, false],
+                        SubMbType::P4x8 => &[false, true, true],
+                        SubMbType::P4x4 => &[false, true, false],
+                    };
+                    for (inc, &bin) in bins.iter().enumerate() {
+                        cabac.decision(ctx::SUB_MB_TYPE_P + inc, bin);
+                    }
+                }
+            }
+        }
+        for &(p, mvd) in mvds {
+            // The context of each component's first bin sums the vector
+            // difference magnitudes of the blocks left of and above the
+            // partition; skipped, intra and missing neighbors count zero.
+            let magnitude = |bx: isize, by: isize| -> (u32, u32) {
+                if bx >= 0 && by >= 0 {
+                    return state.mvds[0][by as usize * 4 + bx as usize];
+                }
+                let neighbor = if bx < 0 { left } else { top };
+                neighbor.map_or((0, 0), |s| {
+                    s.mvds[0][by.rem_euclid(4) as usize * 4 + bx.rem_euclid(4) as usize]
+                })
+            };
+            let (a, b) = (
+                magnitude(p.x as isize - 1, p.y as isize),
+                magnitude(p.x as isize, p.y as isize - 1),
+            );
+            let inc = |sum: u32| match sum {
+                0..3 => 0,
+                3..=32 => 1,
+                _ => 2,
+            };
+            let cabac = self.cabac_writer();
+            cabac.mvd(ctx::MVD_X, inc(a.0 + b.0), mvd.0);
+            cabac.mvd(ctx::MVD_Y, inc(a.1 + b.1), mvd.1);
+            for index in p.blocks() {
+                state.mvds[0][index] = (mvd.0.unsigned_abs(), mvd.1.unsigned_abs());
+            }
+        }
+        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
+        // available, not skipped and has no residual.
+        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
+            neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
+        };
+        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
+            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
+        };
+        let cabac = self.cabac_writer();
+        for b8 in 0..4 {
+            let empty_left = if b8 % 2 == 1 {
+                (cbp >> (b8 - 1)) & 1 == 0
+            } else {
+                luma_empty(left, b8 + 1)
+            };
+            let empty_top = if b8 >= 2 {
+                (cbp >> (b8 - 2)) & 1 == 0
+            } else {
+                luma_empty(top, b8 + 2)
+            };
+            let inc = usize::from(empty_left) + 2 * usize::from(empty_top);
+            cabac.decision(ctx::CBP_LUMA + inc, (cbp >> b8) & 1 != 0);
+        }
+        let chroma = cbp >> 4;
+        let inc = usize::from(chroma_coded(left, 1)) + 2 * usize::from(chroma_coded(top, 1));
+        cabac.decision(ctx::CBP_CHROMA + inc, chroma != 0);
+        if chroma != 0 {
+            let inc = usize::from(chroma_coded(left, 2)) + 2 * usize::from(chroma_coded(top, 2));
+            cabac.decision(ctx::CBP_CHROMA + 4 + inc, chroma == 2);
+        }
+        if cbp != 0 {
+            cabac.zero_mb_qp_delta();
+        }
+    }
+
     /// The CABAC `mb_type`, `mvd_l0`, `mvd_l1` and `coded_block_pattern` of
     /// an inter macroblock with residual, and its `mb_qp_delta` when it has
     /// residual (sections 9.3.2.5, 9.3.3.1.1.3, 9.3.3.1.1.4 and 9.3.3.1.1.7).
@@ -1734,8 +2172,14 @@ impl PictureCoder<'_> {
         let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
         // A neighbor's vector difference for the same list counts; skipped,
         // direct and intra neighbors, and those not using the list, store 0.
-        let mvd_inc = |component: &dyn Fn(&MbState) -> u32| {
-            let sum: u32 = [left, top].iter().flatten().map(component).sum();
+        let mvd_inc = |component: &dyn Fn(&MbState, usize) -> u32| {
+            let sum: u32 = [
+                left.map(|s| component(&s, 3)),
+                top.map(|s| component(&s, 12)),
+            ]
+            .into_iter()
+            .flatten()
+            .sum();
             match sum {
                 0..3 => 0,
                 3..=32 => 1,
@@ -1746,8 +2190,8 @@ impl PictureCoder<'_> {
         let kind = self.kind;
         let incs: [(usize, usize); 2] = std::array::from_fn(|list| {
             (
-                mvd_inc(&|s: &MbState| s.mvd[list].0),
-                mvd_inc(&|s: &MbState| s.mvd[list].1),
+                mvd_inc(&|s: &MbState, block| s.mvds[list][block].0),
+                mvd_inc(&|s: &MbState, block| s.mvds[list][block].1),
             )
         });
         let cabac = self.cabac_writer();

@@ -502,28 +502,29 @@ pub(crate) fn luma_mc(
     }
 }
 
-/// Predicts the 8x8 chroma block at `(x0, y0)` from `reference` displaced by
-/// the eighth-sample chroma motion vector `(mvx, mvy)` (section 8.4.2.2.2).
+/// Predicts the `width`x`height` chroma block at `(x0, y0)` from `reference`
+/// displaced by the eighth-sample chroma motion vector `(mvx, mvy)` (section
+/// 8.4.2.2.2), into `out` with a row stride of `width`.
 pub(crate) fn chroma_mc(
     reference: &Plane,
-    x0: usize,
-    y0: usize,
+    (x0, y0): (usize, usize),
+    (width, height): (usize, usize),
     (mvx, mvy): (i32, i32),
-    out: &mut [u8; 64],
+    out: &mut [u8],
 ) {
     let x_int = x0 as isize + (mvx >> 3) as isize;
     let y_int = y0 as isize + (mvy >> 3) as isize;
     let (xf, yf) = (mvx & 7, mvy & 7);
     let weights = [(8 - xf) * (8 - yf), xf * (8 - yf), (8 - xf) * yf, xf * yf];
-    for y in 0..8 {
-        for x in 0..8 {
+    for y in 0..height {
+        for x in 0..width {
             let px = x_int + x as isize;
             let py = y_int + y as isize;
             let a = i32::from(reference.clamped(px, py));
             let b = i32::from(reference.clamped(px + 1, py));
             let c = i32::from(reference.clamped(px, py + 1));
             let d = i32::from(reference.clamped(px + 1, py + 1));
-            out[y * 8 + x] =
+            out[y * width + x] =
                 ((weights[0] * a + weights[1] * b + weights[2] * c + weights[3] * d + 32) >> 6)
                     as u8;
         }
@@ -673,20 +674,44 @@ impl LumaReference {
         }
     }
 
-    /// Whether the 16x16 block at `(x0, y0)` displaced by `mv` lies inside
-    /// the interpolated area, including the sample after it that quarter
-    /// positions average with.
-    fn covers(&self, x0: usize, y0: usize, (mvx, mvy): (i32, i32)) -> bool {
-        let x = x0 as isize + (mvx >> 2) as isize;
-        let y = y0 as isize + (mvy >> 2) as isize;
+    /// Whether the `width`x`height` block at `(x0, y0)` displaced by `mv`
+    /// lies inside the interpolated area, including the sample after it that
+    /// quarter positions average with.
+    fn covers(
+        &self,
+        (x0, y0): (usize, usize),
+        (width, height): (usize, usize),
+        mv: (i32, i32),
+    ) -> bool {
+        let x = x0 as isize + (mv.0 >> 2) as isize;
+        let y = y0 as isize + (mv.1 >> 2) as isize;
         let m = MARGIN as isize;
-        x >= -m && y >= -m && x + 17 < self.width as isize + m && y + 17 < self.height as isize + m
+        x >= -m
+            && y >= -m
+            && x + width as isize + 1 < self.width as isize + m
+            && y + height as isize + 1 < self.height as isize + m
     }
 
     /// Predicts the 16x16 luma block at `(x0, y0)` displaced by the
     /// quarter-sample vector `mv`, exactly as [`luma_mc`] does.
+    #[cfg(test)]
     pub(crate) fn predict(&self, x0: usize, y0: usize, mv: (i32, i32), out: &mut [u8; 256]) {
-        debug_assert!(self.covers(x0, y0, mv), "motion vector beyond the margin");
+        self.predict_block((x0, y0), (16, 16), mv, out);
+    }
+
+    /// Predicts the `width`x`height` luma block at `(x0, y0)` displaced by the
+    /// quarter-sample vector `mv` into `out`, with a row stride of `width`.
+    pub(crate) fn predict_block(
+        &self,
+        (x0, y0): (usize, usize),
+        (width, height): (usize, usize),
+        mv: (i32, i32),
+        out: &mut [u8],
+    ) {
+        debug_assert!(
+            self.covers((x0, y0), (width, height), mv),
+            "motion vector beyond the margin"
+        );
         let (mvx, mvy) = mv;
         let x = (x0 as isize + (mvx >> 2) as isize + MARGIN as isize) as usize;
         let y = (y0 as isize + (mvy >> 2) as isize + MARGIN as isize) as usize;
@@ -714,14 +739,14 @@ impl LumaReference {
             (1, 2) => (h, 0, Some(j), 0),
             _ => (j, 0, Some(h), 1), // (3, 2)
         };
-        for row in 0..16 {
+        for row in 0..height {
             let start = base + row * s;
-            let first = &p[start + po..start + po + 16];
-            let out_row = &mut out[row * 16..row * 16 + 16];
+            let first = &p[start + po..start + po + width];
+            let out_row = &mut out[row * width..row * width + width];
             match q {
                 None => out_row.copy_from_slice(first),
                 Some(q) => {
-                    let second = &q[start + qo..start + qo + 16];
+                    let second = &q[start + qo..start + qo + width];
                     for ((o, &a), &c) in out_row.iter_mut().zip(first).zip(second) {
                         *o = ((u16::from(a) + u16::from(c) + 1) >> 1) as u8;
                     }
@@ -730,24 +755,25 @@ impl LumaReference {
         }
     }
 
-    /// The sum of absolute differences between `source` and the block at an
-    /// integer vector, without forming the prediction.
+    /// The sum of absolute differences between `source`, a `width`x`height`
+    /// block with a row stride of `width`, and the block at `(x0, y0)`
+    /// displaced by an integer vector, without forming the prediction.
     pub(crate) fn integer_sad(
         &self,
-        x0: usize,
-        y0: usize,
+        (x0, y0): (usize, usize),
+        (width, height): (usize, usize),
         mv: (i32, i32),
-        source: &[u8; 256],
+        source: &[u8],
     ) -> u32 {
         debug_assert!(mv.0 & 3 == 0 && mv.1 & 3 == 0);
         let x = (x0 as isize + (mv.0 >> 2) as isize + MARGIN as isize) as usize;
         let y = (y0 as isize + (mv.1 >> 2) as isize + MARGIN as isize) as usize;
         let mut total = 0;
-        for row in 0..16 {
+        for row in 0..height {
             let start = (y + row) * self.stride + x;
-            total += self.full[start..start + 16]
+            total += self.full[start..start + width]
                 .iter()
-                .zip(&source[row * 16..row * 16 + 16])
+                .zip(&source[row * width..row * width + width])
                 .map(|(&a, &b)| u32::from(a.abs_diff(b)))
                 .sum::<u32>();
         }
@@ -776,6 +802,35 @@ mod reference_tests {
                     luma_mc(&plane, x0, y0, (mvx, mvy), &mut direct);
                     reference.predict(x0, y0, (mvx, mvy), &mut fast);
                     assert_eq!(direct, fast, "block ({x0}, {y0}) vector ({mvx}, {mvy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_predictions_are_regions_of_the_macroblock_prediction() {
+        let mut plane = Plane::new(48, 48);
+        let mut seed = 11u32;
+        for sample in &mut plane.data {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *sample = (seed >> 16) as u8;
+        }
+        let reference = LumaReference::new(&plane);
+        for mv in [(0, 0), (5, -3), (-6, 2), (2, 2), (-13, 7), (3, 1)] {
+            let mut whole = [0u8; 256];
+            luma_mc(&plane, 16, 16, mv, &mut whole);
+            for (width, height) in [(16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                for (bx, by) in [(0, 0), (16 - width, 16 - height)] {
+                    let mut part = vec![0u8; width * height];
+                    reference.predict_block((16 + bx, 16 + by), (width, height), mv, &mut part);
+                    for y in 0..height {
+                        let expected = &whole[(by + y) * 16 + bx..][..width];
+                        assert_eq!(
+                            &part[y * width..][..width],
+                            expected,
+                            "{width}x{height} {mv:?}"
+                        );
+                    }
                 }
             }
         }

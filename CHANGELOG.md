@@ -3,8 +3,18 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
-- The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, in both Constrained Baseline and Main profile streams.
+
 - H.264 now decodes in pure Rust where no hardware decoder takes it (issue #708): on Linux and other hosts without a backend, with `HardwarePreference::Avoid`, in builds without the `hardware` feature, and in the browser when `WebCodecs` cannot decode the track. `native_h264_video_decoder_factory` falls back to the new software decoder, so `ExactFrameReader::get(n)` returns exactly frame `n` of an H.264 track on every target. It decodes frame-coded 8-bit 4:2:0 Constrained Baseline, Main and High streams - CAVLC and CABAC, B-frames, multiple and long-term references, direct and weighted prediction, the 8x8 transform and scaling matrices - and its pictures match FFmpeg's on every such stream of the ITU-T H.264.1 conformance suite. Interlaced streams, 4:2:2, 4:4:4 and high bit depth streams, slice groups and SP/SI slices are refused with `Unsupported` when the track opens. Its RGBA output uses the hardware backends' BT.601 conversion, so the pixels are the same whichever backend decodes.
+
+## 0.5.28 - 2026-11-29
+
+## 0.5.27 - 2026-11-29
+
+## 0.5.26 - 2026-11-29
+
+## 0.5.25 - 2026-11-29
+- The pure-Rust H.264 encoder now predicts intra macroblocks from sixteen 4x4 blocks in nine directions as well as from whole 16x16 blocks, choosing per macroblock by rate and distortion, in key frames and P frames alike (issue #744). Detailed content such as fine edges and textures comes out about 1 dB sharper at the same bit rate, in both Constrained Baseline and Main profile streams.
+- The pure-Rust H.264 encoder now splits P-frame macroblocks into 16x8, 8x16 and 8x8 partitions, and each 8x8 further into 8x4, 4x8 or 4x4, each with its own motion vector (issue #745). Scenes where different parts of a macroblock move differently now look sharper at the same bit rate. Encoding is somewhat slower: little on uniform motion, up to about four times on scenes where every macroblock splits.
 
 ## 0.5.24 - 2026-11-29
 
