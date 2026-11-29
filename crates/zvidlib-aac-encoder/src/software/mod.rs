@@ -7,13 +7,13 @@
 //! 1. Transient detection picks long or eight short windows per block, with
 //!    start and stop windows around every short run (one block of
 //!    look-ahead, which delays output but not timestamps).
-//! 2. The sine-window MDCT ([`filterbank`]) produces 1024 coefficients.
-//! 3. The psychoacoustic model ([`psy`]) gives each scalefactor band an
+//! 2. The sine-window MDCT (`filterbank`) produces 1024 coefficients.
+//! 3. The psychoacoustic model (`psy`) gives each scalefactor band an
 //!    energy and a masking threshold; channel pairs pick mid/side coding per
 //!    band where it costs fewer bits for the same masking.
 //! 4. The rate loop searches one threshold scale for the whole frame: each
 //!    band takes the coarsest scalefactor whose quantization noise stays
-//!    under its scaled threshold ([`quantize`]), codebooks are chosen by
+//!    under its scaled threshold (`quantize`), codebooks are chosen by
 //!    dynamic programming, and the scale is the lowest whose frame fits the
 //!    bit budget (the target rate plus a bit reservoir).
 //!
@@ -383,8 +383,8 @@ impl SoftwareAacEncoder {
                     // The 1024 samples the eight short windows are centered
                     // on: block samples 576 up to 1600.
                     let start = (LONG - SHORT) / 2 + SHORT;
-                    let samples = self.block_samples(first + offset, block)[start..start + LONG]
-                        .to_vec();
+                    let samples =
+                        self.block_samples(first + offset, block)[start..start + LONG].to_vec();
                     short |= self.elements[index].detectors[offset].detect(&samples);
                 }
                 let element = &mut self.elements[index];
@@ -465,12 +465,7 @@ impl SoftwareAacEncoder {
 
     /// Transforms one element's channels for `sequence` and runs the
     /// psychoacoustic model, picking mid/side bands for a channel pair.
-    fn analyze_element(
-        &self,
-        index: usize,
-        block: u64,
-        sequence: WindowSequence,
-    ) -> ElementFrame {
+    fn analyze_element(&self, index: usize, block: u64, sequence: WindowSequence) -> ElementFrame {
         let element = &self.elements[index];
         let bands = &self.bands;
         let (layout, model) = if sequence == WindowSequence::EightShort {
@@ -539,7 +534,11 @@ impl SoftwareAacEncoder {
     /// Codes the frame at the current quality, or, when that does not fit
     /// `budget` bits, at the finest threshold scale that does; returns the
     /// quantized channels and the frame's size in bits.
-    fn rate_loop(&mut self, frames: &[ElementFrame], budget: usize) -> (Vec<Vec<Quantized>>, usize) {
+    fn rate_loop(
+        &mut self,
+        frames: &[ElementFrame],
+        budget: usize,
+    ) -> (Vec<Vec<Quantized>>, usize) {
         const STEP_DB: f32 = 0.5;
         let floor_db = self.quality_db;
         let attempt = |scale_db: f32, writer: &mut BitWriter| {
@@ -646,9 +645,13 @@ fn quantize_frame(frames: &[ElementFrame], scale_db: f32) -> Vec<Vec<Quantized>>
                 .channels
                 .iter()
                 .map(|channel| {
-                    let allowed: Vec<f32> =
-                        channel.thresholds.iter().map(|t| t * scale).collect();
-                    quantize::quantize(&channel.prepared, &frame.layout, &channel.energies, &allowed)
+                    let allowed: Vec<f32> = channel.thresholds.iter().map(|t| t * scale).collect();
+                    quantize::quantize(
+                        &channel.prepared,
+                        &frame.layout,
+                        &channel.energies,
+                        &allowed,
+                    )
                 })
                 .collect()
         })

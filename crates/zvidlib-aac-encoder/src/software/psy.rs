@@ -110,8 +110,7 @@ pub(super) fn analyze(
                 } else {
                     -LOWER_SLOPE_DB * distance
                 };
-                spread += masker_density
-                    * 10_f32.powf(-(attenuation_db + offset[masker]) / 10.0);
+                spread += masker_density * 10_f32.powf(-(attenuation_db + offset[masker]) / 10.0);
             }
             let width = layout.band(group, band).len() as f32;
             let index = group * bands + band;
@@ -214,7 +213,10 @@ mod tests {
         let tone: Vec<f32> = (0..4096)
             .map(|n| (n as f32 * 0.07).sin() * 10_000.0)
             .collect();
-        assert!(detector.detect(&tone[..1024]), "the tone's onset is an attack");
+        assert!(
+            detector.detect(&tone[..1024]),
+            "the tone's onset is an attack"
+        );
         for block in tone[1024..].chunks(1024) {
             assert!(!detector.detect(block), "a steady tone holds no attack");
         }

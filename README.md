@@ -45,7 +45,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 | Codec | Decode (native) | Encode (native) | Decode (browser) | Encode (browser) |
 | --- | --- | --- | --- | --- |
-| **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS) | WebCodecs | WebCodecs |
+| **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS), zvidlib's own pure-Rust encoder (Linux and other targets, mono through 5.1) | WebCodecs | WebCodecs |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 
@@ -64,7 +64,7 @@ zvidlib detects the container from the bytes, never from a file name or MIME typ
 | --- | --- |
 | Windows (CI: x86_64) | Every codec. Hardware: NVDEC (64-bit), Media Foundation (D3D11), NVENC, Quick Sync, AMF |
 | macOS (CI: Apple silicon) | Every codec. Hardware: VideoToolbox, AudioToolbox |
-| Linux (CI: x86_64) | Every codec except AAC encoding. Hardware: NVDEC (64-bit); encoding is pure Rust |
+| Linux (CI: x86_64) | Every codec. Hardware: NVDEC (64-bit); encoding is pure Rust |
 | Browsers (`wasm32-unknown-unknown`) | Chrome, Edge, Firefox and Safari through WebCodecs, falling back to the pure-Rust decoders. No threads or cross-origin isolation required |
 
 ## Quick start
@@ -292,7 +292,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | AV1 Main, 8-bit monochrome (`native_av1_video_encoder_factory`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
 | VP8 (`native_vp8_video_encoder_factory`) | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | VP9 profile 0 (`native_vp9_video_encoder_factory`) | **Hardware**: Media Foundation (for example Quick Sync) for `Prefer`/`Require` where the adapter has a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Hardware**: VideoToolbox for `Prefer`/`Require` on Macs with a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
-| AAC-LC (`native_aac_audio_encoder_factory`) | **Platform**: Media Foundation AAC encoder MFT (44.1 or 48 kHz, mono or stereo) | **Platform**: AudioToolbox | None: reports `HardwareUnavailable` |
+| AAC-LC (`native_aac_audio_encoder_factory`, `aac_audio_encoder_factory`) | **Platform**: Media Foundation AAC encoder MFT (44.1 or 48 kHz, mono or stereo). **Software**: zvidlib's pure-Rust AAC-LC encoder for `Avoid`, other rates, and three to six channels | **Platform**: AudioToolbox (mono or stereo). **Software**: the pure-Rust encoder for `Avoid` and three to six channels | **Software**: the pure-Rust encoder (every MPEG-4 rate, mono through 5.1); `Require` reports `HardwareUnavailable` |
 | Opus (`native_opus_audio_encoder_factory`) | **Software**: `opus-pure`, a pure-Rust port of libopus (48 kHz, mono or stereo) | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`native_vorbis_audio_encoder_factory`) | **Software**: zvidlib's port of the libvorbis 1.3.7 encoder (mono or stereo, every rate libvorbis supports) | **Software**: the libvorbis port | **Software**: the libvorbis port |
 
@@ -370,7 +370,9 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
 - The AAC decoder runs on the operating system's decoder on macOS and Windows
-  and on Symphonia's elsewhere; the AAC encoder needs macOS or Windows.
+  and on Symphonia's elsewhere; the AAC encoder runs on the operating system's
+  encoder on macOS and Windows and on zvidlib's own pure-Rust encoder
+  elsewhere.
 - In a `web` build, a codec whose feature is off has no software fallback
   behind `WebCodecs`.
 - `native` gates no library code. It only keeps the native-only examples out of

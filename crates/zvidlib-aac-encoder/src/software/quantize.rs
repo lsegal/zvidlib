@@ -200,21 +200,21 @@ struct Codebook {
 }
 
 fn codebook(number: u8) -> Codebook {
-    let (table, dimension, signed, largest): (&'static [(u32, u8)], usize, bool, u32) =
-        match number {
-            1 => (&SPECTRUM_CODEBOOK1, 4, true, 1),
-            2 => (&SPECTRUM_CODEBOOK2, 4, true, 1),
-            3 => (&SPECTRUM_CODEBOOK3, 4, false, 2),
-            4 => (&SPECTRUM_CODEBOOK4, 4, false, 2),
-            5 => (&SPECTRUM_CODEBOOK5, 2, true, 4),
-            6 => (&SPECTRUM_CODEBOOK6, 2, true, 4),
-            7 => (&SPECTRUM_CODEBOOK7, 2, false, 7),
-            8 => (&SPECTRUM_CODEBOOK8, 2, false, 7),
-            9 => (&SPECTRUM_CODEBOOK9, 2, false, 12),
-            10 => (&SPECTRUM_CODEBOOK10, 2, false, 12),
-            11 => (&SPECTRUM_CODEBOOK11, 2, false, 16),
-            other => unreachable!("no spectral codebook {other}"),
-        };
+    let (table, dimension, signed, largest): (&'static [(u32, u8)], usize, bool, u32) = match number
+    {
+        1 => (&SPECTRUM_CODEBOOK1, 4, true, 1),
+        2 => (&SPECTRUM_CODEBOOK2, 4, true, 1),
+        3 => (&SPECTRUM_CODEBOOK3, 4, false, 2),
+        4 => (&SPECTRUM_CODEBOOK4, 4, false, 2),
+        5 => (&SPECTRUM_CODEBOOK5, 2, true, 4),
+        6 => (&SPECTRUM_CODEBOOK6, 2, true, 4),
+        7 => (&SPECTRUM_CODEBOOK7, 2, false, 7),
+        8 => (&SPECTRUM_CODEBOOK8, 2, false, 7),
+        9 => (&SPECTRUM_CODEBOOK9, 2, false, 12),
+        10 => (&SPECTRUM_CODEBOOK10, 2, false, 12),
+        11 => (&SPECTRUM_CODEBOOK11, 2, false, 16),
+        other => unreachable!("no spectral codebook {other}"),
+    };
     Codebook {
         table,
         dimension,
@@ -233,10 +233,9 @@ impl Codebook {
                 .fold(0, |acc, &v| acc * modulo + v + self.largest as i32) as usize
         } else {
             let modulo = self.largest + 1;
-            tuple
-                .iter()
-                .fold(0, |acc, &v| acc * modulo + v.unsigned_abs().min(self.largest))
-                as usize
+            tuple.iter().fold(0, |acc, &v| {
+                acc * modulo + v.unsigned_abs().min(self.largest)
+            }) as usize
         }
     }
 

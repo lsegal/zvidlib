@@ -153,8 +153,7 @@ impl Fft {
 
     fn forward(&self, data: &mut [(f64, f64)]) {
         debug_assert_eq!(data.len(), self.size);
-        for index in 0..self.size {
-            let target = self.bit_reverse[index];
+        for (index, &target) in self.bit_reverse.iter().enumerate() {
             if target > index {
                 data.swap(index, target);
             }
@@ -215,10 +214,8 @@ impl FilterBank {
                 for (n, sample) in windowed.iter_mut().enumerate() {
                     *sample = block[start + n] * self.short_window[n];
                 }
-                self.short.forward(
-                    &windowed,
-                    &mut output[window * SHORT..(window + 1) * SHORT],
-                );
+                self.short
+                    .forward(&windowed, &mut output[window * SHORT..(window + 1) * SHORT]);
             }
             return;
         }

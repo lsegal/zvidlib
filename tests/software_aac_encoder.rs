@@ -16,8 +16,8 @@ use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AacSampleReader, AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, CancellationToken,
-    Codec, CodecImplementation, CodecProfile, CodecSupport, FrameIndex, HardwarePreference,
-    Limits, Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, SampleRange, TrackKind,
+    Codec, CodecImplementation, CodecProfile, CodecSupport, FrameIndex, HardwarePreference, Limits,
+    Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, SampleRange, TrackKind,
     aac_audio_encoder_factory,
 };
 
@@ -76,8 +76,7 @@ fn test_signal(sample_rate: u32, channels: u16, frames: usize) -> Vec<f32> {
             for harmonic in 1..=6 {
                 let frequency = fundamental * harmonic as f32;
                 if frequency < rate / 2.0 - 1000.0 {
-                    value += (2.0 * std::f32::consts::PI * frequency * t).sin()
-                        / harmonic as f32;
+                    value += (2.0 * std::f32::consts::PI * frequency * t).sin() / harmonic as f32;
                 }
             }
             value = value * 0.18 * swell + 0.01 * shared_noise + 0.3 * click * noise.next();
@@ -419,7 +418,6 @@ fn software_aac_keeps_an_impulse_in_place() {
         "the impulse at frame 48000 decoded at frame {loudest}"
     );
 }
-
 
 /// Where the platform has its own AAC encoder, the pure-Rust encoder's
 /// quality at the same bit rate stays within a few dB of it.
