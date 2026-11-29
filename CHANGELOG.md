@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- MP4 files with 88.2 or 96 kHz AAC audio now mux and demux (issue #760). `Mp4Muxer` used to wrap the audio sample entry's rate, which holds at most 65,535 Hz, so 96 kHz came out as 30,464 Hz and `Mp4Demuxer` rejected the file. Such rates are now written as 0, as FFmpeg does, and read back from the AAC configuration, so FFmpeg and other players decode the track at its real rate.
 
 ## 0.5.54 - 2026-11-29
 

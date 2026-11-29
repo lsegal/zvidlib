@@ -2656,8 +2656,8 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
-    /// An AAC-LC `esds` box whose AudioSpecificConfig declares `rate` with
-    /// sampling-frequency index `index`, stereo.
+    /// An AAC-LC stereo `esds` box whose AudioSpecificConfig declares
+    /// sampling-frequency index `index`.
     fn aac_esds(index: u8) -> Vec<u8> {
         let asc = [0x10 | (index >> 1), (index << 7) | 0x10];
         let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2];
@@ -2738,12 +2738,15 @@ mod tests {
         }
     }
 
-    /// A sample entry rate of 0 still has to agree with nothing else: an
-    /// explicit, mismatched rate is rejected as before.
+    /// Only a sample entry rate of 0 defers to the AudioSpecificConfig: a
+    /// wrapped, mismatched rate written by an older muxer is still rejected.
     #[test]
     fn a_wrapped_aac_sample_entry_rate_is_still_rejected() {
         let mut bytes = mux_aac(96_000, aac_esds(0));
-        let at = bytes.windows(4).position(|window| window == b"mp4a").unwrap();
+        let at = bytes
+            .windows(4)
+            .position(|window| window == b"mp4a")
+            .unwrap();
         bytes[at + 28..at + 32].copy_from_slice(&(30_464_u32 << 16).to_be_bytes());
         let source = MemorySource::new(bytes);
         let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
