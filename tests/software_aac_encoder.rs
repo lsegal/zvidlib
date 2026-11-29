@@ -339,7 +339,21 @@ fn software_aac_decodes_with_ffmpeg_from_mono_through_5_1() {
         let frames = 48_000 + 777;
         let original = test_signal(sample_rate, channels, frames);
         let encoded = encode(sample_rate, channels, &original, bit_rate);
-        let decoded = decode_with_ffmpeg(&encoded.mp4, &format!("{channels}ch"));
+        let mut decoded = decode_with_ffmpeg(&encoded.mp4, &format!("{channels}ch"));
+        // FFmpeg trims the priming the edit list declares, so the decoded
+        // audio starts on the first input sample. Older FFmpeg releases (such
+        // as Ubuntu's) ignore where the edit ends and keep the last frame's
+        // padding, so up to one frame past the input is allowed and dropped;
+        // the `NativeAacDecoder` tests hold the length to the exact sample.
+        let channel_count = usize::from(channels);
+        assert!(
+            decoded.len() >= original.len()
+                && decoded.len() - original.len() < 1024 * channel_count,
+            "FFmpeg decoded {} samples for {} encoded ({channels} channels)",
+            decoded.len(),
+            original.len()
+        );
+        decoded.truncate(original.len());
         // The LFE channel is coded only below 200 Hz, and this signal's
         // channel 3 (192.5 Hz and its harmonics, plus noise) mostly lies
         // above that, so its bound only shows the low end arrived in the
@@ -354,7 +368,6 @@ fn software_aac_decodes_with_ffmpeg_from_mono_through_5_1() {
                 "ffmpeg channel {channel} of {channels} SNR {snr:.1} dB is below {minimum} dB"
             );
         }
-        assert_eq!(decoded.len(), original.len(), "{channels} channels");
     }
 }
 
