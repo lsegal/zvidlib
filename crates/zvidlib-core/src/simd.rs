@@ -10,6 +10,60 @@ use core::sync::atomic::{AtomicU8, Ordering};
 #[doc(hidden)]
 pub mod vector;
 
+/// Declares one `#[target_feature]` entry point per instruction set for a
+/// generic kernel over the [`vector`] lane types: `$sse` (SSE4.1) and `$avx`
+/// (AVX2) on `x86_64`, and `$neon` on `aarch64`. Each forwards its arguments
+/// to `$module::$kernel` instantiated for that instruction set; `avx2 = ...`
+/// names the lane type the AVX2 entry point uses (`Avx2` when omitted, `Sse4`
+/// for shapes with no useful 256-bit form).
+///
+/// The attribute only widens the function it is written on, so every kernel
+/// named here must be `#[inline(always)]` for its body to be compiled with the
+/// feature enabled (issues #336 and #341);
+/// `.github/scripts/check_simd_target_features.py` checks the emitted assembly
+/// for exactly that.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! simd_entry_points {
+    (
+        $(#[$meta:meta])*
+        fn [$sse:ident, $avx:ident, $neon:ident]($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?
+            = $module:ident::$kernel:ident;
+    ) => {
+        $crate::simd_entry_points! {
+            $(#[$meta])*
+            fn [$sse, $avx, $neon]($($arg: $ty),*) $(-> $ret)?
+                = $module::$kernel, avx2 = Avx2;
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        fn [$sse:ident, $avx:ident, $neon:ident]($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?
+            = $module:ident::$kernel:ident, avx2 = $avx_vector:ident;
+    ) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "sse4.1")]
+        $(#[$meta])*
+        unsafe fn $sse($($arg: $ty),*) $(-> $ret)? {
+            unsafe { $module::$kernel::<$crate::simd::vector::Sse4>($($arg),*) }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        $(#[$meta])*
+        unsafe fn $avx($($arg: $ty),*) $(-> $ret)? {
+            unsafe { $module::$kernel::<$crate::simd::vector::$avx_vector>($($arg),*) }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[target_feature(enable = "neon")]
+        $(#[$meta])*
+        unsafe fn $neon($($arg: $ty),*) $(-> $ret)? {
+            unsafe { $module::$kernel::<$crate::simd::vector::Neon>($($arg),*) }
+        }
+    };
+}
+
 /// `0` means "no override"; every other value is a [`SimdIsa::code`].
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 

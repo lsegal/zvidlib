@@ -437,12 +437,14 @@ impl Stage {
                             stride,
                             *block,
                             *block,
-                            &FILTER_KERNELS[*filter],
-                            x_frac,
-                            16,
-                            y_frac,
-                            16,
-                            pass == 1,
+                            recon::ConvolveFilter {
+                                kernel: &FILTER_KERNELS[*filter],
+                                x_frac,
+                                x_step: 16,
+                                y_frac,
+                                y_step: 16,
+                                average: pass == 1,
+                            },
                             &mut temp,
                         );
                     }

@@ -10,6 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+zvidlib-container = { workspace = true }
 zvidlib-core = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

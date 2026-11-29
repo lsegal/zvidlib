@@ -117,7 +117,7 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
         limits: &Limits,
     ) -> Result<Box<dyn VideoEncoder>> {
         if configuration.codec != Codec::Vp9 || configuration.profile != CodecProfile::Vp9Profile0 {
-            return Err(capability_error(self.capability(configuration)));
+            return Err(self.capability(configuration).into_error(&SUPPORT_MESSAGES));
         }
         if configuration.hardware != HardwarePreference::Avoid {
             match platform::create(configuration, limits) {
@@ -409,30 +409,11 @@ fn invalid_support(reason: &str) -> CodecSupport {
     }
 }
 
-fn capability_error(support: CodecSupport) -> Error {
-    let (kind, message) = match support {
-        CodecSupport::UnsupportedCodec => (ErrorKind::Unsupported, "unsupported encoder codec"),
-        CodecSupport::UnsupportedProfile => {
-            (ErrorKind::Unsupported, "unsupported VP9 encoder profile")
-        }
-        CodecSupport::InvalidConfiguration { reason } => {
-            return Error::new(ErrorKind::InvalidInput, reason);
-        }
-        CodecSupport::HardwareUnavailable => (
-            ErrorKind::Unsupported,
-            "no hardware VP9 encoder is available",
-        ),
-        CodecSupport::Supported { .. } => (
-            ErrorKind::Internal,
-            "encoder capability changed unexpectedly",
-        ),
-        _ => (
-            ErrorKind::Unsupported,
-            "unsupported VP9 encoder configuration",
-        ),
-    };
-    Error::new(kind, message)
-}
+const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "unsupported encoder codec",
+    unsupported_profile: "unsupported VP9 encoder profile",
+    hardware_unavailable: "no hardware VP9 encoder is available",
+};
 
 fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
@@ -522,10 +503,7 @@ impl VideoEncoder for NativeVp9Encoder {
 
 impl NativeVp9Encoder {
     fn new(configuration: &VideoEncoderConfig, limits: &Limits) -> Result<Self> {
-        let support = validate_configuration(configuration);
-        if !support.is_supported() {
-            return Err(capability_error(support));
-        }
+        validate_configuration(configuration).into_result(&SUPPORT_MESSAGES)?;
         validate_limits(configuration.coded_dimensions, limits)?;
         let settings = parse_configuration(&configuration.configuration)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_SHAPE))?;

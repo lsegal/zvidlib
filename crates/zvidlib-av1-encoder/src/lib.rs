@@ -81,10 +81,8 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
         configuration: &VideoEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoEncoder>> {
-        let support = self.capability(configuration);
-        if !support.is_supported() {
-            return Err(capability_error(support));
-        }
+        self.capability(configuration)
+            .into_result(&SUPPORT_MESSAGES)?;
         validate_limits(configuration.coded_dimensions, limits)?;
 
         let level = headers::pick_level(
@@ -204,30 +202,11 @@ fn invalid_support(reason: &str) -> CodecSupport {
     }
 }
 
-fn capability_error(support: CodecSupport) -> Error {
-    let (kind, message) = match support {
-        CodecSupport::UnsupportedCodec => (ErrorKind::Unsupported, "unsupported encoder codec"),
-        CodecSupport::UnsupportedProfile => {
-            (ErrorKind::Unsupported, "unsupported AV1 encoder profile")
-        }
-        CodecSupport::InvalidConfiguration { reason } => {
-            return Error::new(ErrorKind::InvalidInput, reason);
-        }
-        CodecSupport::HardwareUnavailable => (
-            ErrorKind::Unsupported,
-            "the native AV1 encoder is software-only",
-        ),
-        CodecSupport::Supported { .. } => (
-            ErrorKind::Internal,
-            "encoder capability changed unexpectedly",
-        ),
-        _ => (
-            ErrorKind::Unsupported,
-            "unsupported AV1 encoder configuration",
-        ),
-    };
-    Error::new(kind, message)
-}
+const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "unsupported encoder codec",
+    unsupported_profile: "unsupported AV1 encoder profile",
+    hardware_unavailable: "the native AV1 encoder is software-only",
+};
 
 fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     if dimensions.width > limits.max_width || dimensions.height > limits.max_height {

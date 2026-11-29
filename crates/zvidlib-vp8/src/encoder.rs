@@ -3,10 +3,10 @@
 use super::frame_encoder::{FrameEncoder, Source};
 use super::predict::Plane;
 use crate::{
-    Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
-    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderConfig,
-    VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
+    Codec, CodecImplementation, CodecProfile, CodecSupport, CodecSupportMessages, ColorRange,
+    EncodedSample, EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource,
+    HardwarePreference, Limits, Orientation, PixelFormat, Result, SampleDependency, VideoEncoder,
+    VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
 };
 use zvidlib_color::colorconv;
 
@@ -87,6 +87,13 @@ fn parse_operating_point(configuration: &[u8]) -> Option<OperatingPoint> {
     }
 }
 
+const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "native VP8 encoder requires VP8",
+    unsupported_profile: "native VP8 encoder requires the VP8 profile",
+    hardware_unavailable: "hardware VP8 encoding is unavailable; the native VP8 encoder is \
+         software-only",
+};
+
 fn invalid(reason: &str) -> CodecSupport {
     CodecSupport::InvalidConfiguration {
         reason: reason.into(),
@@ -129,36 +136,7 @@ impl VideoEncoderFactory for Vp8EncoderFactory {
     }
 
     fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
-        match self.capability(c) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 encoder requires VP8",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 encoder requires the VP8 profile",
-                ));
-            }
-            CodecSupport::HardwareUnavailable => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "hardware VP8 encoding is unavailable; the native VP8 encoder is software-only",
-                ));
-            }
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 encoder does not support this configuration",
-                ));
-            }
-        }
+        self.capability(c).into_result(&SUPPORT_MESSAGES)?;
         let dimensions = c.coded_dimensions;
         if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
             return Err(Error::new(

@@ -12,6 +12,7 @@ pub mod conformance;
 pub mod container;
 pub mod cover;
 mod ebml;
+pub mod esds;
 pub mod mp4;
 pub mod mp4_demux;
 pub mod prefetch;
