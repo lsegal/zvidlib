@@ -6,6 +6,10 @@ All notable changes to zvidlib will be documented in this file.
 
 - The pure-Rust H.264 encoder now splits P-frame macroblocks into 16x8, 8x16 and 8x8 partitions, and each 8x8 further into 8x4, 4x8 or 4x4, each with its own motion vector (issue #745). Scenes where different parts of a macroblock move differently now look sharper at the same bit rate. Encoding is somewhat slower: little on uniform motion, up to about four times on scenes where every macroblock splits.
 
+## 0.5.22 - 2026-11-29
+
+## 0.5.21 - 2026-11-29
+
 ## 0.5.20 - 2026-11-29
 
 ## 0.5.19 - 2026-11-29
