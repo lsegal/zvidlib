@@ -5,6 +5,7 @@ use crate::io::ByteSink;
 use crate::media::{Codec, VideoDimensions};
 use crate::{Error, ErrorKind, Result};
 
+/// The movie timescale when no audio track needs a finer one.
 const MOVIE_TIMESCALE: u32 = 1_000;
 
 /// Media-specific fields used to create an MP4 sample entry.
@@ -366,10 +367,32 @@ fn ftyp_box() -> Result<Vec<u8>> {
     make_box(*b"ftyp", payload)
 }
 
-fn moov_box(tracks: &[TrackState], cover_art: Option<&CoverArt>) -> Result<Vec<u8>> {
-    let mut payload = mvhd_box(tracks)?;
+/// The movie timescale: the sample rate of the first audio track with a
+/// gapless trim, so its edit list presents exactly the samples encoded (a
+/// millisecond clock would round the presented length down to a whole
+/// millisecond), unless some track's duration would not fit that clock's
+/// 32-bit fields, in which case the millisecond clock.
+fn movie_timescale(tracks: &[TrackState]) -> Result<u32> {
+    let Some(audio) = tracks.iter().find(|track| {
+        track.config.kind() == TrackKind::Audio
+            && (track.gapless.priming != 0 || track.gapless.padding != 0)
+    }) else {
+        return Ok(MOVIE_TIMESCALE);
+    };
+    let timescale = audio.config.encoder.timescale;
     for track in tracks {
-        payload.extend_from_slice(&trak_box(track)?);
+        if presentation_duration(track, timescale)? > u64::from(u32::MAX) {
+            return Ok(MOVIE_TIMESCALE);
+        }
+    }
+    Ok(timescale)
+}
+
+fn moov_box(tracks: &[TrackState], cover_art: Option<&CoverArt>) -> Result<Vec<u8>> {
+    let timescale = movie_timescale(tracks)?;
+    let mut payload = mvhd_box(tracks, timescale)?;
+    for track in tracks {
+        payload.extend_from_slice(&trak_box(track, timescale)?);
     }
     if let Some(cover_art) = cover_art {
         payload.extend_from_slice(&udta_box(cover_art)?);
@@ -395,14 +418,14 @@ fn udta_box(cover_art: &CoverArt) -> Result<Vec<u8>> {
     make_box(*b"udta", full_box(*b"meta", 0, 0, meta)?)
 }
 
-fn mvhd_box(tracks: &[TrackState]) -> Result<Vec<u8>> {
+fn mvhd_box(tracks: &[TrackState], timescale: u32) -> Result<Vec<u8>> {
     let duration = tracks.iter().try_fold(0_u64, |maximum, track| {
-        Ok::<_, Error>(maximum.max(presentation_duration(track, MOVIE_TIMESCALE)?))
+        Ok::<_, Error>(maximum.max(presentation_duration(track, timescale)?))
     })?;
     let mut body = Vec::new();
     body.extend_from_slice(&0_u32.to_be_bytes());
     body.extend_from_slice(&0_u32.to_be_bytes());
-    body.extend_from_slice(&MOVIE_TIMESCALE.to_be_bytes());
+    body.extend_from_slice(&timescale.to_be_bytes());
     body.extend_from_slice(&u32_checked(duration, "movie duration")?.to_be_bytes());
     body.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
     body.extend_from_slice(&0x0100_u16.to_be_bytes());
@@ -417,24 +440,24 @@ fn mvhd_box(tracks: &[TrackState]) -> Result<Vec<u8>> {
     full_box(*b"mvhd", 0, 0, body)
 }
 
-fn trak_box(track: &TrackState) -> Result<Vec<u8>> {
-    let mut payload = tkhd_box(track)?;
+fn trak_box(track: &TrackState, timescale: u32) -> Result<Vec<u8>> {
+    let mut payload = tkhd_box(track, timescale)?;
     if track.config.kind() == TrackKind::Audio
         && (track.gapless.priming != 0 || track.gapless.padding != 0)
     {
-        payload.extend_from_slice(&edts_box(track)?);
+        payload.extend_from_slice(&edts_box(track, timescale)?);
     }
     payload.extend_from_slice(&mdia_box(track)?);
     make_box(*b"trak", payload)
 }
 
-fn tkhd_box(track: &TrackState) -> Result<Vec<u8>> {
+fn tkhd_box(track: &TrackState, timescale: u32) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.extend_from_slice(&0_u32.to_be_bytes());
     body.extend_from_slice(&0_u32.to_be_bytes());
     body.extend_from_slice(&track.id.to_be_bytes());
     body.extend_from_slice(&0_u32.to_be_bytes());
-    let duration = presentation_duration(track, MOVIE_TIMESCALE)?;
+    let duration = presentation_duration(track, timescale)?;
     body.extend_from_slice(&u32_checked(duration, "track movie duration")?.to_be_bytes());
     body.extend_from_slice(&[0; 8]);
     body.extend_from_slice(&0_u16.to_be_bytes());
@@ -466,8 +489,8 @@ fn tkhd_box(track: &TrackState) -> Result<Vec<u8>> {
     full_box(*b"tkhd", 0, 7, body)
 }
 
-fn edts_box(track: &TrackState) -> Result<Vec<u8>> {
-    let presentation = presentation_duration(track, MOVIE_TIMESCALE)?;
+fn edts_box(track: &TrackState, timescale: u32) -> Result<Vec<u8>> {
+    let presentation = presentation_duration(track, timescale)?;
     let media_time = i32::try_from(track.gapless.priming)
         .map_err(|_| limit("audio priming exceeds MP4 edit range"))?;
     let mut body = Vec::new();

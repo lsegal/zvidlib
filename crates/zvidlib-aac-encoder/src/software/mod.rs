@@ -53,6 +53,13 @@ const MAX_BITS_PER_CHANNEL: usize = 6144;
 /// The low-pass cutoff of an LFE channel, in hertz.
 const LFE_CUTOFF_HZ: f32 = 200.0;
 
+/// How far the quality moves, in dB, per frame's worth of bits the
+/// reservoir is off its half-full target.
+const QUALITY_GAIN_DB: f32 = 1.0;
+/// The finest and coarsest threshold scales the quality settles at, in dB.
+const MIN_QUALITY_DB: f32 = -20.0;
+const MAX_QUALITY_DB: f32 = 60.0;
+
 /// The default bit rate for one full-bandwidth channel, in bits a second.
 const DEFAULT_BITS_PER_CHANNEL: u32 = 64_000;
 /// The lowest bit rate accepted for one channel.
@@ -232,6 +239,9 @@ pub struct SoftwareAacEncoder {
     max_frame_bits: usize,
     /// Bits earlier frames saved, which a demanding frame may spend.
     reservoir: usize,
+    /// The threshold scale, in dB, frames are coded at unless their bits do
+    /// not fit; adapted frame to frame to hold the average bit rate.
+    quality_db: f32,
     scratch: BitWriter,
     total_input_frames: u64,
     finished: bool,
@@ -334,6 +344,7 @@ impl SoftwareAacEncoder {
             frame_bits,
             max_frame_bits,
             reservoir: 0,
+            quality_db: 0.0,
             scratch: BitWriter::new(),
             total_input_frames: 0,
             finished: false,
@@ -409,16 +420,22 @@ impl SoftwareAacEncoder {
             frames.push(self.analyze_element(index, block, sequence));
         }
 
-        let budget = (self.frame_bits + self.reservoir / 2).min(self.max_frame_bits);
+        let budget = (self.frame_bits + self.reservoir).min(self.max_frame_bits);
         let (quantized, used) = self.rate_loop(&frames, budget);
         let mut writer = BitWriter::new();
         write_frame(&frames, &quantized, &mut writer);
         debug_assert_eq!(writer.bit_len(), used);
         let data = writer.into_bytes();
         let used = data.len() * 8;
+        let reservoir_size = self.max_frame_bits - self.frame_bits;
         let reservoir = self.reservoir as i64 + self.frame_bits as i64 - used as i64;
-        self.reservoir =
-            reservoir.clamp(0, (self.max_frame_bits - self.frame_bits) as i64) as usize;
+        self.reservoir = reservoir.clamp(0, reservoir_size as i64) as usize;
+        // Steer the quality toward keeping the reservoir half full: a filling
+        // reservoir means frames are cheaper than the target, so the next
+        // ones can be finer, and a draining one the reverse.
+        let error = (reservoir_size / 2) as f32 - self.reservoir as f32;
+        self.quality_db = (self.quality_db + QUALITY_GAIN_DB * error / self.frame_bits as f32)
+            .clamp(MIN_QUALITY_DB, MAX_QUALITY_DB);
 
         self.next_encode += 1;
         self.discard_consumed();
@@ -519,11 +536,12 @@ impl SoftwareAacEncoder {
         }
     }
 
-    /// Searches the lowest threshold scale, in dB, whose frame fits `budget`
-    /// bits, and returns that frame's quantized channels and size in bits.
+    /// Codes the frame at the current quality, or, when that does not fit
+    /// `budget` bits, at the finest threshold scale that does; returns the
+    /// quantized channels and the frame's size in bits.
     fn rate_loop(&mut self, frames: &[ElementFrame], budget: usize) -> (Vec<Vec<Quantized>>, usize) {
-        const FLOOR_DB: f32 = -10.0;
         const STEP_DB: f32 = 0.5;
+        let floor_db = self.quality_db;
         let attempt = |scale_db: f32, writer: &mut BitWriter| {
             let quantized = quantize_frame(frames, scale_db);
             writer.clear();
@@ -532,12 +550,12 @@ impl SoftwareAacEncoder {
             (quantized, bits)
         };
         let mut scratch = std::mem::take(&mut self.scratch);
-        let mut best = attempt(FLOOR_DB, &mut scratch);
+        let mut best = attempt(floor_db, &mut scratch);
         if best.1 > budget {
             // Grow the scale until the frame fits; a high enough scale zeroes
             // every band, which always fits.
-            let mut low = FLOOR_DB;
-            let mut high = FLOOR_DB + 24.0;
+            let mut low = floor_db;
+            let mut high = floor_db + 24.0;
             loop {
                 let candidate = attempt(high, &mut scratch);
                 if candidate.1 <= budget || high > 300.0 {

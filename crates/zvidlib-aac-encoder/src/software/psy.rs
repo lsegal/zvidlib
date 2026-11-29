@@ -14,9 +14,16 @@ const LOWER_SLOPE_DB: f32 = 27.0;
 /// Upper spreading slope, toward higher frequencies, in dB per Bark.
 const UPPER_SLOPE_DB: f32 = 12.0;
 /// Signal-to-mask offset for noise-like bands, in dB.
-const NOISE_OFFSET_DB: f32 = 6.0;
+const NOISE_OFFSET_DB: f32 = 4.0;
 /// Extra signal-to-mask offset for fully tonal bands, in dB.
-const TONAL_EXTRA_DB: f32 = 18.0;
+const TONAL_EXTRA_DB: f32 = 30.0;
+/// The spectral flatness, in dB below zero, of white noise's MDCT
+/// coefficients (each a one-degree-of-freedom chi-square energy, whose
+/// geometric mean sits about 5.5 dB under its arithmetic mean): no tonality.
+const NOISE_FLATNESS_DB: f32 = 5.0;
+/// How much flatter than noise, in dB, a band has to be to count as fully
+/// tonal.
+const TONAL_FLATNESS_RANGE_DB: f32 = 10.0;
 /// The level, in dB SPL, a full-scale sine is assumed to play at.
 const FULL_SCALE_SPL: f32 = 96.0;
 
@@ -89,7 +96,7 @@ pub(super) fn analyze(
             let energy: f32 = coefficients.iter().map(|x| x * x).sum();
             energies[group * bands + band] = energy;
             density[band] = energy / width;
-            offset[band] = signal_to_mask_db(coefficients, energy);
+            offset[band] = signal_to_mask_db(&spectrum[tonality_window(layout, group, band)]);
         }
         for band in 0..bands {
             let mut spread = 0.0_f32;
@@ -114,10 +121,27 @@ pub(super) fn analyze(
     (energies, thresholds)
 }
 
+/// Narrow bands hold too few coefficients to tell a tone from noise, so
+/// tonality is judged over at least this many coefficients around each band.
+const TONALITY_SPAN: usize = 16;
+
+/// The coefficients tonality is judged over for `band`: the band itself,
+/// widened symmetrically to [`TONALITY_SPAN`] within its window.
+fn tonality_window(layout: &Layout, group: usize, band: usize) -> std::ops::Range<usize> {
+    let range = layout.band(group, band);
+    let window_start = group * layout.window_len();
+    let window_end = window_start + layout.window_len();
+    let missing = TONALITY_SPAN.saturating_sub(range.len());
+    let start = range.start.saturating_sub(missing / 2).max(window_start);
+    let end = (start + range.len().max(TONALITY_SPAN)).min(window_end);
+    start..end
+}
+
 /// The signal-to-mask offset for one band: larger for tonal bands, judged by
 /// spectral flatness (the ratio of the geometric to the arithmetic mean
 /// energy, near one for noise and near zero for a single peak).
-fn signal_to_mask_db(coefficients: &[f32], energy: f32) -> f32 {
+fn signal_to_mask_db(coefficients: &[f32]) -> f32 {
+    let energy: f32 = coefficients.iter().map(|x| x * x).sum();
     if energy <= 0.0 || coefficients.len() < 2 {
         return NOISE_OFFSET_DB;
     }
@@ -129,7 +153,7 @@ fn signal_to_mask_db(coefficients: &[f32], energy: f32) -> f32 {
         .sum::<f32>()
         / count;
     let flatness_db = 10.0 * (log_mean.exp() / (energy / count)).log10();
-    let tonality = (flatness_db / -10.0).clamp(0.0, 1.0);
+    let tonality = ((-flatness_db - NOISE_FLATNESS_DB) / TONAL_FLATNESS_RANGE_DB).clamp(0.0, 1.0);
     NOISE_OFFSET_DB + TONAL_EXTRA_DB * tonality
 }
 
@@ -206,10 +230,6 @@ mod tests {
     fn tonal_bands_get_a_larger_offset_than_noise() {
         let tone = [0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let noise = [3.0, -4.0, 5.0, -3.0, 4.0, -5.0, 3.0, 4.0];
-        let tone_energy: f32 = tone.iter().map(|x| x * x).sum();
-        let noise_energy: f32 = noise.iter().map(|x| x * x).sum();
-        assert!(
-            signal_to_mask_db(&tone, tone_energy) > signal_to_mask_db(&noise, noise_energy) + 10.0
-        );
+        assert!(signal_to_mask_db(&tone) > signal_to_mask_db(&noise) + 10.0);
     }
 }
