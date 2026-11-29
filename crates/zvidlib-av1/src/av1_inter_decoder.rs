@@ -53,6 +53,9 @@
 
 use crate::av1_cdf as cdf;
 use crate::av1_filters::{FilterFrame, FilterPlane, LoopFilterParams, TxSizeGrid, deblock_frame};
+// The tests below reach these through `use super::*`.
+#[cfg(test)]
+use crate::av1_intra::{Av1TxType, get_ac_quant, get_dc_quant, inverse_transform};
 use crate::av1_luma_tile::{
     HeaderBits, LumaTile, LumaTileParams, SuperblockDecoder, TxPrediction, read_intra_y_mode,
     require_bit, tile_log2,
@@ -383,20 +386,20 @@ fn luma_to_video_frame(
 }
 
 fn check_sequence_support(sequence: &Av1SequenceHeader) -> Result<()> {
-    if sequence.support != Av1SyntaxSupport::MainProfile
-        || sequence.color_config.bit_depth != 8
-        || !sequence.color_config.monochrome
-        || sequence.reduced_still_picture_header
-        || !sequence.enable_order_hint
-        || sequence.frame_id_numbers_present
-        || sequence.decoder_model_info_present
-        || sequence.enable_warped_motion
+    let main_8bit_monochrome = sequence.support == Av1SyntaxSupport::MainProfile
+        && sequence.color_config.bit_depth == 8
+        && sequence.color_config.monochrome;
+    let plain_framing = !sequence.reduced_still_picture_header
+        && sequence.enable_order_hint
+        && !sequence.frame_id_numbers_present
+        && !sequence.decoder_model_info_present;
+    let motion_tools = sequence.enable_warped_motion
         || sequence.enable_ref_frame_mvs
-        || sequence.enable_interintra_compound
+        || sequence.enable_dual_filter;
+    let compound_tools = sequence.enable_interintra_compound
         || sequence.enable_masked_compound
-        || sequence.enable_dual_filter
-        || sequence.enable_jnt_comp
-    {
+        || sequence.enable_jnt_comp;
+    if !main_8bit_monochrome || !plain_framing || motion_tools || compound_tools {
         return Err(unsupported(
             "AV1 inter decoder supports non-reduced Main-profile 8-bit monochrome streams with order hints, no frame-id numbering, and no warped motion, reference-MV projection, dual filters, interintra, or masked compound prediction",
         ));

@@ -163,6 +163,24 @@ pub struct ReferenceSamples {
     top: Vec<i32>,
 }
 
+/// Validates a reference array's shape: `n_tbs` must be 4 / 8 / 16 / 32
+/// and the left column and top row must each hold `2 * nTbS` samples.
+fn check_reference_shape(n_tbs: usize, left: usize, top: usize) -> Result<(), IntraPredError> {
+    if !is_legal_tbs(n_tbs) {
+        return Err(IntraPredError::InvalidBlockSize(n_tbs));
+    }
+    let want = 2 * n_tbs;
+    for got in [left, top] {
+        if got != want {
+            return Err(IntraPredError::LengthMismatch {
+                expected: want,
+                got,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ReferenceSamples {
     /// Build a reference array from the corner, left-column and top-row
     /// sample values. `left` and `top` must each hold `2 * nTbS`
@@ -177,22 +195,7 @@ impl ReferenceSamples {
         left: Vec<i32>,
         top: Vec<i32>,
     ) -> Result<Self, IntraPredError> {
-        if !is_legal_tbs(n_tbs) {
-            return Err(IntraPredError::InvalidBlockSize(n_tbs));
-        }
-        let want = 2 * n_tbs;
-        if left.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: left.len(),
-            });
-        }
-        if top.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: top.len(),
-            });
-        }
+        check_reference_shape(n_tbs, left.len(), top.len())?;
         Ok(Self {
             n_tbs,
             corner,
@@ -271,22 +274,7 @@ impl MarkedReferenceSamples {
         left: Vec<(i32, bool)>,
         top: Vec<(i32, bool)>,
     ) -> Result<Self, IntraPredError> {
-        if !is_legal_tbs(n_tbs) {
-            return Err(IntraPredError::InvalidBlockSize(n_tbs));
-        }
-        let want = 2 * n_tbs;
-        if left.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: left.len(),
-            });
-        }
-        if top.len() != want {
-            return Err(IntraPredError::LengthMismatch {
-                expected: want,
-                got: top.len(),
-            });
-        }
+        check_reference_shape(n_tbs, left.len(), top.len())?;
         Ok(Self {
             n_tbs,
             corner,

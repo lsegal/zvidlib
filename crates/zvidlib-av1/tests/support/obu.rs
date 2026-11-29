@@ -8,34 +8,31 @@ pub fn temporal_units(stream: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut cursor = 0usize;
     while cursor < stream.len() {
-        let start = cursor;
         let header = stream[cursor];
-        cursor += 1;
-        let obu_type = (header >> 3) & 0x0f;
         assert_ne!(header & 0x02, 0, "fixture OBU must carry a size field");
-        let mut payload_len = 0usize;
-        let mut shift = 0usize;
-        loop {
-            let byte = stream[cursor];
-            cursor += 1;
-            payload_len |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
+        if (header >> 3) & 0x0f == 2 {
+            starts.push(cursor);
         }
-        cursor += payload_len;
+        let (payload_len, size_len) = leb128(&stream[cursor + 1..]);
+        cursor += 1 + size_len + payload_len;
         assert!(cursor <= stream.len(), "fixture OBU length is in bounds");
-        if obu_type == 2 {
-            starts.push(start);
+    }
+    starts.push(stream.len());
+    starts
+        .windows(2)
+        .map(|bounds| &stream[bounds[0]..bounds[1]])
+        .collect()
+}
+
+/// Decodes a `leb128()` value (AV1 spec §4.10.5), returning it and the
+/// number of bytes it occupied.
+fn leb128(bytes: &[u8]) -> (usize, usize) {
+    let mut value = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
         }
     }
-    starts
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = starts.get(index + 1).copied().unwrap_or(stream.len());
-            &stream[start..end]
-        })
-        .collect()
+    panic!("fixture leb128 value is truncated");
 }

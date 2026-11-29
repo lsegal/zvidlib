@@ -1611,9 +1611,12 @@ fn decode_slice_segment_data(
         // == 1, or CtbAddrInRs > 1 and the CTB two to the raster-left
         // lies in a different tile.
         let left2_in_other_tile = || {
-            tiling.tile_id(ctb_addr_ts) != tiling.tile_id(tiling.ctb_addr_rs_to_ts(ctb_addr_rs - 2))
+            ctb_addr_rs > 1
+                && tiles_on
+                && tiling.tile_id(ctb_addr_ts)
+                    != tiling.tile_id(tiling.ctb_addr_rs_to_ts(ctb_addr_rs - 2))
         };
-        if wpp && (rx == 1 || (ctb_addr_rs > 1 && tiles_on && left2_in_other_tile())) {
+        if wpp && (rx == 1 || left2_in_other_tile()) {
             *wpp_stored = Some(ctx.clone());
         }
 

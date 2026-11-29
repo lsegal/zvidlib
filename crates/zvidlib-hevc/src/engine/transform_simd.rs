@@ -392,6 +392,60 @@ fn dequant_block_scalar(out: &mut [i32], levels: &[i32], m: Option<&[u16]>, para
     }
 }
 
+/// Columns `base..out.len()` of [`transform_1d`], one at a time: the
+/// remainder the vector kernels' tiles leave, which only a length §8.6
+/// never produces (it defines `nTbS ∈ { 4, 8, 16, 32 }`) can reach. The
+/// kernels keep it correct rather than deleting it so each stays a total
+/// function of its slice lengths. `#[inline(always)]` keeps it inside the
+/// calling kernel's `#[target_feature]` body.
+///
+/// # Safety
+/// `basis` must hold `(input.len() - 1) * row_stride + out.len()` entries.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn transform_1d_tail(
+    input: &[i32],
+    basis: &[i32],
+    row_stride: usize,
+    out: &mut [i32],
+    mut base: usize,
+) {
+    let n = out.len();
+    while base < n {
+        let mut acc = 0i32;
+        for (j, &xj) in input.iter().enumerate() {
+            // SAFETY: the caller guarantees `basis` covers every row.
+            acc += xj * unsafe { *basis.as_ptr().add(j * row_stride + base) };
+        }
+        out[base] = acc;
+        base += 1;
+    }
+}
+
+/// The exact-`nTbS` dispatch of the 4-lane [`transform_1d`] kernels
+/// (SSE4.1 and NEON) over their local `tile!` macro: one straight-line
+/// sweep for each §8.6 size, and for any other length a 4-lane tile chain
+/// plus the scalar [`transform_1d_tail`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! tile4_by_size {
+    ($n:ident, $tile:ident, $input:ident, $basis:ident, $row_stride:ident, $out:ident) => {
+        match $n {
+            32 => $tile!(0, 8),
+            16 => $tile!(0, 4),
+            8 => $tile!(0, 2),
+            4 => $tile!(0, 1),
+            _ => {
+                let mut base = 0;
+                while base + 4 <= $n {
+                    $tile!(base, 1);
+                    base += 4;
+                }
+                super::transform_1d_tail($input, $basis, $row_stride, $out, base);
+            }
+        }
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::DequantParams;
@@ -497,14 +551,7 @@ mod x86 {
                         tile128!(base, 1);
                         base += 4;
                     }
-                    while base < n {
-                        let mut acc = 0i32;
-                        for (j, &xj) in input.iter().enumerate() {
-                            acc += xj * *basis.as_ptr().add(j * row_stride + base);
-                        }
-                        out[base] = acc;
-                        base += 1;
-                    }
+                    super::transform_1d_tail(input, basis, row_stride, out, base);
                 }
             }
         }
@@ -558,28 +605,7 @@ mod x86 {
                 }};
             }
 
-            match n {
-                32 => tile!(0, 8),
-                16 => tile!(0, 4),
-                8 => tile!(0, 2),
-                4 => tile!(0, 1),
-                // Unreachable from §8.6; see `transform_1d_avx2`.
-                _ => {
-                    let mut base = 0;
-                    while base + 4 <= n {
-                        tile!(base, 1);
-                        base += 4;
-                    }
-                    while base < n {
-                        let mut acc = 0i32;
-                        for (j, &xj) in input.iter().enumerate() {
-                            acc += xj * *basis.as_ptr().add(j * row_stride + base);
-                        }
-                        out[base] = acc;
-                        base += 1;
-                    }
-                }
-            }
+            tile4_by_size!(n, tile, input, basis, row_stride, out);
         }
     }
 
@@ -780,30 +806,7 @@ mod aarch64 {
                 }};
             }
 
-            match n {
-                32 => tile!(0, 8),
-                16 => tile!(0, 4),
-                8 => tile!(0, 2),
-                4 => tile!(0, 1),
-                // Unreachable from §8.6, which defines nTbS as 4/8/16/32.
-                // Kept correct rather than deleted so the kernel stays a
-                // total function of its slice lengths.
-                _ => {
-                    let mut base = 0;
-                    while base + 4 <= n {
-                        tile!(base, 1);
-                        base += 4;
-                    }
-                    while base < n {
-                        let mut acc = 0i32;
-                        for (j, &xj) in input.iter().enumerate() {
-                            acc += xj * *basis.as_ptr().add(j * row_stride + base);
-                        }
-                        out[base] = acc;
-                        base += 1;
-                    }
-                }
-            }
+            tile4_by_size!(n, tile, input, basis, row_stride, out);
         }
     }
 

@@ -466,24 +466,6 @@ pub fn luma_qp(qp_y: i32, bit_depth: u8) -> u32 {
     (qp_y + qp_bd_offset(bit_depth)).max(0) as u32
 }
 
-/// Table 8-10 — `ChromaArrayType == 1` chroma-QP mapping `QpC = f(qPi)`.
-#[inline]
-fn qpc_420(qpi: i32) -> i32 {
-    match qpi {
-        x if x < 30 => x,
-        30 => 29,
-        31 => 30,
-        32 => 31,
-        33 => 32,
-        34 | 35 => 33,
-        36 | 37 => 34,
-        38 | 39 => 35,
-        40 | 41 => 36,
-        42 | 43 => 37,
-        x => x - 6,
-    }
-}
-
 /// §8.6.1 — derive `Qp′Cb` / `Qp′Cr`, the `qP` a chroma transform block
 /// quantizes with.
 ///
@@ -499,7 +481,8 @@ pub fn chroma_qp(qp_y: i32, chroma_qp_offset: i32, bit_depth_c: u8, chroma_array
     let qp_bd_c = qp_bd_offset(bit_depth_c);
     let qpi = (qp_y + chroma_qp_offset).clamp(-qp_bd_c, 57);
     let qpc = if chroma_array_type == 1 {
-        qpc_420(qpi)
+        // Table 8-10.
+        crate::engine::deblock::chroma_qpc_420(qpi)
     } else {
         qpi.min(51)
     };

@@ -82,8 +82,7 @@ pub fn coeff_base_eob_ctx(coefficient: usize, count: usize) -> usize {
 /// at `offsets`, for a `size x size` block of `levels`.
 #[inline]
 fn neighbor_magnitude(
-    row: usize,
-    column: usize,
+    (row, column): (usize, usize),
     levels: &[i32],
     size: usize,
     offsets: &[(usize, usize)],
@@ -109,7 +108,8 @@ pub fn coeff_base_ctx(position: usize, levels: &[i32], size: usize) -> usize {
     if row == 0 && column == 0 {
         return 0;
     }
-    let magnitude = neighbor_magnitude(row, column, levels, size, &cdf::SIG_REF_DIFF_OFFSET_2D, 3);
+    let magnitude =
+        neighbor_magnitude((row, column), levels, size, &cdf::SIG_REF_DIFF_OFFSET_2D, 3);
     let context = (((magnitude + 1) >> 1).min(4)) as usize;
     context + cdf::coeff_base_ctx_offset(row, column)
 }
@@ -119,7 +119,7 @@ pub fn coeff_base_ctx(position: usize, levels: &[i32], size: usize) -> usize {
 #[inline]
 pub fn coeff_br_ctx(position: usize, levels: &[i32], size: usize) -> usize {
     let (row, column) = (position / size, position % size);
-    let magnitude = neighbor_magnitude(row, column, levels, size, &cdf::MAG_REF_OFFSET_2D, 15);
+    let magnitude = neighbor_magnitude((row, column), levels, size, &cdf::MAG_REF_OFFSET_2D, 15);
     let magnitude = (((magnitude + 1) >> 1).min(6)) as usize;
     if position == 0 {
         magnitude

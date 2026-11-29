@@ -34,12 +34,12 @@ pub mod sei;
 pub mod slice;
 #[doc(hidden)]
 pub mod sps;
+#[cfg(test)]
+mod test_bits;
 #[doc(hidden)]
 pub mod vps;
 #[doc(hidden)]
 pub mod vui;
-#[cfg(test)]
-mod test_bits;
 #[doc(hidden)]
 pub mod encoder {
     pub mod bitwriter;

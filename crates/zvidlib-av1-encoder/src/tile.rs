@@ -31,6 +31,9 @@ use super::wht::fwht4x4;
 use crate::av1_intra::{Av1TxType, dq_denom, get_ac_quant, get_dc_quant, inverse_transform};
 use crate::av1_intra_pred::add_residual_row;
 use crate::av1_simd::coeff;
+// `getDcSignCtx` (§8.3.2) is shared by every plane, so `chroma` and `inter` reach it here too.
+pub(crate) use zvidlib_av1::av1_coeff_ctx::dc_sign_ctx as dc_sign_ctx_of;
+use zvidlib_av1::av1_coeff_ctx::{coeff_base_ctx, coeff_base_eob_ctx, coeff_br_ctx, txb_skip_ctx};
 
 mod chroma;
 use chroma::Chroma;
@@ -870,7 +873,7 @@ impl CoeffScratch {
 
     /// Fills [`Self::base`] and [`Self::br`] for every position of a block whose quantized
     /// coefficients are `quant`, through the vector kernel when the active instruction set has
-    /// one and through `tile.rs`'s scalar reference otherwise.
+    /// one and through the scalar reference in `zvidlib_av1::av1_coeff_ctx` otherwise.
     pub(crate) fn derive(&mut self, quant: &[i32], size: usize) {
         self.resize(size);
         let isa = coeff::active_isa();
@@ -2712,30 +2715,12 @@ impl<'a> FrameEncoder<'a> {
         block_width: usize,
         tx_width: usize,
     ) -> usize {
-        if tx_width >= block_width {
-            return 0;
-        }
-        let top = self.above_level[x4..(x4 + units).min(self.mi_cols)]
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, i32::from);
-        let left = self.left_level[y4..(y4 + units).min(self.mi_rows)]
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, i32::from);
-        if top == 0 && left == 0 {
-            1
-        } else if top == 0 || left == 0 {
-            2 + usize::from(top.max(left) > 3)
-        } else if top.max(left) <= 3 {
-            4
-        } else if top.min(left) <= 3 {
-            5
-        } else {
-            6
-        }
+        txb_skip_ctx(
+            &self.above_level[x4..(x4 + units).min(self.mi_cols)],
+            &self.left_level[y4..(y4 + units).min(self.mi_rows)],
+            block_width,
+            tx_width,
+        )
     }
 
     /// `getDcSignCtx` (§8.3.2), summed over every 4x4 column and row the block covers.
@@ -2795,26 +2780,6 @@ impl<'a> FrameEncoder<'a> {
         if let (Some(chroma), Some(saved)) = (self.chroma.as_mut(), snapshot.chroma) {
             chroma.restore(saved);
         }
-    }
-}
-
-/// `getDcSignCtx` (§8.3.2) over the DC sign categories of the above and left 4x4 units a
-/// transform block covers, shared by every plane.
-pub(crate) fn dc_sign_ctx_of(above: &[u8], left: &[u8]) -> usize {
-    let mut s = 0i32;
-    for &cat in above.iter().chain(left.iter()) {
-        if cat == 1 {
-            s -= 1;
-        } else if cat == 2 {
-            s += 1;
-        }
-    }
-    if s < 0 {
-        1
-    } else if s > 0 {
-        2
-    } else {
-        0
     }
 }
 
@@ -2970,58 +2935,6 @@ fn eobpt_from_eob(eob: usize) -> usize {
         eob
     } else {
         (32 - ((eob - 1) as u32).leading_zeros()) as usize + 1
-    }
-}
-
-fn coeff_base_eob_ctx(c: usize, count: usize) -> usize {
-    if c == 0 {
-        0
-    } else if c <= count / 8 {
-        1
-    } else if c <= count / 4 {
-        2
-    } else {
-        3
-    }
-}
-
-/// `getCoeffBaseCtx` (§8.3.2) for `TX_CLASS_2D`: the scalar reference
-/// [`crate::av1_simd::coeff::block_contexts`] is a lane-by-lane transliteration of. `levels` holds
-/// the block's quantized coefficients; only their magnitudes are read.
-fn coeff_base_ctx(pos: usize, levels: &[i32], size: usize) -> usize {
-    let (row, col) = (pos / size, pos % size);
-    let mut mag = 0i32;
-    for &(dr, dc) in &cdf::SIG_REF_DIFF_OFFSET_2D {
-        let (rr, cc) = (row + dr, col + dc);
-        if rr < size && cc < size {
-            mag += levels[rr * size + cc].abs().min(3);
-        }
-    }
-    let ctx = (((mag + 1) >> 1).min(4)) as usize;
-    if row == 0 && col == 0 {
-        return 0;
-    }
-    ctx + cdf::coeff_base_ctx_offset(row, col)
-}
-
-/// `getCoeffBrCtx` (§8.3.2) for `TX_CLASS_2D`, the other half of the scalar reference described
-/// on [`coeff_base_ctx`].
-fn coeff_br_ctx(pos: usize, levels: &[i32], size: usize) -> usize {
-    let (row, col) = (pos / size, pos % size);
-    let mut mag = 0i32;
-    for &(dr, dc) in &cdf::MAG_REF_OFFSET_2D {
-        let (rr, cc) = (row + dr, col + dc);
-        if rr < size && cc < size {
-            mag += levels[rr * size + cc].abs().min(15);
-        }
-    }
-    let mag = (((mag + 1) >> 1).min(6)) as usize;
-    if pos == 0 {
-        mag
-    } else if row < 2 && col < 2 {
-        mag + 7
-    } else {
-        mag + 14
     }
 }
 

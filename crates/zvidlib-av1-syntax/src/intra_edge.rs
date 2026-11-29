@@ -7,61 +7,24 @@
 /// mode.
 #[must_use]
 pub fn intra_edge_filter_strength(w: usize, h: usize, filter_type: bool, delta: i32) -> usize {
+    // The spec's nested conditions as the smallest `d` that reaches strength
+    // 1, 2 and 3 for each block size; the strength is how many are reached.
+    const NEVER: u32 = u32::MAX;
     let d = delta.unsigned_abs();
-    let blk_wh = w + h;
-    let mut strength = 0;
-    if !filter_type {
-        if blk_wh <= 8 {
-            if d >= 56 {
-                strength = 1;
-            }
-        } else if blk_wh <= 16 {
-            if d >= 40 {
-                strength = 1;
-            }
-        } else if blk_wh <= 24 {
-            if d >= 8 {
-                strength = 1;
-            }
-            if d >= 16 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else if blk_wh <= 32 {
-            strength = 1;
-            if d >= 4 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else {
-            strength = 3;
-        }
-    } else if blk_wh <= 8 {
-        if d >= 40 {
-            strength = 1;
-        }
-        if d >= 64 {
-            strength = 2;
-        }
-    } else if blk_wh <= 16 {
-        if d >= 20 {
-            strength = 1;
-        }
-        if d >= 48 {
-            strength = 2;
-        }
-    } else if blk_wh <= 24 {
-        if d >= 4 {
-            strength = 3;
-        }
-    } else {
-        strength = 3;
-    }
-    strength
+    let thresholds: [u32; 3] = match (filter_type, w + h) {
+        (false, 0..=8) => [56, NEVER, NEVER],
+        (false, 9..=16) => [40, NEVER, NEVER],
+        (false, 17..=24) => [8, 16, 32],
+        (false, 25..=32) => [0, 4, 32],
+        (true, 0..=8) => [40, 64, NEVER],
+        (true, 9..=16) => [20, 48, NEVER],
+        (true, 17..=24) => [4, 4, 4],
+        _ => [0, 0, 0],
+    };
+    thresholds
+        .iter()
+        .filter(|&&threshold| d >= threshold)
+        .count()
 }
 
 /// The intra edge upsample selection process (§7.11.2.10): whether the edge

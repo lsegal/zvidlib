@@ -219,6 +219,25 @@ fn decode_palette_escape_val(
     }
 }
 
+/// §7.3.8.13 sample-presence gate of a chroma escape value at
+/// `(x_c, y_c)`: every sample in 4:4:4, the even-even ones in 4:2:0, and
+/// in 4:2:2 the even columns (even rows when the scan is transposed).
+fn chroma_escape_sample_present(
+    chroma_array_type: u8,
+    transpose: bool,
+    x_c: usize,
+    y_c: usize,
+) -> bool {
+    let (x_even, y_even) = (x_c % 2 == 0, y_c % 2 == 0);
+    match chroma_array_type {
+        1 => x_even && y_even,
+        2 if transpose => y_even,
+        2 => x_even,
+        3 => true,
+        _ => false,
+    }
+}
+
 /// Decode one §7.3.8.13 `palette_coding( x0, y0, nCbS )` body and
 /// apply the eq. 8-79 predictor palette update to
 /// `ctx.palette_predictor`.
@@ -542,20 +561,8 @@ pub fn decode_palette_coding(
                     continue;
                 }
                 // §7.3.8.13 per-component sample-presence gate.
-                let (x_even, y_even) = (x_c % 2 == 0, y_c % 2 == 0);
                 let present = c == 0
-                    || match params.chroma_array_type {
-                        1 => x_even && y_even,
-                        2 => {
-                            if transpose {
-                                y_even
-                            } else {
-                                x_even
-                            }
-                        }
-                        3 => true,
-                        _ => false,
-                    };
+                    || chroma_escape_sample_present(params.chroma_array_type, transpose, x_c, y_c);
                 if present {
                     let v =
                         decode_palette_escape_val(engine, params.cu_transquant_bypass_flag, bd)?;
