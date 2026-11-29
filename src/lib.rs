@@ -311,7 +311,7 @@ pub use webm_demux::{
 
 #[cfg(all(feature = "aac-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
-pub use aac_encoder::native_aac_audio_encoder_factory;
+pub use aac_encoder::{aac_audio_encoder_factory, native_aac_audio_encoder_factory};
 #[cfg(feature = "av1-decoder")]
 #[doc(inline)]
 pub use av1_decoder::native_av1_video_decoder_factory;

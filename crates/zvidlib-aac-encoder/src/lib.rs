@@ -1,16 +1,16 @@
-//! Native AAC-LC encoding, delegating to a platform codec.
+//! AAC-LC encoding: the platform's encoder where there is one, and zvidlib's
+//! own pure-Rust encoder everywhere else.
 //!
-//! zvidlib deliberately ships no AAC bitstream implementation of its own (see
-//! [`crate::AudioEncoder`] for why, and for the Opus and Vorbis encoders it
-//! does carry); this module fills the seam with platform adapters instead:
-//! macOS AudioToolbox and, on Windows, Microsoft's Media Foundation AAC
-//! encoder MFT. Other platforms report
-//! [`CodecSupport::HardwareUnavailable`] rather than falling back to a
-//! software encoder this crate does not carry.
+//! macOS encodes through AudioToolbox and Windows through Microsoft's Media
+//! Foundation AAC encoder MFT. Every other target, and any caller that asks
+//! for [`HardwarePreference::Avoid`], encodes with [`software`], an AAC-LC
+//! encoder written for this crate with no dependencies: a sine-window MDCT
+//! with block switching, a psychoacoustic model, mid/side stereo, and a rate
+//! loop over scalefactors and Huffman codebooks. It handles mono through 5.1.
 //!
-//! Both backends report their own encoder delay as
-//! [`crate::AudioGapless::priming`] and measure
-//! [`crate::AudioGapless::padding`] from the access units they actually
+//! Every backend reports its own encoder delay as
+//! [`crate::AudioGapless::priming`] and measures
+//! [`crate::AudioGapless::padding`] from the access units it actually
 //! emitted, so a muxed track trims to exactly the samples the caller encoded.
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -18,6 +18,8 @@
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod audiotoolbox;
+#[doc(hidden)]
+pub mod software;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_mf;
@@ -28,40 +30,64 @@ use zvidlib_core::*;
 use crate::codec::parse_audio_bit_rate;
 use crate::{
     AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecImplementation,
-    CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result,
+    CodecProfile, CodecSupport, Error, ErrorKind, HardwarePreference, Limits, Result,
 };
 
 /// AAC-LC always encodes 1024 samples per frame.
-#[cfg(any(target_os = "macos", windows))]
 const FRAME_LENGTH: u32 = 1024;
 
-/// Returns the native AAC-LC encoder backend.
+/// Returns the AAC-LC encoder factory that prefers the platform encoder.
 ///
-/// macOS encodes through AudioToolbox and Windows through Media Foundation's
-/// AAC encoder MFT; every other target reports
-/// [`CodecSupport::HardwareUnavailable`] from `capability`, consistent with
-/// the crate carrying no software AAC encoder. The Media Foundation encoder
-/// accepts only 44.1 and 48 kHz input and reports other rates the same way.
+/// The same as [`aac_audio_encoder_factory`] with
+/// [`HardwarePreference::Prefer`]: macOS encodes through AudioToolbox and
+/// Windows through Media Foundation's AAC encoder MFT, and every other target,
+/// or a configuration the platform encoder rejects (Media Foundation accepts
+/// only 44.1 and 48 kHz, and neither platform encoder is used here for more
+/// than two channels), encodes with zvidlib's pure-Rust encoder.
 ///
 /// [`AudioEncoderConfig::configuration`] is either empty, leaving the bit rate
 /// to the backend, or four big-endian bytes naming a nonzero target bit rate in
-/// bits a second, the same form the native HEVC encoder takes. Each backend
-/// rounds the request to the nearest rate it offers for the configured sample
-/// rate and channel count; Media Foundation's are 96, 128, 160 and 192 kb/s.
+/// bits a second, the same form the native HEVC encoder takes. Each platform
+/// backend rounds the request to the nearest rate it offers for the configured
+/// sample rate and channel count; Media Foundation's are 96, 128, 160 and
+/// 192 kb/s. The pure-Rust encoder aims at the requested average rate,
+/// defaulting to 64 kb/s for each full-bandwidth channel.
 pub fn native_aac_audio_encoder_factory() -> impl AudioEncoderFactory {
-    AacEncoderFactory
+    aac_audio_encoder_factory(HardwarePreference::Prefer)
+}
+
+/// Returns an AAC-LC encoder factory with an explicit backend preference.
+///
+/// * [`HardwarePreference::Require`] uses only the platform encoder
+///   (AudioToolbox or Media Foundation) and reports
+///   [`CodecSupport::HardwareUnavailable`] where there is none.
+/// * [`HardwarePreference::Prefer`] uses the platform encoder when it accepts
+///   the configuration and zvidlib's pure-Rust encoder otherwise.
+/// * [`HardwarePreference::Avoid`] always uses the pure-Rust encoder, so the
+///   output is the same on every target.
+///
+/// The pure-Rust encoder takes every MPEG-4 audio sampling rate and one to
+/// six channels. Input with more than two channels is interleaved in the WAVE
+/// order: front left, front right, front center, LFE, back left, back right
+/// for 5.1; front left, right and center for three channels, then back
+/// center for four, or back left and back right for five.
+pub fn aac_audio_encoder_factory(hardware: HardwarePreference) -> impl AudioEncoderFactory {
+    AacEncoderFactory { hardware }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct AacEncoderFactory;
+struct AacEncoderFactory {
+    hardware: HardwarePreference,
+}
 
-impl AudioEncoderFactory for AacEncoderFactory {
-    fn capability(&self, configuration: &AudioEncoderConfig) -> CodecSupport {
-        if let unsupported @ (CodecSupport::UnsupportedCodec
-        | CodecSupport::UnsupportedProfile
-        | CodecSupport::InvalidConfiguration { .. }) = capability_without_backend(configuration)
-        {
-            return unsupported;
+impl AacEncoderFactory {
+    /// What the platform encoder says about a configuration that already
+    /// passed [`capability_without_backend`].
+    fn platform_capability(configuration: &AudioEncoderConfig) -> CodecSupport {
+        if configuration.channels > 2 {
+            return CodecSupport::InvalidConfiguration {
+                reason: "the platform AAC encoders are used for mono or stereo input".into(),
+            };
         }
         let bit_rate = parse_audio_bit_rate(&configuration.configuration).flatten();
         #[cfg(target_os = "macos")]
@@ -79,36 +105,10 @@ impl AudioEncoderFactory for AacEncoderFactory {
         }
     }
 
-    fn create(
-        &self,
+    fn create_platform(
         configuration: &AudioEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn AudioEncoder>> {
-        match capability_without_backend(configuration) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AAC encoder requires the AAC codec",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AAC encoder supports the Low Complexity profile",
-                ));
-            }
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native AAC encoder does not support this configuration",
-                ));
-            }
-        }
         let bit_rate = parse_audio_bit_rate(&configuration.configuration).flatten();
         #[cfg(target_os = "macos")]
         {
@@ -123,8 +123,85 @@ impl AudioEncoderFactory for AacEncoderFactory {
             let _ = (bit_rate, limits);
             Err(Error::new(
                 ErrorKind::Unsupported,
-                "native AAC encoding is only available on macOS and Windows",
+                "platform AAC encoding is only available on macOS and Windows",
             ))
+        }
+    }
+
+    fn create_software(configuration: &AudioEncoderConfig) -> Box<dyn AudioEncoder> {
+        let bit_rate = parse_audio_bit_rate(&configuration.configuration).flatten();
+        software::create(configuration, bit_rate)
+    }
+}
+
+const SOFTWARE: CodecSupport = CodecSupport::Supported {
+    implementation: CodecImplementation::Software,
+};
+
+impl AudioEncoderFactory for AacEncoderFactory {
+    fn capability(&self, configuration: &AudioEncoderConfig) -> CodecSupport {
+        if let unsupported @ (CodecSupport::UnsupportedCodec
+        | CodecSupport::UnsupportedProfile
+        | CodecSupport::InvalidConfiguration { .. }) = capability_without_backend(configuration)
+        {
+            return unsupported;
+        }
+        match self.hardware {
+            HardwarePreference::Avoid => SOFTWARE,
+            HardwarePreference::Require => Self::platform_capability(configuration),
+            _ => match Self::platform_capability(configuration) {
+                supported @ CodecSupport::Supported { .. } => supported,
+                _ => SOFTWARE,
+            },
+        }
+    }
+
+    fn create(
+        &self,
+        configuration: &AudioEncoderConfig,
+        limits: &Limits,
+    ) -> Result<Box<dyn AudioEncoder>> {
+        match capability_without_backend(configuration) {
+            CodecSupport::Supported { .. } => {}
+            CodecSupport::UnsupportedCodec => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the AAC encoder requires the AAC codec",
+                ));
+            }
+            CodecSupport::UnsupportedProfile => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the AAC encoder supports the Low Complexity profile",
+                ));
+            }
+            CodecSupport::InvalidConfiguration { reason } => {
+                return Err(Error::new(ErrorKind::InvalidInput, reason));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the AAC encoder does not support this configuration",
+                ));
+            }
+        }
+        match self.hardware {
+            HardwarePreference::Avoid => Ok(Self::create_software(configuration)),
+            HardwarePreference::Require => match Self::platform_capability(configuration) {
+                CodecSupport::Supported { .. } => Self::create_platform(configuration, limits),
+                CodecSupport::InvalidConfiguration { reason } => {
+                    Err(Error::new(ErrorKind::InvalidInput, reason))
+                }
+                _ => Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "no platform AAC encoder supports this configuration",
+                )),
+            },
+            _ => match Self::platform_capability(configuration) {
+                CodecSupport::Supported { .. } => Self::create_platform(configuration, limits)
+                    .or_else(|_| Ok(Self::create_software(configuration))),
+                _ => Ok(Self::create_software(configuration)),
+            },
         }
     }
 }
@@ -138,7 +215,7 @@ fn capability_without_backend(configuration: &AudioEncoderConfig) -> CodecSuppor
     }
     if parse_audio_bit_rate(&configuration.configuration).is_none() {
         return CodecSupport::InvalidConfiguration {
-            reason: "native AAC encoder configuration is either empty or four big-endian bytes \
+            reason: "AAC encoder configuration is either empty or four big-endian bytes \
                      giving a nonzero target bit rate in bits a second"
                 .into(),
         };
@@ -151,19 +228,17 @@ fn capability_without_backend(configuration: &AudioEncoderConfig) -> CodecSuppor
             ),
         };
     }
-    if configuration.channels != 1 && configuration.channels != 2 {
+    if !software::supports_channels(configuration.channels) {
         return CodecSupport::InvalidConfiguration {
-            reason: "native AAC encoder supports mono or stereo input".into(),
+            reason: "the AAC encoder supports one to six channels".into(),
         };
     }
     if configuration.timescale != configuration.sample_rate {
         return CodecSupport::InvalidConfiguration {
-            reason: "native AAC encoder timescale must equal the sample rate".into(),
+            reason: "AAC encoder timescale must equal the sample rate".into(),
         };
     }
-    CodecSupport::Supported {
-        implementation: CodecImplementation::Hardware,
-    }
+    SOFTWARE
 }
 
 /// The end padding of a stream whose emitted access units cover
@@ -171,7 +246,6 @@ fn capability_without_backend(configuration: &AudioEncoderConfig) -> CodecSuppor
 /// `input_frames` the caller supplied. An encoder that emitted too few frames
 /// to hold every input frame has lost audio, which is an error rather than a
 /// padding a caller could correct.
-#[cfg(any(target_os = "macos", windows, test))]
 fn gapless_padding(encoded_frames: u64, priming: u32, input_frames: u64) -> Result<u32> {
     let presented = input_frames + u64::from(priming);
     let padding = encoded_frames.checked_sub(presented).ok_or_else(|| {
@@ -214,16 +288,13 @@ fn sampling_frequency_index(sample_rate: u32) -> Option<u8> {
 /// `sample_rate`/`channels`: `audioObjectType(5)=2`, `samplingFrequencyIndex(4)`,
 /// `channelConfiguration(4)`, then `frameLengthFlag`, `dependsOnCoreCoder`, and
 /// `extensionFlag` all zero (1024-sample frames, no dependency, no extension).
-#[cfg(any(target_os = "macos", windows, test))]
 fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
     const AAC_LC: u8 = 2;
     let frequency_index =
         sampling_frequency_index(sample_rate).expect("caller already validated the sample rate");
-    let channel_configuration: u8 = match channels {
-        1 => 1,
-        2 => 2,
-        other => unreachable!("caller already validated the channel count: {other}"),
-    };
+    // Channel configurations 1 through 6 are exactly 1 through 6 channels.
+    let channel_configuration =
+        u8::try_from(channels).expect("caller already validated the channel count");
     let byte0 = (AAC_LC << 3) | (frequency_index >> 1);
     let byte1 = ((frequency_index & 1) << 7) | (channel_configuration << 3);
     [byte0, byte1]
@@ -232,7 +303,6 @@ fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
 /// Writes an MPEG-4 descriptor length, big-endian base-128 with the
 /// continuation bit set on every byte but the last, as `esds` and its nested
 /// descriptors require.
-#[cfg(any(target_os = "macos", windows, test))]
 fn write_descriptor_length(out: &mut Vec<u8>, length: u32) {
     let mut chunks = [0_u8; 4];
     let mut remaining = length;
@@ -254,7 +324,6 @@ fn write_descriptor_length(out: &mut Vec<u8>, length: u32) {
     }
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
 fn write_descriptor(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
     out.push(tag);
     write_descriptor_length(out, u32::try_from(content.len()).unwrap_or(u32::MAX));
@@ -265,7 +334,6 @@ fn write_descriptor(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
 /// `ES_Descriptor` wrapping a `DecoderConfigDescriptor` (object type `0x40`,
 /// MPEG-4 audio stream type) whose `DecoderSpecificInfo` is the
 /// `AudioSpecificConfig`, followed by the file-format `SLConfigDescriptor`.
-#[cfg(any(target_os = "macos", windows, test))]
 fn esds_box(sample_rate: u32, channels: u16) -> Vec<u8> {
     let audio_specific_config = audio_specific_config(sample_rate, channels);
 
@@ -408,7 +476,7 @@ mod tests {
         ));
 
         candidate = base.clone();
-        candidate.channels = 6;
+        candidate.channels = 7;
         assert!(matches!(
             factory.capability(&candidate),
             CodecSupport::InvalidConfiguration { .. }

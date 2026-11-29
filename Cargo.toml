@@ -169,6 +169,11 @@ path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "software_aac_encoder"
+path = "tests/software_aac_encoder.rs"
+required-features = ["aac-decoder", "aac-encoder"]
+
+[[test]]
 name = "native_h264_encoder"
 path = "tests/native_h264_encoder.rs"
 required-features = ["h264-encoder", "aac-encoder"]
