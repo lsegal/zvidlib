@@ -8,6 +8,9 @@
 [docs.rs](https://docs.rs/zvidlib) ·
 [Releases](https://github.com/lsegal/zvidlib/releases/latest)
 
+[![Maintainability](https://qlty.sh/gh/lsegal/projects/zvidlib/maintainability.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
+[![Code Coverage](https://qlty.sh/gh/lsegal/projects/zvidlib/coverage.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
+
 zvidlib decodes, encodes and muxes video and audio: H.264, HEVC, AV1, VP8 and VP9 video and AAC, Opus and Vorbis audio, in MP4 and WebM. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
 
 It's built for apps that treat video as data: editors, compositors, recorders, timeline UIs, thumbnailers, and render pipelines that draw into a GL or WebGL canvas and need the file to match what was drawn.
