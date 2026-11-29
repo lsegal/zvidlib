@@ -67,9 +67,10 @@ const TC0: [[u8; 3]; 35] = [
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MbEdgeInfo {
     pub(crate) intra: bool,
-    /// Which lists an inter macroblock predicts from. Each list holds one
-    /// reference picture, and in a B picture the two lists' pictures differ.
-    pub(crate) uses: [bool; 2],
+    /// Which lists each 4x4 block of an inter macroblock, in raster order,
+    /// predicts from. Each list holds one reference picture, and in a B
+    /// picture the two lists' pictures differ.
+    pub(crate) uses: [[bool; 16]; 2],
     /// Quarter-sample luma motion vector of each 4x4 block, in raster
     /// order, for each list used.
     pub(crate) mvs: [[(i32, i32); 16]; 2],
@@ -117,11 +118,12 @@ fn strength(mb_p: &MbEdgeInfo, p: usize, mb_q: &MbEdgeInfo, q: usize, mb_edge: b
     // vectors, filter at 1. Otherwise each list's picture is distinct, so
     // the vectors for the same picture are those of the same list, and any
     // pair a sample or more apart filters at 1 too.
-    if mb_p.uses != mb_q.uses {
+    let uses = |mb: &MbEdgeInfo, block: usize| [mb.uses[0][block], mb.uses[1][block]];
+    if uses(mb_p, p) != uses(mb_q, q) {
         return 1;
     }
     let apart = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4;
-    u8::from((0..2).any(|list| mb_p.uses[list] && apart(mb_p.mvs[list][p], mb_q.mvs[list][q])))
+    u8::from((0..2).any(|list| mb_p.uses[list][p] && apart(mb_p.mvs[list][p], mb_q.mvs[list][q])))
 }
 
 /// Filters one line of samples across an edge (section 8.7.2.3 and 8.7.2.4):
@@ -299,7 +301,7 @@ mod tests {
 
     fn inter(mv: (i32, i32), coded: &[usize]) -> MbEdgeInfo {
         let mut info = MbEdgeInfo {
-            uses: [true, false],
+            uses: [[true; 16], [false; 16]],
             mvs: [[mv; 16], [(0, 0); 16]],
             ..MbEdgeInfo::default()
         };
@@ -332,7 +334,7 @@ mod tests {
     #[test]
     fn b_picture_strength_compares_reference_pictures_then_vectors() {
         let motion = |uses: [bool; 2], mv0: (i32, i32), mv1: (i32, i32)| MbEdgeInfo {
-            uses,
+            uses: uses.map(|used| [used; 16]),
             mvs: [[mv0; 16], [mv1; 16]],
             ..MbEdgeInfo::default()
         };
@@ -363,6 +365,12 @@ mod tests {
             ),
             0
         );
+        // Blocks of one B macroblock whose partitions predict from
+        // different lists filter at 1.
+        let mut mixed = bi;
+        mixed.uses[1][1] = false;
+        assert_eq!(strength(&mixed, 0, &mixed, 1, false), 1);
+        assert_eq!(strength(&mixed, 2, &mixed, 3, false), 0);
     }
 
     #[test]
