@@ -5,6 +5,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+mod encoder_support;
+
+use encoder_support::{BoxedAudioEncoder, BoxedVideoEncoder};
 use std::f32::consts::PI;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,12 +20,11 @@ use zvidlib::{
     AacSampleReader, CancellationToken, Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, TrackKind,
 };
 use zvidlib::{
-    AudioBuffer, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, AudioEncoderFormat, Codec,
-    CodecProfile, ColorRange, CpuFrameSource, EncodedSample, EncoderConfig, EncoderFuture,
-    FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits, MediaOutput, Orientation,
-    OutputOptions, PixelFormat, Plane, SampleRange, Timeline, VideoDimensions, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
-    native_aac_audio_encoder_factory, native_av1_video_encoder_factory,
+    AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecProfile, ColorRange,
+    CpuFrameSource, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits, MediaOutput,
+    Orientation, OutputOptions, PixelFormat, Plane, SampleRange, Timeline, VideoDimensions,
+    VideoEncoderConfig, VideoEncoderFactory, VideoFrame, native_aac_audio_encoder_factory,
+    native_av1_video_encoder_factory,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -44,58 +46,6 @@ fn tool_available(name: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok()
-}
-
-/// Forwards to a boxed trait object so a factory's `Box<dyn VideoEncoder>` can
-/// be plugged into [`MediaOutput`], which is generic over a concrete encoder
-/// type rather than a trait object.
-struct BoxedVideoEncoder(Box<dyn VideoEncoder>);
-
-impl VideoEncoder for BoxedVideoEncoder {
-    fn config(&self) -> &EncoderConfig {
-        self.0.config()
-    }
-
-    fn format(&self) -> VideoEncoderFormat {
-        self.0.format()
-    }
-
-    fn encode<'a>(
-        &'a mut self,
-        index: FrameIndex,
-        frame: FrameSource<'a>,
-    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.encode(index, frame)
-    }
-
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.finish()
-    }
-}
-
-/// The audio counterpart to [`BoxedVideoEncoder`].
-struct BoxedAudioEncoder(Box<dyn AudioEncoder>);
-
-impl AudioEncoder for BoxedAudioEncoder {
-    fn config(&self) -> &EncoderConfig {
-        self.0.config()
-    }
-
-    fn format(&self) -> AudioEncoderFormat {
-        self.0.format()
-    }
-
-    fn encode<'a>(
-        &'a mut self,
-        index: FrameIndex,
-        buffer: AudioBuffer,
-    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.encode(index, buffer)
-    }
-
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, zvidlib::AudioDrain> {
-        self.0.finish()
-    }
 }
 
 fn sine_wave(range: SampleRange, sample_rate: u32, channels: u16, frequency: f32) -> AudioBuffer {

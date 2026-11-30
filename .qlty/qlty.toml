@@ -48,6 +48,18 @@ exclude_patterns = [
   "crates/zvidlib-av1-decoder/src/av1_dec/tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_previous_slices.rs",
+  # Vorbis encoder codebooks, floor and mode setup tables marked @generated:
+  # tools/vorbis_encoder/gen_tables.py writes them from libvorbis, and they must
+  # not be edited by hand. Hand-written tables/mod.rs and tables/types.rs stay
+  # in scope.
+  "crates/zvidlib-vorbis-encoder/src/vorbis_encoder/tables/gen_*.rs",
+  # VP8 and VP9 constant tables transcribed from RFC 6386 section 20 and
+  # libvpx: default and update coefficient probabilities, scans and band maps.
+  # Both files hold only constants and no logic. Each table repeats one nested
+  # array shape with different values, and folding them into macros would hide
+  # the one-to-one correspondence with the reference tables they reproduce.
+  "crates/zvidlib-vp8/src/tables.rs",
+  "crates/zvidlib-vp9-decoder/src/vp9_dec/tables.rs",
 ]
 
 test_patterns = [

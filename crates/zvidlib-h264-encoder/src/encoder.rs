@@ -536,48 +536,13 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Pictur
     }
     let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
     let (padded_width, padded_height) = (picture.y.width, picture.y.height);
-    let bgra = frame.pixel_format == PixelFormat::Bgra8;
-    // One padded RGBA row of the source, for row `y` of the padded picture.
-    let fill_row = |y: usize, row: &mut [u8]| {
-        let y = y.min(height - 1);
-        let stored = match orientation {
-            Orientation::TopLeft => y,
-            Orientation::BottomLeft => height - 1 - y,
-        };
-        let start = stored * plane.stride;
-        row[..row_bytes].copy_from_slice(&plane.data[start..start + row_bytes]);
-        if bgra {
-            for pixel in row[..row_bytes].chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-        let (filled, rest) = row.split_at_mut(row_bytes);
-        let last = &filled[row_bytes - 4..];
-        for pixel in rest.chunks_exact_mut(4) {
-            pixel.copy_from_slice(last);
-        }
-    };
     let Picture { y: luma, cb, cr } = &mut picture;
-    let mut top = vec![0u8; padded_width * 4];
-    let mut bottom = vec![0u8; padded_width * 4];
-    let chroma_width = padded_width / 2;
-    for pair in 0..padded_height / 2 {
-        fill_row(pair * 2, &mut top);
-        fill_row(pair * 2 + 1, &mut bottom);
-        let y = pair * 2 * padded_width;
-        colorconv::luma_row(&top, &mut luma.data[y..y + padded_width]);
-        colorconv::luma_row(
-            &bottom,
-            &mut luma.data[y + padded_width..y + 2 * padded_width],
-        );
-        let c = pair * chroma_width;
-        colorconv::chroma_row_pair(
-            &top,
-            &bottom,
-            &mut cb.data[c..c + chroma_width],
-            &mut cr.data[c..c + chroma_width],
-        );
-    }
+    colorconv::frame_to_yuv420(
+        frame,
+        orientation,
+        (padded_width, padded_height),
+        [&mut luma.data, &mut cb.data, &mut cr.data],
+    );
     Ok(picture)
 }
 

@@ -95,6 +95,40 @@ pub fn read_render_size(reader: &mut BitReader) -> Result<()> {
     Ok(())
 }
 
+/// The color configuration `read_bitdepth_colorspace_sampling` codes for
+/// profiles 0 and 2.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorConfig {
+    pub bit_depth: u8,
+    pub color_space: u8,
+    pub full_range: bool,
+}
+
+/// `read_bitdepth_colorspace_sampling` for profiles 0 and 2, the 4:2:0 ones:
+/// profile 2 starts with the bit depth, and neither codes the subsampling.
+/// The software decoder and [`ChunkInspector`] both read it here.
+#[doc(hidden)]
+pub fn read_color_config(reader: &mut BitReader, profile: u32) -> Result<ColorConfig> {
+    let bit_depth = if profile >= 2 {
+        if reader.bit()? { 12 } else { 10 }
+    } else {
+        8
+    };
+    let color_space = reader.literal(3)? as u8;
+    if color_space == 7 {
+        return Err(unsupported(format!(
+            "VP9 sRGB (4:4:4) color is not supported in profile {profile}"
+        )));
+    }
+    let full_range = reader.bit()?;
+    Ok(ColorConfig {
+        bit_depth,
+        color_space,
+        full_range,
+    })
+}
+
 /// The color range a chunk's first frame signals: `Some(full_range)` when
 /// that frame is a profile 0 or 2 key frame, or an intra-only frame (which
 /// profile 0 makes studio range and profile 2 signals), and `None` for any

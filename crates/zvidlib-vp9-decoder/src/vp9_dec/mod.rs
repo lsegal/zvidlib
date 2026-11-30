@@ -794,22 +794,13 @@ impl Decoder {
         Ok((P::wrap(Arc::new(frame)), tiles_end, counts, cur_mvs))
     }
 
-    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2, the 4:2:0
-    /// ones: profile 2 starts with the bit depth, and neither codes the
-    /// subsampling.
+    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2 (see
+    /// [`zvidlib_vp9_syntax::read_color_config`]).
     fn read_color_config(&mut self, reader: &mut BitReader, profile: u32) -> Result<()> {
-        self.bit_depth = if profile >= 2 {
-            if reader.bit()? { 12 } else { 10 }
-        } else {
-            8
-        };
-        self.color_space = reader.literal(3)? as u8;
-        if self.color_space == 7 {
-            return Err(unsupported(format!(
-                "VP9 sRGB (4:4:4) color is not supported in profile {profile}"
-            )));
-        }
-        self.full_range = reader.bit()?;
+        let config = zvidlib_vp9_syntax::read_color_config(reader, profile)?;
+        self.bit_depth = config.bit_depth;
+        self.color_space = config.color_space;
+        self.full_range = config.full_range;
         Ok(())
     }
 

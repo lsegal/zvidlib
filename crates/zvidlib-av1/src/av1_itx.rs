@@ -50,9 +50,12 @@ pub(crate) fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
 
-/// The 1-D working array `T` of §7.13.2 with its butterfly helpers.
-struct Tx<'a> {
-    t: &'a mut [i64],
+/// The 1-D working array `T` of §7.13.2 with its butterfly helpers. The
+/// software decoder (`zvidlib-av1-decoder`) runs the same kernels.
+#[doc(hidden)]
+pub struct Tx<'a> {
+    /// The working array, at least `2^n` entries for an `n`-point process.
+    pub t: &'a mut [i64],
 }
 
 impl Tx<'_> {
@@ -91,7 +94,7 @@ impl Tx<'_> {
 
     /// The inverse DCT process (§7.13.2.3) for `2^n` points.
     #[allow(clippy::too_many_lines)]
-    fn inverse_dct(&mut self, n: u32, r: u32) {
+    pub fn inverse_dct(&mut self, n: u32, r: u32) {
         self.dct_permutation(n);
         if n == 6 {
             for i in 0..16 {
@@ -300,7 +303,7 @@ impl Tx<'_> {
     }
 
     /// The inverse ADST4 process (§7.13.2.6).
-    fn inverse_adst4(&mut self) {
+    pub fn inverse_adst4(&mut self) {
         const SINPI_1_9: i64 = 1321;
         const SINPI_2_9: i64 = 2482;
         const SINPI_3_9: i64 = 3344;
@@ -331,7 +334,7 @@ impl Tx<'_> {
     }
 
     /// The inverse ADST8 process (§7.13.2.7).
-    fn inverse_adst8(&mut self, r: u32) {
+    pub fn inverse_adst8(&mut self, r: u32) {
         self.adst_input_permutation(3);
         for i in 0..4 {
             self.b(2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
@@ -354,7 +357,7 @@ impl Tx<'_> {
     }
 
     /// The inverse ADST16 process (§7.13.2.8).
-    fn inverse_adst16(&mut self, r: u32) {
+    pub fn inverse_adst16(&mut self, r: u32) {
         self.adst_input_permutation(4);
         for i in 0..8 {
             self.b(2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
@@ -388,7 +391,7 @@ impl Tx<'_> {
     }
 
     /// The inverse identity transform process (§7.13.2.15).
-    fn inverse_identity(&mut self, n: u32) {
+    pub fn inverse_identity(&mut self, n: u32) {
         let len = 1usize << n;
         for value in &mut self.t[..len] {
             *value = match n {
@@ -398,6 +401,36 @@ impl Tx<'_> {
                 _ => *value * 4,
             };
         }
+    }
+
+    /// The inverse ADST process for `2^n` points, `n` in `2..=4`.
+    pub fn inverse_adst(&mut self, n: u32, r: u32) {
+        match n {
+            2 => self.inverse_adst4(),
+            3 => self.inverse_adst8(r),
+            _ => self.inverse_adst16(r),
+        }
+    }
+
+    /// The inverse Walsh-Hadamard transform process (§7.13.2.10), with its
+    /// input `shift` (2 for the row pass, 0 for the column pass).
+    pub fn inverse_wht(&mut self, shift: u32) {
+        let t = &mut self.t;
+        let mut a = t[0] >> shift;
+        let mut c = t[1] >> shift;
+        let mut d = t[2] >> shift;
+        let mut b = t[3] >> shift;
+        a += c;
+        d -= b;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= b;
+        d += c;
+        t[0] = a;
+        t[1] = b;
+        t[2] = c;
+        t[3] = d;
     }
 }
 
