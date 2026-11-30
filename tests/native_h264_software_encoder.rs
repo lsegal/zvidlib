@@ -5,17 +5,19 @@
 //! covering the same span. On macOS AVFoundation has to decode the Main
 //! track's B-frames in presentation order too.
 
+mod encoder_support;
+
+use encoder_support::{BoxedAudioEncoder, BoxedVideoEncoder};
 use std::future::Future;
 use std::process::{Command, Stdio};
 use std::task::{Context, Poll, Waker};
 use zvidlib::io::MemorySink;
 use zvidlib::{
-    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory,
-    AudioEncoderFormat, Codec, CodecProfile, ColorRange, CpuFrameSource, EncodedSample,
-    EncoderConfig, EncoderFuture, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits,
-    MediaOutput, Orientation, OutputOptions, PixelFormat, Plane, Timeline, VideoDimensions,
-    VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
-    native_h264_video_encoder_factory, native_opus_audio_encoder_factory,
+    AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecProfile, ColorRange,
+    CpuFrameSource, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits, MediaOutput,
+    Orientation, OutputOptions, PixelFormat, Plane, Timeline, VideoDimensions, VideoEncoderConfig,
+    VideoEncoderFactory, VideoFrame, native_h264_video_encoder_factory,
+    native_opus_audio_encoder_factory,
 };
 
 /// Not a multiple of 16 on either axis, so the stream crops.
@@ -31,56 +33,6 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
         if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return value;
         }
-    }
-}
-
-/// `MediaOutput` takes its encoders by value; the factories return boxes.
-struct BoxedVideoEncoder(Box<dyn VideoEncoder>);
-
-impl VideoEncoder for BoxedVideoEncoder {
-    fn config(&self) -> &EncoderConfig {
-        self.0.config()
-    }
-
-    fn format(&self) -> VideoEncoderFormat {
-        self.0.format()
-    }
-
-    fn encode<'a>(
-        &'a mut self,
-        index: FrameIndex,
-        frame: FrameSource<'a>,
-    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.encode(index, frame)
-    }
-
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.finish()
-    }
-}
-
-/// The audio counterpart to [`BoxedVideoEncoder`].
-struct BoxedAudioEncoder(Box<dyn AudioEncoder>);
-
-impl AudioEncoder for BoxedAudioEncoder {
-    fn config(&self) -> &EncoderConfig {
-        self.0.config()
-    }
-
-    fn format(&self) -> AudioEncoderFormat {
-        self.0.format()
-    }
-
-    fn encode<'a>(
-        &'a mut self,
-        index: FrameIndex,
-        buffer: AudioBuffer,
-    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        self.0.encode(index, buffer)
-    }
-
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, AudioDrain> {
-        self.0.finish()
     }
 }
 

@@ -389,9 +389,7 @@ fn source_planes(
         frame,
         orientation,
         (padded_width, padded_height),
-        &mut luma.data,
-        &mut cb.data,
-        &mut cr.data,
+        [&mut luma.data, &mut cb.data, &mut cr.data],
     );
     Ok([luma, cb, cr])
 }

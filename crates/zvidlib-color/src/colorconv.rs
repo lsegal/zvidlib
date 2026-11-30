@@ -588,17 +588,15 @@ mod neon {
 /// `padded_width` x `padded_height`, padding by repeating the last column and
 /// row of the source.
 ///
-/// `luma` is `padded_width` samples wide and `cb` and `cr` are
-/// `padded_width / 2` wide; both padded dimensions are even and at least the
-/// frame's. The caller checks the frame has a plane at least `width * 4` bytes
-/// per row; this panics if it does not.
+/// The output planes are luma, Cb and Cr: luma is `padded_width` samples wide
+/// and Cb and Cr are `padded_width / 2` wide. Both padded dimensions are even
+/// and at least the frame's. The caller checks the frame has a plane at least
+/// `width * 4` bytes per row; this panics if it does not.
 pub fn frame_to_yuv420(
     frame: &zvidlib_core::VideoFrame,
     orientation: zvidlib_core::Orientation,
     (padded_width, padded_height): (usize, usize),
-    luma: &mut [u8],
-    cb: &mut [u8],
-    cr: &mut [u8],
+    [luma, cb, cr]: [&mut [u8]; 3],
 ) {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;

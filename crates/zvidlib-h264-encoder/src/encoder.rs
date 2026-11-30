@@ -541,9 +541,7 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Pictur
         frame,
         orientation,
         (padded_width, padded_height),
-        &mut luma.data,
-        &mut cb.data,
-        &mut cr.data,
+        [&mut luma.data, &mut cb.data, &mut cr.data],
     );
     Ok(picture)
 }
