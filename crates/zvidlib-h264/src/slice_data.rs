@@ -600,12 +600,11 @@ impl<'a> SliceDecoder<'a> {
                 let intra = matches!(mb_type, MbType::I4x4);
                 let cbp = self.read_cbp(entropy, intra)?;
                 let direct16 = matches!(mb_type, MbType::BDirect);
-                if cbp & 15 != 0
-                    && self.pps.transform_8x8_mode
-                    && !intra
-                    && no_sub_less_than_8x8
-                    && (!direct16 || self.sps.direct_8x8_inference)
-                {
+                // Clause 7.3.5: transform_size_8x8_flag after coded_block_pattern.
+                let has_luma_residual = cbp & 15 != 0;
+                let inter_8x8_partitions =
+                    !intra && no_sub_less_than_8x8 && (!direct16 || self.sps.direct_8x8_inference);
+                if has_luma_residual && self.pps.transform_8x8_mode && inter_8x8_partitions {
                     transform8x8 = self.read_transform_flag(entropy)?;
                 }
                 cbp

@@ -15,10 +15,10 @@ exclude = ["/tests", "/benches"]
 zvidlib-core = { workspace = true }
 zvidlib-color = { workspace = true }
 zvidlib-av1-syntax = { workspace = true }
+zvidlib-av1 = { workspace = true }
 
 [dev-dependencies]
 zvidlib-av1-encoder = { path = "../zvidlib-av1-encoder" }
-zvidlib-av1 = { path = "../zvidlib-av1" }
 criterion = { workspace = true }
 zvidlib-bench-support = { path = "../zvidlib-bench-support" }
 zvidlib-container = { path = "../zvidlib-container" }

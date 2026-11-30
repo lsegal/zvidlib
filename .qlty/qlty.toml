@@ -48,6 +48,11 @@ exclude_patterns = [
   "crates/zvidlib-av1-decoder/src/av1_dec/tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_previous_slices.rs",
+  # Vorbis encoder codebooks, floor and mode setup tables marked @generated:
+  # tools/vorbis_encoder/gen_tables.py writes them from libvorbis, and they must
+  # not be edited by hand. Hand-written tables/mod.rs and tables/types.rs stay
+  # in scope.
+  "crates/zvidlib-vorbis-encoder/src/vorbis_encoder/tables/gen_*.rs",
 ]
 
 test_patterns = [

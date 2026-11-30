@@ -61,12 +61,12 @@ pub(crate) fn level_idc(
     let rate = frame as f64 * frames_per_second;
     for &(idc, max_mbps, max_fs, max_br) in &LEVELS {
         let edge = (8 * max_fs) as f64;
-        let fits = frame <= max_fs
+        let fits_size = frame <= max_fs
             && (mb_width * mb_width) as f64 <= edge
-            && (mb_height * mb_height) as f64 <= edge
-            && rate <= max_mbps as f64
+            && (mb_height * mb_height) as f64 <= edge;
+        let fits_rate = rate <= max_mbps as f64
             && bits_per_second.is_none_or(|bits| u64::from(bits) <= max_br * 1000);
-        if fits {
+        if fits_size && fits_rate {
             return idc;
         }
     }

@@ -565,7 +565,7 @@ impl SliceDecoder<'_> {
                     top_right: false,
                     top_left: d,
                 };
-                if *mode == 3 && !(a && b && d) || (*mode == 0 && !b) || (*mode == 1 && !a) {
+                if !intra16x16_mode_available(*mode, a, b, d) {
                     return Err(malformed("Intra_16x16 prediction uses unavailable samples"));
                 }
                 intra::predict16x16(&mut self.frame.planes[0], stride, x0, y0, *mode, avail);
@@ -660,7 +660,7 @@ impl SliceDecoder<'_> {
             }
         }
         let mode = self.mbs[self.mb_addr].chroma_pred_mode;
-        if (mode == 3 && !(a && b && d)) || (mode == 1 && !a) || (mode == 2 && !b) {
+        if !intra_chroma_mode_available(mode, a, b, d) {
             return Err(malformed(
                 "chroma intra prediction uses unavailable samples",
             ));
@@ -699,5 +699,31 @@ fn check_directional(mode: u8, avail: Neighbors) -> Res<()> {
         Ok(())
     } else {
         Err(malformed("intra prediction mode uses unavailable samples"))
+    }
+}
+
+/// Whether an Intra_16x16 prediction mode (clause 8.3.3) has the neighbouring
+/// samples it reads: vertical needs the top, horizontal the left, and plane
+/// all three of left, top and top-left. DC works with any neighbours.
+#[inline]
+fn intra16x16_mode_available(mode: u8, left: bool, top: bool, top_left: bool) -> bool {
+    match mode {
+        0 => top,
+        1 => left,
+        3 => left && top && top_left,
+        _ => true,
+    }
+}
+
+/// Whether an intra chroma prediction mode (clause 8.3.4) has the neighbouring
+/// samples it reads: horizontal needs the left, vertical the top, and plane all
+/// three of left, top and top-left. DC works with any neighbours.
+#[inline]
+fn intra_chroma_mode_available(mode: u8, left: bool, top: bool, top_left: bool) -> bool {
+    match mode {
+        1 => left,
+        2 => top,
+        3 => left && top && top_left,
+        _ => true,
     }
 }

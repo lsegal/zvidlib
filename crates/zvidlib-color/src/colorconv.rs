@@ -583,6 +583,67 @@ mod neon {
     }
 }
 
+/// Converts the first plane of an `Rgba8` or `Bgra8` frame, read in
+/// `orientation`, to BT.601 limited-range 4:2:0 planes of
+/// `padded_width` x `padded_height`, padding by repeating the last column and
+/// row of the source.
+///
+/// `luma` is `padded_width` samples wide and `cb` and `cr` are
+/// `padded_width / 2` wide; both padded dimensions are even and at least the
+/// frame's. The caller checks the frame has a plane at least `width * 4` bytes
+/// per row; this panics if it does not.
+pub fn frame_to_yuv420(
+    frame: &zvidlib_core::VideoFrame,
+    orientation: zvidlib_core::Orientation,
+    (padded_width, padded_height): (usize, usize),
+    luma: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+) {
+    let width = frame.dimensions.width as usize;
+    let height = frame.dimensions.height as usize;
+    let plane = &frame.planes[0];
+    let row_bytes = width * 4;
+    let bgra = frame.pixel_format == zvidlib_core::PixelFormat::Bgra8;
+    // One padded RGBA row of the source, for row `y` of the padded picture.
+    let fill_row = |y: usize, row: &mut [u8]| {
+        let y = y.min(height - 1);
+        let stored = match orientation {
+            zvidlib_core::Orientation::TopLeft => y,
+            zvidlib_core::Orientation::BottomLeft => height - 1 - y,
+        };
+        let start = stored * plane.stride;
+        row[..row_bytes].copy_from_slice(&plane.data[start..start + row_bytes]);
+        if bgra {
+            for pixel in row[..row_bytes].chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        let (filled, rest) = row.split_at_mut(row_bytes);
+        let last = &filled[row_bytes - 4..];
+        for pixel in rest.chunks_exact_mut(4) {
+            pixel.copy_from_slice(last);
+        }
+    };
+    let mut top = vec![0u8; padded_width * 4];
+    let mut bottom = vec![0u8; padded_width * 4];
+    let chroma_width = padded_width / 2;
+    for pair in 0..padded_height / 2 {
+        fill_row(pair * 2, &mut top);
+        fill_row(pair * 2 + 1, &mut bottom);
+        let y = pair * 2 * padded_width;
+        luma_row(&top, &mut luma[y..y + padded_width]);
+        luma_row(&bottom, &mut luma[y + padded_width..y + 2 * padded_width]);
+        let c = pair * chroma_width;
+        chroma_row_pair(
+            &top,
+            &bottom,
+            &mut cb[c..c + chroma_width],
+            &mut cr[c..c + chroma_width],
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

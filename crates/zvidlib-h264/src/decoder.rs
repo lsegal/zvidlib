@@ -214,16 +214,16 @@ impl H264Decoder {
         }
         if let Some(current) = &self.current {
             let prev = &current.hdr;
-            let new_picture = hdr.first_mb == 0
-                || hdr.frame_num != prev.frame_num
+            // Clause 7.4.1.2.4: first VCL NAL unit of a new primary coded picture.
+            let header_changed = hdr.frame_num != prev.frame_num
                 || hdr.pps_id != prev.pps_id
-                || (hdr.nal_ref_idc == 0) != (prev.nal_ref_idc == 0)
-                || hdr.is_idr() != prev.is_idr()
-                || (hdr.is_idr() && hdr.idr_pic_id != prev.idr_pic_id)
-                || hdr.poc_lsb != prev.poc_lsb
+                || (hdr.nal_ref_idc == 0) != (prev.nal_ref_idc == 0);
+            let idr_changed = hdr.is_idr() != prev.is_idr()
+                || (hdr.is_idr() && hdr.idr_pic_id != prev.idr_pic_id);
+            let poc_changed = hdr.poc_lsb != prev.poc_lsb
                 || hdr.delta_poc_bottom != prev.delta_poc_bottom
                 || hdr.delta_poc != prev.delta_poc;
-            if new_picture {
+            if hdr.first_mb == 0 || header_changed || idr_changed || poc_changed {
                 self.finish_picture()?;
             }
         }
