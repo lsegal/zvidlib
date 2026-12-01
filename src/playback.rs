@@ -1342,7 +1342,6 @@ mod tests {
     /// the browser's own event loop on its single thread.
     mod on_demand {
         use super::*;
-        use crate::io::MemorySource;
         use crate::playback::suspending_source::SuspendingSource;
         use crate::{
             AudioSampleReader, AudioTrackTiming, Codec, CodecProfile, ColorRange,
@@ -1350,11 +1349,8 @@ mod tests {
             SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
             uncompressed_video_decoder_factory,
         };
-        use std::cell::Cell;
         use std::future::Future;
-        use std::pin::Pin;
-        use std::rc::Rc;
-        use std::task::{Context, Poll};
+        use std::task::Context;
 
         const FRAMES: usize = 24;
         const GROUP: usize = 8;

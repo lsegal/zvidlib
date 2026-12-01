@@ -136,7 +136,7 @@
 //!   shared [`crate::scaling_list`] module.
 
 use crate::bitreader::{BitReader, BitReaderError};
-use crate::param_common::ExtensionPresence;
+use crate::param_common::{ExtensionPresence, impl_extension_presence};
 use crate::scaling_list::{ScalingListData, ScalingListError};
 use crate::vps::{HEVC_MAX_SUB_LAYERS, ProfileTierLevel, SubLayerOrderingInfo, VpsError};
 use crate::vui::{VuiError, VuiParameters};
@@ -658,38 +658,17 @@ pub struct SpsExtensionFlags {
     pub sps_extension_4bits: u8,
 }
 
-impl SpsExtensionFlags {
-    fn presence(&self) -> ExtensionPresence {
-        ExtensionPresence {
-            range: self.sps_range_extension_flag,
-            multilayer: self.sps_multilayer_extension_flag,
-            three_d: self.sps_3d_extension_flag,
-            scc: self.sps_scc_extension_flag,
-            extension_4bits: self.sps_extension_4bits,
-        }
-    }
-
-    /// True when at least one of the four extension flags is set or
-    /// `sps_extension_4bits` is non-zero — i.e. when at least one
-    /// downstream extension body follows in the bit stream and the
-    /// SPS therefore carries an opaque tail starting at the first
-    /// body's bit position.
-    pub fn has_body(&self) -> bool {
-        self.presence().has_body()
-    }
-
-    /// True when the `sps_scc_extension()` body can be decoded in
-    /// place; see [`ExtensionPresence::scc_decodable_in_place`].
-    fn scc_decodable_in_place(&self) -> bool {
-        self.presence().scc_decodable_in_place()
-    }
-
-    /// True when an extension body still follows the bodies decoded in
-    /// place; see [`ExtensionPresence::has_opaque_body_after_decoded`].
-    fn has_opaque_body_after_decoded(&self) -> bool {
-        self.presence().has_opaque_body_after_decoded()
-    }
-}
+impl_extension_presence!(
+    SpsExtensionFlags,
+    "SPS",
+    [
+        sps_range_extension_flag,
+        sps_multilayer_extension_flag,
+        sps_3d_extension_flag,
+        sps_scc_extension_flag,
+    ],
+    sps_extension_4bits,
+);
 
 /// Decoded `sps_scc_extension()` body per §7.3.2.2.3, present when
 /// [`SpsExtensionFlags::sps_scc_extension_flag`] is set and no opaque
@@ -1444,7 +1423,7 @@ impl SeqParameterSet {
                 // The SCC body can be decoded in place only when no
                 // (still-opaque) multilayer / 3D body precedes it;
                 // otherwise it stays inside the opaque tail.
-                let scc_ext = if flags.scc_decodable_in_place() {
+                let scc_ext = if flags.presence().scc_decodable_in_place() {
                     Some(SpsSccExtension::parse(
                         br,
                         chroma_format_idc,
@@ -1460,7 +1439,7 @@ impl SeqParameterSet {
                 // the rest of the RBSP as an opaque tail starting at
                 // the first un-decoded body's bit position. Otherwise
                 // only rbsp_trailing_bits remains, consumed implicitly.
-                let tail = if flags.has_opaque_body_after_decoded() {
+                let tail = if flags.presence().has_opaque_body_after_decoded() {
                     Some(OpaqueTail::capture_at(br.bit_pos(), rbsp))
                 } else {
                     None

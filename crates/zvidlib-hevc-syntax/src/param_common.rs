@@ -46,6 +46,45 @@ impl ExtensionPresence {
     }
 }
 
+/// Implements `presence()` (the flags as an [`ExtensionPresence`]) and the
+/// public `has_body()` for an SPS / PPS extension-flags struct, given its
+/// `$set` name, its range / multilayer / 3D / SCC flag fields in that
+/// order, and its `*_extension_4bits` field.
+macro_rules! impl_extension_presence {
+    (
+        $ty:ident,
+        $set:literal,
+        [$range:ident, $multilayer:ident, $three_d:ident, $scc:ident $(,)?],
+        $bits:ident $(,)?
+    ) => {
+        impl $ty {
+            /// The flags in the shape [`ExtensionPresence`] evaluates.
+            fn presence(&self) -> ExtensionPresence {
+                ExtensionPresence {
+                    range: self.$range,
+                    multilayer: self.$multilayer,
+                    three_d: self.$three_d,
+                    scc: self.$scc,
+                    extension_4bits: self.$bits,
+                }
+            }
+
+            #[doc = concat!(
+                "True when at least one of the four extension flags is set or `",
+                stringify!($bits),
+                "` is non-zero — i.e. when at least one downstream extension body follows in \
+                 the bit stream and the ",
+                $set,
+                " therefore carries an opaque tail starting at the first body's bit position."
+            )]
+            pub fn has_body(&self) -> bool {
+                self.presence().has_body()
+            }
+        }
+    };
+}
+pub(crate) use impl_extension_presence;
+
 /// Reads the `beta_offset_div2` / `tc_offset_div2` pair (`se(v)`, each
 /// range-checked to −6..=6) that follows a deblocking `disabled_flag`.
 ///

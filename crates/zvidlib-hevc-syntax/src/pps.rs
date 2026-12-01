@@ -112,7 +112,7 @@
 //! * `pps_beta_offset_div2` / `pps_tc_offset_div2` range −6..=6.
 
 use crate::bitreader::{BitReader, BitReaderError};
-use crate::param_common::{ExtensionPresence, read_deblocking_offsets};
+use crate::param_common::{ExtensionPresence, impl_extension_presence, read_deblocking_offsets};
 use crate::scaling_list::{ScalingListData, ScalingListError};
 use crate::sps::OpaqueTail;
 
@@ -273,38 +273,17 @@ pub struct PpsExtensionFlags {
     pub pps_extension_4bits: u8,
 }
 
-impl PpsExtensionFlags {
-    fn presence(&self) -> ExtensionPresence {
-        ExtensionPresence {
-            range: self.pps_range_extension_flag,
-            multilayer: self.pps_multilayer_extension_flag,
-            three_d: self.pps_3d_extension_flag,
-            scc: self.pps_scc_extension_flag,
-            extension_4bits: self.pps_extension_4bits,
-        }
-    }
-
-    /// True when at least one of the four extension flags is set or
-    /// `pps_extension_4bits` is non-zero — i.e. when at least one
-    /// downstream extension body follows in the bit stream and the
-    /// PPS therefore carries an opaque tail starting at the first
-    /// body's bit position.
-    pub fn has_body(&self) -> bool {
-        self.presence().has_body()
-    }
-
-    /// True when the `pps_scc_extension()` body can be decoded in
-    /// place; see [`ExtensionPresence::scc_decodable_in_place`].
-    fn scc_decodable_in_place(&self) -> bool {
-        self.presence().scc_decodable_in_place()
-    }
-
-    /// True when an extension body still follows the bodies decoded in
-    /// place; see [`ExtensionPresence::has_opaque_body_after_decoded`].
-    fn has_opaque_body_after_decoded(&self) -> bool {
-        self.presence().has_opaque_body_after_decoded()
-    }
-}
+impl_extension_presence!(
+    PpsExtensionFlags,
+    "PPS",
+    [
+        pps_range_extension_flag,
+        pps_multilayer_extension_flag,
+        pps_3d_extension_flag,
+        pps_scc_extension_flag,
+    ],
+    pps_extension_4bits,
+);
 
 /// One `( cb_qp_offset_list[i], cr_qp_offset_list[i] )` pair from the
 /// `pps_range_extension()` chroma-QP-offset list (§7.3.2.3.2). Both
@@ -939,7 +918,7 @@ impl PicParameterSet {
                 // SCC body can be decoded in place only when no
                 // (still-opaque) multilayer / 3D body precedes it;
                 // otherwise it stays inside the opaque tail.
-                let scc_ext = if flags.scc_decodable_in_place() {
+                let scc_ext = if flags.presence().scc_decodable_in_place() {
                     Some(PpsSccExtension::parse(br)?)
                 } else {
                     None
@@ -950,7 +929,7 @@ impl PicParameterSet {
                 // rest of the RBSP as an opaque tail starting at the first
                 // un-decoded body's bit position. Otherwise only
                 // rbsp_trailing_bits remains, consumed implicitly.
-                let tail = if flags.has_opaque_body_after_decoded() {
+                let tail = if flags.presence().has_opaque_body_after_decoded() {
                     Some(OpaqueTail::capture_at(br.bit_pos(), rbsp))
                 } else {
                     None

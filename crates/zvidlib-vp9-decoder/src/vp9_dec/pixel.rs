@@ -12,7 +12,7 @@
 use std::fmt::Debug;
 
 use super::loopfilter::{Pixels, Thresholds};
-use super::recon::{self, IntraEdges, Kernel};
+use super::recon::{self, ConvolveFilter, IntraEdges};
 use crate::vp9_simd::{self, loopfilter::Taps};
 
 /// A loop filter's length, as [`Pixel::filter_edge_vector`] takes it.
@@ -68,12 +68,7 @@ pub trait Pixel: Copy + Default + Debug + PartialEq + Send + Sync + 'static {
         stride: usize,
         w: usize,
         h: usize,
-        kernel: &Kernel,
-        x_frac: i32,
-        x_step: i32,
-        y_frac: i32,
-        y_step: i32,
-        average: bool,
+        filter: ConvolveFilter<'_>,
         temp: &mut [Self; 64 * 135],
         bit_depth: u8,
     );
@@ -144,23 +139,10 @@ impl Pixel for u8 {
         stride: usize,
         w: usize,
         h: usize,
-        kernel: &Kernel,
-        x_frac: i32,
-        x_step: i32,
-        y_frac: i32,
-        y_step: i32,
-        average: bool,
+        filter: ConvolveFilter<'_>,
         temp: &mut [Self; 64 * 135],
         _bit_depth: u8,
     ) {
-        let filter = recon::ConvolveFilter {
-            kernel,
-            x_frac,
-            x_step,
-            y_frac,
-            y_step,
-            average,
-        };
         recon::convolve(src, origin, src_stride, dest, stride, w, h, filter, temp);
     }
 
@@ -249,18 +231,12 @@ impl Pixel for u16 {
         stride: usize,
         w: usize,
         h: usize,
-        kernel: &Kernel,
-        x_frac: i32,
-        x_step: i32,
-        y_frac: i32,
-        y_step: i32,
-        average: bool,
+        filter: ConvolveFilter<'_>,
         temp: &mut [Self; 64 * 135],
         bit_depth: u8,
     ) {
         recon::convolve_generic(
-            src, origin, src_stride, dest, stride, w, h, kernel, x_frac, x_step, y_frac, y_step,
-            average, temp, bit_depth,
+            src, origin, src_stride, dest, stride, w, h, filter, temp, bit_depth,
         );
     }
 

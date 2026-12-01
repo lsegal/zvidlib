@@ -692,13 +692,10 @@ mod suspending_source;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefetch::suspending_source::SuspendingSource;
     use crate::codec::SampleDependency;
-    use crate::io::{IoFuture, MemorySource};
+    use crate::prefetch::suspending_source::SuspendingSource;
     use crate::track::TrackSample;
-    use std::cell::Cell;
     use std::future::Future;
-    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -810,11 +807,7 @@ mod tests {
         block_on(loader.load(0..6, 0)).unwrap();
         assert_eq!(loader.source().reads(), 1, "the run was not coalesced");
         block_on(loader.load(0..8, 0)).unwrap();
-        assert_eq!(
-            loader.source().reads(),
-            2,
-            "the large gap was read through"
-        );
+        assert_eq!(loader.source().reads(), 2, "the large gap was read through");
         for index in 0..8 {
             assert_eq!(provider.read(index).unwrap().as_ref(), &[index as u8; 10]);
         }

@@ -288,6 +288,46 @@ pub struct VideoDecoderConfig {
     pub configuration: Vec<u8>,
 }
 
+/// How a software video encoder whose [`VideoEncoderConfig::configuration`]
+/// takes the common rate-control forms chooses each frame's quantizer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoOperatingPoint {
+    FixedQuantizer(u8),
+    TargetBitrate {
+        bits_per_second: u32,
+        /// Zero for the encoder's default interval.
+        keyframe_interval: u32,
+    },
+}
+
+/// Parses the common rate-control configuration forms: no bytes for
+/// `default_quantizer`, one byte for a fixed quantizer of at most
+/// `max_quantizer`, four for a nonzero big-endian target bitrate in bits per
+/// second, and eight for that bitrate followed by a big-endian keyframe
+/// interval in frames. Anything else is `None`.
+pub fn parse_video_operating_point(
+    configuration: &[u8],
+    default_quantizer: u8,
+    max_quantizer: u8,
+) -> Option<VideoOperatingPoint> {
+    let bitrate = |bytes: [u8; 4], keyframe_interval: u32| match u32::from_be_bytes(bytes) {
+        0 => None,
+        bits_per_second => Some(VideoOperatingPoint::TargetBitrate {
+            bits_per_second,
+            keyframe_interval,
+        }),
+    };
+    match *configuration {
+        [] => Some(VideoOperatingPoint::FixedQuantizer(default_quantizer)),
+        [quantizer] if quantizer <= max_quantizer => {
+            Some(VideoOperatingPoint::FixedQuantizer(quantizer))
+        }
+        [a, b, c, d] => bitrate([a, b, c, d], 0),
+        [a, b, c, d, e, f, g, h] => bitrate([a, b, c, d], u32::from_be_bytes([e, f, g, h])),
+        _ => None,
+    }
+}
+
 /// Backend-neutral video encoder configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VideoEncoderConfig {

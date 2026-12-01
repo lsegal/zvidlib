@@ -868,18 +868,7 @@ pub fn convolve_scalar(
     filter: ConvolveFilter<'_>,
     temp: &mut [u8; 64 * 135],
 ) {
-    let ConvolveFilter {
-        kernel,
-        x_frac,
-        x_step,
-        y_frac,
-        y_step,
-        average,
-    } = filter;
-    convolve_generic(
-        src, origin, src_stride, dest, stride, w, h, kernel, x_frac, x_step, y_frac, y_step,
-        average, temp, 8,
-    );
+    convolve_generic(src, origin, src_stride, dest, stride, w, h, filter, temp, 8);
 }
 
 /// [`convolve_scalar`] for samples of `bit_depth` bits: libvpx's
@@ -894,15 +883,18 @@ pub fn convolve_generic<P: Pixel>(
     stride: usize,
     w: usize,
     h: usize,
-    kernel: &Kernel,
-    x_frac: i32,
-    x_step: i32,
-    y_frac: i32,
-    y_step: i32,
-    average: bool,
+    filter: ConvolveFilter<'_>,
     temp: &mut [P; 64 * 135],
     bit_depth: u8,
 ) {
+    let ConvolveFilter {
+        kernel,
+        x_frac,
+        x_step,
+        y_frac,
+        y_step,
+        average,
+    } = filter;
     let max = (1i32 << bit_depth) - 1;
     #[inline]
     fn store<P: Pixel>(pixel: &mut P, value: P, average: bool) {

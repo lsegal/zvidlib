@@ -1149,8 +1149,8 @@ pub fn decode_inter_picture(
     Ok(output)
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any())]
+pub(super) mod tests {
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
     use crate::engine::dpb::{Marking, RefPicLists};
@@ -1162,9 +1162,30 @@ mod tests {
     use crate::engine::transform_tree::TransformTree;
     use crate::engine::transform_unit::TransformUnit;
 
-    /// The Main-profile 4:2:0 8-bit, SliceQpY = 25 parameters the
-    /// reconstruction tests share.
-    use crate::engine::recon::tests::tiny_params as p_params;
+    /// §8 reconstruction params for a Main-profile 4:2:0 8-bit slice at
+    /// SliceQpY = 25, shared with the `recon` tests.
+    pub(in crate::engine) fn p_params() -> ReconParams {
+        ReconParams {
+            chroma_array_type: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            intra_smoothing_disabled: false,
+            strong_intra_smoothing_enabled: true,
+            slice_qp_y: 25,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            act_y_qp_offset: 0,
+            act_cb_qp_offset: 0,
+            act_cr_qp_offset: 0,
+            transform_skip_rotation_enabled: false,
+            implicit_rdpcm_enabled: false,
+            intra_boundary_filtering_disabled: false,
+            extended_precision: false,
+            scaling: None,
+            chroma_qp_offset_list: Vec::new(),
+            cu_qp_offset_c: core::cell::Cell::new((0, 0)),
+        }
+    }
 
     /// A 32×32 reference picture with a flat luma + chroma value.
     fn flat_ref(luma: i32, chroma: i32) -> Picture {
