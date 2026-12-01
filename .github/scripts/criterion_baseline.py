@@ -718,7 +718,7 @@ def _sites_at_commit(commit: str, repo_root: pathlib.Path, slug: str | None) -> 
         return None
     try:
         return _documented_dispatch_sites(base64.b64decode(encoded).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:  # UnicodeDecodeError is a ValueError
         return None
 
 

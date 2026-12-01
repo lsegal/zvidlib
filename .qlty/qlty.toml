@@ -107,8 +107,11 @@ drivers = [
   "lint",
 ]
 
-[[plugin]]
-name = "rustfmt"
+# No rustfmt plugin: Qlty bundles rustfmt 1.7 (Rust 1.77), which predates the
+# 2024 style edition set in rustfmt.toml and flags every file whose imports use
+# the 2024 ordering. A version pin still parsed with the old front end. CI runs
+# `cargo fmt --all -- --check` with the pinned stable toolchain, which is the
+# source of truth for formatting.
 
 [[plugin]]
 name = "shellcheck"
