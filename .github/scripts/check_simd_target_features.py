@@ -110,7 +110,7 @@ SIMD_PACKAGES = (
 # nothing to a reader, so they are dropped rather than rendered.
 DISAMBIGUATOR = re.compile(r"Cs[0-9A-Za-z]+_")
 LEGACY_HASH = re.compile(r"^h[0-9a-f]{16}$")
-IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*$", re.ASCII)
 
 
 def _is_length_start(trimmed: str, index: int) -> bool:

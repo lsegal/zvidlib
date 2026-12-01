@@ -532,90 +532,116 @@ fn interp_luma_sample(
     acc >> 6
 }
 
-/// §8.5.3.3.3.2 — fill an `(nPbW)x(nPbH)` luma prediction block.
-///
-/// `( x_int, y_int )` is the integer part of the motion-compensated
-/// top-left location (`xPb + ( mvLX[0] >> 2 )`, `yPb + ( mvLX[1] >> 2 )`
-/// per equations 8-214 / 8-215) and `( x_frac, y_frac )` the
-/// quarter-pel remainder (`mvLX[..] & 3`, equations 8-216 / 8-217). The
-/// output is row-major, `predSamples[ y * nPbW + x ]`, holding the
-/// intermediate-precision values §8.5.3.3.4 consumes.
-///
-/// # Errors
-///
-/// [`InterPredError::EmptyBlock`] for a zero block dimension,
-/// [`InterPredError::InvalidFraction`] for a fraction outside `0..=3`, and
-/// [`InterPredError::InvalidBitDepth`] for a bit depth outside `8..=16`.
-// The §8.5.3.3.3.2 location / fraction / dimension / bit-depth inputs are
-// each distinct spec quantities; bundling them would obscure the mapping.
-#[allow(clippy::too_many_arguments)]
-pub fn interp_luma_block(
-    plane: &RefPlane<'_>,
-    x_int: i32,
-    y_int: i32,
-    x_frac: i32,
-    y_frac: i32,
-    n_pb_w: usize,
-    n_pb_h: usize,
-    bit_depth: u8,
-) -> Result<Vec<i32>, InterPredError> {
-    interp_luma_block_with(
-        simd::detected_isa(),
-        plane,
-        x_int,
-        y_int,
-        x_frac,
-        y_frac,
-        n_pb_w,
-        n_pb_h,
-        bit_depth,
-    )
+/// Defines a public interpolation entry point on the detected SIMD backend
+/// plus its `_with` twin taking an explicit [`Isa`], both validating their
+/// inputs against `filter` through [`interp_block_checked`]. `dims` names
+/// the block width / height parameters.
+macro_rules! interp_entry_points {
+    (
+        filter: $filter:ident,
+        dims: ($w:ident, $h:ident),
+        $(#[$meta:meta])*
+        pub fn $name:ident;
+        $(#[$with_meta:meta])*
+        pub fn $with:ident;
+    ) => {
+        $(#[$meta])*
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            plane: &RefPlane<'_>,
+            x_int: i32,
+            y_int: i32,
+            x_frac: i32,
+            y_frac: i32,
+            $w: usize,
+            $h: usize,
+            bit_depth: u8,
+        ) -> Result<Vec<i32>, InterPredError> {
+            $with(simd::detected_isa(), plane, x_int, y_int, x_frac, y_frac, $w, $h, bit_depth)
+        }
+
+        $(#[$with_meta])*
+        #[allow(clippy::too_many_arguments)]
+        pub fn $with(
+            isa: Isa,
+            plane: &RefPlane<'_>,
+            x_int: i32,
+            y_int: i32,
+            x_frac: i32,
+            y_frac: i32,
+            $w: usize,
+            $h: usize,
+            bit_depth: u8,
+        ) -> Result<Vec<i32>, InterPredError> {
+            interp_block_checked(isa, &$filter, plane, x_int, y_int, x_frac, y_frac, $w, $h, bit_depth)
+        }
+    };
 }
 
-/// [`interp_luma_block`] on an explicitly chosen SIMD backend.
-///
-/// [`interp_luma_block`] picks [`simd::detected_isa`]; this entry point
-/// exists so tests and benchmarks can drive every backend the host
-/// supports and compare it against [`Isa::Scalar`]. An `isa` the running
-/// CPU does not support degrades to the scalar kernels, and every
-/// backend produces bit-identical output.
-///
-/// # Errors
-/// Same contract as [`interp_luma_block`].
+interp_entry_points! {
+    filter: LUMA_FILTER,
+    dims: (n_pb_w, n_pb_h),
+    /// §8.5.3.3.3.2 — fill an `(nPbW)x(nPbH)` luma prediction block.
+    ///
+    /// `( x_int, y_int )` is the integer part of the motion-compensated
+    /// top-left location (`xPb + ( mvLX[0] >> 2 )`, `yPb + ( mvLX[1] >> 2 )`
+    /// per equations 8-214 / 8-215) and `( x_frac, y_frac )` the
+    /// quarter-pel remainder (`mvLX[..] & 3`, equations 8-216 / 8-217). The
+    /// output is row-major, `predSamples[ y * nPbW + x ]`, holding the
+    /// intermediate-precision values §8.5.3.3.4 consumes.
+    ///
+    /// # Errors
+    ///
+    /// [`InterPredError::EmptyBlock`] for a zero block dimension,
+    /// [`InterPredError::InvalidFraction`] for a fraction outside `0..=3`, and
+    /// [`InterPredError::InvalidBitDepth`] for a bit depth outside `8..=16`.
+    // The §8.5.3.3.3.2 location / fraction / dimension / bit-depth inputs are
+    // each distinct spec quantities; bundling them would obscure the mapping.
+    pub fn interp_luma_block;
+    /// [`interp_luma_block`] on an explicitly chosen SIMD backend.
+    ///
+    /// [`interp_luma_block`] picks [`simd::detected_isa`]; this entry point
+    /// exists so tests and benchmarks can drive every backend the host
+    /// supports and compare it against [`Isa::Scalar`]. An `isa` the running
+    /// CPU does not support degrades to the scalar kernels, and every
+    /// backend produces bit-identical output.
+    ///
+    /// # Errors
+    /// Same contract as [`interp_luma_block`].
+    pub fn interp_luma_block_with;
+}
+
+/// Validates the [`interp_luma_block_with`] / [`interp_chroma_block_with`]
+/// inputs, then runs [`interp_block`] with the phases selected from
+/// `filter` (one `N`-tap row per fractional phase, so the valid fractions
+/// are `0..filter.len()`).
 #[allow(clippy::too_many_arguments)]
-pub fn interp_luma_block_with(
+fn interp_block_checked<const N: usize>(
     isa: Isa,
+    filter: &[[i32; N]],
     plane: &RefPlane<'_>,
     x_int: i32,
     y_int: i32,
     x_frac: i32,
     y_frac: i32,
-    n_pb_w: usize,
-    n_pb_h: usize,
+    block_w: usize,
+    block_h: usize,
     bit_depth: u8,
 ) -> Result<Vec<i32>, InterPredError> {
-    if n_pb_w == 0 || n_pb_h == 0 {
+    if block_w == 0 || block_h == 0 {
         return Err(InterPredError::EmptyBlock);
     }
-    if !(0..=3).contains(&x_frac) {
-        return Err(InterPredError::InvalidFraction(x_frac));
-    }
-    if !(0..=3).contains(&y_frac) {
-        return Err(InterPredError::InvalidFraction(y_frac));
-    }
+    let phase = |frac: i32| match usize::try_from(frac) {
+        Ok(i) if i < filter.len() => Ok((i != 0).then(|| &filter[i])),
+        _ => Err(InterPredError::InvalidFraction(frac)),
+    };
+    let hk = phase(x_frac)?;
+    let vk = phase(y_frac)?;
     if !(8..=16).contains(&bit_depth) {
         return Err(InterPredError::InvalidBitDepth(bit_depth));
     }
-    Ok(interp_block::<8>(
-        isa,
-        plane,
-        x_int,
-        y_int,
-        (x_frac != 0).then(|| &LUMA_FILTER[x_frac as usize]),
-        (y_frac != 0).then(|| &LUMA_FILTER[y_frac as usize]),
-        n_pb_w,
-        n_pb_h,
-        bit_depth,
+    Ok(interp_block::<N>(
+        isa, plane, x_int, y_int, hk, vk, block_w, block_h, bit_depth,
     ))
 }
 
@@ -1132,85 +1158,31 @@ fn interp_chroma_sample(
     acc >> 6
 }
 
-/// §8.5.3.3.3.3 — fill an `(nPbW / SubWidthC)x(nPbH / SubHeightC)` chroma
-/// prediction block.
-///
-/// `( x_int, y_int )` is the integer chroma location and
-/// `( x_frac, y_frac )` the eighth-pel remainder (`mvCLX[..] & 7`,
-/// equations 8-220 / 8-221). `block_w` / `block_h` are the chroma block
-/// dimensions. Output is row-major intermediate-precision values.
-///
-/// # Errors
-///
-/// [`InterPredError::EmptyBlock`] for a zero block dimension,
-/// [`InterPredError::InvalidFraction`] for a fraction outside `0..=7`, and
-/// [`InterPredError::InvalidBitDepth`] for a bit depth outside `8..=16`.
-// The §8.5.3.3.3.3 location / fraction / dimension / bit-depth inputs are
-// each distinct spec quantities; bundling them would obscure the mapping.
-#[allow(clippy::too_many_arguments)]
-pub fn interp_chroma_block(
-    plane: &RefPlane<'_>,
-    x_int: i32,
-    y_int: i32,
-    x_frac: i32,
-    y_frac: i32,
-    block_w: usize,
-    block_h: usize,
-    bit_depth: u8,
-) -> Result<Vec<i32>, InterPredError> {
-    interp_chroma_block_with(
-        simd::detected_isa(),
-        plane,
-        x_int,
-        y_int,
-        x_frac,
-        y_frac,
-        block_w,
-        block_h,
-        bit_depth,
-    )
-}
-
-/// [`interp_chroma_block`] on an explicitly chosen SIMD backend; see
-/// [`interp_luma_block_with`].
-///
-/// # Errors
-/// Same contract as [`interp_chroma_block`].
-#[allow(clippy::too_many_arguments)]
-pub fn interp_chroma_block_with(
-    isa: Isa,
-    plane: &RefPlane<'_>,
-    x_int: i32,
-    y_int: i32,
-    x_frac: i32,
-    y_frac: i32,
-    block_w: usize,
-    block_h: usize,
-    bit_depth: u8,
-) -> Result<Vec<i32>, InterPredError> {
-    if block_w == 0 || block_h == 0 {
-        return Err(InterPredError::EmptyBlock);
-    }
-    if !(0..=7).contains(&x_frac) {
-        return Err(InterPredError::InvalidFraction(x_frac));
-    }
-    if !(0..=7).contains(&y_frac) {
-        return Err(InterPredError::InvalidFraction(y_frac));
-    }
-    if !(8..=16).contains(&bit_depth) {
-        return Err(InterPredError::InvalidBitDepth(bit_depth));
-    }
-    Ok(interp_block::<4>(
-        isa,
-        plane,
-        x_int,
-        y_int,
-        (x_frac != 0).then(|| &CHROMA_FILTER[x_frac as usize]),
-        (y_frac != 0).then(|| &CHROMA_FILTER[y_frac as usize]),
-        block_w,
-        block_h,
-        bit_depth,
-    ))
+interp_entry_points! {
+    filter: CHROMA_FILTER,
+    dims: (block_w, block_h),
+    /// §8.5.3.3.3.3 — fill an `(nPbW / SubWidthC)x(nPbH / SubHeightC)` chroma
+    /// prediction block.
+    ///
+    /// `( x_int, y_int )` is the integer chroma location and
+    /// `( x_frac, y_frac )` the eighth-pel remainder (`mvCLX[..] & 7`,
+    /// equations 8-220 / 8-221). `block_w` / `block_h` are the chroma block
+    /// dimensions. Output is row-major intermediate-precision values.
+    ///
+    /// # Errors
+    ///
+    /// [`InterPredError::EmptyBlock`] for a zero block dimension,
+    /// [`InterPredError::InvalidFraction`] for a fraction outside `0..=7`, and
+    /// [`InterPredError::InvalidBitDepth`] for a bit depth outside `8..=16`.
+    // The §8.5.3.3.3.3 location / fraction / dimension / bit-depth inputs are
+    // each distinct spec quantities; bundling them would obscure the mapping.
+    pub fn interp_chroma_block;
+    /// [`interp_chroma_block`] on an explicitly chosen SIMD backend; see
+    /// [`interp_luma_block_with`].
+    ///
+    /// # Errors
+    /// Same contract as [`interp_chroma_block`].
+    pub fn interp_chroma_block_with;
 }
 
 // ---------------------------------------------------------------------------

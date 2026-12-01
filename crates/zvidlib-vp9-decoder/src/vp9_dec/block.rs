@@ -1956,7 +1956,14 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             ((ctx.mi_col * 8) >> ss) + x as usize,
             ((ctx.mi_row * 8) >> ss) + y as usize,
         );
-        let average = reference == 1;
+        let filter = recon::ConvolveFilter {
+            kernel,
+            x_frac: subpel_x,
+            x_step: xs,
+            y_frac: subpel_y,
+            y_step: ys,
+            average: reference == 1,
+        };
 
         let subpel_motion = (scaled_col | scaled_row) != 0;
         let unaligned_frame = (frame_width | frame_height) & 7 != 0;
@@ -2007,12 +2014,7 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
                     dest_plane_stride,
                     w as usize,
                     h as usize,
-                    kernel,
-                    subpel_x,
-                    xs,
-                    subpel_y,
-                    ys,
-                    average,
+                    filter,
                     &mut self.convolve_temp,
                     self.bit_depth,
                 );
@@ -2031,12 +2033,7 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             dest_plane_stride,
             w as usize,
             h as usize,
-            kernel,
-            subpel_x,
-            xs,
-            subpel_y,
-            ys,
-            average,
+            filter,
             &mut self.convolve_temp,
             self.bit_depth,
         );

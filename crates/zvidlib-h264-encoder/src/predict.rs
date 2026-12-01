@@ -38,6 +38,36 @@ fn clip(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+/// Intra plane prediction (sections 8.3.3.4 and 8.3.4.4) of an `N`x`N` block
+/// into `out`, row by row, from its top row, left column and top-left corner
+/// sample. `scale` weighs the gradients: 5 for 16x16 luma, 34 for 4:2:0
+/// chroma.
+#[inline(always)]
+fn plane_prediction<const N: usize>(
+    top: &[u8; N],
+    left: &[u8; N],
+    corner: u8,
+    scale: i32,
+    out: &mut [u8],
+) {
+    let half = N as i32 / 2;
+    let edge =
+        |samples: &[u8; N], i: i32| i32::from(if i < 0 { corner } else { samples[i as usize] });
+    let gradient = |samples: &[u8; N]| {
+        (0..half)
+            .map(|k| (k + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k)))
+            .sum::<i32>()
+    };
+    let a = 16 * (i32::from(left[N - 1]) + i32::from(top[N - 1]));
+    let b = (scale * gradient(top) + 32) >> 6;
+    let c = (scale * gradient(left) + 32) >> 6;
+    for (y, row) in out.chunks_exact_mut(N).enumerate() {
+        for (x, value) in row.iter_mut().enumerate() {
+            *value = clip((a + b * (x as i32 - half + 1) + c * (y as i32 - half + 1) + 16) >> 5);
+        }
+    }
+}
+
 /// The neighboring samples a block is intra predicted from.
 pub(crate) struct Neighbors<const N: usize> {
     pub(crate) top: Option<[u8; N]>,
@@ -110,35 +140,8 @@ pub(crate) fn intra16(mode: Intra16Mode, n: &Neighbors<16>, out: &mut [u8; 256])
         Intra16Mode::Plane => {
             let top = n.top.expect("plane prediction needs the top row");
             let left = n.left.expect("plane prediction needs the left column");
-            let corner = i32::from(n.top_left.expect("plane prediction needs the corner"));
-            let t = |i: i32| {
-                if i < 0 {
-                    corner
-                } else {
-                    i32::from(top[i as usize])
-                }
-            };
-            let l = |i: i32| {
-                if i < 0 {
-                    corner
-                } else {
-                    i32::from(left[i as usize])
-                }
-            };
-            let mut h = 0;
-            let mut v = 0;
-            for k in 0..8 {
-                h += (k + 1) * (t(8 + k) - t(6 - k));
-                v += (k + 1) * (l(8 + k) - l(6 - k));
-            }
-            let a = 16 * (l(15) + t(15));
-            let b = (5 * h + 32) >> 6;
-            let c = (5 * v + 32) >> 6;
-            for y in 0..16 {
-                for x in 0..16 {
-                    out[y * 16 + x] = clip((a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5);
-                }
-            }
+            let corner = n.top_left.expect("plane prediction needs the corner");
+            plane_prediction(&top, &left, corner, 5, out);
         }
     }
 }
@@ -381,35 +384,8 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &Neighbors<8>, out: &mut [u8; 64
         ChromaMode::Plane => {
             let top = n.top.expect("plane prediction needs the top row");
             let left = n.left.expect("plane prediction needs the left column");
-            let corner = i32::from(n.top_left.expect("plane prediction needs the corner"));
-            let t = |i: i32| {
-                if i < 0 {
-                    corner
-                } else {
-                    i32::from(top[i as usize])
-                }
-            };
-            let l = |i: i32| {
-                if i < 0 {
-                    corner
-                } else {
-                    i32::from(left[i as usize])
-                }
-            };
-            let mut h = 0;
-            let mut v = 0;
-            for k in 0..4 {
-                h += (k + 1) * (t(4 + k) - t(2 - k));
-                v += (k + 1) * (l(4 + k) - l(2 - k));
-            }
-            let a = 16 * (l(7) + t(7));
-            let b = (34 * h + 32) >> 6;
-            let c = (34 * v + 32) >> 6;
-            for y in 0..8 {
-                for x in 0..8 {
-                    out[y * 8 + x] = clip((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5);
-                }
-            }
+            let corner = n.top_left.expect("plane prediction needs the corner");
+            plane_prediction(&top, &left, corner, 34, out);
         }
     }
 }

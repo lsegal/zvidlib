@@ -55,7 +55,7 @@ NUM_EXPONENT = r"(?:[eE][+-]?\d+)?"
 NUM_SUFFIX = r"[fFlLuU]*"
 TOKEN_PATTERNS = [
     ("num", re.compile(NUM_MANTISSA + NUM_EXPONENT + NUM_SUFFIX)),
-    ("id", re.compile(r"[A-Za-z_][A-Za-z_0-9]*")),
+    ("id", re.compile(r"[A-Za-z_]\w*", re.ASCII)),
     ("str", re.compile(r'"(?:[^"\\]|\\.)*"')),
     ("punct", re.compile(r"[{}\[\]();,=&*+\-/.]")),
     ("ws", re.compile(r"\s+")),

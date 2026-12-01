@@ -428,28 +428,12 @@ entry_points!(idct_dc_add_row_kernel: [dc_row_sse41, dc_row_avx2, dc_row_neon](
 ));
 
 /// Runs the entry point for `isa`, evaluating to `true`, or to `false` when
-/// `isa` has no kernel here. The instruction set comes from
-/// [`decode_isa`], which only ever reports one this host can execute.
+/// `isa` has no kernel here; see [`zvidlib_core::simd_dispatch!`]. The
+/// instruction set comes from [`decode_isa`], which only ever reports one this
+/// host can execute.
 macro_rules! dispatch {
     ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?)) => {
-        match $isa {
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => {
-                unsafe { $sse($($arg),*) };
-                true
-            }
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => {
-                unsafe { $avx($($arg),*) };
-                true
-            }
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => {
-                unsafe { $neon($($arg),*) };
-                true
-            }
-            _ => false,
-        }
+        zvidlib_core::simd_dispatch!($isa, [$sse, $avx, $neon]($($arg),*), |()| true, false)
     };
 }
 

@@ -19,7 +19,8 @@ pub mod annexb;
 ))]
 #[doc(hidden)]
 pub mod avc;
-// The worker-thread request shared by the NVDEC and Media Foundation decoders.
+// The worker thread, probe and Annex B sample source shared by the NVDEC and Media Foundation
+// decoders.
 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
 mod decode_worker;
 // Annex B reframing of HEVC access units for NVDEC and Media Foundation.
@@ -28,6 +29,13 @@ mod hevc_annexb;
 #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
 #[doc(hidden)]
 pub mod nvdec;
+// The NV12 to RGBA row conversion shared by the NVDEC, Media Foundation and VideoToolbox decoders.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    target_os = "macos"
+))]
+mod nv12;
 // High-bit-depth (P010/P016) surface readback for the VP9 profile 2 backends.
 #[cfg(any(
     windows,

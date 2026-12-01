@@ -224,6 +224,35 @@ pub(crate) fn predict8x8(
     store(plane, stride, x, y, 8, &out);
 }
 
+/// Intra plane prediction (sections 8.3.3.4 and 8.3.4.4) of an `N`x`N` block
+/// from its top row, left column and top-left corner sample. `scale` weighs
+/// the gradients: 5 for 16x16 luma, 34 for 4:2:0 chroma.
+#[inline(always)]
+fn plane_prediction<const N: usize>(
+    top: &[i32; N],
+    left: &[i32; N],
+    corner: i32,
+    scale: i32,
+    block: &mut [[u8; N]; N],
+) {
+    let half = N as isize / 2;
+    let edge = |samples: &[i32; N], k: isize| if k < 0 { corner } else { samples[k as usize] };
+    let gradient = |samples: &[i32; N]| {
+        (0..half)
+            .map(|k| (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k)))
+            .sum::<i32>()
+    };
+    let a = 16 * (left[N - 1] + top[N - 1]);
+    let b = (scale * gradient(top) + 32) >> 6;
+    let c = (scale * gradient(left) + 32) >> 6;
+    let center = half as i32 - 1;
+    for (row, values) in block.iter_mut().enumerate() {
+        for (col, value) in values.iter_mut().enumerate() {
+            *value = clip((a + b * (col as i32 - center) + c * (row as i32 - center) + 16) >> 5);
+        }
+    }
+}
+
 /// Intra_16x16 prediction of the macroblock at (x, y).
 pub(crate) fn predict16x16(
     plane: &mut [u8],
@@ -276,22 +305,7 @@ pub(crate) fn predict16x16(
         }
         _ => {
             let corner = i32::from(plane[(y - 1) * stride + x - 1]);
-            let t = |k: isize| if k < 0 { corner } else { top[k as usize] };
-            let l = |k: isize| if k < 0 { corner } else { left[k as usize] };
-            let mut h = 0;
-            let mut v = 0;
-            for k in 0..8isize {
-                h += (k as i32 + 1) * (t(8 + k) - t(6 - k));
-                v += (k as i32 + 1) * (l(8 + k) - l(6 - k));
-            }
-            let a = 16 * (left[15] + top[15]);
-            let b = (5 * h + 32) >> 6;
-            let c = (5 * v + 32) >> 6;
-            for (row, values) in block.iter_mut().enumerate() {
-                for (col, value) in values.iter_mut().enumerate() {
-                    *value = clip((a + b * (col as i32 - 7) + c * (row as i32 - 7) + 16) >> 5);
-                }
-            }
+            plane_prediction(&top, &left, corner, 5, &mut block);
         }
     }
     for (row, values) in block.iter().enumerate() {
@@ -379,22 +393,7 @@ pub(crate) fn predict_chroma(
         }
         _ => {
             let corner = i32::from(plane[(y - 1) * stride + x - 1]);
-            let t = |k: isize| if k < 0 { corner } else { top[k as usize] };
-            let l = |k: isize| if k < 0 { corner } else { left[k as usize] };
-            let mut h = 0;
-            let mut v = 0;
-            for k in 0..4isize {
-                h += (k as i32 + 1) * (t(4 + k) - t(2 - k));
-                v += (k as i32 + 1) * (l(4 + k) - l(2 - k));
-            }
-            let a = 16 * (left[7] + top[7]);
-            let b = (34 * h + 32) >> 6;
-            let c = (34 * v + 32) >> 6;
-            for (row, values) in block.iter_mut().enumerate() {
-                for (col, value) in values.iter_mut().enumerate() {
-                    *value = clip((a + b * (col as i32 - 3) + c * (row as i32 - 3) + 16) >> 5);
-                }
-            }
+            plane_prediction(&top, &left, corner, 34, &mut block);
         }
     }
     for (row, values) in block.iter().enumerate() {

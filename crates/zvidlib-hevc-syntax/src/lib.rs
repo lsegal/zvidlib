@@ -22,6 +22,7 @@ pub mod hrd;
 pub mod hvcc;
 #[doc(hidden)]
 pub mod nal;
+mod param_common;
 #[doc(hidden)]
 pub mod pps;
 #[doc(hidden)]

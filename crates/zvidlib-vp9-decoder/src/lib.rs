@@ -52,6 +52,15 @@ pub(crate) use zvidlib_vp9_syntax::picture_to_rgba;
 #[allow(unused_imports)]
 use zvidlib_container::*;
 
+/// The [`CodecSupport`] errors [`VideoDecoderFactory::create`] reports. The
+/// capability check `create` runs never asks about hardware, so
+/// `hardware_unavailable` is only a fallback.
+const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "native VP9 decoder requires VP9",
+    unsupported_profile: "native VP9 decoder supports profiles 0 and 2",
+    hardware_unavailable: "native VP9 decoder does not support this configuration",
+};
+
 /// Returns the native VP9 profile 0 (8-bit 4:2:0) and profile 2 (10- and
 /// 12-bit 4:2:0) decoder backend.
 ///
@@ -101,31 +110,8 @@ impl VideoDecoderFactory for Vp9DecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        match self.capability_without_parsing(configuration) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP9 decoder requires VP9",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP9 decoder supports profiles 0 and 2",
-                ));
-            }
-            CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP9 decoder does not support this configuration",
-                ));
-            }
-        }
+        self.capability_without_parsing(configuration)
+            .into_result(&DECODER_SUPPORT_MESSAGES)?;
         parse_configuration(configuration, limits)?;
         if configuration.hardware != HardwarePreference::Avoid {
             let hardware_errors = match create_hardware(configuration, limits) {

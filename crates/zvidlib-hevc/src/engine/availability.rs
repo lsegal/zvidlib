@@ -108,40 +108,10 @@ impl std::error::Error for AvailabilityError {}
 /// The §7.3.2.3.1 tile-partitioning parameters needed to build the
 /// CTB-scan conversion, as carried by the active PPS.
 ///
-/// When `tiles_enabled_flag == 0` the picture is a single tile; pass
-/// [`TilingParams::single_tile`] (one column, one row).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TilingParams {
-    /// `num_tile_columns_minus1` — the number of tile columns is this
-    /// plus one.
-    pub num_tile_columns_minus1: u32,
-    /// `num_tile_rows_minus1` — the number of tile rows is this plus
-    /// one.
-    pub num_tile_rows_minus1: u32,
-    /// `uniform_spacing_flag`. When `true` the columns/rows are spread
-    /// as evenly as possible (eqs. 6-3 / 6-4 uniform branch) and the
-    /// explicit arrays are ignored.
-    pub uniform_spacing_flag: bool,
-    /// `column_width_minus1[ i ]` for `i` in
-    /// `0..num_tile_columns_minus1` (only when not uniform).
-    pub column_width_minus1: Vec<u32>,
-    /// `row_height_minus1[ j ]` for `j` in `0..num_tile_rows_minus1`
-    /// (only when not uniform).
-    pub row_height_minus1: Vec<u32>,
-}
-
-impl TilingParams {
-    /// The single-tile layout used when `tiles_enabled_flag == 0`.
-    pub fn single_tile() -> Self {
-        Self {
-            num_tile_columns_minus1: 0,
-            num_tile_rows_minus1: 0,
-            uniform_spacing_flag: true,
-            column_width_minus1: Vec::new(),
-            row_height_minus1: Vec::new(),
-        }
-    }
-}
+/// This is the parsed PPS [`TileInfo`](zvidlib_hevc_syntax::pps::TileInfo)
+/// block itself. When `tiles_enabled_flag == 0` the picture is a single
+/// tile; pass [`TilingParams::single_tile`] (one column, one row).
+pub type TilingParams = zvidlib_hevc_syntax::pps::TileInfo;
 
 /// Picture-level geometry plus the derived §6.5.1 / §6.5.2 conversion
 /// tables. Construct with [`PictureTiling::new`], then query availability

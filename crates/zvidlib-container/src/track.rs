@@ -535,24 +535,13 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
     }
 
     fn read(&self, decode_index: usize) -> Result<Cow<'_, [u8]>> {
-        let size = self
-            .track
-            .samples
-            .get(decode_index)
-            .ok_or_else(|| invalid("sample index is out of range"))?
-            .size as usize;
-        let mut data = vec![0_u8; size];
-        poll_once(
-            self.track
-                .read_sample_into(&self.source, decode_index, &mut data),
+        read_sample_now(
+            &self.track,
+            &self.source,
+            decode_index,
+            "TrackSampleProvider",
         )
-        .ok_or_else(|| {
-            unsupported(
-                "TrackSampleProvider requires a byte source whose reads complete \
-                     synchronously; it cannot drive one that suspends",
-            )
-        })??;
-        Ok(Cow::Owned(data))
+        .map(Cow::Owned)
     }
 }
 
@@ -625,22 +614,8 @@ impl<S: ByteSource + Send> AudioPacketProvider for TrackAudioPacketProvider<S> {
     }
 
     fn read(&self, index: usize) -> Result<Cow<'_, [u8]>> {
-        let size = self
-            .track
-            .samples
-            .get(index)
-            .ok_or_else(|| invalid("sample index is out of range"))?
-            .size as usize;
-        let mut data = vec![0_u8; size];
-        poll_once(self.track.read_sample_into(&self.source, index, &mut data)).ok_or_else(
-            || {
-                unsupported(
-                    "TrackAudioPacketProvider requires a byte source whose reads complete \
-                     synchronously; it cannot drive one that suspends",
-                )
-            },
-        )??;
-        Ok(Cow::Owned(data))
+        read_sample_now(&self.track, &self.source, index, "TrackAudioPacketProvider")
+            .map(Cow::Owned)
     }
 }
 
@@ -655,6 +630,29 @@ fn poll_once<T>(future: impl Future<Output = T>) -> Option<T> {
         std::task::Poll::Ready(value) => Some(value),
         std::task::Poll::Pending => None,
     }
+}
+
+/// Reads sample `index` of `track` from `source` for a synchronous provider,
+/// which `provider` names in the error a source that suspends gets.
+fn read_sample_now<S: ByteSource>(
+    track: &Track,
+    source: &S,
+    index: usize,
+    provider: &str,
+) -> Result<Vec<u8>> {
+    let size = track
+        .samples
+        .get(index)
+        .ok_or_else(|| invalid("sample index is out of range"))?
+        .size as usize;
+    let mut data = vec![0_u8; size];
+    poll_once(track.read_sample_into(source, index, &mut data)).ok_or_else(|| {
+        unsupported(format!(
+            "{provider} requires a byte source whose reads complete synchronously; \
+             it cannot drive one that suspends"
+        ))
+    })??;
+    Ok(data)
 }
 
 pub(crate) async fn read_exact<S: ByteSource + ?Sized>(

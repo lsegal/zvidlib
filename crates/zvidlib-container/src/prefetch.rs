@@ -683,53 +683,20 @@ fn unsupported(message: &str) -> Error {
     Error::new(ErrorKind::Unsupported, message)
 }
 
+// The on-demand tests' source that suspends on every read, shared with the
+// `zvidlib` crate's tests.
+#[cfg(test)]
+#[path = "../../../tests/on_demand_support/suspending_source.rs"]
+mod suspending_source;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::SampleDependency;
-    use crate::io::{IoFuture, MemorySource};
+    use crate::prefetch::suspending_source::SuspendingSource;
     use crate::track::TrackSample;
-    use std::cell::Cell;
     use std::future::Future;
-    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
-
-    /// A source whose every read suspends once before completing, the way a
-    /// network fetch does, and counts the reads it was asked for.
-    struct SuspendingSource {
-        inner: MemorySource,
-        reads: Cell<usize>,
-    }
-
-    impl ByteSource for SuspendingSource {
-        fn len(&self) -> Option<u64> {
-            self.inner.len()
-        }
-
-        fn read_at<'a>(&'a self, offset: u64, destination: &'a mut [u8]) -> IoFuture<'a, usize> {
-            self.reads.set(self.reads.get() + 1);
-            Box::pin(async move {
-                YieldOnce(false).await;
-                self.inner.read_at(offset, destination).await
-            })
-        }
-    }
-
-    struct YieldOnce(bool);
-
-    impl Future for YieldOnce {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-            if self.0 {
-                Poll::Ready(())
-            } else {
-                self.0 = true;
-                context.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
@@ -783,10 +750,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
         };
-        let source = SuspendingSource {
-            inner: MemorySource::new(bytes),
-            reads: Cell::new(0),
-        };
+        let source = SuspendingSource::new(bytes);
         (track, source)
     }
 
@@ -799,7 +763,7 @@ mod tests {
         let error = provider.read(3).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
         assert_eq!(
-            loader.source().reads.get(),
+            loader.source().reads(),
             0,
             "the provider touched the source"
         );
@@ -817,7 +781,7 @@ mod tests {
         let provider = loader.sample_provider().unwrap();
 
         block_on(loader.load(4..7, 3)).unwrap();
-        assert_eq!(loader.source().reads.get(), 1, "the run was not coalesced");
+        assert_eq!(loader.source().reads(), 1, "the run was not coalesced");
         for index in 4..10 {
             assert_eq!(provider.read(index).unwrap().as_ref(), &[index as u8; 10]);
         }
@@ -826,7 +790,7 @@ mod tests {
 
         // Loading what is already resident reads nothing.
         block_on(loader.load(4..10, 0)).unwrap();
-        assert_eq!(loader.source().reads.get(), 1);
+        assert_eq!(loader.source().reads(), 1);
     }
 
     /// Issue #685: samples a few bytes apart, as a WebM's blocks are, are
@@ -841,13 +805,9 @@ mod tests {
         let provider = loader.sample_provider().unwrap();
 
         block_on(loader.load(0..6, 0)).unwrap();
-        assert_eq!(loader.source().reads.get(), 1, "the run was not coalesced");
+        assert_eq!(loader.source().reads(), 1, "the run was not coalesced");
         block_on(loader.load(0..8, 0)).unwrap();
-        assert_eq!(
-            loader.source().reads.get(),
-            2,
-            "the large gap was read through"
-        );
+        assert_eq!(loader.source().reads(), 2, "the large gap was read through");
         for index in 0..8 {
             assert_eq!(provider.read(index).unwrap().as_ref(), &[index as u8; 10]);
         }
@@ -934,7 +894,7 @@ mod tests {
         let after = loader.sample_provider().unwrap();
         assert_eq!((before.len(), after.len()), (3, 8));
         block_on(loader.load(2..6, 0)).unwrap();
-        assert_eq!(loader.source().reads.get(), 1, "the run was not coalesced");
+        assert_eq!(loader.source().reads(), 1, "the run was not coalesced");
         assert_eq!(after.read(5).unwrap().as_ref(), &[5; 10]);
         assert_eq!(before.read(2).unwrap().as_ref(), &[2; 10]);
 
@@ -964,7 +924,7 @@ mod tests {
         provider.read(1).unwrap_err();
         loader.clear_missing();
         assert_eq!(block_on(loader.load_missing()).unwrap(), 0);
-        assert_eq!(loader.source().reads.get(), 0);
+        assert_eq!(loader.source().reads(), 0);
     }
 
     #[test]

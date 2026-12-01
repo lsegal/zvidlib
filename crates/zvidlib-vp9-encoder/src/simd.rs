@@ -33,102 +33,14 @@
 //! arm that has no wider formulation calls the SSE4.1 function, whose features
 //! are a subset of its own.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-
 /// The instruction set the kernels in this module are running on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The encoder's kernels need exactly the instruction sets its RGBA input
+/// conversion does (AVX2, or else SSE4.1 together with SSSE3), so they share
+/// that module's cached runtime detection, including its handling of the
+/// crate-wide [`zvidlib_core::simd::set_override`] override.
 #[doc(hidden)]
-pub enum Isa {
-    /// Portable fallback used on targets without a vectorized implementation.
-    Scalar,
-    /// x86_64 SSE4.1 (128-bit).
-    #[cfg(target_arch = "x86_64")]
-    Sse41,
-    /// x86_64 AVX2 (256-bit).
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    /// aarch64 Advanced SIMD (128-bit).
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-}
-
-const ISA_UNDETECTED: u8 = 0;
-const ISA_SCALAR: u8 = 1;
-#[cfg(target_arch = "x86_64")]
-const ISA_SSE41: u8 = 2;
-#[cfg(target_arch = "x86_64")]
-const ISA_AVX2: u8 = 3;
-#[cfg(target_arch = "aarch64")]
-const ISA_NEON: u8 = 4;
-
-static DETECTED_ISA: AtomicU8 = AtomicU8::new(ISA_UNDETECTED);
-
-fn detect_isa() -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            return ISA_AVX2;
-        }
-        // The 128-bit kernels use `phaddd`, which is SSSE3; every CPU with
-        // SSE4.1 has it, but the probe says so rather than assuming it.
-        if is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
-            return ISA_SSE41;
-        }
-    }
-    // NEON is part of the aarch64 baseline, so no runtime probe is needed there.
-    #[cfg(target_arch = "aarch64")]
-    {
-        return ISA_NEON;
-    }
-    #[allow(unreachable_code)]
-    ISA_SCALAR
-}
-
-/// Maps the crate-wide SIMD override, if any, onto this module's ISA codes.
-#[inline]
-fn overridden_isa_code() -> Option<u8> {
-    use zvidlib_core::simd::SimdIsa;
-    Some(match zvidlib_core::simd::override_isa()? {
-        SimdIsa::Scalar => ISA_SCALAR,
-        #[cfg(target_arch = "x86_64")]
-        SimdIsa::Sse41 => ISA_SSE41,
-        #[cfg(target_arch = "x86_64")]
-        SimdIsa::Avx2 => ISA_AVX2,
-        #[cfg(target_arch = "aarch64")]
-        SimdIsa::Neon => ISA_NEON,
-        #[allow(unreachable_patterns)]
-        _ => ISA_SCALAR,
-    })
-}
-
-/// The cached ISA code, with any [`zvidlib_core::simd::set_override`] override taking
-/// precedence so it applies even after detection has resolved.
-fn isa_code() -> u8 {
-    if let Some(code) = overridden_isa_code() {
-        return code;
-    }
-    let cached = DETECTED_ISA.load(Ordering::Relaxed);
-    if cached != ISA_UNDETECTED {
-        return cached;
-    }
-    let detected = detect_isa();
-    DETECTED_ISA.store(detected, Ordering::Relaxed);
-    detected
-}
-
-/// Returns the instruction set the VP9 encoder kernels will use on this machine.
-#[doc(hidden)]
-pub fn isa() -> Isa {
-    match isa_code() {
-        #[cfg(target_arch = "x86_64")]
-        ISA_AVX2 => Isa::Avx2,
-        #[cfg(target_arch = "x86_64")]
-        ISA_SSE41 => Isa::Sse41,
-        #[cfg(target_arch = "aarch64")]
-        ISA_NEON => Isa::Neon,
-        _ => Isa::Scalar,
-    }
-}
+pub use zvidlib_color::colorconv::{Isa, isa};
 
 // ---------------------------------------------------------------------------
 // Forward transforms
@@ -148,15 +60,15 @@ pub(super) fn forward_transform_4x4(
     horizontal_adst: bool,
 ) -> [i32; 16] {
     let residual: &[i32; 16] = residual[..16].try_into().expect("a 4x4 residual block");
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: SSE4.1 and SSSE3 were detected (AVX2 implies both).
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::forward_transform_4x4_sse41(residual, vertical_adst, horizontal_adst)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of the aarch64 baseline.
-        ISA_NEON => unsafe {
+        Isa::Neon => unsafe {
             neon::forward_transform_4x4(residual, vertical_adst, horizontal_adst)
         },
         _ => super::dsp::forward_transform_4x4_scalar(residual, vertical_adst, horizontal_adst),
@@ -173,18 +85,18 @@ pub(super) fn forward_transform_4x4(
 /// IEEE operations.
 pub(super) fn matrix_product(weights: &[f64], rows: &[f64], n: usize, output: &mut [f64]) {
     assert!(weights.len() >= n * n && rows.len() >= n * n && output.len() >= n * n);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected.
-        ISA_AVX2 if n % 4 == 0 => unsafe { x86::matrix_product_avx2(weights, rows, n, output) },
+        Isa::Avx2 if n % 4 == 0 => unsafe { x86::matrix_product_avx2(weights, rows, n, output) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 detected.
-        ISA_AVX2 | ISA_SSE41 if n % 2 == 0 => unsafe {
+        Isa::Avx2 | Isa::Sse41 if n % 2 == 0 => unsafe {
             x86::matrix_product_sse41(weights, rows, n, output)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON if n % 2 == 0 => unsafe { neon::matrix_product(weights, rows, n, output) },
+        Isa::Neon if n % 2 == 0 => unsafe { neon::matrix_product(weights, rows, n, output) },
         _ => matrix_product_scalar(weights, rows, n, output),
     }
 }
@@ -241,16 +153,16 @@ pub(super) fn quantize(
 ) {
     let count = coefficients.len();
     assert!(levels.len() >= count && dequantized.len() >= count);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected.
-        ISA_AVX2 => unsafe { x86::quantize_avx2(coefficients, quantizer, levels, dequantized) },
+        Isa::Avx2 => unsafe { x86::quantize_avx2(coefficients, quantizer, levels, dequantized) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 detected.
-        ISA_SSE41 => unsafe { x86::quantize_sse41(coefficients, quantizer, levels, dequantized) },
+        Isa::Sse41 => unsafe { x86::quantize_sse41(coefficients, quantizer, levels, dequantized) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::quantize(coefficients, quantizer, levels, dequantized) },
+        Isa::Neon => unsafe { neon::quantize(coefficients, quantizer, levels, dequantized) },
         _ => quantize_scalar(coefficients, quantizer, levels, dequantized, 0),
     }
 }
@@ -301,7 +213,7 @@ pub(super) fn sad(
     }
     assert!(source.len() >= (size - 1) * source_stride + size);
     assert!(reference.len() >= (size - 1) * reference_stride + size);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above. The kernel is SSE2 only, the
         // x86_64 baseline, so it can be inlined here: the search often exits
@@ -310,7 +222,7 @@ pub(super) fn sad(
         // has to reach a scalar after every row for the early exit, and at
         // the 8- to 64-wide rows the search uses, a 256-bit load, its lane
         // fold and the `vzeroupper` on return measured slower.
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::sad_sse2(
                 source,
                 source_stride,
@@ -322,7 +234,7 @@ pub(super) fn sad(
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe {
+        Isa::Neon => unsafe {
             neon::sad(
                 source,
                 source_stride,
@@ -385,19 +297,21 @@ pub(super) fn sse(
     }
     assert!(a.len() >= (height - 1) * a_stride + width);
     assert!(b.len() >= (height - 1) * b_stride + width);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected. Below
         // 32 samples a row has no whole 256-bit step to amortize its lane fold.
-        ISA_AVX2 if width >= 32 => unsafe {
+        Isa::Avx2 if width >= 32 => unsafe {
             x86::sse_avx2(a, a_stride, b, b_stride, width, height)
         },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 detected (AVX2 implies it).
-        ISA_AVX2 | ISA_SSE41 => unsafe { x86::sse_sse41(a, a_stride, b, b_stride, width, height) },
+        Isa::Avx2 | Isa::Sse41 => unsafe {
+            x86::sse_sse41(a, a_stride, b, b_stride, width, height)
+        },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::sse(a, a_stride, b, b_stride, width, height) },
+        Isa::Neon => unsafe { neon::sse(a, a_stride, b, b_stride, width, height) },
         _ => sse_scalar(a, a_stride, b, b_stride, width, height),
     }
 }
@@ -438,12 +352,12 @@ pub(super) fn residual(
     assert!(source.len() >= (n - 1) * source_stride + n);
     assert!(prediction.len() >= (n - 1) * prediction_stride + n);
     assert!(output.len() >= n * n);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and SSE4.1 was detected (AVX2
         // implies it). Rows are at most 64 samples, which a 128-bit loop
         // covers in four steps, so there is no wider arm.
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::residual_sse41(
                 source,
                 source_stride,
@@ -455,7 +369,7 @@ pub(super) fn residual(
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe {
+        Isa::Neon => unsafe {
             neon::residual(
                 source,
                 source_stride,
@@ -525,16 +439,16 @@ pub(super) fn predict_tm(
     }
     assert!(above.len() >= size && left.len() >= size);
     assert!(block.len() >= (size - 1) * stride + size);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and SSE4.1 was detected (AVX2
         // implies it). Rows are at most 32 samples, two 128-bit stores.
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::predict_tm_sse41(block, stride, size, above, left, above_left)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::predict_tm(block, stride, size, above, left, above_left) },
+        Isa::Neon => unsafe { neon::predict_tm(block, stride, size, above, left, above_left) },
         _ => predict_tm_scalar(block, stride, size, above, left, above_left, 0),
     }
 }
@@ -619,20 +533,20 @@ fn filter_rows(
     assert!(source_stride >= w + 7);
     assert!(source.len() >= (rows - 1) * source_stride + w + 7);
     assert!(output.len() >= w * rows);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected.
-        ISA_AVX2 if w >= 16 => unsafe {
+        Isa::Avx2 if w >= 16 => unsafe {
             x86::filter_rows_avx2(source, source_stride, w, rows, filter, output)
         },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 detected.
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::filter_rows_sse41(source, source_stride, w, rows, filter, output)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::filter_rows(source, source_stride, w, rows, filter, output) },
+        Isa::Neon => unsafe { neon::filter_rows(source, source_stride, w, rows, filter, output) },
         _ => {
             for row in 0..rows {
                 filter_row_scalar(
@@ -659,20 +573,20 @@ fn filter_columns(
     assert!(source_stride >= w);
     assert!(source.len() >= (h + 6) * source_stride + w);
     assert!(output.len() >= w * h);
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected.
-        ISA_AVX2 if w >= 16 => unsafe {
+        Isa::Avx2 if w >= 16 => unsafe {
             x86::filter_columns_avx2(source, source_stride, w, h, filter, output)
         },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 detected.
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::filter_columns_sse41(source, source_stride, w, h, filter, output)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::filter_columns(source, source_stride, w, h, filter, output) },
+        Isa::Neon => unsafe { neon::filter_columns(source, source_stride, w, h, filter, output) },
         _ => {
             for row in 0..h {
                 filter_column_scalar(
@@ -762,16 +676,16 @@ pub(super) fn luma_row(pixels: &[u8], coefficients: [i32; 3], offset: i32, out: 
     debug_assert!(coefficients.iter().all(|c| (0..=255).contains(c)));
     debug_assert!(coefficients.iter().sum::<i32>() <= 256);
     debug_assert!((0..=255).contains(&offset));
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and AVX2 was detected.
-        ISA_AVX2 => unsafe { x86::luma_row_avx2(pixels, coefficients, offset, out) },
+        Isa::Avx2 => unsafe { x86::luma_row_avx2(pixels, coefficients, offset, out) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, with SSE4.1 and SSSE3 detected.
-        ISA_SSE41 => unsafe { x86::luma_row_sse41(pixels, coefficients, offset, out) },
+        Isa::Sse41 => unsafe { x86::luma_row_sse41(pixels, coefficients, offset, out) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe { neon::luma_row(pixels, coefficients, offset, out) },
+        Isa::Neon => unsafe { neon::luma_row(pixels, coefficients, offset, out) },
         _ => luma_row_scalar(pixels, coefficients, offset, out, 0),
     }
 }
@@ -814,16 +728,16 @@ pub(super) fn chroma_row(
             .chain(&cr_coefficients)
             .all(|c| (-256..=256).contains(c))
     );
-    match isa_code() {
+    match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the bounds were checked above, and SSE4.1 and SSSE3 were
         // detected (AVX2 implies both).
-        ISA_AVX2 | ISA_SSE41 => unsafe {
+        Isa::Avx2 | Isa::Sse41 => unsafe {
             x86::chroma_row_sse41(top, bottom, cb_coefficients, cr_coefficients, cb, cr)
         },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the bounds were checked above, and NEON is in the baseline.
-        ISA_NEON => unsafe {
+        Isa::Neon => unsafe {
             neon::chroma_row(top, bottom, cb_coefficients, cr_coefficients, cb, cr)
         },
         _ => chroma_row_scalar(top, bottom, cb_coefficients, cr_coefficients, cb, cr, 0),
@@ -859,6 +773,67 @@ pub(super) fn chroma_row_scalar(
     }
 }
 
+/// Emits a backend's `fdct4` and `fadst4`: four of libvpx's 1-D 4-point
+/// forward DCTs or ADSTs at once, lane `i` of `x[k]` being input `k` of
+/// transform `i`. The SSE4.1 and NEON arms are the same butterflies over their
+/// own 32-bit-lane `add`, `sub` and multiply-by-constant, so they are written
+/// once here and expanded inside each module, where the intrinsics land
+/// directly in `#[target_feature]` functions next to the module's own
+/// `round_shift`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! butterflies_4x4 {
+    ($feature:literal, $vector:ty, $add:ident, $sub:ident, $mul:ident) => {
+        const COSPI_8_64: i32 = 15137;
+        const COSPI_16_64: i32 = 11585;
+        const COSPI_24_64: i32 = 6270;
+        const SINPI_1_9: i32 = 5283;
+        const SINPI_2_9: i32 = 9929;
+        const SINPI_3_9: i32 = 13377;
+        const SINPI_4_9: i32 = 15212;
+
+        /// Four 1-D DCTs at once.
+        #[target_feature(enable = $feature)]
+        #[inline]
+        fn fdct4(x: [$vector; 4]) -> [$vector; 4] {
+            let step0 = $add(x[0], x[3]);
+            let step1 = $add(x[1], x[2]);
+            let step2 = $sub(x[1], x[2]);
+            let step3 = $sub(x[0], x[3]);
+            [
+                round_shift($mul($add(step0, step1), COSPI_16_64)),
+                round_shift($add($mul(step2, COSPI_24_64), $mul(step3, COSPI_8_64))),
+                round_shift($mul($sub(step0, step1), COSPI_16_64)),
+                round_shift($sub($mul(step3, COSPI_24_64), $mul(step2, COSPI_8_64))),
+            ]
+        }
+
+        /// Four 1-D ADSTs at once. The scalar reference returns zeros early for
+        /// an all-zero input, which these formulas produce anyway.
+        #[target_feature(enable = $feature)]
+        #[inline]
+        fn fadst4(x: [$vector; 4]) -> [$vector; 4] {
+            let s0 = $mul(x[0], SINPI_1_9);
+            let s1 = $mul(x[0], SINPI_4_9);
+            let s2 = $mul(x[1], SINPI_2_9);
+            let s3 = $mul(x[1], SINPI_1_9);
+            let s4 = $mul(x[2], SINPI_3_9);
+            let s5 = $mul(x[3], SINPI_4_9);
+            let s6 = $mul(x[3], SINPI_2_9);
+            let s7 = $sub($add(x[0], x[1]), x[3]);
+            let x0 = $add($add(s0, s2), s5);
+            let x1 = $mul(s7, SINPI_3_9);
+            let x2 = $add($sub(s1, s3), s6);
+            let x3 = s4;
+            [
+                round_shift($add(x0, x3)),
+                round_shift(x1),
+                round_shift($sub(x2, x3)),
+                round_shift($add($sub(x2, x0), x3)),
+            ]
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------
 // x86_64
 // ---------------------------------------------------------------------------
@@ -869,14 +844,6 @@ mod x86 {
     use std::arch::x86_64::*;
 
     // ---- forward 4x4 ----------------------------------------------------
-
-    const COSPI_8_64: i32 = 15137;
-    const COSPI_16_64: i32 = 11585;
-    const COSPI_24_64: i32 = 6270;
-    const SINPI_1_9: i32 = 5283;
-    const SINPI_2_9: i32 = 9929;
-    const SINPI_3_9: i32 = 13377;
-    const SINPI_4_9: i32 = 15212;
 
     /// `(value + 2^13) >> 14` in every lane.
     #[target_feature(enable = "sse4.1")]
@@ -891,52 +858,7 @@ mod x86 {
         _mm_mullo_epi32(value, _mm_set1_epi32(constant))
     }
 
-    /// Four 1-D DCTs at once: lane `i` of `x[k]` is input `k` of transform `i`.
-    #[target_feature(enable = "sse4.1")]
-    #[inline]
-    fn fdct4(x: [__m128i; 4]) -> [__m128i; 4] {
-        let step0 = _mm_add_epi32(x[0], x[3]);
-        let step1 = _mm_add_epi32(x[1], x[2]);
-        let step2 = _mm_sub_epi32(x[1], x[2]);
-        let step3 = _mm_sub_epi32(x[0], x[3]);
-        [
-            round_shift(mul(_mm_add_epi32(step0, step1), COSPI_16_64)),
-            round_shift(_mm_add_epi32(
-                mul(step2, COSPI_24_64),
-                mul(step3, COSPI_8_64),
-            )),
-            round_shift(mul(_mm_sub_epi32(step0, step1), COSPI_16_64)),
-            round_shift(_mm_sub_epi32(
-                mul(step3, COSPI_24_64),
-                mul(step2, COSPI_8_64),
-            )),
-        ]
-    }
-
-    /// Four 1-D ADSTs at once. The scalar reference returns zeros early for an
-    /// all-zero input, which these formulas produce anyway.
-    #[target_feature(enable = "sse4.1")]
-    #[inline]
-    fn fadst4(x: [__m128i; 4]) -> [__m128i; 4] {
-        let s0 = mul(x[0], SINPI_1_9);
-        let s1 = mul(x[0], SINPI_4_9);
-        let s2 = mul(x[1], SINPI_2_9);
-        let s3 = mul(x[1], SINPI_1_9);
-        let s4 = mul(x[2], SINPI_3_9);
-        let s5 = mul(x[3], SINPI_4_9);
-        let s6 = mul(x[3], SINPI_2_9);
-        let s7 = _mm_sub_epi32(_mm_add_epi32(x[0], x[1]), x[3]);
-        let x0 = _mm_add_epi32(_mm_add_epi32(s0, s2), s5);
-        let x1 = mul(s7, SINPI_3_9);
-        let x2 = _mm_add_epi32(_mm_sub_epi32(s1, s3), s6);
-        let x3 = s4;
-        [
-            round_shift(_mm_add_epi32(x0, x3)),
-            round_shift(x1),
-            round_shift(_mm_sub_epi32(x2, x3)),
-            round_shift(_mm_add_epi32(_mm_sub_epi32(x2, x0), x3)),
-        ]
-    }
+    butterflies_4x4!("sse4.1", __m128i, _mm_add_epi32, _mm_sub_epi32, mul);
 
     #[target_feature(enable = "sse4.1")]
     #[inline]
@@ -1954,63 +1876,13 @@ mod neon {
     use super::Quantizer;
     use std::arch::aarch64::*;
 
-    const COSPI_8_64: i32 = 15137;
-    const COSPI_16_64: i32 = 11585;
-    const COSPI_24_64: i32 = 6270;
-    const SINPI_1_9: i32 = 5283;
-    const SINPI_2_9: i32 = 9929;
-    const SINPI_3_9: i32 = 13377;
-    const SINPI_4_9: i32 = 15212;
-
     #[target_feature(enable = "neon")]
     #[inline]
     fn round_shift(value: int32x4_t) -> int32x4_t {
         vshrq_n_s32::<14>(vaddq_s32(value, vdupq_n_s32(1 << 13)))
     }
 
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn fdct4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
-        let step0 = vaddq_s32(x[0], x[3]);
-        let step1 = vaddq_s32(x[1], x[2]);
-        let step2 = vsubq_s32(x[1], x[2]);
-        let step3 = vsubq_s32(x[0], x[3]);
-        [
-            round_shift(vmulq_n_s32(vaddq_s32(step0, step1), COSPI_16_64)),
-            round_shift(vaddq_s32(
-                vmulq_n_s32(step2, COSPI_24_64),
-                vmulq_n_s32(step3, COSPI_8_64),
-            )),
-            round_shift(vmulq_n_s32(vsubq_s32(step0, step1), COSPI_16_64)),
-            round_shift(vsubq_s32(
-                vmulq_n_s32(step3, COSPI_24_64),
-                vmulq_n_s32(step2, COSPI_8_64),
-            )),
-        ]
-    }
-
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn fadst4(x: [int32x4_t; 4]) -> [int32x4_t; 4] {
-        let s0 = vmulq_n_s32(x[0], SINPI_1_9);
-        let s1 = vmulq_n_s32(x[0], SINPI_4_9);
-        let s2 = vmulq_n_s32(x[1], SINPI_2_9);
-        let s3 = vmulq_n_s32(x[1], SINPI_1_9);
-        let s4 = vmulq_n_s32(x[2], SINPI_3_9);
-        let s5 = vmulq_n_s32(x[3], SINPI_4_9);
-        let s6 = vmulq_n_s32(x[3], SINPI_2_9);
-        let s7 = vsubq_s32(vaddq_s32(x[0], x[1]), x[3]);
-        let x0 = vaddq_s32(vaddq_s32(s0, s2), s5);
-        let x1 = vmulq_n_s32(s7, SINPI_3_9);
-        let x2 = vaddq_s32(vsubq_s32(s1, s3), s6);
-        let x3 = s4;
-        [
-            round_shift(vaddq_s32(x0, x3)),
-            round_shift(x1),
-            round_shift(vsubq_s32(x2, x3)),
-            round_shift(vaddq_s32(vsubq_s32(x2, x0), x3)),
-        ]
-    }
+    butterflies_4x4!("neon", int32x4_t, vaddq_s32, vsubq_s32, vmulq_n_s32);
 
     #[target_feature(enable = "neon")]
     #[inline]

@@ -28,9 +28,8 @@ mod support;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use zvidlib_core::{
-    Codec, CodecProfile, ColorRange, CpuFrameSource, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, VideoDimensions, VideoEncoderConfig, VideoEncoderFactory,
-    VideoFrame,
+    Codec, CodecProfile, CpuFrameSource, FrameIndex, FrameSource, Limits, Orientation,
+    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_vp9_encoder::bench as encoder_bench;
 use zvidlib_vp9_encoder::native_vp9_video_encoder_factory;
@@ -45,20 +44,11 @@ const SIZE: (u32, u32) = (640, 360);
 const SEQUENCE_FRAMES: usize = 4;
 
 fn encoder_config(width: u32, height: u32) -> VideoEncoderConfig {
-    VideoEncoderConfig {
-        codec: Codec::Vp9,
-        profile: CodecProfile::Vp9Profile0,
-        coded_dimensions: VideoDimensions::new(width, height, &Limits::default())
-            .expect("benchmark dimensions are valid"),
-        input_format: PixelFormat::Rgba8,
-        color_range: ColorRange::Limited,
-        // Measure the crate's own encoder, not whichever fixed-function block
-        // the host happens to ship.
-        hardware: HardwarePreference::Avoid,
-        timescale: 30_000,
-        frame_duration: 1_001,
-        configuration: Vec::new(),
-    }
+    support::software_rgba8_encoder_config(
+        (Codec::Vp9, CodecProfile::Vp9Profile0),
+        (width, height),
+        (30_000, 1_001),
+    )
 }
 
 /// Encodes `frames` with a fresh encoder, returning the bitstream.

@@ -1075,6 +1075,49 @@ mod tests {
             .to_hex()
     }
 
+    /// The hex digests of a fixture's `.sha256` listing, one per frame.
+    fn digest_lines(listing: &str) -> Vec<&str> {
+        listing
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect()
+    }
+
+    /// Opens `bytes` with the software fallback only and checks that it
+    /// reports `frame_count` frames and decodes each of `frames`, in order, to
+    /// `width` x `height` RGBA whose digest is that frame's line of `listing`.
+    async fn assert_software_fallback_decodes(
+        bytes: &[u8],
+        listing: &str,
+        frame_count: u64,
+        (width, height): (u32, u32),
+        frames: &[u64],
+    ) {
+        let expected = digest_lines(listing);
+        let mut session = WebVideoDecodeSession::open_with(
+            bytes,
+            0,
+            &Limits::default(),
+            BackendChoice::SoftwareOnly,
+        )
+        .await
+        .unwrap();
+        assert!(session.is_software());
+        assert_eq!(session.frame_count(), frame_count);
+        for &frame in frames {
+            let (dimensions, rgba) = session
+                .get(FrameIndex(frame), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!((dimensions.width, dimensions.height), (width, height));
+            assert_eq!(
+                digest(dimensions, rgba),
+                expected[frame as usize],
+                "frame {frame}"
+            );
+        }
+    }
+
     /// Issue #504: the software fallback decodes an HEVC Main track to the
     /// same pixels the native software decoder does. The digests are that
     /// decoder's output for this fixture on a native build, and frame 20 is
@@ -1179,34 +1222,16 @@ mod tests {
         const MAIN10: &[u8] = include_bytes!(
             "../crates/zvidlib-hevc-decoder/tests/fixtures/bbb_hevc_main10_128x72.mp4"
         );
-        let expected: Vec<&str> = include_str!(
-            "../crates/zvidlib-hevc-decoder/tests/fixtures/bbb_hevc_main10_128x72_rgba.sha256"
-        )
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
-        let mut session = WebVideoDecodeSession::open_with(
+        assert_software_fallback_decodes(
             MAIN10,
-            0,
-            &Limits::default(),
-            BackendChoice::SoftwareOnly,
+            include_str!(
+                "../crates/zvidlib-hevc-decoder/tests/fixtures/bbb_hevc_main10_128x72_rgba.sha256"
+            ),
+            12,
+            (128, 72),
+            &[0, 5, 11, 3],
         )
-        .await
-        .unwrap();
-        assert!(session.is_software());
-        assert_eq!(session.frame_count(), 12);
-        for frame in [0_u64, 5, 11, 3] {
-            let (dimensions, rgba) = session
-                .get(FrameIndex(frame), &CancellationToken::new())
-                .await
-                .unwrap();
-            assert_eq!((dimensions.width, dimensions.height), (128, 72));
-            assert_eq!(
-                digest(dimensions, rgba),
-                expected[frame as usize],
-                "frame {frame}"
-            );
-        }
+        .await;
     }
 
     /// The fallback is only for what `WebCodecs` cannot do: a browser that
@@ -1273,34 +1298,16 @@ mod tests {
     /// as FFmpeg's decode of the fixture, whichever order they are asked for.
     #[wasm_bindgen_test(async)]
     async fn software_fallback_decodes_h264_like_ffmpeg() {
-        let expected: Vec<&str> = include_str!(
-            "../crates/zvidlib-h264-decoder/tests/fixtures/bbb_h264_high_256x140_rgba.sha256"
-        )
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
-        let mut session = WebVideoDecodeSession::open_with(
+        assert_software_fallback_decodes(
             SMALL_H264,
-            0,
-            &Limits::default(),
-            BackendChoice::SoftwareOnly,
+            include_str!(
+                "../crates/zvidlib-h264-decoder/tests/fixtures/bbb_h264_high_256x140_rgba.sha256"
+            ),
+            48,
+            (256, 140),
+            &[0, 47, 10, 30, 10, 23, 24, 1],
         )
-        .await
-        .unwrap();
-        assert!(session.is_software());
-        assert_eq!(session.frame_count(), 48);
-        for frame in [0_u64, 47, 10, 30, 10, 23, 24, 1] {
-            let (dimensions, rgba) = session
-                .get(FrameIndex(frame), &CancellationToken::new())
-                .await
-                .unwrap();
-            assert_eq!((dimensions.width, dimensions.height), (256, 140));
-            assert_eq!(
-                digest(dimensions, rgba),
-                expected[frame as usize],
-                "frame {frame}"
-            );
-        }
+        .await;
     }
 
     /// A lossless monochrome AV1 track decodes through the fallback back to
@@ -1650,34 +1657,16 @@ mod tests {
     async fn software_fallback_decodes_vp9_like_libvpx() {
         const VP9: &[u8] =
             include_bytes!("../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_256x144.mp4");
-        let expected: Vec<&str> = include_str!(
-            "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_256x144_rgba.sha256"
-        )
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
-        let mut session = WebVideoDecodeSession::open_with(
+        assert_software_fallback_decodes(
             VP9,
-            0,
-            &Limits::default(),
-            BackendChoice::SoftwareOnly,
+            include_str!(
+                "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_256x144_rgba.sha256"
+            ),
+            48,
+            (256, 144),
+            &[0, 1, 30, 3],
         )
-        .await
-        .unwrap();
-        assert!(session.is_software());
-        assert_eq!(session.frame_count(), 48);
-        for frame in [0_u64, 1, 30, 3] {
-            let (dimensions, rgba) = session
-                .get(FrameIndex(frame), &CancellationToken::new())
-                .await
-                .unwrap();
-            assert_eq!((dimensions.width, dimensions.height), (256, 144));
-            assert_eq!(
-                digest(dimensions, rgba),
-                expected[frame as usize],
-                "frame {frame}"
-            );
-        }
+        .await;
     }
 
     /// Issue #706: in wasm too, the VP9 decoder decodes both profile 2
@@ -1710,10 +1699,7 @@ mod tests {
         ] {
             let source = MemorySource::new(bytes.to_vec());
             let track = parse_video_track(&source, 0, &limits).await.unwrap();
-            let expected: Vec<&str> = expected
-                .lines()
-                .map(|line| line.split_once(' ').unwrap().1)
-                .collect();
+            let expected = digest_lines(expected);
             assert_eq!(track.samples.len(), expected.len());
             let mut decoder = crate::vp9_decoder::vp9_dec::Decoder::new(limits);
             for (index, digest) in expected.iter().enumerate() {
@@ -1741,12 +1727,6 @@ mod tests {
     async fn software_fallback_decodes_vp9_profile_2() {
         const VP9: &[u8] =
             include_bytes!("../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit.mp4");
-        let expected: Vec<&str> = include_str!(
-            "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit_rgba.sha256"
-        )
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
         let source = MemorySource::new(VP9.to_vec());
         let track = parse_video_track(&source, 0, &Limits::default())
             .await
@@ -1757,28 +1737,16 @@ mod tests {
             "{}",
             derived.codec_string
         );
-        let mut session = WebVideoDecodeSession::open_with(
+        assert_software_fallback_decodes(
             VP9,
-            0,
-            &Limits::default(),
-            BackendChoice::SoftwareOnly,
+            include_str!(
+                "../crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_160x90_10bit_rgba.sha256"
+            ),
+            24,
+            (160, 90),
+            &[0, 1, 17, 5],
         )
-        .await
-        .unwrap();
-        assert!(session.is_software());
-        assert_eq!(session.frame_count(), 24);
-        for frame in [0_u64, 1, 17, 5] {
-            let (dimensions, rgba) = session
-                .get(FrameIndex(frame), &CancellationToken::new())
-                .await
-                .unwrap();
-            assert_eq!((dimensions.width, dimensions.height), (160, 90));
-            assert_eq!(
-                digest(dimensions, rgba),
-                expected[frame as usize],
-                "frame {frame}"
-            );
-        }
+        .await;
     }
 
     /// The same VP9 track opened the ordinary way, through `WebCodecs` with a

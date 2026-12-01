@@ -1150,7 +1150,7 @@ pub fn decode_inter_picture(
 }
 
 #[cfg(any())]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
     use crate::engine::dpb::{Marking, RefPicLists};
@@ -1162,7 +1162,9 @@ mod tests {
     use crate::engine::transform_tree::TransformTree;
     use crate::engine::transform_unit::TransformUnit;
 
-    fn p_params() -> ReconParams {
+    /// §8 reconstruction params for a Main-profile 4:2:0 8-bit slice at
+    /// SliceQpY = 25, shared with the `recon` tests.
+    pub(in crate::engine) fn p_params() -> ReconParams {
         ReconParams {
             chroma_array_type: 1,
             bit_depth_luma: 8,
@@ -1276,27 +1278,11 @@ mod tests {
         col_long: &'a dyn Fn(i32) -> bool,
     ) -> PuMvContext<'a> {
         PuMvContext {
-            curr_poc: 4,
-            slice_is_b: false,
             ctb_log2_size_y: 4,
             pic_width_luma: 32,
             pic_height_luma: 32,
-            max_num_merge_cand: 5,
-            num_ref_idx_l0_active: 1,
             num_ref_idx_l1_active: 0,
-            log2_par_mrg_level: 2,
-            temporal_mvp_enabled: false,
-            collocated_from_l0_flag: true,
-            col_poc: 0,
-            no_backward_pred: true,
-            ref_poc,
-            ref_long_term: long,
-            ref_short_term: short,
-            col_field: None,
-            col_ref_long_term: col_long,
-            use_integer_mv: false,
-            two_versions_curr_pic: false,
-            is_curr_pic: &|_, _| false,
+            ..crate::engine::pu_mv::tests::base_ctx(ref_poc, long, short, col_long)
         }
     }
 

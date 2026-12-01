@@ -9,6 +9,7 @@ use crate::{
     VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
 };
 use zvidlib_color::colorconv;
+use zvidlib_core::codec::{VideoOperatingPoint as OperatingPoint, parse_video_operating_point};
 
 /// The quantizer index an empty configuration encodes at: visually close to
 /// the source at a moderate bit rate.
@@ -59,32 +60,9 @@ pub fn native_vp8_video_encoder_factory() -> impl VideoEncoderFactory {
 
 struct Vp8EncoderFactory;
 
-/// How the encoder chooses each frame's quantizer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OperatingPoint {
-    FixedQuantizer(u8),
-    TargetBitrate {
-        bits_per_second: u32,
-        /// Zero for the default interval.
-        keyframe_interval: u32,
-    },
-}
-
+/// How the encoder chooses each frame's quantizer: index 0 to 127.
 fn parse_operating_point(configuration: &[u8]) -> Option<OperatingPoint> {
-    let bitrate = |bytes: [u8; 4], keyframe_interval: u32| match u32::from_be_bytes(bytes) {
-        0 => None,
-        bits_per_second => Some(OperatingPoint::TargetBitrate {
-            bits_per_second,
-            keyframe_interval,
-        }),
-    };
-    match *configuration {
-        [] => Some(OperatingPoint::FixedQuantizer(DEFAULT_QUANTIZER)),
-        [q] if q <= 127 => Some(OperatingPoint::FixedQuantizer(q)),
-        [a, b, c, d] => bitrate([a, b, c, d], 0),
-        [a, b, c, d, e, f, g, h] => bitrate([a, b, c, d], u32::from_be_bytes([e, f, g, h])),
-        _ => None,
-    }
+    parse_video_operating_point(configuration, DEFAULT_QUANTIZER, 127)
 }
 
 const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {

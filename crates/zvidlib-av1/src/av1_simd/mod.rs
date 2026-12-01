@@ -242,21 +242,10 @@ simd_entry_points! {
     ) = filters::box_stats_row, avx2 = Avx2;
 }
 
-/// Expands to a `match` over `$isa` that calls the matching wrapper, evaluating
-/// to `$fallback` on scalar or on an instruction set this build cannot reach.
-macro_rules! dispatch {
-    ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?), $fallback:expr) => {
-        match $isa {
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => unsafe { $sse($($arg),*) },
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => unsafe { $avx($($arg),*) },
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => unsafe { $neon($($arg),*) },
-            _ => $fallback,
-        }
-    };
-}
+// `dispatch!` is `zvidlib_core::simd_dispatch!`: a `match` on the instruction
+// set that calls its entry point, or evaluates the fallback on scalar and on
+// instruction sets this build has no entry point for.
+use zvidlib_core::simd_dispatch as dispatch;
 
 // ---------------------------------------------------------------------
 // Safe dispatchers used by the AV1 transform and filter modules
@@ -555,15 +544,18 @@ pub(crate) fn forward_transform(
     }
 }
 
-/// Filters `count` consecutive positions of the horizontal edge above row `y`,
-/// including positions whose filter window leaves the plane; `sizes` gives each
-/// position's §7.14.5 filter length, or is empty when every edge is narrow.
+/// Filters `count` consecutive positions of one edge, including positions
+/// whose filter window leaves the plane: the vertical edge left of column `x`
+/// starting at row `y` when `vertical` is set, otherwise the horizontal edge
+/// above row `y` starting at column `x`. `sizes` gives each position's §7.14.5
+/// filter length, or is empty when every edge is narrow.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn deblock_edge_horizontal(
+pub(crate) fn deblock_edge(
     isa: SimdIsa,
+    vertical: bool,
     data: &mut [u8],
     geom: filters::Geometry,
-    x0: usize,
+    x: usize,
     y: usize,
     count: usize,
     limit: i32,
@@ -571,39 +563,23 @@ pub(crate) fn deblock_edge_horizontal(
     thresh: i32,
     sizes: &[i32],
 ) {
-    dispatch!(
-        isa,
-        [deblock_h_sse41, deblock_h_avx2, deblock_h_neon](
-            data, geom, x0, y, count, limit, blimit, thresh, sizes
-        ),
-        ()
-    )
-}
-
-/// Filters `count` consecutive positions of the vertical edge left of column
-/// `x`, including positions whose filter window leaves the plane; `sizes` gives
-/// each position's §7.14.5 filter length, or is empty when every edge is
-/// narrow.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn deblock_edge_vertical(
-    isa: SimdIsa,
-    data: &mut [u8],
-    geom: filters::Geometry,
-    x: usize,
-    y0: usize,
-    count: usize,
-    limit: i32,
-    blimit: i32,
-    thresh: i32,
-    sizes: &[i32],
-) {
-    dispatch!(
-        isa,
-        [deblock_v_sse41, deblock_v_avx2, deblock_v_neon](
-            data, geom, x, y0, count, limit, blimit, thresh, sizes
-        ),
-        ()
-    )
+    if vertical {
+        dispatch!(
+            isa,
+            [deblock_v_sse41, deblock_v_avx2, deblock_v_neon](
+                data, geom, x, y, count, limit, blimit, thresh, sizes
+            ),
+            ()
+        );
+    } else {
+        dispatch!(
+            isa,
+            [deblock_h_sse41, deblock_h_avx2, deblock_h_neon](
+                data, geom, x, y, count, limit, blimit, thresh, sizes
+            ),
+            ()
+        );
+    }
 }
 
 /// CDEF direction-search statistics for one 8x8 block along `(dr, dc)`, or

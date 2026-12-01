@@ -1,6 +1,7 @@
 //! Shared helpers for zvidlib's criterion benchmarks: throughput reporting,
 //! synthetic inputs, a minimal executor, and the scalar-vs-SIMD harness in
-//! [`isa`].
+//! [`isa`]; plus [`digest`], the MD5 the codec crates' bit-exactness unit tests
+//! compare decoded frames with.
 //!
 //! Each package's bench targets reach this through a local `support` module
 //! that [`bench_support!`] declares. The fixtures a package's benchmarks decode,
@@ -18,6 +19,7 @@ use std::task::{Context, Poll, Waker};
 use criterion::Throughput;
 use zvidlib_core::{ColorRange, Limits, PixelFormat, Plane, VideoDimensions, VideoFrame};
 
+pub mod digest;
 pub mod isa;
 
 /// The dispatch sites a package's benchmarks exercise, each with the
@@ -354,6 +356,30 @@ pub fn report_audio_throughput<M: criterion::measurement::Measurement>(
         work.seconds(),
         work.sample_rate,
     );
+}
+
+/// The configuration a whole-frame software encode benchmark measures: RGBA8
+/// input in limited range at `width`x`height`, with hardware encoding avoided so
+/// the benchmark measures the crate's own encode work, not whichever
+/// fixed-function block the host happens to ship. `(timescale, frame_duration)`
+/// sets the frame rate.
+pub fn software_rgba8_encoder_config(
+    (codec, profile): (zvidlib_core::Codec, zvidlib_core::CodecProfile),
+    (width, height): (u32, u32),
+    (timescale, frame_duration): (u32, u32),
+) -> zvidlib_core::VideoEncoderConfig {
+    zvidlib_core::VideoEncoderConfig {
+        codec,
+        profile,
+        coded_dimensions: VideoDimensions::new(width, height, &Limits::default())
+            .expect("benchmark dimensions are valid"),
+        input_format: PixelFormat::Rgba8,
+        color_range: ColorRange::Limited,
+        hardware: zvidlib_core::HardwarePreference::Avoid,
+        timescale,
+        frame_duration,
+        configuration: Vec::new(),
+    }
 }
 
 /// Builds a deterministic synthetic RGBA8 frame sequence for encoder inputs.

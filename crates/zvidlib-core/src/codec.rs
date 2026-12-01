@@ -288,6 +288,46 @@ pub struct VideoDecoderConfig {
     pub configuration: Vec<u8>,
 }
 
+/// How a software video encoder whose [`VideoEncoderConfig::configuration`]
+/// takes the common rate-control forms chooses each frame's quantizer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoOperatingPoint {
+    FixedQuantizer(u8),
+    TargetBitrate {
+        bits_per_second: u32,
+        /// Zero for the encoder's default interval.
+        keyframe_interval: u32,
+    },
+}
+
+/// Parses the common rate-control configuration forms: no bytes for
+/// `default_quantizer`, one byte for a fixed quantizer of at most
+/// `max_quantizer`, four for a nonzero big-endian target bitrate in bits per
+/// second, and eight for that bitrate followed by a big-endian keyframe
+/// interval in frames. Anything else is `None`.
+pub fn parse_video_operating_point(
+    configuration: &[u8],
+    default_quantizer: u8,
+    max_quantizer: u8,
+) -> Option<VideoOperatingPoint> {
+    let bitrate = |bytes: [u8; 4], keyframe_interval: u32| match u32::from_be_bytes(bytes) {
+        0 => None,
+        bits_per_second => Some(VideoOperatingPoint::TargetBitrate {
+            bits_per_second,
+            keyframe_interval,
+        }),
+    };
+    match *configuration {
+        [] => Some(VideoOperatingPoint::FixedQuantizer(default_quantizer)),
+        [quantizer] if quantizer <= max_quantizer => {
+            Some(VideoOperatingPoint::FixedQuantizer(quantizer))
+        }
+        [a, b, c, d] => bitrate([a, b, c, d], 0),
+        [a, b, c, d, e, f, g, h] => bitrate([a, b, c, d], u32::from_be_bytes([e, f, g, h])),
+        _ => None,
+    }
+}
+
 /// Backend-neutral video encoder configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VideoEncoderConfig {
@@ -1696,6 +1736,30 @@ mod tests {
         assert!(reader.cached_frames() <= 3);
     }
 
+    /// Implements [`VideoDecoderFactory`] for a test factory that supports
+    /// every configuration in software and opens decoders with `create`,
+    /// which sees the factory and the configuration and limits it was given.
+    macro_rules! software_factory {
+        ($factory:ty, |$this:pat_param, $configuration:ident, $limits:ident| $create:block) => {
+            impl VideoDecoderFactory for $factory {
+                fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
+                    CodecSupport::Supported {
+                        implementation: CodecImplementation::Software,
+                    }
+                }
+
+                fn create(
+                    &self,
+                    $configuration: &VideoDecoderConfig,
+                    $limits: &Limits,
+                ) -> Result<Box<dyn VideoDecoder>> {
+                    let $this = self;
+                    $create
+                }
+            }
+        };
+    }
+
     /// Records what each sample was asked to produce, so a test can see the hint the reader
     /// actually gave rather than only its effect.
     struct HintFactory {
@@ -1709,26 +1773,14 @@ mod tests {
         output_wanted: bool,
     }
 
-    impl VideoDecoderFactory for HintFactory {
-        fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
-            CodecSupport::Supported {
-                implementation: CodecImplementation::Software,
-            }
-        }
-
-        fn create(
-            &self,
-            configuration: &VideoDecoderConfig,
-            limits: &Limits,
-        ) -> Result<Box<dyn VideoDecoder>> {
-            Ok(Box::new(HintDecoder {
-                configuration: configuration.clone(),
-                limits: *limits,
-                wanted: Arc::clone(&self.wanted),
-                output_wanted: true,
-            }))
-        }
-    }
+    software_factory!(HintFactory, |factory, configuration, limits| {
+        Ok(Box::new(HintDecoder {
+            configuration: configuration.clone(),
+            limits: *limits,
+            wanted: Arc::clone(&factory.wanted),
+            output_wanted: true,
+        }))
+    });
 
     impl VideoDecoder for HintDecoder {
         fn submit(
@@ -1802,25 +1854,13 @@ mod tests {
         }
     }
 
-    impl VideoDecoderFactory for ReplayFactory {
-        fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
-            CodecSupport::Supported {
-                implementation: CodecImplementation::Software,
-            }
-        }
-
-        fn create(
-            &self,
-            configuration: &VideoDecoderConfig,
-            limits: &Limits,
-        ) -> Result<Box<dyn VideoDecoder>> {
-            Ok(Box::new(ReplayDecoder {
-                configuration: configuration.clone(),
-                limits: *limits,
-                previous: None,
-            }))
-        }
-    }
+    software_factory!(ReplayFactory, |_factory, configuration, limits| {
+        Ok(Box::new(ReplayDecoder {
+            configuration: configuration.clone(),
+            limits: *limits,
+            previous: None,
+        }))
+    });
 
     impl VideoDecoder for ReplayDecoder {
         fn submit(
@@ -2209,26 +2249,14 @@ mod tests {
         output_wanted: bool,
     }
 
-    impl VideoDecoderFactory for LateFactory {
-        fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
-            CodecSupport::Supported {
-                implementation: CodecImplementation::Software,
-            }
-        }
-
-        fn create(
-            &self,
-            configuration: &VideoDecoderConfig,
-            limits: &Limits,
-        ) -> Result<Box<dyn VideoDecoder>> {
-            Ok(Box::new(LateDecoder {
-                configuration: configuration.clone(),
-                limits: *limits,
-                held: None,
-                output_wanted: true,
-            }))
-        }
-    }
+    software_factory!(LateFactory, |_factory, configuration, limits| {
+        Ok(Box::new(LateDecoder {
+            configuration: configuration.clone(),
+            limits: *limits,
+            held: None,
+            output_wanted: true,
+        }))
+    });
 
     impl LateDecoder {
         fn release(&self, sample: EncodedVideoSample) -> Result<Vec<DecodedVideoFrame>> {
@@ -2388,24 +2416,13 @@ mod tests {
     }
 
     struct DelayedFactory;
-    impl VideoDecoderFactory for DelayedFactory {
-        fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
-            CodecSupport::Supported {
-                implementation: CodecImplementation::Software,
-            }
-        }
-        fn create(
-            &self,
-            configuration: &VideoDecoderConfig,
-            limits: &Limits,
-        ) -> Result<Box<dyn VideoDecoder>> {
-            Ok(Box::new(DelayedDecoder {
-                configuration: configuration.clone(),
-                limits: *limits,
-                delayed: None,
-            }))
-        }
-    }
+    software_factory!(DelayedFactory, |_factory, configuration, limits| {
+        Ok(Box::new(DelayedDecoder {
+            configuration: configuration.clone(),
+            limits: *limits,
+            delayed: None,
+        }))
+    });
     struct DelayedDecoder {
         configuration: VideoDecoderConfig,
         limits: Limits,
@@ -2519,27 +2536,15 @@ mod tests {
 
     struct MalformedOutputFactory;
 
-    impl VideoDecoderFactory for MalformedOutputFactory {
-        fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
-            CodecSupport::Supported {
-                implementation: CodecImplementation::Software,
-            }
-        }
-
-        fn create(
-            &self,
-            configuration: &VideoDecoderConfig,
-            limits: &Limits,
-        ) -> Result<Box<dyn VideoDecoder>> {
-            let factory = UncompressedVideoDecoderFactory;
-            factory.create(configuration, limits).map(|decoder| {
-                Box::new(MalformedOutputDecoder {
-                    decoder,
-                    previous: None,
-                }) as Box<dyn VideoDecoder>
-            })
-        }
-    }
+    software_factory!(MalformedOutputFactory, |_factory, configuration, limits| {
+        let factory = UncompressedVideoDecoderFactory;
+        factory.create(configuration, limits).map(|decoder| {
+            Box::new(MalformedOutputDecoder {
+                decoder,
+                previous: None,
+            }) as Box<dyn VideoDecoder>
+        })
+    });
 
     struct MalformedOutputDecoder {
         decoder: Box<dyn VideoDecoder>,

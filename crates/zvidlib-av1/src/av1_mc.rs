@@ -393,6 +393,50 @@ impl Default for McContext {
     }
 }
 
+/// Emits one of [`McContext`]'s public prediction methods. Single and
+/// compound prediction take the same block description and differ only in
+/// the sample type they write and the `InterRound1` rounding of the vertical
+/// pass, so both are written once here.
+macro_rules! predict_entry_point {
+    ($(#[$doc:meta])* $name:ident(dst: &mut [$sample:ty]), $round1:expr) => {
+        $(#[$doc])*
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            &mut self,
+            reference: RefPlane<'_>,
+            x: i32,
+            y: i32,
+            width: usize,
+            height: usize,
+            subpel_x: usize,
+            subpel_y: usize,
+            filter: InterpFilter,
+            dst: &mut [$sample],
+            dst_stride: usize,
+        ) {
+            self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
+            let taps = filter.taps(height, subpel_y);
+            self.finish(width, height, taps, $round1, dst, dst_stride);
+        }
+    };
+}
+
+/// Runs the `level` backend of a kernel, or its scalar reference for
+/// [`SimdLevel::Scalar`] and any level this target does not have.
+macro_rules! dispatch {
+    ($level:expr, [$avx2:path, $sse41:path, $neon:path, $scalar:path]($($arg:expr),* $(,)?)) => {
+        match $level {
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx2 => unsafe { $avx2($($arg),*) },
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Sse41 => unsafe { $sse41($($arg),*) },
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => unsafe { $neon($($arg),*) },
+            _ => $scalar($($arg),*),
+        }
+    };
+}
+
 impl McContext {
     /// Creates a context bound to the best backend this host supports.
     pub fn new() -> McContext {
@@ -421,82 +465,54 @@ impl McContext {
         self.level
     }
 
-    /// Predicts a `width` x `height` block into final 8-bit pixels.
-    ///
-    /// `x`/`y` are the block's full-pel position in `reference` (they may be
-    /// negative or extend past the plane; samples outside are edge-extended
-    /// exactly as the spec's clamped reference fetch requires), and
-    /// `subpel_x`/`subpel_y` are 1/16-pel phases in `0..16`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `dst` is too short for `height` rows of `dst_stride`, if a
-    /// sub-pel phase is out of range, or if the block is empty.
-    #[allow(clippy::too_many_arguments)]
-    pub fn predict_single(
-        &mut self,
-        reference: RefPlane<'_>,
-        x: i32,
-        y: i32,
-        width: usize,
-        height: usize,
-        subpel_x: usize,
-        subpel_y: usize,
-        filter: InterpFilter,
-        dst: &mut [u8],
-        dst_stride: usize,
-    ) {
-        self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
-        assert!(
-            dst.len() >= (height - 1) * dst_stride + width,
-            "dst too short"
-        );
-        let level = self.level;
-        vertical_u8(
-            level,
-            &self.intermediate,
-            width,
-            height,
-            filter.taps(height, subpel_y),
-            INTER_ROUND1_SINGLE,
-            dst,
-            dst_stride,
-        );
+    predict_entry_point! {
+        /// Predicts a `width` x `height` block into final 8-bit pixels.
+        ///
+        /// `x`/`y` are the block's full-pel position in `reference` (they may be
+        /// negative or extend past the plane; samples outside are edge-extended
+        /// exactly as the spec's clamped reference fetch requires), and
+        /// `subpel_x`/`subpel_y` are 1/16-pel phases in `0..16`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `dst` is too short for `height` rows of `dst_stride`, if a
+        /// sub-pel phase is out of range, or if the block is empty.
+        predict_single(dst: &mut [u8]), INTER_ROUND1_SINGLE
     }
 
-    /// Predicts a `width` x `height` block into intermediate compound
-    /// samples at 16x pixel scale, ready for one of the blend kernels.
-    ///
-    /// # Panics
-    ///
-    /// Panics under the same conditions as [`McContext::predict_single`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn predict_compound(
-        &mut self,
-        reference: RefPlane<'_>,
-        x: i32,
-        y: i32,
+    predict_entry_point! {
+        /// Predicts a `width` x `height` block into intermediate compound
+        /// samples at 16x pixel scale, ready for one of the blend kernels.
+        ///
+        /// # Panics
+        ///
+        /// Panics under the same conditions as [`McContext::predict_single`].
+        predict_compound(dst: &mut [i16]), INTER_ROUND1_COMPOUND
+    }
+
+    /// Runs the vertical pass of either prediction kind over the
+    /// intermediates [`McContext::prepare`] left, rounding its sums by
+    /// `shift` into `dst`.
+    fn finish<T: VerticalSample>(
+        &self,
         width: usize,
         height: usize,
-        subpel_x: usize,
-        subpel_y: usize,
-        filter: InterpFilter,
-        dst: &mut [i16],
+        taps: &[i16; 8],
+        shift: u32,
+        dst: &mut [T],
         dst_stride: usize,
     ) {
-        self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
         assert!(
             dst.len() >= (height - 1) * dst_stride + width,
             "dst too short"
         );
-        let level = self.level;
-        vertical_i16(
-            level,
+        vertical(
+            self.level,
             &self.intermediate,
             width,
             height,
-            filter.taps(height, subpel_y),
-            INTER_ROUND1_COMPOUND,
+            taps,
+            shift,
             dst,
             dst_stride,
         );
@@ -680,21 +696,15 @@ fn blend_weighted(
         width,
         height,
     };
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::blend_weighted_avx2(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::blend_weighted_sse41(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::blend_weighted_neon(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        _ => blend_weighted_scalar(pred0, stride0, pred1, stride1, params, dst, dst_stride),
-    }
+    dispatch!(
+        level,
+        [
+            x86::blend_weighted_avx2,
+            x86::blend_weighted_sse41,
+            neon::blend_weighted_neon,
+            blend_weighted_scalar
+        ](pred0, stride0, pred1, stride1, params, dst, dst_stride)
+    );
 }
 
 /// Blends two compound predictions through a per-sample 0..=64 mask (spec
@@ -731,56 +741,14 @@ pub fn blend_mask(
     // `mask * pred0 + (64 - mask) * pred1` carries six extra fractional
     // bits on top of the compound scale.
     let shift = INTER_POST_ROUND + 6;
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::blend_mask_avx2(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::blend_mask_sse41(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::blend_mask_neon(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        _ => blend_mask_scalar(
+    dispatch!(
+        level,
+        [
+            x86::blend_mask_avx2,
+            x86::blend_mask_sse41,
+            neon::blend_mask_neon,
+            blend_mask_scalar
+        ](
             pred0,
             stride0,
             pred1,
@@ -791,9 +759,9 @@ pub fn blend_mask(
             height,
             shift,
             dst,
-            dst_stride,
-        ),
-    }
+            dst_stride
+        )
+    );
 }
 
 /// Builds the difference-weighted compound mask (spec §7.11.3.12) from two
@@ -860,6 +828,41 @@ struct BlendParams {
     height: usize,
 }
 
+/// An output sample of the vertical pass: a final 8-bit pixel for single
+/// prediction, or a 16x-scale compound sample for the blend kernels. Every
+/// backend's vertical kernel is generic over it and differs only in how a
+/// rounded sum is narrowed and stored.
+trait VerticalSample: Copy {
+    /// Whether the sample is a pixel clipped to `0..=255`, as opposed to a
+    /// compound sample saturated to `i16`. Only the vector stores read it.
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    const PIXEL: bool;
+
+    /// The sample for a vertical-filter `sum` rounded down by `shift`.
+    fn from_sum(sum: i32, shift: u32) -> Self;
+}
+
+impl VerticalSample for u8 {
+    const PIXEL: bool = true;
+
+    #[inline(always)]
+    fn from_sum(sum: i32, shift: u32) -> u8 {
+        clip_pixel(round2(sum, shift))
+    }
+}
+
+impl VerticalSample for i16 {
+    const PIXEL: bool = false;
+
+    #[inline(always)]
+    fn from_sum(sum: i32, shift: u32) -> i16 {
+        round2(sum, shift) as i16
+    }
+}
+
 /// Horizontal pass: convolves `rows` rows of the edge-extended window into
 /// `width`-sample rows of `InterRound0`-rounded intermediates.
 #[allow(clippy::too_many_arguments)]
@@ -872,79 +875,39 @@ fn horizontal(
     taps: &[i16; 8],
     intermediate: &mut [i16],
 ) {
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::horizontal_avx2(window, window_stride, width, rows, taps, intermediate);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::horizontal_sse41(window, window_stride, width, rows, taps, intermediate);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::horizontal_neon(window, window_stride, width, rows, taps, intermediate);
-        },
-        _ => horizontal_scalar(window, window_stride, width, rows, taps, intermediate),
-    }
+    dispatch!(
+        level,
+        [
+            x86::horizontal_avx2,
+            x86::horizontal_sse41,
+            neon::horizontal_neon,
+            horizontal_scalar
+        ](window, window_stride, width, rows, taps, intermediate)
+    );
 }
 
-/// Vertical pass producing final 8-bit pixels.
+/// Vertical pass into `T` samples: final 8-bit pixels or 16x-scale compound
+/// samples.
 #[allow(clippy::too_many_arguments)]
-fn vertical_u8(
+fn vertical<T: VerticalSample>(
     level: SimdLevel,
     intermediate: &[i16],
     width: usize,
     height: usize,
     taps: &[i16; 8],
     shift: u32,
-    dst: &mut [u8],
+    dst: &mut [T],
     dst_stride: usize,
 ) {
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::vertical_u8_avx2(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::vertical_u8_sse41(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::vertical_u8_neon(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        _ => vertical_u8_scalar(intermediate, width, height, taps, shift, dst, dst_stride),
-    }
-}
-
-/// Vertical pass producing 16x-scale compound samples.
-#[allow(clippy::too_many_arguments)]
-fn vertical_i16(
-    level: SimdLevel,
-    intermediate: &[i16],
-    width: usize,
-    height: usize,
-    taps: &[i16; 8],
-    shift: u32,
-    dst: &mut [i16],
-    dst_stride: usize,
-) {
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::vertical_i16_avx2(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::vertical_i16_sse41(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::vertical_i16_neon(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        _ => vertical_i16_scalar(intermediate, width, height, taps, shift, dst, dst_stride),
-    }
+    dispatch!(
+        level,
+        [
+            x86::vertical_avx2,
+            x86::vertical_sse41,
+            neon::vertical_neon,
+            vertical_scalar
+        ](intermediate, width, height, taps, shift, dst, dst_stride)
+    );
 }
 
 /// Scalar reference for the horizontal pass. Every vectorized backend must
@@ -970,49 +933,44 @@ fn horizontal_scalar(
     }
 }
 
-/// Scalar reference for the vertical pass into 8-bit pixels.
+/// Scalar vertical pass over columns `first_column..width` of one output
+/// row: the whole of [`vertical_scalar`] from column 0, and the remainder of
+/// every vector backend.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn vertical_u8_scalar(
+fn vertical_tail<T: VerticalSample>(
     intermediate: &[i16],
     width: usize,
-    height: usize,
+    row: usize,
+    first_column: usize,
     taps: &[i16; 8],
     shift: u32,
-    dst: &mut [u8],
+    dst: &mut [T],
     dst_stride: usize,
 ) {
-    for row in 0..height {
-        for column in 0..width {
-            let mut sum = 0i32;
-            for (tap, coefficient) in taps.iter().enumerate() {
-                sum +=
-                    i32::from(*coefficient) * i32::from(intermediate[(row + tap) * width + column]);
-            }
-            dst[row * dst_stride + column] = clip_pixel(round2(sum, shift));
+    for column in first_column..width {
+        let mut sum = 0i32;
+        for (tap, coefficient) in taps.iter().enumerate() {
+            sum += i32::from(*coefficient) * i32::from(intermediate[(row + tap) * width + column]);
         }
+        dst[row * dst_stride + column] = T::from_sum(sum, shift);
     }
 }
 
-/// Scalar reference for the vertical pass into compound samples.
+/// Scalar reference for the vertical pass. Every vectorized backend must
+/// reproduce this bit for bit.
 #[allow(clippy::too_many_arguments)]
-fn vertical_i16_scalar(
+fn vertical_scalar<T: VerticalSample>(
     intermediate: &[i16],
     width: usize,
     height: usize,
     taps: &[i16; 8],
     shift: u32,
-    dst: &mut [i16],
+    dst: &mut [T],
     dst_stride: usize,
 ) {
     for row in 0..height {
-        for column in 0..width {
-            let mut sum = 0i32;
-            for (tap, coefficient) in taps.iter().enumerate() {
-                sum +=
-                    i32::from(*coefficient) * i32::from(intermediate[(row + tap) * width + column]);
-            }
-            dst[row * dst_stride + column] = round2(sum, shift) as i16;
-        }
+        vertical_tail(intermediate, width, row, 0, taps, shift, dst, dst_stride);
     }
 }
 
@@ -1075,7 +1033,10 @@ fn blend_mask_scalar(
 /// `mullo`/`mulhi` pair, which reproduces the scalar `i32` products exactly.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{BlendParams, FILTER_MARGIN, INTER_ROUND0, MAX_MASK_ALPHA, clip_pixel, round2};
+    use super::{
+        BlendParams, FILTER_MARGIN, INTER_ROUND0, MAX_MASK_ALPHA, VerticalSample, clip_pixel,
+        round2, vertical_tail,
+    };
     use std::arch::x86_64::*;
 
     /// Broadcasts each tap into its own 128-bit 32-bit-lane vector.
@@ -1271,248 +1232,123 @@ mod x86 {
         )
     }
 
-    /// Vertical pass into 8-bit pixels, eight samples per iteration.
+    /// Stores eight saturated 16-bit vertical sums as `T` samples.
     ///
     /// # Safety
     ///
-    /// Requires SSE4.1. `intermediate` must hold `(height + 7) * width`
-    /// samples and `dst` must cover the block.
+    /// Requires SSE4.1; `dst` must have room for eight samples.
     #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_u8_sse41(
-        intermediate: &[i16],
-        width: usize,
-        height: usize,
-        taps: &[i16; 8],
-        shift: u32,
-        dst: &mut [u8],
-        dst_stride: usize,
-    ) {
+    #[inline]
+    unsafe fn store_sse41<T: VerticalSample>(dst: *mut T, packed: __m128i) {
         unsafe {
-            let rounding = _mm_set1_epi32(1 << (shift - 1));
-            let down = _mm_cvtsi32_si128(shift as i32);
-            for row in 0..height {
-                let mut column = 0;
-                while column + 8 <= width {
-                    let (mut low, mut high) = (rounding, rounding);
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        let values = _mm_loadu_si128(
-                            intermediate
-                                .as_ptr()
-                                .add((row + tap) * width + column)
-                                .cast::<__m128i>(),
-                        );
-                        let (a, b) =
-                            accumulate_sse41(low, high, values, _mm_set1_epi16(*coefficient));
-                        low = a;
-                        high = b;
-                    }
-                    let packed =
-                        _mm_packs_epi32(_mm_sra_epi32(low, down), _mm_sra_epi32(high, down));
-                    _mm_storel_epi64(
-                        dst.as_mut_ptr()
-                            .add(row * dst_stride + column)
-                            .cast::<__m128i>(),
-                        _mm_packus_epi16(packed, packed),
-                    );
-                    column += 8;
-                }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = clip_pixel(round2(sum, shift));
-                    column += 1;
-                }
+            if T::PIXEL {
+                _mm_storel_epi64(dst.cast::<__m128i>(), _mm_packus_epi16(packed, packed));
+            } else {
+                _mm_storeu_si128(dst.cast::<__m128i>(), packed);
             }
         }
     }
 
-    /// Vertical pass into compound samples, eight samples per iteration.
+    /// Stores sixteen saturated 16-bit vertical sums as `T` samples.
     ///
     /// # Safety
     ///
-    /// Requires SSE4.1, with the same buffer requirements as
-    /// [`vertical_u8_sse41`].
-    #[target_feature(enable = "sse4.1")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_i16_sse41(
-        intermediate: &[i16],
-        width: usize,
-        height: usize,
-        taps: &[i16; 8],
-        shift: u32,
-        dst: &mut [i16],
-        dst_stride: usize,
-    ) {
-        unsafe {
-            let rounding = _mm_set1_epi32(1 << (shift - 1));
-            let down = _mm_cvtsi32_si128(shift as i32);
-            for row in 0..height {
-                let mut column = 0;
-                while column + 8 <= width {
-                    let (mut low, mut high) = (rounding, rounding);
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        let values = _mm_loadu_si128(
-                            intermediate
-                                .as_ptr()
-                                .add((row + tap) * width + column)
-                                .cast::<__m128i>(),
-                        );
-                        let (a, b) =
-                            accumulate_sse41(low, high, values, _mm_set1_epi16(*coefficient));
-                        low = a;
-                        high = b;
-                    }
-                    let packed =
-                        _mm_packs_epi32(_mm_sra_epi32(low, down), _mm_sra_epi32(high, down));
-                    _mm_storeu_si128(
-                        dst.as_mut_ptr()
-                            .add(row * dst_stride + column)
-                            .cast::<__m128i>(),
-                        packed,
-                    );
-                    column += 8;
-                }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = round2(sum, shift) as i16;
-                    column += 1;
-                }
-            }
-        }
-    }
-
-    /// Vertical pass into 8-bit pixels, sixteen samples per iteration.
-    ///
-    /// # Safety
-    ///
-    /// Requires AVX2, with the same buffer requirements as
-    /// [`vertical_u8_sse41`].
+    /// Requires AVX2; `dst` must have room for sixteen samples.
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_u8_avx2(
-        intermediate: &[i16],
-        width: usize,
-        height: usize,
-        taps: &[i16; 8],
-        shift: u32,
-        dst: &mut [u8],
-        dst_stride: usize,
-    ) {
+    #[inline]
+    unsafe fn store_avx2<T: VerticalSample>(dst: *mut T, packed: __m256i) {
         unsafe {
-            let rounding = _mm256_set1_epi32(1 << (shift - 1));
-            let down = _mm_cvtsi32_si128(shift as i32);
-            for row in 0..height {
-                let mut column = 0;
-                while column + 16 <= width {
-                    let (mut low, mut high) = (rounding, rounding);
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        let values = _mm256_loadu_si256(
-                            intermediate
-                                .as_ptr()
-                                .add((row + tap) * width + column)
-                                .cast::<__m256i>(),
-                        );
-                        let (a, b) =
-                            accumulate_avx2(low, high, values, _mm256_set1_epi16(*coefficient));
-                        low = a;
-                        high = b;
-                    }
-                    let packed = _mm256_packs_epi32(
-                        _mm256_sra_epi32(low, down),
-                        _mm256_sra_epi32(high, down),
-                    );
-                    let bytes = _mm256_packus_epi16(packed, packed);
-                    _mm_storeu_si128(
-                        dst.as_mut_ptr()
-                            .add(row * dst_stride + column)
-                            .cast::<__m128i>(),
-                        _mm_unpacklo_epi64(
-                            _mm256_castsi256_si128(bytes),
-                            _mm256_extracti128_si256(bytes, 1),
-                        ),
-                    );
-                    column += 16;
-                }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = clip_pixel(round2(sum, shift));
-                    column += 1;
-                }
+            if T::PIXEL {
+                let bytes = _mm256_packus_epi16(packed, packed);
+                _mm_storeu_si128(
+                    dst.cast::<__m128i>(),
+                    _mm_unpacklo_epi64(
+                        _mm256_castsi256_si128(bytes),
+                        _mm256_extracti128_si256(bytes, 1),
+                    ),
+                );
+            } else {
+                _mm256_storeu_si256(dst.cast::<__m256i>(), packed);
             }
         }
     }
 
-    /// Vertical pass into compound samples, sixteen samples per iteration.
-    ///
-    /// # Safety
-    ///
-    /// Requires AVX2, with the same buffer requirements as
-    /// [`vertical_u8_sse41`].
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_i16_avx2(
-        intermediate: &[i16],
-        width: usize,
-        height: usize,
-        taps: &[i16; 8],
-        shift: u32,
-        dst: &mut [i16],
-        dst_stride: usize,
-    ) {
-        unsafe {
-            let rounding = _mm256_set1_epi32(1 << (shift - 1));
-            let down = _mm_cvtsi32_si128(shift as i32);
-            for row in 0..height {
-                let mut column = 0;
-                while column + 16 <= width {
-                    let (mut low, mut high) = (rounding, rounding);
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        let values = _mm256_loadu_si256(
-                            intermediate
-                                .as_ptr()
-                                .add((row + tap) * width + column)
-                                .cast::<__m256i>(),
-                        );
-                        let (a, b) =
-                            accumulate_avx2(low, high, values, _mm256_set1_epi16(*coefficient));
-                        low = a;
-                        high = b;
+    /// Emits one width of the vertical pass. The SSE4.1 and AVX2 kernels are
+    /// the same loop over vectors of `$step` 16-bit samples, so they are
+    /// written once and instantiated with each instruction set's intrinsics,
+    /// directly inside the `#[target_feature]` function.
+    macro_rules! vertical_kernel {
+        (
+            $(#[$doc:meta])*
+            $name:ident, $feature:literal, $step:literal, $vector:ty,
+            set1_epi32: $set1_epi32:ident, set1_epi16: $set1_epi16:ident,
+            load: $load:ident, accumulate: $accumulate:ident,
+            packs: $packs:ident, sra: $sra:ident, store: $store:ident $(,)?
+        ) => {
+            $(#[$doc])*
+            #[target_feature(enable = $feature)]
+            #[allow(clippy::too_many_arguments)]
+            pub(super) unsafe fn $name<T: VerticalSample>(
+                intermediate: &[i16],
+                width: usize,
+                height: usize,
+                taps: &[i16; 8],
+                shift: u32,
+                dst: &mut [T],
+                dst_stride: usize,
+            ) {
+                unsafe {
+                    let rounding = $set1_epi32(1 << (shift - 1));
+                    let down = _mm_cvtsi32_si128(shift as i32);
+                    for row in 0..height {
+                        let mut column = 0;
+                        while column + $step <= width {
+                            let (mut low, mut high) = (rounding, rounding);
+                            for (tap, coefficient) in taps.iter().enumerate() {
+                                let values = $load(
+                                    intermediate
+                                        .as_ptr()
+                                        .add((row + tap) * width + column)
+                                        .cast::<$vector>(),
+                                );
+                                (low, high) =
+                                    $accumulate(low, high, values, $set1_epi16(*coefficient));
+                            }
+                            let packed = $packs($sra(low, down), $sra(high, down));
+                            $store(dst.as_mut_ptr().add(row * dst_stride + column), packed);
+                            column += $step;
+                        }
+                        vertical_tail(intermediate, width, row, column, taps, shift, dst, dst_stride);
                     }
-                    let packed = _mm256_packs_epi32(
-                        _mm256_sra_epi32(low, down),
-                        _mm256_sra_epi32(high, down),
-                    );
-                    _mm256_storeu_si256(
-                        dst.as_mut_ptr()
-                            .add(row * dst_stride + column)
-                            .cast::<__m256i>(),
-                        packed,
-                    );
-                    column += 16;
-                }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = round2(sum, shift) as i16;
-                    column += 1;
                 }
             }
-        }
+        };
+    }
+
+    vertical_kernel! {
+        /// Vertical pass, eight samples per iteration.
+        ///
+        /// # Safety
+        ///
+        /// Requires SSE4.1. `intermediate` must hold `(height + 7) * width`
+        /// samples and `dst` must cover the block.
+        vertical_sse41, "sse4.1", 8, __m128i,
+        set1_epi32: _mm_set1_epi32, set1_epi16: _mm_set1_epi16,
+        load: _mm_loadu_si128, accumulate: accumulate_sse41,
+        packs: _mm_packs_epi32, sra: _mm_sra_epi32, store: store_sse41,
+    }
+
+    vertical_kernel! {
+        /// Vertical pass, sixteen samples per iteration.
+        ///
+        /// # Safety
+        ///
+        /// Requires AVX2, with the same buffer requirements as
+        /// [`vertical_sse41`].
+        vertical_avx2, "avx2", 16, __m256i,
+        set1_epi32: _mm256_set1_epi32, set1_epi16: _mm256_set1_epi16,
+        load: _mm256_loadu_si256, accumulate: accumulate_avx2,
+        packs: _mm256_packs_epi32, sra: _mm256_sra_epi32, store: store_avx2,
     }
 
     /// Constant-weight compound blend, eight samples per iteration.
@@ -1766,7 +1602,10 @@ mod x86 {
 /// accumulators covering eight lanes.
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{BlendParams, FILTER_MARGIN, INTER_ROUND0, MAX_MASK_ALPHA, clip_pixel, round2};
+    use super::{
+        BlendParams, FILTER_MARGIN, INTER_ROUND0, MAX_MASK_ALPHA, VerticalSample, clip_pixel,
+        round2, vertical_tail,
+    };
     use std::arch::aarch64::*;
 
     /// Horizontal pass, eight samples per iteration.
@@ -1817,7 +1656,7 @@ mod neon {
         }
     }
 
-    /// Vertical pass into 8-bit pixels, eight samples per iteration.
+    /// Vertical pass, eight samples per iteration.
     ///
     /// # Safety
     ///
@@ -1825,13 +1664,13 @@ mod neon {
     /// samples and `dst` must cover the block.
     #[target_feature(enable = "neon")]
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_u8_neon(
+    pub(super) unsafe fn vertical_neon<T: VerticalSample>(
         intermediate: &[i16],
         width: usize,
         height: usize,
         taps: &[i16; 8],
         shift: u32,
-        dst: &mut [u8],
+        dst: &mut [T],
         dst_stride: usize,
     ) {
         unsafe {
@@ -1851,71 +1690,24 @@ mod neon {
                         vqmovn_s32(vshlq_s32(low, down)),
                         vqmovn_s32(vshlq_s32(high, down)),
                     );
-                    vst1_u8(
-                        dst.as_mut_ptr().add(row * dst_stride + column),
-                        vqmovun_s16(packed),
-                    );
+                    let out = dst.as_mut_ptr().add(row * dst_stride + column);
+                    if T::PIXEL {
+                        vst1_u8(out.cast::<u8>(), vqmovun_s16(packed));
+                    } else {
+                        vst1q_s16(out.cast::<i16>(), packed);
+                    }
                     column += 8;
                 }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = clip_pixel(round2(sum, shift));
-                    column += 1;
-                }
-            }
-        }
-    }
-
-    /// Vertical pass into compound samples, eight samples per iteration.
-    ///
-    /// # Safety
-    ///
-    /// Requires NEON, with the same buffer requirements as
-    /// [`vertical_u8_neon`].
-    #[target_feature(enable = "neon")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn vertical_i16_neon(
-        intermediate: &[i16],
-        width: usize,
-        height: usize,
-        taps: &[i16; 8],
-        shift: u32,
-        dst: &mut [i16],
-        dst_stride: usize,
-    ) {
-        unsafe {
-            let down = vdupq_n_s32(-(shift as i32));
-            for row in 0..height {
-                let mut column = 0;
-                while column + 8 <= width {
-                    let mut low = vdupq_n_s32(1 << (shift - 1));
-                    let mut high = low;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        let values =
-                            vld1q_s16(intermediate.as_ptr().add((row + tap) * width + column));
-                        low = vmlal_n_s16(low, vget_low_s16(values), *coefficient);
-                        high = vmlal_n_s16(high, vget_high_s16(values), *coefficient);
-                    }
-                    let packed = vcombine_s16(
-                        vqmovn_s32(vshlq_s32(low, down)),
-                        vqmovn_s32(vshlq_s32(high, down)),
-                    );
-                    vst1q_s16(dst.as_mut_ptr().add(row * dst_stride + column), packed);
-                    column += 8;
-                }
-                while column < width {
-                    let mut sum = 0i32;
-                    for (tap, coefficient) in taps.iter().enumerate() {
-                        sum += i32::from(*coefficient)
-                            * i32::from(intermediate[(row + tap) * width + column]);
-                    }
-                    dst[row * dst_stride + column] = round2(sum, shift) as i16;
-                    column += 1;
-                }
+                vertical_tail(
+                    intermediate,
+                    width,
+                    row,
+                    column,
+                    taps,
+                    shift,
+                    dst,
+                    dst_stride,
+                );
             }
         }
     }

@@ -10,15 +10,16 @@
 mod audio_backend;
 #[path = "../crates/zvidlib-vorbis-encoder/tests/support/ogg.rs"]
 mod ogg;
+mod on_demand_support;
 
 use std::cell::Cell;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use audio_backend::Backend;
 use ogg::ogg_packets;
+use on_demand_support::suspending_source::SuspendingSource;
 
 use zvidlib::io::{ByteSource, IoFuture, MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4TrackConfig, Mp4TrackFormat};
@@ -271,52 +272,6 @@ fn a_synchronous_provider_reads_no_packet_until_decoding_and_matches_the_eager_p
     }
 }
 
-/// A source whose every read suspends once before completing, the way a
-/// browser `fetch` does.
-struct SuspendingSource {
-    inner: MemorySource,
-    reads: Cell<usize>,
-}
-
-impl SuspendingSource {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            inner: MemorySource::new(bytes),
-            reads: Cell::new(0),
-        }
-    }
-}
-
-impl ByteSource for SuspendingSource {
-    fn len(&self) -> Option<u64> {
-        self.inner.len()
-    }
-
-    fn read_at<'a>(&'a self, offset: u64, destination: &'a mut [u8]) -> IoFuture<'a, usize> {
-        self.reads.set(self.reads.get() + 1);
-        Box::pin(async move {
-            YieldOnce(false).await;
-            self.inner.read_at(offset, destination).await
-        })
-    }
-}
-
-struct YieldOnce(bool);
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-}
-
 /// The budget a test's loader may hold: a quarter of the track's packets,
 /// and at least four of the largest, so it holds a packet with its preroll.
 fn budget(track: &Track) -> u64 {
@@ -351,7 +306,7 @@ fn an_on_demand_audio_source_loads_packets_as_reads_reach_them() {
         .unwrap();
         let provider = loader.vorbis_packet_provider().unwrap();
         assert_eq!(
-            loader.source().reads.get(),
+            loader.source().reads(),
             0,
             "{name}: building the provider read the source"
         );
@@ -373,7 +328,7 @@ fn an_on_demand_audio_source_loads_packets_as_reads_reach_them() {
             assert_eq!(got.samples, expected.samples, "{name}: {range:?}");
             assert!(audio.loader().resident_bytes() <= budget);
         }
-        assert!(audio.loader().source().reads.get() > 0);
+        assert!(audio.loader().source().reads() > 0);
     }
 }
 

@@ -76,6 +76,7 @@
 //! through `byte_alignment()`.
 
 use crate::bitreader::{BitReader, BitReaderError};
+use crate::param_common::read_deblocking_offsets;
 use crate::pps::PicParameterSet;
 use crate::sps::{OpaqueTail, SeqParameterSet, ShortTermRefPicSet, SpsError};
 
@@ -2397,27 +2398,14 @@ fn parse_slice_deblocking(
     }
 
     let disabled_flag = br.u1()? != 0;
-    let (beta, tc) = if !disabled_flag {
-        let beta = br.se()?;
-        if !(-6..=6).contains(&beta) {
-            return Err(SliceError::ValueOutOfRange {
-                field: "slice_beta_offset_div2",
-                got: beta as i64,
-            });
-        }
-        let tc = br.se()?;
-        if !(-6..=6).contains(&tc) {
-            return Err(SliceError::ValueOutOfRange {
-                field: "slice_tc_offset_div2",
-                got: tc as i64,
-            });
-        }
-        (beta as i8, tc as i8)
-    } else {
-        // When deblocking is disabled the offsets are not signaled and
-        // are inferred to 0 (their effect is moot when disabled).
-        (0, 0)
-    };
+    // When deblocking is disabled the offsets are not signaled and are
+    // inferred to 0 (their effect is moot when disabled).
+    let (beta, tc) = read_deblocking_offsets(
+        br,
+        disabled_flag,
+        ["slice_beta_offset_div2", "slice_tc_offset_div2"],
+        |field, got| SliceError::ValueOutOfRange { field, got },
+    )?;
 
     Ok(SliceDeblocking {
         disabled_flag,

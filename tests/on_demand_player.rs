@@ -4,25 +4,26 @@
 
 #![cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 
-use std::cell::Cell;
+mod on_demand_support;
+
 use std::future::Future;
-use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use zvidlib::io::{ByteSource, FileSource, IoFuture, MemorySink, MemorySource};
+use on_demand_support::suspending_source::SuspendingSource;
+use on_demand_support::video_encoder_config;
+
+use zvidlib::io::{FileSource, MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::transfer::{CpuFrameSource, FrameSource, Orientation};
 use zvidlib::webm::WebmMuxer;
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioOutputBackend, AudioOutputOpener,
-    Codec, CodecProfile, ColorRange, ErrorKind, FrameIndex, HardwarePreference, Limits, Mp4Demuxer,
-    Mp4DemuxerOptions, NativeAudioOutput, OnDemandOptions, OnDemandPlayer, PixelFormat, Plane,
-    PlaybackAudioOutput, SampleRange, TrackKind, VideoDimensions, VideoEncoderConfig,
-    VideoEncoderFactory, VideoFrame, native_av1_video_encoder_factory,
-    native_opus_audio_encoder_factory,
+    Codec, CodecProfile, ColorRange, ErrorKind, FrameIndex, Limits, Mp4Demuxer, Mp4DemuxerOptions,
+    NativeAudioOutput, OnDemandOptions, OnDemandPlayer, PixelFormat, Plane, PlaybackAudioOutput,
+    SampleRange, TrackKind, VideoDimensions, VideoEncoderFactory, VideoFrame,
+    native_av1_video_encoder_factory, native_opus_audio_encoder_factory,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -186,17 +187,13 @@ fn tracks(
     let dimensions = VideoDimensions::new(32, 18, &limits).unwrap();
     let mut encoder = native_av1_video_encoder_factory()
         .create(
-            &VideoEncoderConfig {
-                codec: Codec::Av1,
-                profile: CodecProfile::Av1Main,
-                coded_dimensions: dimensions,
-                input_format: PixelFormat::Gray8,
-                color_range: ColorRange::Full,
-                hardware: HardwarePreference::Avoid,
-                timescale: RATE as u32,
-                frame_duration: 1,
-                configuration: Vec::new(),
-            },
+            &video_encoder_config(
+                Codec::Av1,
+                CodecProfile::Av1Main,
+                dimensions,
+                (PixelFormat::Gray8, ColorRange::Full),
+                RATE as u32,
+            ),
             &limits,
         )
         .unwrap();
@@ -704,52 +701,11 @@ fn plays_a_video_only_input_on_its_own_clock() {
     assert!(player.present().unwrap().time >= at(30));
 }
 
-/// A source whose every read suspends once before completing, the way a
-/// network read does, so a caller that polls it once gets no answer.
-#[derive(Clone)]
-struct SuspendingSource {
-    inner: Rc<MemorySource>,
-    reads: Rc<Cell<usize>>,
-}
-
-impl ByteSource for SuspendingSource {
-    fn len(&self) -> Option<u64> {
-        self.inner.len()
-    }
-
-    fn read_at<'a>(&'a self, offset: u64, destination: &'a mut [u8]) -> IoFuture<'a, usize> {
-        self.reads.set(self.reads.get() + 1);
-        Box::pin(async move {
-            YieldOnce(false).await;
-            self.inner.read_at(offset, destination).await
-        })
-    }
-}
-
-struct YieldOnce(bool);
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-}
-
 #[test]
 fn waits_on_a_source_whose_reads_suspend() {
     let clock = Clock::default();
     let (opener, _) = outputs(&clock);
-    let source = SuspendingSource {
-        inner: Rc::new(MemorySource::new(movie(1))),
-        reads: Rc::new(Cell::new(0)),
-    };
+    let source = SuspendingSource::new(movie(1));
     let mut player =
         OnDemandPlayer::with_output(source.clone(), OnDemandOptions::default(), opener).unwrap();
     player.play().unwrap();
@@ -758,7 +714,7 @@ fn waits_on_a_source_whose_reads_suspend() {
         let frame = player.present().unwrap().frame;
         assert_gray(&frame.unwrap(), index);
     }
-    assert!(source.reads.get() > 0);
+    assert!(source.reads() > 0);
 }
 
 /// The bundled AV1 and AAC sample, read through budgets too small for the

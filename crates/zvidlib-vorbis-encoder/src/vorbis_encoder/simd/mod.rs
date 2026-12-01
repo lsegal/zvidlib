@@ -149,24 +149,10 @@ macro_rules! entry_points {
     };
 }
 
-/// Runs the vector entry point for `isa`, or `$fallback` (the scalar
-/// reference) for [`SimdIsa::Scalar`] and any instruction set this target
-/// does not have.
-macro_rules! dispatch {
-    ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?), $fallback:expr) => {
-        match $isa {
-            // SAFETY: `active_isa` and `crate::simd::set_override` only ever
-            // yield an instruction set this host executes.
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => unsafe { $sse($($arg),*) },
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => unsafe { $avx($($arg),*) },
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => unsafe { $neon($($arg),*) },
-            _ => $fallback,
-        }
-    };
-}
+// `dispatch!` is `zvidlib_core::simd_dispatch!`: a `match` on the instruction
+// set that calls its entry point, or evaluates the fallback on scalar and on
+// instruction sets this build has no entry point for.
+use zvidlib_core::simd_dispatch as dispatch;
 
 entry_points! {
     fn [mdct_sse41, mdct_avx2, mdct_neon](

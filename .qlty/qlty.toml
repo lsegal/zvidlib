@@ -48,6 +48,9 @@ exclude_patterns = [
   "crates/zvidlib-av1-decoder/src/av1_dec/tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_previous_slices.rs",
+  # AV1 8-bit Dc_Qlookup/Ac_Qlookup (spec 7.12.2), split out of av1_intra.rs
+  # so that file keeps its logic in scope. Constants only.
+  "crates/zvidlib-av1/src/av1_intra/qlookup.rs",
   # Vorbis encoder codebooks, floor and mode setup tables marked @generated:
   # tools/vorbis_encoder/gen_tables.py writes them from libvorbis, and they must
   # not be edited by hand. Hand-written tables/mod.rs and tables/types.rs stay
@@ -60,6 +63,19 @@ exclude_patterns = [
   # the one-to-one correspondence with the reference tables they reproduce.
   "crates/zvidlib-vp8/src/tables.rs",
   "crates/zvidlib-vp9-decoder/src/vp9_dec/tables.rs",
+  # AAC spectral and scalefactor Huffman codebooks and scalefactor band
+  # offsets transcribed from ISO/IEC 14496-3 Annex 4.A and 4.5.4. Constants
+  # only: each codebook repeats one `(codeword, length)` shape with different
+  # values, and no other crate carries these tables to share them with.
+  "crates/zvidlib-aac-encoder/src/software/tables.rs",
+  # H.264 CAVLC and CABAC tables (clauses 9.2 and 9.3): tables_gen.rs is
+  # generated and must not be edited by hand, and the encoder's tables/cabac.rs
+  # holds only the CABAC initialization and probability state tables. Both
+  # repeat the same spec tables (rangeTabLPS is also H.265's table 9-52 in
+  # zvidlib-hevc-syntax), but the decoder, encoder and HEVC crates do not
+  # depend on each other, so each keeps its own transcription.
+  "crates/zvidlib-h264/src/tables_gen.rs",
+  "crates/zvidlib-h264-encoder/src/tables/cabac.rs",
 ]
 
 test_patterns = [
@@ -107,8 +123,11 @@ drivers = [
   "lint",
 ]
 
-[[plugin]]
-name = "rustfmt"
+# No rustfmt plugin: Qlty bundles rustfmt 1.7 (Rust 1.77), which predates the
+# 2024 style edition set in rustfmt.toml and flags every file whose imports use
+# the 2024 ordering. A version pin still parsed with the old front end. CI runs
+# `cargo fmt --all -- --check` with the pinned stable toolchain, which is the
+# source of truth for formatting.
 
 [[plugin]]
 name = "shellcheck"

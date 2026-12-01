@@ -14,6 +14,7 @@ use apple_cf::raw;
 use videotoolbox::{Codec as VtCodec, DecompressionSession};
 
 use super::engine::hvcc::HvccRecord;
+use super::nv12::nv12_row_to_rgba;
 use super::readback;
 use crate::{
     AvcConfigurationRecord, CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error,
@@ -520,21 +521,7 @@ fn decoded_frame(
         if luma.len() < width || chroma.len() < width {
             return Err(codec("VideoToolbox NV12 row is shorter than expected"));
         }
-        for x in 0..width {
-            let y_scaled = i32::from(luma[x]) * 8 - 128;
-            let u_scaled = i32::from(chroma[x & !1]) * 8 - 1024;
-            let v_scaled = i32::from(chroma[(x & !1) + 1]) * 8 - 1024;
-            let y_term = multiply_high(y_scaled, 9_539);
-            let target = y * stride + x * 4;
-            rgba[target] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, 13_075)));
-            rgba[target + 1] = clip_u8(
-                y_term
-                    .saturating_add(multiply_high(u_scaled, -3_209))
-                    .saturating_add(multiply_high(v_scaled, -6_660)),
-            );
-            rgba[target + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, 16_525)));
-            rgba[target + 3] = 255;
-        }
+        nv12_row_to_rgba(luma, chroma, width, &mut rgba[y * stride..]);
     }
     color_convert.record(readback::Phase::ColorConvert);
     readback::count_frame();
@@ -548,14 +535,6 @@ fn decoded_frame(
             limits,
         )?,
     })
-}
-
-fn multiply_high(left: i32, right: i32) -> i32 {
-    left.saturating_mul(right) >> 16
-}
-
-fn clip_u8(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
 }
 
 fn coded_nal(unit: &super::engine::nal::NalUnit) -> Vec<u8> {

@@ -62,7 +62,9 @@ mod support;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use zvidlib_core::{CancellationToken, ExactFrameReader, FrameIndex, Limits};
+use zvidlib_core::{
+    CancellationToken, EncodedVideoSample, ExactFrameReader, FrameIndex, Limits, VideoDecoderConfig,
+};
 use zvidlib_hevc_decoder::decode_bench::{HevcStageInputs, decode_frames, decode_pictures};
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 
@@ -166,26 +168,7 @@ fn hevc_decode_1080p(criterion: &mut Criterion) {
 /// from the clock. Opt-in behind the same environment variable as the other
 /// 1080p group.
 fn hevc_decode_by_isa(criterion: &mut Criterion) {
-    if std::env::var_os(LARGE_GROUP_ENV).is_none() {
-        println!("# skipping the per-ISA 1080p HEVC group; set {LARGE_GROUP_ENV}=1 to run it");
-        return;
-    }
-    let sample = support::bundled_hevc_sample();
-    let workload = IsaWorkload {
-        measurement_time: std::time::Duration::from_secs(10),
-        ..IsaWorkload::new(
-            "hevc_decode",
-            FrameWork::new(ISA_HEVC_FRAMES, sample.width, sample.height),
-        )
-    };
-    bench_across_isas(criterion, &workload, || {
-        decode_frames(
-            &sample.configuration,
-            &sample.samples,
-            &Limits::default(),
-            ISA_HEVC_FRAMES,
-        )
-    });
+    bench_bundled_decode_across_isas(criterion, "hevc_decode", "per-ISA", decode_frames);
 }
 
 /// The bundled 1080p sample decoded to the `Picture` — no output conversion —
@@ -200,20 +183,41 @@ fn hevc_decode_by_isa(criterion: &mut Criterion) {
 ///
 /// [`hevc_decode`]: hevc_decode_by_isa
 fn hevc_decode_to_picture_by_isa(criterion: &mut Criterion) {
+    bench_bundled_decode_across_isas(
+        criterion,
+        "hevc_decode_to_picture",
+        "picture-only",
+        decode_pictures,
+    );
+}
+
+/// The signature `decode_frames` and `decode_pictures` share: decode the leading `frames`
+/// access units and return a digest of what was produced.
+type BundledDecode = fn(&VideoDecoderConfig, &[EncodedVideoSample], &Limits, u64) -> Vec<u8>;
+
+/// Runs `decode` over the bundled 1080p sample's first [`ISA_HEVC_FRAMES`] frames once per
+/// instruction set, as the `group` criterion group. Opt-in behind [`LARGE_GROUP_ENV`]; `kind`
+/// names the group in the message printed when it is skipped.
+fn bench_bundled_decode_across_isas(
+    criterion: &mut Criterion,
+    group: &str,
+    kind: &str,
+    decode: BundledDecode,
+) {
     if std::env::var_os(LARGE_GROUP_ENV).is_none() {
-        println!("# skipping the picture-only 1080p HEVC group; set {LARGE_GROUP_ENV}=1 to run it");
+        println!("# skipping the {kind} 1080p HEVC group; set {LARGE_GROUP_ENV}=1 to run it");
         return;
     }
     let sample = support::bundled_hevc_sample();
     let workload = IsaWorkload {
         measurement_time: std::time::Duration::from_secs(10),
         ..IsaWorkload::new(
-            "hevc_decode_to_picture",
+            group,
             FrameWork::new(ISA_HEVC_FRAMES, sample.width, sample.height),
         )
     };
     bench_across_isas(criterion, &workload, || {
-        decode_pictures(
+        decode(
             &sample.configuration,
             &sample.samples,
             &Limits::default(),

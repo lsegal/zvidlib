@@ -3,6 +3,7 @@
 use crate::frame::{FrameEncoder, Picture, PictureType};
 use crate::params::{MAX_FRAME_MACROBLOCKS, StreamParameters, level_idc};
 use zvidlib_color::colorconv;
+use zvidlib_core::codec::{VideoOperatingPoint as OperatingPoint, parse_video_operating_point};
 use zvidlib_core::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
@@ -90,32 +91,9 @@ pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
 
 struct H264EncoderFactory;
 
-/// How the encoder chooses each frame's quantizer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OperatingPoint {
-    FixedQp(u8),
-    TargetBitrate {
-        bits_per_second: u32,
-        /// Zero for the default interval.
-        keyframe_interval: u32,
-    },
-}
-
+/// How the encoder chooses each frame's quantizer: QP 0 to 51.
 fn parse_operating_point(configuration: &[u8]) -> Option<OperatingPoint> {
-    let bitrate = |bytes: [u8; 4], keyframe_interval: u32| match u32::from_be_bytes(bytes) {
-        0 => None,
-        bits_per_second => Some(OperatingPoint::TargetBitrate {
-            bits_per_second,
-            keyframe_interval,
-        }),
-    };
-    match *configuration {
-        [] => Some(OperatingPoint::FixedQp(DEFAULT_QP)),
-        [qp] if qp <= 51 => Some(OperatingPoint::FixedQp(qp)),
-        [a, b, c, d] => bitrate([a, b, c, d], 0),
-        [a, b, c, d, e, f, g, h] => bitrate([a, b, c, d], u32::from_be_bytes([e, f, g, h])),
-        _ => None,
-    }
+    parse_video_operating_point(configuration, DEFAULT_QP, 51)
 }
 
 fn invalid(reason: &str) -> CodecSupport {
@@ -227,7 +205,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             parse_operating_point(&c.configuration).expect("capability checked the configuration");
         let frames_per_second = f64::from(c.timescale) / f64::from(c.frame_duration);
         let (rate, keyframe_interval, target) = match operating_point {
-            OperatingPoint::FixedQp(qp) => (RateControl::Fixed(qp), 0, None),
+            OperatingPoint::FixedQuantizer(qp) => (RateControl::Fixed(qp), 0, None),
             OperatingPoint::TargetBitrate {
                 bits_per_second,
                 keyframe_interval,

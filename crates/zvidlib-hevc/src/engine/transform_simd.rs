@@ -451,6 +451,51 @@ mod x86 {
     use super::DequantParams;
     use core::arch::x86_64::*;
 
+    /// One straight-line pass of `$accs` `$lanes`-wide accumulators
+    /// covering `$lanes * $accs` output lanes starting at `$base`, filled
+    /// by one sweep of the non-zero `$input` entries. The remaining
+    /// arguments are the register width's zero / broadcast / add /
+    /// multiply-low / unaligned load / unaligned store intrinsics; the
+    /// `@ymm` / `@xmm` forms pick the AVX2 / SSE4.1 set.
+    #[rustfmt::skip]
+    macro_rules! accumulate_tile {
+        (
+            $input:ident, $basis:ident, $row_stride:ident, $out:ident,
+            $base:expr, $accs:literal, $lanes:literal,
+            $zero:ident, $set1:ident, $add:ident, $mullo:ident, $load:ident, $store:ident
+        ) => {{
+            let base = $base;
+            let mut acc = [$zero(); $accs];
+            for (j, &xj) in $input.iter().enumerate() {
+                if xj == 0 {
+                    continue;
+                }
+                let row = $basis.as_ptr().add(j * $row_stride + base);
+                let s = $set1(xj);
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a = $add(*a, $mullo($load(row.add(k * $lanes).cast()), s));
+                }
+            }
+            for (k, a) in acc.iter().enumerate() {
+                $store($out.as_mut_ptr().add(base + k * $lanes).cast(), *a);
+            }
+        }};
+        (@ymm $input:ident, $basis:ident, $row_stride:ident, $out:ident, $base:expr, $accs:literal) => {
+            accumulate_tile!(
+                $input, $basis, $row_stride, $out, $base, $accs, 8,
+                _mm256_setzero_si256, _mm256_set1_epi32, _mm256_add_epi32,
+                _mm256_mullo_epi32, _mm256_loadu_si256, _mm256_storeu_si256
+            )
+        };
+        (@xmm $input:ident, $basis:ident, $row_stride:ident, $out:ident, $base:expr, $accs:literal) => {
+            accumulate_tile!(
+                $input, $basis, $row_stride, $out, $base, $accs, 4,
+                _mm_setzero_si128, _mm_set1_epi32, _mm_add_epi32,
+                _mm_mullo_epi32, _mm_loadu_si128, _mm_storeu_si128
+            )
+        };
+    }
+
     /// AVX2 [`super::transform_1d`]: the whole output row is held in
     /// `vpmulld`/`vpaddd` register accumulators across the entire `j`
     /// sweep, so the input is scanned exactly once.
@@ -486,51 +531,17 @@ mod x86 {
             /// covering `8 * $accs` output lanes starting at `$base`,
             /// filled by one sweep of the non-zero `input` entries.
             macro_rules! tile256 {
-                ($base:expr, $accs:literal) => {{
-                    let base = $base;
-                    let mut acc = [_mm256_setzero_si256(); $accs];
-                    for (j, &xj) in input.iter().enumerate() {
-                        if xj == 0 {
-                            continue;
-                        }
-                        let row = basis.as_ptr().add(j * row_stride + base);
-                        let s = _mm256_set1_epi32(xj);
-                        for (k, a) in acc.iter_mut().enumerate() {
-                            *a = _mm256_add_epi32(
-                                *a,
-                                _mm256_mullo_epi32(_mm256_loadu_si256(row.add(k * 8).cast()), s),
-                            );
-                        }
-                    }
-                    for (k, a) in acc.iter().enumerate() {
-                        _mm256_storeu_si256(out.as_mut_ptr().add(base + k * 8).cast(), *a);
-                    }
-                }};
+                ($base:expr, $accs:literal) => {
+                    accumulate_tile!(@ymm input, basis, row_stride, out, $base, $accs)
+                };
             }
 
             /// As `tile256!`, in 4-lane `xmm` accumulators, for the
             /// `nTbS == 4` row a 256-bit load would overrun.
             macro_rules! tile128 {
-                ($base:expr, $accs:literal) => {{
-                    let base = $base;
-                    let mut acc = [_mm_setzero_si128(); $accs];
-                    for (j, &xj) in input.iter().enumerate() {
-                        if xj == 0 {
-                            continue;
-                        }
-                        let row = basis.as_ptr().add(j * row_stride + base);
-                        let s = _mm_set1_epi32(xj);
-                        for (k, a) in acc.iter_mut().enumerate() {
-                            *a = _mm_add_epi32(
-                                *a,
-                                _mm_mullo_epi32(_mm_loadu_si128(row.add(k * 4).cast()), s),
-                            );
-                        }
-                    }
-                    for (k, a) in acc.iter().enumerate() {
-                        _mm_storeu_si128(out.as_mut_ptr().add(base + k * 4).cast(), *a);
-                    }
-                }};
+                ($base:expr, $accs:literal) => {
+                    accumulate_tile!(@xmm input, basis, row_stride, out, $base, $accs)
+                };
             }
 
             match n {
@@ -583,26 +594,9 @@ mod x86 {
             /// covering `4 * $accs` output lanes starting at `$base`,
             /// filled by one sweep of the non-zero `input` entries.
             macro_rules! tile {
-                ($base:expr, $accs:literal) => {{
-                    let base = $base;
-                    let mut acc = [_mm_setzero_si128(); $accs];
-                    for (j, &xj) in input.iter().enumerate() {
-                        if xj == 0 {
-                            continue;
-                        }
-                        let row = basis.as_ptr().add(j * row_stride + base);
-                        let s = _mm_set1_epi32(xj);
-                        for (k, a) in acc.iter_mut().enumerate() {
-                            *a = _mm_add_epi32(
-                                *a,
-                                _mm_mullo_epi32(_mm_loadu_si128(row.add(k * 4).cast()), s),
-                            );
-                        }
-                    }
-                    for (k, a) in acc.iter().enumerate() {
-                        _mm_storeu_si128(out.as_mut_ptr().add(base + k * 4).cast(), *a);
-                    }
-                }};
+                ($base:expr, $accs:literal) => {
+                    accumulate_tile!(@xmm input, basis, row_stride, out, $base, $accs)
+                };
             }
 
             tile4_by_size!(n, tile, input, basis, row_stride, out);

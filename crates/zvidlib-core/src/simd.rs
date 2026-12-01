@@ -64,6 +64,58 @@ macro_rules! simd_entry_points {
     };
 }
 
+/// Expands to a `match` on a [`SimdIsa`] that calls the entry point for it:
+/// `$sse` (SSE4.1) or `$avx` (AVX2) on `x86_64`, `$neon` on `aarch64`, each
+/// typically declared by [`simd_entry_points!`]. Scalar, and any instruction set
+/// the build target has no entry point for, evaluates `$fallback` instead.
+///
+/// The optional `|result| expr` form wraps each entry point's return value,
+/// for sites whose fallback has a different shape (for example `Some(result)`
+/// against a `None` fallback).
+///
+/// The entry points are `unsafe` because they require their instruction set.
+/// Every caller passes an instruction set from [`active`], [`available`] or
+/// its own crate's equivalent of them, all of which only ever report one the
+/// host executes, which is what makes the calls sound.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! simd_dispatch {
+    (
+        $isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?),
+        $fallback:expr $(,)?
+    ) => {
+        $crate::simd_dispatch!(
+            $isa, [$sse, $avx, $neon]($($arg),*), |result| result, $fallback
+        )
+    };
+    (
+        $isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?),
+        |$result:pat_param| $wrap:expr, $fallback:expr $(,)?
+    ) => {
+        match $isa {
+            #[cfg(target_arch = "x86_64")]
+            $crate::simd::SimdIsa::Sse41 => {
+                match unsafe { $sse($($arg),*) } {
+                    $result => $wrap,
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            $crate::simd::SimdIsa::Avx2 => {
+                match unsafe { $avx($($arg),*) } {
+                    $result => $wrap,
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            $crate::simd::SimdIsa::Neon => {
+                match unsafe { $neon($($arg),*) } {
+                    $result => $wrap,
+                }
+            }
+            _ => $fallback,
+        }
+    };
+}
+
 /// `0` means "no override"; every other value is a [`SimdIsa::code`].
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 

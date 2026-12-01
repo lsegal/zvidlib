@@ -9,15 +9,14 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::{self, JoinHandle};
 
 use libloading::Library;
 
-use super::avc;
-use super::decode_worker::Command;
+use super::decode_worker::{
+    LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
+};
 use super::engine::hvcc::HvccRecord;
-use super::hevc_annexb::{annex_b_parameter_sets, annex_b_sample};
+use super::nv12::nv12_row_to_rgba;
 use super::p016::p016_to_planar;
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
@@ -94,19 +93,10 @@ pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
 }
 
 fn probe(codec_type: u32, dimensions: VideoDimensions, bit_depth: u8) -> bool {
-    let (ready_tx, ready_rx) = sync_channel(1);
-    if thread::Builder::new()
-        .name("zvidlib-nvdec-probe".into())
-        .spawn(move || {
-            let result = NvRuntime::start()
-                .and_then(|runtime| runtime.require_codec(codec_type, dimensions, bit_depth));
-            let _ = ready_tx.send(result);
-        })
-        .is_err()
-    {
-        return false;
-    }
-    matches!(ready_rx.recv(), Ok(Ok(())))
+    probe_on_thread("zvidlib-nvdec-probe", move || {
+        NvRuntime::start()
+            .and_then(|runtime| runtime.require_codec(codec_type, dimensions, bit_depth))
+    })
 }
 
 pub fn create(
@@ -114,15 +104,11 @@ pub fn create(
     limits: &Limits,
     record: &HvccRecord,
 ) -> Result<Box<dyn VideoDecoder>> {
-    NvDecoder::spawn(
-        configuration.clone(),
-        *limits,
-        Bitstream::Hevc {
-            nal_length_size: record.length_size,
-            parameter_sets: annex_b_parameter_sets(record),
-        },
+    spawn(
+        configuration,
+        limits,
+        Bitstream::Hevc(LengthPrefixed::hevc(record)),
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 /// Creates an NVDEC H.264 decoder configured from `record`'s parameter sets.
@@ -131,15 +117,11 @@ pub fn create_h264(
     limits: &Limits,
     record: &AvcConfigurationRecord,
 ) -> Result<Box<dyn VideoDecoder>> {
-    NvDecoder::spawn(
-        configuration.clone(),
-        *limits,
-        Bitstream::H264 {
-            nal_length_size: record.length_size,
-            parameter_sets: avc::annex_b_parameter_sets(record),
-        },
+    spawn(
+        configuration,
+        limits,
+        Bitstream::H264(LengthPrefixed::h264(record)),
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 /// Creates an NVDEC VP8 decoder whose pictures are converted by `convert`, so the hardware
@@ -149,8 +131,7 @@ pub fn create_vp8(
     limits: &Limits,
     convert: PlanarConverter,
 ) -> Result<Box<dyn VideoDecoder>> {
-    NvDecoder::spawn(configuration.clone(), *limits, Bitstream::Vp8 { convert })
-        .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+    spawn(configuration, limits, Bitstream::Vp8 { convert })
 }
 
 /// Creates an NVDEC VP9 decoder for profile 0, or for profile 2 at the bit depth the track's
@@ -167,9 +148,9 @@ pub fn create_vp9(
                  depth",
             )
         })?;
-    NvDecoder::spawn(
-        configuration.clone(),
-        *limits,
+    spawn(
+        configuration,
+        limits,
         Bitstream::Vp9 {
             bit_depth,
             inspector: Box::default(),
@@ -177,25 +158,33 @@ pub fn create_vp9(
             slots: [None; 8],
         },
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
+/// Starts the worker thread that owns the CUDA context and decodes `bitstream`.
+fn spawn(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    bitstream: Bitstream,
+) -> Result<Box<dyn VideoDecoder>> {
+    let names = WorkerNames {
+        thread: format!("zvidlib-nvdec-{}", bitstream.name().to_ascii_lowercase()),
+        startup: "NVDEC worker",
+        requests: "NVDEC worker",
+    };
+    let (configuration, limits) = (configuration.clone(), *limits);
+    WorkerDecoder::spawn(names, move || {
+        NvDecoderCore::new(configuration, limits, bitstream)
+    })
 }
 
 /// What differs between the codecs this backend decodes.
 enum Bitstream {
-    /// Length-prefixed H.264 access units, rewritten to Annex B with the parameter sets ahead of
-    /// every random-access sample. Like HEVC's, pictures are cropped to the configured dimensions
-    /// by the decoder and converted with [`nv12_to_rgba`].
-    H264 {
-        nal_length_size: usize,
-        parameter_sets: Vec<u8>,
-    },
-    /// Length-prefixed HEVC access units, rewritten to Annex B with the parameter sets ahead of
-    /// every random-access sample. Pictures are scaled to the configured dimensions by the
+    /// Length-prefixed H.264 access units. Like HEVC's, pictures are cropped to the configured
+    /// dimensions by the decoder and converted with [`nv12_to_rgba`].
+    H264(LengthPrefixed),
+    /// Length-prefixed HEVC access units. Pictures are scaled to the configured dimensions by the
     /// decoder and converted with [`nv12_to_rgba`].
-    Hevc {
-        nal_length_size: usize,
-        parameter_sets: Vec<u8>,
-    },
+    Hevc(LengthPrefixed),
     /// One VP8 frame per sample, passed through unchanged. VP8 never reorders, so pictures are
     /// displayed as soon as they are decoded. They are decoded at the coded (macroblock-aligned)
     /// size and cropped on readback, which keeps odd dimensions exact.
@@ -224,8 +213,8 @@ enum Bitstream {
 impl Bitstream {
     fn codec_type(&self) -> u32 {
         match self {
-            Self::H264 { .. } => CUDA_VIDEO_CODEC_H264,
-            Self::Hevc { .. } => CUDA_VIDEO_CODEC_HEVC,
+            Self::H264(_) => CUDA_VIDEO_CODEC_H264,
+            Self::Hevc(_) => CUDA_VIDEO_CODEC_HEVC,
             Self::Vp8 { .. } => CUDA_VIDEO_CODEC_VP8,
             Self::Vp9 { .. } => CUDA_VIDEO_CODEC_VP9,
         }
@@ -233,8 +222,8 @@ impl Bitstream {
 
     fn name(&self) -> &'static str {
         match self {
-            Self::H264 { .. } => "H.264",
-            Self::Hevc { .. } => "HEVC",
+            Self::H264(_) => "H.264",
+            Self::Hevc(_) => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
         }
@@ -243,139 +232,7 @@ impl Bitstream {
     fn bit_depth(&self) -> u8 {
         match self {
             Self::Vp9 { bit_depth, .. } => *bit_depth,
-            Self::H264 { .. } | Self::Hevc { .. } | Self::Vp8 { .. } => 8,
-        }
-    }
-}
-
-struct NvDecoder {
-    commands: SyncSender<Command>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl NvDecoder {
-    fn spawn(
-        configuration: VideoDecoderConfig,
-        limits: Limits,
-        bitstream: Bitstream,
-    ) -> Result<Self> {
-        let (command_tx, command_rx) = sync_channel(1);
-        let (ready_tx, ready_rx) = sync_channel(1);
-        let worker = thread::Builder::new()
-            .name(format!(
-                "zvidlib-nvdec-{}",
-                bitstream.name().to_ascii_lowercase()
-            ))
-            .spawn(
-                move || match NvDecoderCore::new(configuration, limits, bitstream) {
-                    Ok(core) => {
-                        if ready_tx.send(Ok(())).is_ok() {
-                            run_worker(core, command_rx);
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                },
-            )
-            .map_err(|error| codec(format!("could not start NVDEC worker: {error}")))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                commands: command_tx,
-                worker: Some(worker),
-            }),
-            Ok(Err(error)) => {
-                let _ = worker.join();
-                Err(error)
-            }
-            Err(_) => {
-                let _ = worker.join();
-                Err(codec("NVDEC worker stopped during initialization"))
-            }
-        }
-    }
-
-    fn request(
-        &self,
-        make: impl FnOnce(SyncSender<Result<Vec<DecodedVideoFrame>>>) -> Command,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        let (response_tx, response_rx) = sync_channel(1);
-        self.commands
-            .send(make(response_tx))
-            .map_err(|_| codec("NVDEC worker is not running"))?;
-        response_rx
-            .recv()
-            .map_err(|_| codec("NVDEC worker stopped unexpectedly"))?
-    }
-}
-
-impl VideoDecoder for NvDecoder {
-    fn submit(
-        &mut self,
-        sample: &EncodedVideoSample,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        self.request(|response| Command::Submit {
-            sample: sample.clone(),
-            cancellation: cancellation.clone(),
-            response,
-        })
-    }
-
-    fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
-        self.request(|response| Command::Drain {
-            cancellation: cancellation.clone(),
-            response,
-        })
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.request(|response| Command::Reset { response })
-            .map(|_| ())
-    }
-
-    /// Forwards the hint to the worker and waits for it, so that a sample submitted after this
-    /// returns is decoded under the setting the caller asked for. The command channel is FIFO,
-    /// so the wait is not what orders it; it is what keeps a dropped worker visible here rather
-    /// than silently leaving the decoder converting frames nobody wants.
-    fn set_output_wanted(&mut self, wanted: bool) {
-        let _ = self.request(|response| Command::SetOutputWanted { wanted, response });
-    }
-}
-
-impl Drop for NvDecoder {
-    fn drop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn run_worker(mut core: NvDecoderCore, commands: Receiver<Command>) {
-    while let Ok(command) = commands.recv() {
-        match command {
-            Command::Submit {
-                sample,
-                cancellation,
-                response,
-            } => {
-                let _ = response.send(core.submit(&sample, &cancellation));
-            }
-            Command::Drain {
-                cancellation,
-                response,
-            } => {
-                let _ = response.send(core.drain(&cancellation));
-            }
-            Command::Reset { response } => {
-                let _ = response.send(core.reset().map(|()| Vec::new()));
-            }
-            Command::SetOutputWanted { wanted, response } => {
-                core.set_output_wanted(wanted);
-                let _ = response.send(Ok(Vec::new()));
-            }
-            Command::Stop => return,
+            Self::H264(_) | Self::Hevc(_) | Self::Vp8 { .. } => 8,
         }
     }
 }
@@ -410,7 +267,7 @@ impl NvDecoderCore {
             codec_type: bitstream.codec_type(),
             codec_name: bitstream.name(),
             bit_depth: bitstream.bit_depth(),
-            crop_on_readback: !matches!(bitstream, Bitstream::H264 { .. } | Bitstream::Hevc { .. }),
+            crop_on_readback: !matches!(bitstream, Bitstream::H264(_) | Bitstream::Hevc(_)),
             surface_height: 0,
             dimensions: configuration.coded_dimensions,
             max_allocation_bytes: limits.max_allocation_bytes,
@@ -431,75 +288,6 @@ impl NvDecoderCore {
             presentation_indexes: BinaryHeap::new(),
             next_timestamp: 1,
         })
-    }
-
-    fn submit(
-        &mut self,
-        sample: &EncodedVideoSample,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        check_canceled(cancellation)?;
-        if matches!(self.bitstream, Bitstream::Vp9 { .. }) {
-            self.submit_vp9(sample)?;
-            check_canceled(cancellation)?;
-            return self.take_frames();
-        }
-        let (data, displayed) = match &self.bitstream {
-            Bitstream::H264 {
-                nal_length_size,
-                parameter_sets,
-            } => (
-                avc::annex_b_sample(
-                    sample,
-                    *nal_length_size,
-                    parameter_sets,
-                    self.limits.max_allocation_bytes,
-                )?,
-                true,
-            ),
-            Bitstream::Hevc {
-                nal_length_size,
-                parameter_sets,
-            } => (
-                annex_b_sample(
-                    sample,
-                    *nal_length_size,
-                    parameter_sets,
-                    self.limits.max_allocation_bytes,
-                )?,
-                true,
-            ),
-            Bitstream::Vp8 { .. } => (
-                vp8_sample(sample, self.limits.max_allocation_bytes)?.to_vec(),
-                vp8_frame_is_shown(&sample.data),
-            ),
-            Bitstream::Vp9 { .. } => unreachable!("VP9 samples are submitted above"),
-        };
-        let timestamp = self.next_timestamp;
-        self.next_timestamp = self
-            .next_timestamp
-            .checked_add(1)
-            .ok_or_else(|| codec("NVDEC timestamp identity overflow"))?;
-        // A hidden VP8 frame is decoded but never displayed, so it must not leave an identity
-        // behind for the next displayed picture to claim.
-        if displayed {
-            self.presentation_indexes
-                .push(Reverse(sample.presentation_index));
-        }
-        let mut packet = CuvidSourceDataPacket {
-            flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
-            payload_size: u32::try_from(data.len()).map_err(|_| {
-                Error::new(
-                    ErrorKind::ResourceLimit,
-                    format!("{} sample is too large", self.bitstream.name()),
-                )
-            })?,
-            payload: data.as_ptr(),
-            timestamp,
-        };
-        self.parse(&mut packet)?;
-        check_canceled(cancellation)?;
-        self.take_frames()
     }
 
     fn submit_vp9(&mut self, sample: &EncodedVideoSample) -> Result<()> {
@@ -596,42 +384,6 @@ impl NvDecoderCore {
         Ok(())
     }
 
-    fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
-        check_canceled(cancellation)?;
-        let mut packet = CuvidSourceDataPacket {
-            flags: CUVID_PKT_ENDOFSTREAM,
-            ..CuvidSourceDataPacket::zeroed()
-        };
-        self.parse(&mut packet)?;
-        check_canceled(cancellation)?;
-        self.take_frames()
-    }
-
-    fn set_output_wanted(&mut self, wanted: bool) {
-        self.callback_state.output_wanted = wanted;
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.destroy_parser_and_decoder();
-        self.callback_state.frames.clear();
-        self.callback_state.error = None;
-        self.parser = create_parser(&self.runtime.api, &mut self.callback_state)?;
-        self.presentation_indexes.clear();
-        self.next_timestamp = 1;
-        if let Bitstream::Vp9 {
-            inspector,
-            shown,
-            slots,
-            ..
-        } = &mut self.bitstream
-        {
-            inspector.reset();
-            shown.clear();
-            *slots = [None; 8];
-        }
-        Ok(())
-    }
-
     fn parse(&mut self, packet: &mut CuvidSourceDataPacket) -> Result<()> {
         let result = unsafe { (self.runtime.api.cuvid_parse_video_data)(self.parser, packet) };
         if let Some(message) = self.callback_state.error.take() {
@@ -664,7 +416,7 @@ impl NvDecoderCore {
             .into_iter()
             .map(|(presentation_index, raw)| {
                 let frame = match &self.bitstream {
-                    Bitstream::H264 { .. } | Bitstream::Hevc { .. } => {
+                    Bitstream::H264(_) | Bitstream::Hevc(_) => {
                         nv12_to_rgba(raw, &self.configuration, &self.limits)?
                     }
                     Bitstream::Vp8 { convert } => convert(
@@ -711,6 +463,97 @@ impl NvDecoderCore {
             unsafe { (self.runtime.api.cuvid_destroy_decoder)(self.callback_state.decoder) };
             self.callback_state.decoder = ptr::null_mut();
         }
+    }
+}
+
+impl WorkerCore for NvDecoderCore {
+    fn submit(
+        &mut self,
+        sample: &EncodedVideoSample,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        check_canceled(cancellation)?;
+        if matches!(self.bitstream, Bitstream::Vp9 { .. }) {
+            self.submit_vp9(sample)?;
+            check_canceled(cancellation)?;
+            return self.take_frames();
+        }
+        let (data, displayed) = match &self.bitstream {
+            Bitstream::H264(source) => (
+                source.h264_sample(sample, self.limits.max_allocation_bytes)?,
+                true,
+            ),
+            Bitstream::Hevc(source) => (
+                source.hevc_sample(sample, self.limits.max_allocation_bytes)?,
+                true,
+            ),
+            Bitstream::Vp8 { .. } => (
+                vp8_sample(sample, self.limits.max_allocation_bytes)?.to_vec(),
+                vp8_frame_is_shown(&sample.data),
+            ),
+            Bitstream::Vp9 { .. } => unreachable!("VP9 samples are submitted above"),
+        };
+        let timestamp = self.next_timestamp;
+        self.next_timestamp = self
+            .next_timestamp
+            .checked_add(1)
+            .ok_or_else(|| codec("NVDEC timestamp identity overflow"))?;
+        // A hidden VP8 frame is decoded but never displayed, so it must not leave an identity
+        // behind for the next displayed picture to claim.
+        if displayed {
+            self.presentation_indexes
+                .push(Reverse(sample.presentation_index));
+        }
+        let mut packet = CuvidSourceDataPacket {
+            flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
+            payload_size: u32::try_from(data.len()).map_err(|_| {
+                Error::new(
+                    ErrorKind::ResourceLimit,
+                    format!("{} sample is too large", self.bitstream.name()),
+                )
+            })?,
+            payload: data.as_ptr(),
+            timestamp,
+        };
+        self.parse(&mut packet)?;
+        check_canceled(cancellation)?;
+        self.take_frames()
+    }
+
+    fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
+        check_canceled(cancellation)?;
+        let mut packet = CuvidSourceDataPacket {
+            flags: CUVID_PKT_ENDOFSTREAM,
+            ..CuvidSourceDataPacket::zeroed()
+        };
+        self.parse(&mut packet)?;
+        check_canceled(cancellation)?;
+        self.take_frames()
+    }
+
+    fn set_output_wanted(&mut self, wanted: bool) {
+        self.callback_state.output_wanted = wanted;
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.destroy_parser_and_decoder();
+        self.callback_state.frames.clear();
+        self.callback_state.error = None;
+        self.parser = create_parser(&self.runtime.api, &mut self.callback_state)?;
+        self.presentation_indexes.clear();
+        self.next_timestamp = 1;
+        if let Bitstream::Vp9 {
+            inspector,
+            shown,
+            slots,
+            ..
+        } = &mut self.bitstream
+        {
+            inspector.reset();
+            shown.clear();
+            *slots = [None; 8];
+        }
+        Ok(())
     }
 }
 
@@ -1251,21 +1094,7 @@ fn nv12_to_rgba(
         let luma = &raw.data[y * raw.pitch..y * raw.pitch + width];
         let chroma_start = (height + y / 2) * raw.pitch;
         let chroma = &raw.data[chroma_start..chroma_start + width];
-        for x in 0..width {
-            let y_scaled = i32::from(luma[x]) * 8 - 128;
-            let u_scaled = i32::from(chroma[x & !1]) * 8 - 1024;
-            let v_scaled = i32::from(chroma[(x & !1) + 1]) * 8 - 1024;
-            let y_term = multiply_high(y_scaled, 9_539);
-            let at = y * stride + x * 4;
-            rgba[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, 13_075)));
-            rgba[at + 1] = clip_u8(
-                y_term
-                    .saturating_add(multiply_high(u_scaled, -3_209))
-                    .saturating_add(multiply_high(v_scaled, -6_660)),
-            );
-            rgba[at + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, 16_525)));
-            rgba[at + 3] = 255;
-        }
+        nv12_row_to_rgba(luma, chroma, width, &mut rgba[y * stride..]);
     }
     color_convert.record(readback::Phase::ColorConvert);
     readback::count_frame();
@@ -1284,14 +1113,6 @@ fn check_canceled(cancellation: &CancellationToken) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn multiply_high(left: i32, right: i32) -> i32 {
-    left.saturating_mul(right) >> 16
-}
-
-fn clip_u8(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
 }
 
 fn codec(message: impl Into<String>) -> Error {

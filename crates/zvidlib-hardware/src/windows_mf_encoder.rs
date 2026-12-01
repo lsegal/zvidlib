@@ -327,6 +327,38 @@ pub fn create(
         .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoder>)
 }
 
+/// The implementation of the first of `classes`, in order, whose MFT can take `settings`.
+pub fn first_capable(settings: Settings, classes: &[MftClass]) -> Option<CodecImplementation> {
+    classes
+        .iter()
+        .find(|&&class| probe(settings, class).is_ok())
+        .map(|class| match class {
+            MftClass::Hardware => CodecImplementation::Hardware,
+            MftClass::Software => CodecImplementation::Software,
+        })
+}
+
+/// Creates an encoder on the first of `classes`, in order, that accepts `settings`. When none
+/// does, the error says `what` is unavailable and why each class refused.
+pub fn create_first(
+    settings: Settings,
+    classes: &[MftClass],
+    limits: &Limits,
+    what: &str,
+) -> Result<Box<dyn VideoEncoder>> {
+    let mut reasons = Vec::new();
+    for &class in classes {
+        match create(settings, class, limits) {
+            Ok(encoder) => return Ok(encoder),
+            Err(error) => reasons.push(error.message().to_owned()),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!("{what} is unavailable ({})", reasons.join("; ")),
+    ))
+}
+
 /// Runs `work` on a fresh thread with COM and Media Foundation started.
 fn run_on_mf_thread<T: Send + 'static>(
     name: &str,

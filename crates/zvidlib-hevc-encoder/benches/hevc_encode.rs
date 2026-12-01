@@ -65,9 +65,8 @@ mod support;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use zvidlib_core::{
-    Codec, CodecProfile, ColorRange, CpuFrameSource, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, VideoDimensions, VideoEncoderConfig, VideoEncoderFactory,
-    VideoFrame,
+    Codec, CodecProfile, CpuFrameSource, FrameIndex, FrameSource, Limits, Orientation,
+    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_encoder::bench as encoder_bench;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
@@ -174,20 +173,11 @@ fn large_enabled(group: &str) -> bool {
 
 /// The encoder configuration the whole-frame groups measure.
 fn encoder_config(width: u32, height: u32) -> VideoEncoderConfig {
-    VideoEncoderConfig {
-        codec: Codec::Hevc,
-        profile: CodecProfile::HevcMain,
-        coded_dimensions: VideoDimensions::new(width, height, &Limits::default())
-            .expect("benchmark dimensions are valid"),
-        input_format: PixelFormat::Rgba8,
-        color_range: ColorRange::Limited,
-        // Measure the crate's own encode work, not whichever fixed-function
-        // block the host happens to ship.
-        hardware: HardwarePreference::Avoid,
-        timescale: 90_000,
-        frame_duration: 3_000,
-        configuration: Vec::new(),
-    }
+    support::software_rgba8_encoder_config(
+        (Codec::Hevc, CodecProfile::HevcMain),
+        (width, height),
+        (90_000, 3_000),
+    )
 }
 
 /// Encodes a fixed-length synthetic sequence through the public encoder, once

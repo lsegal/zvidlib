@@ -294,13 +294,7 @@ mod platform {
 
     pub(super) fn capability(c: &VideoEncoderConfig) -> Option<CodecImplementation> {
         let settings = settings(c).ok()?;
-        classes(c)
-            .iter()
-            .find(|&&class| windows_mf_encoder::probe(settings, class).is_ok())
-            .map(|class| match class {
-                MftClass::Hardware => CodecImplementation::Hardware,
-                MftClass::Software => CodecImplementation::Software,
-            })
+        windows_mf_encoder::first_capable(settings, classes(c))
     }
 
     pub(super) fn reason(c: &VideoEncoderConfig) -> Option<String> {
@@ -309,17 +303,7 @@ mod platform {
 
     pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
         let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
-        let mut reasons = Vec::new();
-        for &class in classes(c) {
-            match windows_mf_encoder::create(settings, class, limits) {
-                Ok(encoder) => return Ok(encoder),
-                Err(error) => reasons.push(error.message().to_owned()),
-            }
-        }
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            format!("H.264 encoding is unavailable ({})", reasons.join("; ")),
-        ))
+        windows_mf_encoder::create_first(settings, classes(c), limits, "H.264 encoding")
     }
 }
 
