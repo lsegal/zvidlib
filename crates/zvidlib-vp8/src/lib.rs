@@ -62,10 +62,19 @@ use zvidlib_core::*;
 use zvidlib_container::*;
 
 use crate::{
-    CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange,
-    DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, FilterFrame, FilterPlane,
-    HardwarePreference, Limits, MatrixCoefficients, PixelFormat, Result, VideoDecoder,
-    VideoDecoderConfig, VideoDecoderFactory, VideoFrame, convert_to_rgba8,
+    CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport,
+    CodecSupportMessages, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind,
+    FilterFrame, FilterPlane, HardwarePreference, Limits, MatrixCoefficients, PixelFormat, Result,
+    VideoDecoder, VideoDecoderConfig, VideoDecoderFactory, VideoFrame, convert_to_rgba8,
+};
+
+/// The [`CodecSupport`] errors [`VideoDecoderFactory::create`] reports. The
+/// capability check `create` runs never asks about hardware, so
+/// `hardware_unavailable` is only a fallback.
+const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "native VP8 decoder requires VP8",
+    unsupported_profile: "native VP8 decoder requires the VP8 profile",
+    hardware_unavailable: "native VP8 decoder does not support this configuration",
 };
 
 /// Returns the native VP8 decoder backend.
@@ -110,31 +119,8 @@ impl VideoDecoderFactory for Vp8DecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        match self.capability_without_hardware(configuration) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 decoder requires VP8",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 decoder requires the VP8 profile",
-                ));
-            }
-            CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native VP8 decoder does not support this configuration",
-                ));
-            }
-        }
+        self.capability_without_hardware(configuration)
+            .into_result(&DECODER_SUPPORT_MESSAGES)?;
         if configuration.hardware != HardwarePreference::Avoid {
             #[cfg_attr(
                 not(all(

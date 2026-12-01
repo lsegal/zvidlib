@@ -265,44 +265,22 @@ pub fn deblock_frame(
             false,
         );
     }
-    if let Some(u) = frame.u.as_mut() {
-        if params.u_level > 0 {
-            deblock_plane_edges(
-                u,
-                params.u_level,
-                params.sharpness,
-                true,
-                chroma_tx_sizes,
-                true,
-            );
-            deblock_plane_edges(
-                u,
-                params.u_level,
-                params.sharpness,
-                false,
-                chroma_tx_sizes,
-                true,
-            );
-        }
-    }
-    if let Some(v) = frame.v.as_mut() {
-        if params.v_level > 0 {
-            deblock_plane_edges(
-                v,
-                params.v_level,
-                params.sharpness,
-                true,
-                chroma_tx_sizes,
-                true,
-            );
-            deblock_plane_edges(
-                v,
-                params.v_level,
-                params.sharpness,
-                false,
-                chroma_tx_sizes,
-                true,
-            );
+    let chroma_planes = [
+        (frame.u.as_mut(), params.u_level),
+        (frame.v.as_mut(), params.v_level),
+    ];
+    for (plane, level) in chroma_planes {
+        if let Some(plane) = plane.filter(|_| level > 0) {
+            for vertical in [true, false] {
+                deblock_plane_edges(
+                    plane,
+                    level,
+                    params.sharpness,
+                    vertical,
+                    chroma_tx_sizes,
+                    true,
+                );
+            }
         }
     }
     Ok(())
@@ -335,64 +313,47 @@ fn deblock_plane_edges(
     let isa = crate::av1_simd::active_isa();
     let lanes = crate::av1_simd::lanes(isa);
     let mut sizes = Vec::new();
-    if vertical {
-        // Vertical edges: filter across columns at x = 4, 8, 12, ...
-        let mut x = 4;
-        while x + 1 < width {
-            if lanes > 0 {
-                fill_filter_sizes(&mut sizes, tx_sizes, x, 0, height, true, chroma);
-                crate::av1_simd::deblock_edge_vertical(
-                    isa,
-                    &mut plane.data,
-                    geom,
-                    x,
-                    0,
-                    height,
-                    limit,
-                    blimit,
-                    thresh,
-                    &sizes,
-                );
-                x += 4;
-                continue;
-            }
-            for y in 0..height {
-                let filter_size = tx_sizes
-                    .map(|grid| filter_length_for_edge(grid, x, y, true, chroma))
-                    .unwrap_or(4);
-                filter_edge_at(plane, x, y, 1, 0, limit, blimit, thresh, filter_size);
-            }
-            x += 4;
-        }
+    // Vertical edges filter across columns at x = 4, 8, 12, ..., each running
+    // down the plane; horizontal edges filter across rows at y = 4, 8, 12, ...,
+    // each running along it.
+    let (extent, count) = if vertical {
+        (width, height)
     } else {
-        // Horizontal edges: filter across rows at y = 4, 8, 12, ...
-        let mut y = 4;
-        while y + 1 < height {
-            if lanes > 0 {
-                fill_filter_sizes(&mut sizes, tx_sizes, 0, y, width, false, chroma);
-                crate::av1_simd::deblock_edge_horizontal(
-                    isa,
-                    &mut plane.data,
-                    geom,
-                    0,
-                    y,
-                    width,
-                    limit,
-                    blimit,
-                    thresh,
-                    &sizes,
-                );
-                y += 4;
-                continue;
-            }
-            for x in 0..width {
+        (height, width)
+    };
+    let (dx, dy) = if vertical { (1, 0) } else { (0, 1) };
+    let mut edge = 4;
+    while edge + 1 < extent {
+        if lanes > 0 {
+            let (x, y) = if vertical { (edge, 0) } else { (0, edge) };
+            fill_filter_sizes(&mut sizes, tx_sizes, x, y, count, vertical, chroma);
+            crate::av1_simd::deblock_edge(
+                isa,
+                vertical,
+                &mut plane.data,
+                geom,
+                x,
+                y,
+                count,
+                limit,
+                blimit,
+                thresh,
+                &sizes,
+            );
+        } else {
+            for along in 0..count {
+                let (x, y) = if vertical {
+                    (edge, along)
+                } else {
+                    (along, edge)
+                };
                 let filter_size = tx_sizes
-                    .map(|grid| filter_length_for_edge(grid, x, y, false, chroma))
+                    .map(|grid| filter_length_for_edge(grid, x, y, vertical, chroma))
                     .unwrap_or(4);
-                filter_edge_at(plane, x, y, 0, 1, limit, blimit, thresh, filter_size);
+                filter_edge_at(plane, x, y, dx, dy, limit, blimit, thresh, filter_size);
             }
-            y += 4;
         }
+        edge += 4;
     }
 }
 

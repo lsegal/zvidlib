@@ -45,7 +45,7 @@ impl AvcConfigurationRecord {
     /// Parses a complete `avcC` box (size and fourcc included) or its bare
     /// payload, which begins with `configurationVersion` 1.
     pub fn parse(decoder_config: &[u8]) -> Result<Self> {
-        let payload = avcc_payload(decoder_config)?;
+        let payload = configuration_record_payload(decoder_config, "avcC", "H.264")?;
         if payload.len() < 7 {
             return Err(malformed("avcC configuration is too short"));
         }
@@ -124,20 +124,32 @@ impl AvcConfigurationRecord {
     }
 }
 
-fn avcc_payload(decoder_config: &[u8]) -> Result<&[u8]> {
-    if decoder_config.len() >= 8 && &decoder_config[4..8] == b"avcC" {
+/// The ISO/IEC 14496-15 decoder configuration record carried by
+/// `decoder_config`, which is either the bare record (leading
+/// `configurationVersion` of 1) or the record wrapped in its `box_type`
+/// box (`avcC`, `hvcC`) with a size header that must match the bytes.
+/// `codec` names the codec in the error for anything else.
+#[doc(hidden)]
+pub fn configuration_record_payload<'a>(
+    decoder_config: &'a [u8],
+    box_type: &str,
+    codec: &str,
+) -> Result<&'a [u8]> {
+    if decoder_config.len() >= 8 && &decoder_config[4..8] == box_type.as_bytes() {
         let declared = u32::from_be_bytes(decoder_config[..4].try_into().expect("four bytes"));
         if usize::try_from(declared).ok() != Some(decoder_config.len()) {
-            return Err(malformed(
-                "avcC box size does not match its configuration bytes",
-            ));
+            return Err(malformed(format!(
+                "{box_type} box size does not match its configuration bytes"
+            )));
         }
         return Ok(&decoder_config[8..]);
     }
     if decoder_config.first() == Some(&1) {
         return Ok(decoder_config);
     }
-    Err(malformed("H.264 configuration is not an avcC record"))
+    Err(malformed(format!(
+        "{codec} configuration is not an {box_type} record"
+    )))
 }
 
 fn read_sets(

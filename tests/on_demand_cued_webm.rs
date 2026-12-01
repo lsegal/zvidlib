@@ -6,25 +6,26 @@
 
 #![cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 
-use std::cell::Cell;
+mod on_demand_support;
+
 use std::future::Future;
-use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use zvidlib::io::{ByteSource, IoFuture, MemorySink, MemorySource};
+use on_demand_support::suspending_source::SuspendingSource;
+use on_demand_support::video_encoder_config;
+
+use zvidlib::io::MemorySink;
 use zvidlib::mp4::{Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::transfer::{CpuFrameSource, FrameSource, Orientation};
 use zvidlib::webm::WebmMuxer;
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioGapless, AudioOutputBackend,
-    AudioOutputOpener, Codec, CodecProfile, ColorRange, EncodedSample, FrameIndex,
-    HardwarePreference, Limits, NativeAudioOutput, OnDemandOptions, OnDemandPlayer, PixelFormat,
-    Plane, PlaybackAudioOutput, SampleRange, VideoDimensions, VideoEncoderConfig,
-    VideoEncoderFactory, VideoFrame, native_opus_audio_encoder_factory,
-    native_vp8_video_encoder_factory,
+    AudioOutputOpener, Codec, CodecProfile, ColorRange, EncodedSample, FrameIndex, Limits,
+    NativeAudioOutput, OnDemandOptions, OnDemandPlayer, PixelFormat, Plane, PlaybackAudioOutput,
+    SampleRange, VideoDimensions, VideoEncoderFactory, VideoFrame,
+    native_opus_audio_encoder_factory, native_vp8_video_encoder_factory,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -50,17 +51,13 @@ fn video(seconds: u64) -> (Mp4TrackConfig, Vec<EncodedSample>) {
     let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap();
     let mut encoder = native_vp8_video_encoder_factory()
         .create(
-            &VideoEncoderConfig {
-                codec: Codec::Vp8,
-                profile: CodecProfile::Vp8,
-                coded_dimensions: dimensions,
-                input_format: PixelFormat::Rgba8,
-                color_range: ColorRange::Limited,
-                hardware: HardwarePreference::Avoid,
-                timescale: RATE as u32,
-                frame_duration: 1,
-                configuration: Vec::new(),
-            },
+            &video_encoder_config(
+                Codec::Vp8,
+                CodecProfile::Vp8,
+                dimensions,
+                (PixelFormat::Rgba8, ColorRange::Limited),
+                RATE as u32,
+            ),
             &limits,
         )
         .unwrap();
@@ -194,53 +191,6 @@ fn without_cues(mut bytes: Vec<u8>) -> Vec<u8> {
     let at = bytes.windows(4).rposition(|window| window == CUES).unwrap();
     bytes[at..at + 4].copy_from_slice(&TAGS);
     bytes
-}
-
-/// A source whose every read suspends once before completing, the way a
-/// network read does, and which counts the reads.
-#[derive(Clone)]
-struct SuspendingSource {
-    inner: Rc<MemorySource>,
-    reads: Rc<Cell<usize>>,
-}
-
-impl SuspendingSource {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            inner: Rc::new(MemorySource::new(bytes)),
-            reads: Rc::new(Cell::new(0)),
-        }
-    }
-}
-
-impl ByteSource for SuspendingSource {
-    fn len(&self) -> Option<u64> {
-        self.inner.len()
-    }
-
-    fn read_at<'a>(&'a self, offset: u64, destination: &'a mut [u8]) -> IoFuture<'a, usize> {
-        self.reads.set(self.reads.get() + 1);
-        Box::pin(async move {
-            YieldOnce(false).await;
-            self.inner.read_at(offset, destination).await
-        })
-    }
-}
-
-struct YieldOnce(bool);
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
 }
 
 /// Each buffer an output was asked to play: its samples and where they go.
@@ -484,7 +434,7 @@ fn opening_a_long_cued_webm_takes_as_few_reads_as_a_short_one() {
         )
         .unwrap();
         assert_eq!(player.frame_count(), None);
-        source.reads.get()
+        source.reads()
     };
     let short = opening_reads(repeated(3));
     let long = opening_reads(repeated(300));
@@ -500,8 +450,8 @@ fn opening_a_long_cued_webm_takes_as_few_reads_as_a_short_one() {
             .unwrap();
     assert_eq!(player.frame_count(), Some(300 * RATE));
     assert!(
-        source.reads.get() > 10 * long,
+        source.reads() > 10 * long,
         "scanning every block took only {} reads",
-        source.reads.get()
+        source.reads()
     );
 }

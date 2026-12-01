@@ -8,15 +8,14 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod common;
+mod on_demand_support;
 
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use common::audio_backend::Backend;
 use common::{block_on, vp9_opus_webm};
-use zvidlib::io::{ByteSource, CachingByteSource, IoFuture, MemorySource};
+use on_demand_support::suspending_source::SuspendingSource;
+use zvidlib::io::{ByteSource, CachingByteSource, MemorySource};
 use zvidlib::{
     AudioBuffer, AudioDecoder, AudioPacketProvider, AudioSampleReader, AudioTrackTiming,
     CancellationToken, Codec, CodecProfile, ColorRange, EncodedAudioSample, ErrorKind,
@@ -27,53 +26,6 @@ use zvidlib::{
     VideoFrame, WebAudioOutput, native_hevc_video_decoder_factory,
     native_vp9_video_decoder_factory,
 };
-
-/// A source whose every read suspends once before completing, the way a
-/// browser `fetch` does, so a synchronous caller polling it once never gets
-/// an answer.
-struct SuspendingSource {
-    inner: MemorySource,
-    reads: Cell<usize>,
-}
-
-impl SuspendingSource {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            inner: MemorySource::new(bytes),
-            reads: Cell::new(0),
-        }
-    }
-}
-
-impl ByteSource for SuspendingSource {
-    fn len(&self) -> Option<u64> {
-        self.inner.len()
-    }
-
-    fn read_at<'a>(&'a self, offset: u64, destination: &'a mut [u8]) -> IoFuture<'a, usize> {
-        self.reads.set(self.reads.get() + 1);
-        Box::pin(async move {
-            YieldOnce(false).await;
-            self.inner.read_at(offset, destination).await
-        })
-    }
-}
-
-struct YieldOnce(bool);
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-}
 
 /// Stands in for an audio codec: each packet decodes to its own bytes, spread
 /// over its interval, so two readers agree only if they were handed the same

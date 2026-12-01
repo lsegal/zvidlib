@@ -868,7 +868,11 @@ struct BlendParams {
 /// rounded sum is narrowed and stored.
 trait VerticalSample: Copy {
     /// Whether the sample is a pixel clipped to `0..=255`, as opposed to a
-    /// compound sample saturated to `i16`.
+    /// compound sample saturated to `i16`. Only the vector stores read it.
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     const PIXEL: bool;
 
     /// The sample for a vertical-filter `sum` rounded down by `shift`.

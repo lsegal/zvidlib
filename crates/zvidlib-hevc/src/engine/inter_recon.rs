@@ -1149,7 +1149,7 @@ pub fn decode_inter_picture(
     Ok(output)
 }
 
-#[cfg(any())]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
@@ -1162,28 +1162,9 @@ mod tests {
     use crate::engine::transform_tree::TransformTree;
     use crate::engine::transform_unit::TransformUnit;
 
-    fn p_params() -> ReconParams {
-        ReconParams {
-            chroma_array_type: 1,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            intra_smoothing_disabled: false,
-            strong_intra_smoothing_enabled: true,
-            slice_qp_y: 25,
-            cb_qp_offset: 0,
-            cr_qp_offset: 0,
-            act_y_qp_offset: 0,
-            act_cb_qp_offset: 0,
-            act_cr_qp_offset: 0,
-            transform_skip_rotation_enabled: false,
-            implicit_rdpcm_enabled: false,
-            intra_boundary_filtering_disabled: false,
-            extended_precision: false,
-            scaling: None,
-            chroma_qp_offset_list: Vec::new(),
-            cu_qp_offset_c: core::cell::Cell::new((0, 0)),
-        }
-    }
+    /// The Main-profile 4:2:0 8-bit, SliceQpY = 25 parameters the
+    /// reconstruction tests share.
+    use crate::engine::recon::tests::tiny_params as p_params;
 
     /// A 32×32 reference picture with a flat luma + chroma value.
     fn flat_ref(luma: i32, chroma: i32) -> Picture {
@@ -1276,27 +1257,11 @@ mod tests {
         col_long: &'a dyn Fn(i32) -> bool,
     ) -> PuMvContext<'a> {
         PuMvContext {
-            curr_poc: 4,
-            slice_is_b: false,
             ctb_log2_size_y: 4,
             pic_width_luma: 32,
             pic_height_luma: 32,
-            max_num_merge_cand: 5,
-            num_ref_idx_l0_active: 1,
             num_ref_idx_l1_active: 0,
-            log2_par_mrg_level: 2,
-            temporal_mvp_enabled: false,
-            collocated_from_l0_flag: true,
-            col_poc: 0,
-            no_backward_pred: true,
-            ref_poc,
-            ref_long_term: long,
-            ref_short_term: short,
-            col_field: None,
-            col_ref_long_term: col_long,
-            use_integer_mv: false,
-            two_versions_curr_pic: false,
-            is_curr_pic: &|_, _| false,
+            ..crate::engine::pu_mv::tests::base_ctx(ref_poc, long, short, col_long)
         }
     }
 

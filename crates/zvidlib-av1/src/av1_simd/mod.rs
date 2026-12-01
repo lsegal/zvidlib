@@ -555,15 +555,18 @@ pub(crate) fn forward_transform(
     }
 }
 
-/// Filters `count` consecutive positions of the horizontal edge above row `y`,
-/// including positions whose filter window leaves the plane; `sizes` gives each
-/// position's §7.14.5 filter length, or is empty when every edge is narrow.
+/// Filters `count` consecutive positions of one edge, including positions
+/// whose filter window leaves the plane: the vertical edge left of column `x`
+/// starting at row `y` when `vertical` is set, otherwise the horizontal edge
+/// above row `y` starting at column `x`. `sizes` gives each position's §7.14.5
+/// filter length, or is empty when every edge is narrow.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn deblock_edge_horizontal(
+pub(crate) fn deblock_edge(
     isa: SimdIsa,
+    vertical: bool,
     data: &mut [u8],
     geom: filters::Geometry,
-    x0: usize,
+    x: usize,
     y: usize,
     count: usize,
     limit: i32,
@@ -571,39 +574,23 @@ pub(crate) fn deblock_edge_horizontal(
     thresh: i32,
     sizes: &[i32],
 ) {
-    dispatch!(
-        isa,
-        [deblock_h_sse41, deblock_h_avx2, deblock_h_neon](
-            data, geom, x0, y, count, limit, blimit, thresh, sizes
-        ),
-        ()
-    )
-}
-
-/// Filters `count` consecutive positions of the vertical edge left of column
-/// `x`, including positions whose filter window leaves the plane; `sizes` gives
-/// each position's §7.14.5 filter length, or is empty when every edge is
-/// narrow.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn deblock_edge_vertical(
-    isa: SimdIsa,
-    data: &mut [u8],
-    geom: filters::Geometry,
-    x: usize,
-    y0: usize,
-    count: usize,
-    limit: i32,
-    blimit: i32,
-    thresh: i32,
-    sizes: &[i32],
-) {
-    dispatch!(
-        isa,
-        [deblock_v_sse41, deblock_v_avx2, deblock_v_neon](
-            data, geom, x, y0, count, limit, blimit, thresh, sizes
-        ),
-        ()
-    )
+    if vertical {
+        dispatch!(
+            isa,
+            [deblock_v_sse41, deblock_v_avx2, deblock_v_neon](
+                data, geom, x, y, count, limit, blimit, thresh, sizes
+            ),
+            ()
+        );
+    } else {
+        dispatch!(
+            isa,
+            [deblock_h_sse41, deblock_h_avx2, deblock_h_neon](
+                data, geom, x, y, count, limit, blimit, thresh, sizes
+            ),
+            ()
+        );
+    }
 }
 
 /// CDEF direction-search statistics for one 8x8 block along `(dr, dc)`, or

@@ -197,6 +197,9 @@ fn check_block(plane: &[u8], stride: usize, w: usize, h: usize) {
 /// A block distortion kernel: `(src, src_stride, pred, pred_stride, w, h) -> cost`.
 type MetricKernel = unsafe fn(&[u8], usize, &[u8], usize, usize, usize) -> u32;
 
+/// The portable form of [`MetricKernel`], which has no preconditions beyond its own asserts.
+type ScalarMetricKernel = fn(&[u8], usize, &[u8], usize, usize, usize) -> u32;
+
 /// One distortion metric's implementation on every instruction set [`dispatch_metric`] can
 /// route a block to.
 struct MetricKernels {
@@ -208,7 +211,7 @@ struct MetricKernels {
     sse41: MetricKernel,
     #[cfg(target_arch = "aarch64")]
     neon: MetricKernel,
-    scalar: fn(&[u8], usize, &[u8], usize, usize, usize) -> u32,
+    scalar: ScalarMetricKernel,
 }
 
 const SAD_KERNELS: MetricKernels = MetricKernels {

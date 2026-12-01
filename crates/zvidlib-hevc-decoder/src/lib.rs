@@ -114,31 +114,8 @@ impl VideoDecoderFactory for HevcDecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        match self.capability_without_hardware(configuration) {
-            CodecSupport::Supported { .. } => {}
-            CodecSupport::UnsupportedCodec => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native HEVC decoder requires HEVC",
-                ));
-            }
-            CodecSupport::UnsupportedProfile => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native HEVC decoder supports the Main and Main 10 profiles",
-                ));
-            }
-            CodecSupport::HardwareUnavailable => unreachable!("hardware is not checked here"),
-            CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native HEVC decoder does not support this configuration",
-                ));
-            }
-        }
+        self.capability_without_hardware(configuration)
+            .into_result(&DECODER_SUPPORT_MESSAGES)?;
         let parsed = ParsedConfiguration::parse(configuration, limits)?;
         if configuration.hardware == HardwarePreference::Require && parsed.high_bit_depth {
             // Every accelerated backend below is 8-bit Main only, and would only notice a 10-bit
@@ -267,7 +244,11 @@ impl ParsedConfiguration {
         if configuration.configuration.len() as u64 > limits.max_allocation_bytes {
             return Err(limit("HEVC configuration exceeds the allocation limit"));
         }
-        let payload = hvcc_payload(&configuration.configuration)?;
+        let payload = zvidlib_core::avc_config::configuration_record_payload(
+            &configuration.configuration,
+            "hvcC",
+            "HEVC",
+        )?;
         let record = parse_hvcc(payload)
             .map_err(|error| malformed(format!("invalid hvcC configuration: {error}")))?;
         let max_bit_depth_minus8 = max_bit_depth_minus8(configuration.profile);
@@ -322,6 +303,15 @@ impl ParsedConfiguration {
     }
 }
 
+/// The [`CodecSupport`] errors [`VideoDecoderFactory::create`] reports. The
+/// capability check `create` runs never asks about hardware, so
+/// `hardware_unavailable` is only a fallback.
+const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
+    unsupported_codec: "native HEVC decoder requires HEVC",
+    unsupported_profile: "native HEVC decoder supports the Main and Main 10 profiles",
+    hardware_unavailable: "native HEVC decoder does not support this configuration",
+};
+
 /// The deepest samples `profile` allows, as `bit_depth_*_minus8`: 8 bits for Main, 10 for
 /// Main 10.
 fn max_bit_depth_minus8(profile: CodecProfile) -> u8 {
@@ -329,22 +319,6 @@ fn max_bit_depth_minus8(profile: CodecProfile) -> u8 {
         CodecProfile::HevcMain10 => 2,
         _ => 0,
     }
-}
-
-fn hvcc_payload(configuration: &[u8]) -> Result<&[u8]> {
-    if configuration.len() >= 8 && &configuration[4..8] == b"hvcC" {
-        let declared = u32::from_be_bytes(configuration[..4].try_into().expect("four bytes"));
-        if usize::try_from(declared).ok() != Some(configuration.len()) {
-            return Err(malformed(
-                "hvcC box size does not match its configuration bytes",
-            ));
-        }
-        return Ok(&configuration[8..]);
-    }
-    if configuration.first() == Some(&1) {
-        return Ok(configuration);
-    }
-    Err(malformed("HEVC configuration is not an hvcC record"))
 }
 
 fn validate_sps(

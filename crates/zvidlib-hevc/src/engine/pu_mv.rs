@@ -836,8 +836,8 @@ fn apply_bi_to_uni_reduction(out: &mut PuMotion, geom: &PuGeometry, ctx: &PuMvCo
     }
 }
 
-#[cfg(any())]
-mod tests {
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
     use crate::engine::binarization::MvdComponent;
 
@@ -857,7 +857,9 @@ mod tests {
         }
     }
 
-    fn base_ctx<'a>(
+    /// A single-reference P-slice context on a 64x64 picture: current
+    /// picture at POC 4, temporal MVP disabled.
+    pub(in crate::engine) fn base_ctx<'a>(
         ref_poc: &'a dyn Fn(usize, i32) -> i32,
         long: &'a dyn Fn(usize, i32) -> bool,
         short: &'a dyn Fn(usize, i32) -> bool,

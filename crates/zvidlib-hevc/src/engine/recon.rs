@@ -2757,8 +2757,8 @@ fn reconstruct_chroma_blocks(
     Ok(())
 }
 
-#[cfg(any())]
-mod tests {
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
     use crate::engine::availability::TilingParams;
     use crate::engine::binarization::{CuPredMode, PartMode};
@@ -2769,7 +2769,7 @@ mod tests {
 
     /// §8 reconstruction params for a Main-profile 4:2:0 8-bit slice at
     /// SliceQpY = 25 (the tiny-i fixture geometry).
-    fn tiny_params() -> ReconParams {
+    pub(in crate::engine) fn tiny_params() -> ReconParams {
         ReconParams {
             chroma_array_type: 1,
             bit_depth_luma: 8,

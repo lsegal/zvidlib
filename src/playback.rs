@@ -947,6 +947,12 @@ impl<D: crate::AudioDecoder> PlaybackAudioSource for crate::AudioSampleReader<D>
     }
 }
 
+// The on-demand tests' source that suspends on every read, shared with the
+// integration tests and `zvidlib-container`'s.
+#[cfg(test)]
+#[path = "../tests/on_demand_support/suspending_source.rs"]
+mod suspending_source;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,6 +1343,7 @@ mod tests {
     mod on_demand {
         use super::*;
         use crate::io::MemorySource;
+        use crate::playback::suspending_source::SuspendingSource;
         use crate::{
             AudioSampleReader, AudioTrackTiming, Codec, CodecProfile, ColorRange,
             EncodedAudioSample, ExactFrameReader, HardwarePreference, PixelFormat,
@@ -1354,47 +1361,6 @@ mod tests {
         const SAMPLE_RATE: u32 = 48_000;
         const SAMPLES_PER_FRAME: u64 = 2_000;
         const SAMPLES_PER_PACKET: u64 = 1_000;
-
-        /// A source whose every read suspends once before completing, the way
-        /// a `fetch` does.
-        struct SuspendingSource {
-            inner: MemorySource,
-            reads: Rc<Cell<usize>>,
-        }
-
-        impl ByteSource for SuspendingSource {
-            fn len(&self) -> Option<u64> {
-                self.inner.len()
-            }
-
-            fn read_at<'a>(
-                &'a self,
-                offset: u64,
-                destination: &'a mut [u8],
-            ) -> IoFuture<'a, usize> {
-                self.reads.set(self.reads.get() + 1);
-                Box::pin(async move {
-                    YieldOnce(false).await;
-                    self.inner.read_at(offset, destination).await
-                })
-            }
-        }
-
-        struct YieldOnce(bool);
-
-        impl Future for YieldOnce {
-            type Output = ();
-
-            fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-                if self.0 {
-                    Poll::Ready(())
-                } else {
-                    self.0 = true;
-                    context.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-        }
 
         /// Each packet decodes to its first byte, its packet index, held for
         /// its whole interval.
@@ -1499,18 +1465,16 @@ mod tests {
             WebAudioOutput<FixtureBackend>,
         >;
 
-        /// A controller over [`media`] whose reads go through a [`SuspendingSource`]
-        /// counting into `reads`, timed by `clock` and scheduling into `scheduled`.
+        /// A controller over [`media`], timed by `clock` and scheduling into
+        /// `scheduled`, and the [`SuspendingSource`] its reads go through and
+        /// are counted by.
         fn playback(
-            reads: &Rc<Cell<usize>>,
             clock: &Arc<Mutex<u64>>,
             scheduled: &Arc<Mutex<Vec<(SampleRange, u64)>>>,
-        ) -> OnDemandPlayback {
+        ) -> (OnDemandPlayback, SuspendingSource) {
             let (bytes, video_track, audio_track) = media();
-            let source = || SuspendingSource {
-                inner: MemorySource::new(bytes.clone()),
-                reads: reads.clone(),
-            };
+            let shared = SuspendingSource::new(bytes);
+            let source = || shared.clone();
             // Budgets smaller than one group of pictures and one scheduling
             // window, so both are streamed through over several prefetches.
             let video_loader = TrackSampleLoader::new(video_track, source(), 4).unwrap();
@@ -1556,7 +1520,7 @@ mod tests {
             };
             let timeline =
                 Timeline::new(crate::FrameRate::new(24, 1).unwrap(), SAMPLE_RATE).unwrap();
-            PlaybackController::new(
+            let playback = PlaybackController::new(
                 OnDemandVideoSource::new(video_reader, video_loader, 2),
                 OnDemandAudioSource::new(audio_reader, audio_loader, 2),
                 WebAudioOutput(backend),
@@ -1566,18 +1530,18 @@ mod tests {
                     preroll_samples: 1_000,
                 },
             )
-            .unwrap()
+            .unwrap();
+            (playback, shared)
         }
 
         async fn plays_and_seeks_without_blocking() {
-            let reads = Rc::new(Cell::new(0));
             let clock = Arc::new(Mutex::new(0));
             let scheduled = Arc::new(Mutex::new(Vec::new()));
-            let mut playback = playback(&reads, &clock, &scheduled);
+            let (mut playback, source) = playback(&clock, &scheduled);
 
             let error = playback.play().unwrap_err();
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
-            assert_eq!(reads.get(), 0, "a synchronous call read the source");
+            assert_eq!(source.reads(), 0, "a synchronous call read the source");
             until_loaded(&mut playback, |playback| playback.play()).await;
 
             // The clock reading and media sample at the last seek, which the
@@ -1594,7 +1558,7 @@ mod tests {
                 assert_eq!(presentation.frame, Some(FrameIndex(frame)));
                 assert_eq!(picture.unwrap().planes[0].data, [frame as u8]);
             }
-            assert!(reads.get() > 0);
+            assert!(source.reads() > 0);
             assert!(!scheduled.lock().unwrap().is_empty());
         }
 
@@ -1602,10 +1566,9 @@ mod tests {
         /// paused where it was, so its retry schedules audio from the play
         /// position however far the output's clock has run in the meantime.
         async fn retried_play_schedules_from_the_play_position() {
-            let reads = Rc::new(Cell::new(0));
             let clock = Arc::new(Mutex::new(0));
             let scheduled = Arc::new(Mutex::new(Vec::new()));
-            let mut playback = playback(&reads, &clock, &scheduled);
+            let (mut playback, _) = playback(&clock, &scheduled);
             for (start, waited) in [(0, 2_400), (5 * SAMPLES_PER_FRAME, 7_000)] {
                 if start > 0 {
                     playback.pause().unwrap();
