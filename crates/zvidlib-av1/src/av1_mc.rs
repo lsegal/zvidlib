@@ -393,6 +393,52 @@ impl Default for McContext {
     }
 }
 
+/// Emits one of [`McContext`]'s public prediction methods. Single and
+/// compound prediction take the same block description and differ only in
+/// the sample type they write and the `InterRound1` rounding of the vertical
+/// pass, so both are written once here.
+macro_rules! predict_entry_point {
+    ($(#[$doc:meta])* $name:ident(dst: &mut [$sample:ty]), $round1:expr) => {
+        $(#[$doc])*
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            &mut self,
+            reference: RefPlane<'_>,
+            x: i32,
+            y: i32,
+            width: usize,
+            height: usize,
+            subpel_x: usize,
+            subpel_y: usize,
+            filter: InterpFilter,
+            dst: &mut [$sample],
+            dst_stride: usize,
+        ) {
+            self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
+            let taps = filter.taps(height, subpel_y);
+            self.finish(width, height, taps, $round1, dst, dst_stride);
+        }
+    };
+}
+
+/// Runs the `level` backend of a kernel, or its scalar reference for
+/// [`SimdLevel::Scalar`] and any level this target does not have.
+macro_rules! dispatch {
+    ($level:expr, [$avx2:path, $sse41:path, $neon:path, $scalar:path]($($arg:expr),* $(,)?)) => {
+        match $level {
+            // SAFETY: a `SimdLevel` other than `Scalar` reaches a kernel only
+            // once `SimdLevel::is_supported` has confirmed the host runs it.
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx2 => unsafe { $avx2($($arg),*) },
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Sse41 => unsafe { $sse41($($arg),*) },
+            #[cfg(target_arch = "aarch64")]
+            SimdLevel::Neon => unsafe { $neon($($arg),*) },
+            _ => $scalar($($arg),*),
+        }
+    };
+}
+
 impl McContext {
     /// Creates a context bound to the best backend this host supports.
     pub fn new() -> McContext {
@@ -421,59 +467,29 @@ impl McContext {
         self.level
     }
 
-    /// Predicts a `width` x `height` block into final 8-bit pixels.
-    ///
-    /// `x`/`y` are the block's full-pel position in `reference` (they may be
-    /// negative or extend past the plane; samples outside are edge-extended
-    /// exactly as the spec's clamped reference fetch requires), and
-    /// `subpel_x`/`subpel_y` are 1/16-pel phases in `0..16`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `dst` is too short for `height` rows of `dst_stride`, if a
-    /// sub-pel phase is out of range, or if the block is empty.
-    #[allow(clippy::too_many_arguments)]
-    pub fn predict_single(
-        &mut self,
-        reference: RefPlane<'_>,
-        x: i32,
-        y: i32,
-        width: usize,
-        height: usize,
-        subpel_x: usize,
-        subpel_y: usize,
-        filter: InterpFilter,
-        dst: &mut [u8],
-        dst_stride: usize,
-    ) {
-        self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
-        let taps = filter.taps(height, subpel_y);
-        self.finish(width, height, taps, INTER_ROUND1_SINGLE, dst, dst_stride);
+    predict_entry_point! {
+        /// Predicts a `width` x `height` block into final 8-bit pixels.
+        ///
+        /// `x`/`y` are the block's full-pel position in `reference` (they may be
+        /// negative or extend past the plane; samples outside are edge-extended
+        /// exactly as the spec's clamped reference fetch requires), and
+        /// `subpel_x`/`subpel_y` are 1/16-pel phases in `0..16`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `dst` is too short for `height` rows of `dst_stride`, if a
+        /// sub-pel phase is out of range, or if the block is empty.
+        predict_single(dst: &mut [u8]), INTER_ROUND1_SINGLE
     }
 
-    /// Predicts a `width` x `height` block into intermediate compound
-    /// samples at 16x pixel scale, ready for one of the blend kernels.
-    ///
-    /// # Panics
-    ///
-    /// Panics under the same conditions as [`McContext::predict_single`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn predict_compound(
-        &mut self,
-        reference: RefPlane<'_>,
-        x: i32,
-        y: i32,
-        width: usize,
-        height: usize,
-        subpel_x: usize,
-        subpel_y: usize,
-        filter: InterpFilter,
-        dst: &mut [i16],
-        dst_stride: usize,
-    ) {
-        self.prepare(reference, x, y, width, height, subpel_x, subpel_y, filter);
-        let taps = filter.taps(height, subpel_y);
-        self.finish(width, height, taps, INTER_ROUND1_COMPOUND, dst, dst_stride);
+    predict_entry_point! {
+        /// Predicts a `width` x `height` block into intermediate compound
+        /// samples at 16x pixel scale, ready for one of the blend kernels.
+        ///
+        /// # Panics
+        ///
+        /// Panics under the same conditions as [`McContext::predict_single`].
+        predict_compound(dst: &mut [i16]), INTER_ROUND1_COMPOUND
     }
 
     /// Runs the vertical pass of either prediction kind over the
@@ -682,21 +698,15 @@ fn blend_weighted(
         width,
         height,
     };
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::blend_weighted_avx2(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::blend_weighted_sse41(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::blend_weighted_neon(pred0, stride0, pred1, stride1, params, dst, dst_stride);
-        },
-        _ => blend_weighted_scalar(pred0, stride0, pred1, stride1, params, dst, dst_stride),
-    }
+    dispatch!(
+        level,
+        [
+            x86::blend_weighted_avx2,
+            x86::blend_weighted_sse41,
+            neon::blend_weighted_neon,
+            blend_weighted_scalar
+        ](pred0, stride0, pred1, stride1, params, dst, dst_stride)
+    );
 }
 
 /// Blends two compound predictions through a per-sample 0..=64 mask (spec
@@ -733,56 +743,14 @@ pub fn blend_mask(
     // `mask * pred0 + (64 - mask) * pred1` carries six extra fractional
     // bits on top of the compound scale.
     let shift = INTER_POST_ROUND + 6;
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::blend_mask_avx2(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::blend_mask_sse41(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::blend_mask_neon(
-                pred0,
-                stride0,
-                pred1,
-                stride1,
-                mask,
-                mask_stride,
-                width,
-                height,
-                shift,
-                dst,
-                dst_stride,
-            );
-        },
-        _ => blend_mask_scalar(
+    dispatch!(
+        level,
+        [
+            x86::blend_mask_avx2,
+            x86::blend_mask_sse41,
+            neon::blend_mask_neon,
+            blend_mask_scalar
+        ](
             pred0,
             stride0,
             pred1,
@@ -793,9 +761,9 @@ pub fn blend_mask(
             height,
             shift,
             dst,
-            dst_stride,
-        ),
-    }
+            dst_stride
+        )
+    );
 }
 
 /// Builds the difference-weighted compound mask (spec §7.11.3.12) from two
@@ -909,21 +877,15 @@ fn horizontal(
     taps: &[i16; 8],
     intermediate: &mut [i16],
 ) {
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::horizontal_avx2(window, window_stride, width, rows, taps, intermediate);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::horizontal_sse41(window, window_stride, width, rows, taps, intermediate);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::horizontal_neon(window, window_stride, width, rows, taps, intermediate);
-        },
-        _ => horizontal_scalar(window, window_stride, width, rows, taps, intermediate),
-    }
+    dispatch!(
+        level,
+        [
+            x86::horizontal_avx2,
+            x86::horizontal_sse41,
+            neon::horizontal_neon,
+            horizontal_scalar
+        ](window, window_stride, width, rows, taps, intermediate)
+    );
 }
 
 /// Vertical pass into `T` samples: final 8-bit pixels or 16x-scale compound
@@ -939,21 +901,15 @@ fn vertical<T: VerticalSample>(
     dst: &mut [T],
     dst_stride: usize,
 ) {
-    match level {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe {
-            x86::vertical_avx2(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Sse41 => unsafe {
-            x86::vertical_sse41(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe {
-            neon::vertical_neon(intermediate, width, height, taps, shift, dst, dst_stride);
-        },
-        _ => vertical_scalar(intermediate, width, height, taps, shift, dst, dst_stride),
-    }
+    dispatch!(
+        level,
+        [
+            x86::vertical_avx2,
+            x86::vertical_sse41,
+            neon::vertical_neon,
+            vertical_scalar
+        ](intermediate, width, height, taps, shift, dst, dst_stride)
+    );
 }
 
 /// Scalar reference for the horizontal pass. Every vectorized backend must

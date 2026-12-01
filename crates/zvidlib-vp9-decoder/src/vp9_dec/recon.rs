@@ -883,7 +883,7 @@ pub fn convolve_generic<P: Pixel>(
     stride: usize,
     w: usize,
     h: usize,
-    filter: ConvolveFilter<'_>,
+    params: ConvolveFilter<'_>,
     temp: &mut [P; 64 * 135],
     bit_depth: u8,
 ) {
@@ -894,7 +894,7 @@ pub fn convolve_generic<P: Pixel>(
         y_frac,
         y_step,
         average,
-    } = filter;
+    } = params;
     let max = (1i32 << bit_depth) - 1;
     #[inline]
     fn store<P: Pixel>(pixel: &mut P, value: P, average: bool) {

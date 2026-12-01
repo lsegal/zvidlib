@@ -849,6 +849,55 @@ mod x86 {
         tail(&mut dst[i..], &a[i..], &b[i..]);
     }
 
+    /// Defines a Candidate A kernel at `N` lanes over [`band_offset_row_staged`]: `$classify`
+    /// yields the bands and errors of `N` samples as two vectors, and `$store` writes a
+    /// vector to a staging buffer.
+    macro_rules! band_offset_staged_kernel {
+        ($(#[$attr:meta])* fn $name:ident<$n:literal> => $classify:ident, $store:ident) => {
+            $(#[$attr])*
+            pub(super) unsafe fn $name(here: &[i32], src: &[u8], stats: &mut BandStats) {
+                // SAFETY: the caller passes runs of equal length, and the lane width is
+                // enabled on this function.
+                unsafe {
+                    band_offset_row_staged::<$n>(here, src, stats, |here, src, bands, errs| {
+                        let (band, err) = $classify(here, src);
+                        $store(bands.as_mut_ptr().cast(), band);
+                        $store(errs.as_mut_ptr().cast(), err);
+                    });
+                }
+            }
+        };
+    }
+
+    /// Defines a once-per-CTB band-offset kernel that walks a rectangle's rows through
+    /// `$row` inside a single entry, so the rows share its `#[target_feature]`.
+    macro_rules! band_offset_rect_kernel {
+        ($(#[$attr:meta])* fn $name:ident => $row:ident) => {
+            $(#[$attr])*
+            pub(super) unsafe fn $name(
+                here: &[i32],
+                here_stride: usize,
+                src: &[u8],
+                src_stride: usize,
+                width: usize,
+                height: usize,
+                stats: &mut BandStats,
+            ) {
+                super::for_each_rect_row(
+                    here,
+                    here_stride,
+                    src,
+                    src_stride,
+                    width,
+                    height,
+                    // SAFETY: both rows are `width` samples long, and the kernel's
+                    // instruction set is enabled on this function.
+                    |recon, source| unsafe { $row(recon, source, stats) },
+                );
+            }
+        };
+    }
+
     /// Sum of the four `i32` lanes.
     #[inline]
     #[target_feature(enable = "sse4.1")]
@@ -1127,32 +1176,20 @@ mod x86 {
         }
     }
 
-    #[cfg(test)]
-    /// Candidate A on AVX2: classify eight samples in the vector unit, store
-    /// the indices and errors to staging buffers, then scatter the buffers with
-    /// a scalar loop.
-    ///
-    /// Not dispatched to: it is the control the dispatched
-    /// [`band_offset_row_avx2_lanes`] was chosen against, kept because the
-    /// choice between the two shapes is what the measurement below decides. It
-    /// is compiled and asserted bit-exact against the scalar reference so the
-    /// number it produces is a number for a kernel that would be correct to
-    /// land.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn band_offset_row_avx2_staged(
-        here: &[i32],
-        src: &[u8],
-        stats: &mut BandStats,
-    ) {
-        // SAFETY: the caller passes runs of equal length, and the lane width is enabled on
-        // this function.
-        unsafe {
-            band_offset_row_staged::<8>(here, src, stats, |here, src, bands, errs| {
-                let (band, err) = band_classify8_avx2(here, src);
-                _mm256_storeu_si256(bands.as_mut_ptr().cast(), band);
-                _mm256_storeu_si256(errs.as_mut_ptr().cast(), err);
-            });
-        }
+    band_offset_staged_kernel! {
+        #[cfg(test)]
+        /// Candidate A on AVX2: classify eight samples in the vector unit, store
+        /// the indices and errors to staging buffers, then scatter the buffers with
+        /// a scalar loop.
+        ///
+        /// Not dispatched to: it is the control the dispatched
+        /// [`band_offset_row_avx2_lanes`] was chosen against, kept because the
+        /// choice between the two shapes is what the measurement below decides. It
+        /// is compiled and asserted bit-exact against the scalar reference so the
+        /// number it produces is a number for a kernel that would be correct to
+        /// land.
+        #[target_feature(enable = "avx2")]
+        fn band_offset_row_avx2_staged<8> => band_classify8_avx2, _mm256_storeu_si256
     }
 
     /// Candidate B on AVX2: classify eight samples in the vector unit, then
@@ -1201,60 +1238,24 @@ mod x86 {
         }
     }
 
-    #[cfg(test)]
-    /// One CTB of [`band_offset_row_avx2_lanes`] under a single
-    /// `#[target_feature]` entry.
-    ///
-    /// This is the once-per-CTB call shape #382 tested the call-overhead
-    /// explanation with: the rows are walked inside the vector entry, so a
-    /// 16x16 luma CTB pays one non-inlinable call instead of sixteen. See
-    /// [`super::band_offset_rect`] for what that bought.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn band_offset_rect_avx2(
-        here: &[i32],
-        here_stride: usize,
-        src: &[u8],
-        src_stride: usize,
-        width: usize,
-        height: usize,
-        stats: &mut BandStats,
-    ) {
-        super::for_each_rect_row(
-            here,
-            here_stride,
-            src,
-            src_stride,
-            width,
-            height,
-            // SAFETY: both rows are `width` samples long, and the kernel's instruction set is
-            // enabled on this function.
-            |recon, source| unsafe { band_offset_row_avx2_lanes(recon, source, stats) },
-        );
+    band_offset_rect_kernel! {
+        #[cfg(test)]
+        /// One CTB of [`band_offset_row_avx2_lanes`] under a single
+        /// `#[target_feature]` entry.
+        ///
+        /// This is the once-per-CTB call shape #382 tested the call-overhead
+        /// explanation with: the rows are walked inside the vector entry, so a
+        /// 16x16 luma CTB pays one non-inlinable call instead of sixteen. See
+        /// [`super::band_offset_rect`] for what that bought.
+        #[target_feature(enable = "avx2")]
+        fn band_offset_rect_avx2 => band_offset_row_avx2_lanes
     }
 
-    #[cfg(test)]
-    /// [`band_offset_rect_avx2`] at four lanes.
-    #[target_feature(enable = "sse4.1")]
-    pub(super) unsafe fn band_offset_rect_sse41(
-        here: &[i32],
-        here_stride: usize,
-        src: &[u8],
-        src_stride: usize,
-        width: usize,
-        height: usize,
-        stats: &mut BandStats,
-    ) {
-        super::for_each_rect_row(
-            here,
-            here_stride,
-            src,
-            src_stride,
-            width,
-            height,
-            // SAFETY: both rows are `width` samples long, and the kernel's instruction set is
-            // enabled on this function.
-            |recon, source| unsafe { band_offset_row_sse41_lanes(recon, source, stats) },
-        );
+    band_offset_rect_kernel! {
+        #[cfg(test)]
+        /// [`band_offset_rect_avx2`] at four lanes.
+        #[target_feature(enable = "sse4.1")]
+        fn band_offset_rect_sse41 => band_offset_row_sse41_lanes
     }
 
     /// Candidate C on AVX2: one CTB classified in the vector unit and scattered
@@ -1575,30 +1576,18 @@ mod x86 {
         }
     }
 
-    #[cfg(test)]
-    /// Candidate A at sixteen lanes: AVX-512 classification into staging
-    /// buffers, then the same scalar scatter the narrower staged candidates
-    /// use. Not dispatched to.
-    ///
-    /// This is the control for [`band_offset_row_avx512_conflict`]: it widens
-    /// the classification without touching the scatter, so the difference
-    /// between the two is the conflict resolution rather than the vector
-    /// width.
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn band_offset_row_avx512_staged(
-        here: &[i32],
-        src: &[u8],
-        stats: &mut BandStats,
-    ) {
-        // SAFETY: the caller passes runs of equal length, and the lane width is enabled on
-        // this function.
-        unsafe {
-            band_offset_row_staged::<16>(here, src, stats, |here, src, bands, errs| {
-                let (band, err) = band_classify16_avx512(here, src);
-                _mm512_storeu_si512(bands.as_mut_ptr().cast(), band);
-                _mm512_storeu_si512(errs.as_mut_ptr().cast(), err);
-            });
-        }
+    band_offset_staged_kernel! {
+        #[cfg(test)]
+        /// Candidate A at sixteen lanes: AVX-512 classification into staging
+        /// buffers, then the same scalar scatter the narrower staged candidates
+        /// use. Not dispatched to.
+        ///
+        /// This is the control for [`band_offset_row_avx512_conflict`]: it widens
+        /// the classification without touching the scatter, so the difference
+        /// between the two is the conflict resolution rather than the vector
+        /// width.
+        #[target_feature(enable = "avx512f")]
+        fn band_offset_row_avx512_staged<16> => band_classify16_avx512, _mm512_storeu_si512
     }
 
     #[cfg(test)]
@@ -1708,24 +1697,12 @@ mod x86 {
         }
     }
 
-    #[cfg(test)]
-    /// Candidate A at four lanes: SSE4.1 classification into staging buffers,
-    /// then a scalar scatter. Not dispatched to.
-    #[target_feature(enable = "sse4.1")]
-    pub(super) unsafe fn band_offset_row_sse41_staged(
-        here: &[i32],
-        src: &[u8],
-        stats: &mut BandStats,
-    ) {
-        // SAFETY: the caller passes runs of equal length, and the lane width is enabled on
-        // this function.
-        unsafe {
-            band_offset_row_staged::<4>(here, src, stats, |here, src, bands, errs| {
-                let (band, err) = band_classify4_sse41(here, src);
-                _mm_storeu_si128(bands.as_mut_ptr().cast(), band);
-                _mm_storeu_si128(errs.as_mut_ptr().cast(), err);
-            });
-        }
+    band_offset_staged_kernel! {
+        #[cfg(test)]
+        /// Candidate A at four lanes: SSE4.1 classification into staging buffers,
+        /// then a scalar scatter. Not dispatched to.
+        #[target_feature(enable = "sse4.1")]
+        fn band_offset_row_sse41_staged<4> => band_classify4_sse41, _mm_storeu_si128
     }
 
     /// Candidate B at four lanes: the SSE4.1 classification scattered straight

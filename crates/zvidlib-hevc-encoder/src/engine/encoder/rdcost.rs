@@ -442,6 +442,32 @@ pub(super) fn sum_tiles<const N: usize>(
     sum
 }
 
+/// Defines a [`MetricKernel`] that sums the SATD `$tile` computes for one 8x8 tile, given
+/// pointers to its top-left samples, over every tile of a block. The callers' bounds checks
+/// (see [`dispatch_metric`]) cover every tile [`sum_tiles`] yields.
+macro_rules! satd_8x8_tiles_kernel {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident => $tile:ident) => {
+        $(#[$attr])*
+        $vis unsafe fn $name(
+            src: &[u8],
+            src_stride: usize,
+            pred: &[u8],
+            pred_stride: usize,
+            w: usize,
+            h: usize,
+        ) -> u32 {
+            super::sum_tiles::<8>(src_stride, pred_stride, w, h, |s, p| {
+                // SAFETY: the caller bounds-checked the whole block, so every tile offset
+                // `sum_tiles` yields stays inside both planes, and the kernel's instruction set
+                // is available wherever this function may be called.
+                unsafe {
+                    $tile(src.as_ptr().add(s), src_stride, pred.as_ptr().add(p), pred_stride)
+                }
+            })
+        }
+    };
+}
+
 fn satd_8x8_tiles_scalar(
     src: &[u8],
     src_stride: usize,
@@ -468,39 +494,53 @@ fn satd_4x4_tiles_scalar(
     })
 }
 
-/// The 8-point Hadamard butterfly over eight values combined with `$add` and `$sub`, which may
-/// be scalar operations or lane-wise vector intrinsics. Every SATD path runs this exact
-/// pairing, which is what keeps the vectorized sums bit-identical to the scalar reference.
-macro_rules! hadamard8_butterfly {
-    ($add:expr, $sub:expr, $v:expr) => {{
+/// The three-stage, eight-wide butterfly network shared by the 8-point Hadamard transform and
+/// the x86 unpack transpose. Each stage pairs neighbors `(0, 1)`, `(2, 3)`, `(4, 5)`, `(6, 7)`
+/// and combines every pair with both of that stage's operations, which may be scalar
+/// operations or lane-wise vector intrinsics.
+macro_rules! butterfly8 {
+    ($v:expr, $a1:expr, $b1:expr, $a2:expr, $b2:expr, $a3:expr, $b3:expr) => {{
         let v = $v;
-        let a0 = $add(v[0], v[1]);
-        let a1 = $add(v[2], v[3]);
-        let a2 = $add(v[4], v[5]);
-        let a3 = $add(v[6], v[7]);
-        let a4 = $sub(v[0], v[1]);
-        let a5 = $sub(v[2], v[3]);
-        let a6 = $sub(v[4], v[5]);
-        let a7 = $sub(v[6], v[7]);
-        let b0 = $add(a0, a1);
-        let b1 = $add(a2, a3);
-        let b2 = $sub(a0, a1);
-        let b3 = $sub(a2, a3);
-        let b4 = $add(a4, a5);
-        let b5 = $add(a6, a7);
-        let b6 = $sub(a4, a5);
-        let b7 = $sub(a6, a7);
+        let a = [
+            $a1(v[0], v[1]),
+            $a1(v[2], v[3]),
+            $a1(v[4], v[5]),
+            $a1(v[6], v[7]),
+            $b1(v[0], v[1]),
+            $b1(v[2], v[3]),
+            $b1(v[4], v[5]),
+            $b1(v[6], v[7]),
+        ];
+        let b = [
+            $a2(a[0], a[1]),
+            $a2(a[2], a[3]),
+            $b2(a[0], a[1]),
+            $b2(a[2], a[3]),
+            $a2(a[4], a[5]),
+            $a2(a[6], a[7]),
+            $b2(a[4], a[5]),
+            $b2(a[6], a[7]),
+        ];
         [
-            $add(b0, b1),
-            $add(b2, b3),
-            $add(b4, b5),
-            $add(b6, b7),
-            $sub(b0, b1),
-            $sub(b2, b3),
-            $sub(b4, b5),
-            $sub(b6, b7),
+            $a3(b[0], b[1]),
+            $a3(b[2], b[3]),
+            $a3(b[4], b[5]),
+            $a3(b[6], b[7]),
+            $b3(b[0], b[1]),
+            $b3(b[2], b[3]),
+            $b3(b[4], b[5]),
+            $b3(b[6], b[7]),
         ]
     }};
+}
+
+/// The 8-point Hadamard butterfly over eight values combined with `$add` and `$sub`. Every
+/// SATD path runs this exact pairing, which is what keeps the vectorized sums bit-identical
+/// to the scalar reference.
+macro_rules! hadamard8_butterfly {
+    ($add:expr, $sub:expr, $v:expr) => {
+        butterfly8!($v, $add, $sub, $add, $sub, $add, $sub)
+    };
 }
 
 /// In-place 4-point Hadamard butterfly, the same pairing the vectorized paths use.
@@ -796,35 +836,14 @@ mod x86 {
     /// Transposes an 8x8 `i16` matrix held one row per vector with the three rounds of
     /// unpacks x86 provides at 16-, 32- and 64-bit granularity. Every unpack is lane-local, so
     /// on 256-bit vectors this transposes each 128-bit half independently.
+    ///
+    /// The unpack transpose is the same pairing network as the Hadamard butterfly, with the
+    /// low and high unpacks in place of the sum and difference; only the order the last stage
+    /// yields its rows in differs, so the result is reordered rather than recomputed.
     macro_rules! transpose8_unpack {
         ($r:expr, $lo16:ident, $hi16:ident, $lo32:ident, $hi32:ident, $lo64:ident, $hi64:ident) => {{
-            let r = $r;
-            let a0 = $lo16(r[0], r[1]);
-            let a1 = $lo16(r[2], r[3]);
-            let a2 = $lo16(r[4], r[5]);
-            let a3 = $lo16(r[6], r[7]);
-            let a4 = $hi16(r[0], r[1]);
-            let a5 = $hi16(r[2], r[3]);
-            let a6 = $hi16(r[4], r[5]);
-            let a7 = $hi16(r[6], r[7]);
-            let b0 = $lo32(a0, a1);
-            let b1 = $hi32(a0, a1);
-            let b2 = $lo32(a2, a3);
-            let b3 = $hi32(a2, a3);
-            let b4 = $lo32(a4, a5);
-            let b5 = $hi32(a4, a5);
-            let b6 = $lo32(a6, a7);
-            let b7 = $hi32(a6, a7);
-            [
-                $lo64(b0, b2),
-                $hi64(b0, b2),
-                $lo64(b1, b3),
-                $hi64(b1, b3),
-                $lo64(b4, b6),
-                $hi64(b4, b6),
-                $lo64(b5, b7),
-                $hi64(b5, b7),
-            ]
+            let h = butterfly8!($r, $lo16, $hi16, $lo32, $hi32, $lo64, $hi64);
+            [h[0], h[4], h[1], h[5], h[2], h[6], h[3], h[7]]
         }};
     }
 
@@ -874,27 +893,10 @@ mod x86 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    pub(super) unsafe fn satd_sse41(
-        src: &[u8],
-        src_stride: usize,
-        pred: &[u8],
-        pred_stride: usize,
-        w: usize,
-        h: usize,
-    ) -> u32 {
-        super::sum_tiles::<8>(src_stride, pred_stride, w, h, |s, p| {
-            // SAFETY: the caller bounds-checked the whole block, so every tile offset
-            // `sum_tiles` yields stays inside both planes; SSE4.1 is enabled on this function.
-            unsafe {
-                satd_8x8_sse41(
-                    src.as_ptr().add(s),
-                    src_stride,
-                    pred.as_ptr().add(p),
-                    pred_stride,
-                )
-            }
-        })
+    satd_8x8_tiles_kernel! {
+        /// SSE4.1 SATD: every 8x8 tile through `satd_8x8_sse41`.
+        #[target_feature(enable = "sse4.1")]
+        pub(super) fn satd_sse41 => satd_8x8_sse41
     }
 
     /// AVX2 SATD over two horizontally adjacent 8x8 tiles at once. Every shuffle below is
@@ -1076,26 +1078,9 @@ mod neon {
         }
     }
 
-    pub(super) unsafe fn satd_8x8_tiles(
-        src: &[u8],
-        src_stride: usize,
-        pred: &[u8],
-        pred_stride: usize,
-        w: usize,
-        h: usize,
-    ) -> u32 {
-        super::sum_tiles::<8>(src_stride, pred_stride, w, h, |s, p| {
-            // SAFETY: the caller bounds-checked the whole block, so every tile offset
-            // `sum_tiles` yields stays inside both planes.
-            unsafe {
-                satd_8x8(
-                    src.as_ptr().add(s),
-                    src_stride,
-                    pred.as_ptr().add(p),
-                    pred_stride,
-                )
-            }
-        })
+    satd_8x8_tiles_kernel! {
+        /// NEON SATD: every 8x8 tile through `satd_8x8`.
+        pub(super) fn satd_8x8_tiles => satd_8x8
     }
 }
 
