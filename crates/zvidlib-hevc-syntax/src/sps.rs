@@ -136,6 +136,7 @@
 //!   shared [`crate::scaling_list`] module.
 
 use crate::bitreader::{BitReader, BitReaderError};
+use crate::param_common::ExtensionPresence;
 use crate::scaling_list::{ScalingListData, ScalingListError};
 use crate::vps::{HEVC_MAX_SUB_LAYERS, ProfileTierLevel, SubLayerOrderingInfo, VpsError};
 use crate::vui::{VuiError, VuiParameters};
@@ -658,47 +659,35 @@ pub struct SpsExtensionFlags {
 }
 
 impl SpsExtensionFlags {
+    fn presence(&self) -> ExtensionPresence {
+        ExtensionPresence {
+            range: self.sps_range_extension_flag,
+            multilayer: self.sps_multilayer_extension_flag,
+            three_d: self.sps_3d_extension_flag,
+            scc: self.sps_scc_extension_flag,
+            extension_4bits: self.sps_extension_4bits,
+        }
+    }
+
     /// True when at least one of the four extension flags is set or
     /// `sps_extension_4bits` is non-zero — i.e. when at least one
     /// downstream extension body follows in the bit stream and the
     /// SPS therefore carries an opaque tail starting at the first
     /// body's bit position.
     pub fn has_body(&self) -> bool {
-        let any_flag = [
-            self.sps_range_extension_flag,
-            self.sps_multilayer_extension_flag,
-            self.sps_3d_extension_flag,
-            self.sps_scc_extension_flag,
-        ]
-        .contains(&true);
-        any_flag || self.sps_extension_4bits != 0
+        self.presence().has_body()
     }
 
     /// True when the `sps_scc_extension()` body can be decoded in
-    /// place — it is signaled and no still-opaque body
-    /// (`sps_multilayer_extension()` / `sps_3d_extension()`) precedes
-    /// it in the bit stream. When a multilayer / 3D body precedes it,
-    /// the SCC body stays inside the opaque tail.
+    /// place; see [`ExtensionPresence::scc_decodable_in_place`].
     fn scc_decodable_in_place(&self) -> bool {
-        self.sps_scc_extension_flag
-            && !self.sps_multilayer_extension_flag
-            && !self.sps_3d_extension_flag
+        self.presence().scc_decodable_in_place()
     }
 
-    /// True when an extension body still follows the (range +
-    /// optionally SCC) bodies decoded in place — i.e. a multilayer /
-    /// 3D body, the `sps_extension_data_flag` while-loop, or an
-    /// SCC body whose multilayer/3D predecessor kept it opaque.
+    /// True when an extension body still follows the bodies decoded in
+    /// place; see [`ExtensionPresence::has_opaque_body_after_decoded`].
     fn has_opaque_body_after_decoded(&self) -> bool {
-        if self.sps_multilayer_extension_flag || self.sps_3d_extension_flag {
-            // The first un-decoded body is the multilayer / 3D one;
-            // everything from there (incl. any SCC body) is opaque.
-            return true;
-        }
-        // No multilayer / 3D body: SCC (if present) was decoded in
-        // place, so only the sps_extension_data_flag while-loop may
-        // remain.
-        self.sps_extension_4bits != 0
+        self.presence().has_opaque_body_after_decoded()
     }
 }
 

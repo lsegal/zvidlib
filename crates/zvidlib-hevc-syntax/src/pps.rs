@@ -112,6 +112,7 @@
 //! * `pps_beta_offset_div2` / `pps_tc_offset_div2` range −6..=6.
 
 use crate::bitreader::{BitReader, BitReaderError};
+use crate::param_common::{ExtensionPresence, read_deblocking_offsets};
 use crate::scaling_list::{ScalingListData, ScalingListError};
 use crate::sps::OpaqueTail;
 
@@ -196,6 +197,20 @@ pub struct TileInfo {
     pub row_height_minus1: Vec<u32>,
 }
 
+impl TileInfo {
+    /// The §7.4.3.3.1 single-tile layout inferred when
+    /// `tiles_enabled_flag == 0`: one column, one row, uniform spacing.
+    pub fn single_tile() -> Self {
+        Self {
+            num_tile_columns_minus1: 0,
+            num_tile_rows_minus1: 0,
+            uniform_spacing_flag: true,
+            column_width_minus1: Vec::new(),
+            row_height_minus1: Vec::new(),
+        }
+    }
+}
+
 /// Deblocking-filter-control block per §7.3.2.3.1
 /// (`deblocking_filter_control_present_flag == 1`).
 ///
@@ -259,47 +274,35 @@ pub struct PpsExtensionFlags {
 }
 
 impl PpsExtensionFlags {
+    fn presence(&self) -> ExtensionPresence {
+        ExtensionPresence {
+            range: self.pps_range_extension_flag,
+            multilayer: self.pps_multilayer_extension_flag,
+            three_d: self.pps_3d_extension_flag,
+            scc: self.pps_scc_extension_flag,
+            extension_4bits: self.pps_extension_4bits,
+        }
+    }
+
     /// True when at least one of the four extension flags is set or
     /// `pps_extension_4bits` is non-zero — i.e. when at least one
     /// downstream extension body follows in the bit stream and the
     /// PPS therefore carries an opaque tail starting at the first
     /// body's bit position.
     pub fn has_body(&self) -> bool {
-        let any_flag = [
-            self.pps_range_extension_flag,
-            self.pps_multilayer_extension_flag,
-            self.pps_3d_extension_flag,
-            self.pps_scc_extension_flag,
-        ]
-        .contains(&true);
-        any_flag || self.pps_extension_4bits != 0
+        self.presence().has_body()
     }
 
     /// True when the `pps_scc_extension()` body can be decoded in
-    /// place — it is signaled and no still-opaque body
-    /// (`pps_multilayer_extension()` / `pps_3d_extension()`) precedes it
-    /// in the bit stream. When a multilayer / 3D body precedes it, the
-    /// SCC body stays inside the opaque tail.
+    /// place; see [`ExtensionPresence::scc_decodable_in_place`].
     fn scc_decodable_in_place(&self) -> bool {
-        self.pps_scc_extension_flag
-            && !self.pps_multilayer_extension_flag
-            && !self.pps_3d_extension_flag
+        self.presence().scc_decodable_in_place()
     }
 
-    /// True when an extension body still follows the (range + optionally
-    /// SCC) bodies decoded in place — i.e. a multilayer / 3D body, the
-    /// `pps_extension_data_flag` while-loop, or an SCC body whose
-    /// multilayer / 3D predecessor kept it opaque.
+    /// True when an extension body still follows the bodies decoded in
+    /// place; see [`ExtensionPresence::has_opaque_body_after_decoded`].
     fn has_opaque_body_after_decoded(&self) -> bool {
-        if self.pps_multilayer_extension_flag || self.pps_3d_extension_flag {
-            // The first un-decoded body is the multilayer / 3D one;
-            // everything from there (incl. any SCC body) is opaque.
-            return true;
-        }
-        // No multilayer / 3D body: SCC (if present) was decoded in
-        // place, so only the pps_extension_data_flag while-loop may
-        // remain.
-        self.pps_extension_4bits != 0
+        self.presence().has_opaque_body_after_decoded()
     }
 }
 
@@ -865,16 +868,7 @@ impl PicParameterSet {
         } else {
             // §7.4.3.3.1 inference: one column, one row, uniform
             // spacing, loop filtering across tiles enabled.
-            (
-                TileInfo {
-                    num_tile_columns_minus1: 0,
-                    num_tile_rows_minus1: 0,
-                    uniform_spacing_flag: true,
-                    column_width_minus1: Vec::new(),
-                    row_height_minus1: Vec::new(),
-                },
-                true,
-            )
+            (TileInfo::single_tile(), true)
         };
 
         let pps_loop_filter_across_slices_enabled_flag = br.u1()? != 0;
@@ -883,27 +877,14 @@ impl PicParameterSet {
         let deblocking = if deblocking_filter_control_present_flag {
             let override_enabled_flag = br.u1()? != 0;
             let disabled_flag = br.u1()? != 0;
-            let (beta_offset_div2, tc_offset_div2) = if !disabled_flag {
-                let beta = br.se()?;
-                if !(-6..=6).contains(&beta) {
-                    return Err(PpsError::ValueOutOfRange {
-                        field: "pps_beta_offset_div2",
-                        got: beta as i64,
-                    });
-                }
-                let tc = br.se()?;
-                if !(-6..=6).contains(&tc) {
-                    return Err(PpsError::ValueOutOfRange {
-                        field: "pps_tc_offset_div2",
-                        got: tc as i64,
-                    });
-                }
-                (beta as i8, tc as i8)
-            } else {
-                // §7.4.3.3.1: beta/tc offsets inferred to 0 when the
-                // deblocking filter is disabled at PPS level.
-                (0, 0)
-            };
+            // §7.4.3.3.1: beta/tc offsets inferred to 0 when the
+            // deblocking filter is disabled at PPS level.
+            let (beta_offset_div2, tc_offset_div2) = read_deblocking_offsets(
+                br,
+                disabled_flag,
+                ["pps_beta_offset_div2", "pps_tc_offset_div2"],
+                |field, got| PpsError::ValueOutOfRange { field, got },
+            )?;
             DeblockingFilterControl {
                 override_enabled_flag,
                 disabled_flag,

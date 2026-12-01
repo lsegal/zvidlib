@@ -3103,19 +3103,9 @@ mod tests {
         // An output stream indexes no samples to restart at.
         let options = WasmCreateOptions::new(None).unwrap();
         let output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
             video_timescale: 0,
             video_frame_duration: 0,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
+            ..browser_output(&options)
         };
         let error = JsFuture::from(output.video(0).unwrap().random_access_points(None))
             .await
@@ -3286,19 +3276,9 @@ mod tests {
     async fn output_blob_owns_encoded_bytes() {
         let options = WasmCreateOptions::new(None).unwrap();
         let mut output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
             video_timescale: 0,
             video_frame_duration: 0,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
+            ..browser_output(&options)
         };
         let chunk = Uint8Array::from(&[9_u8, 8, 7][..]);
         output.write_encoded_chunk(chunk.clone()).unwrap();
@@ -3315,21 +3295,7 @@ mod tests {
             return;
         }
         let options = WasmCreateOptions::new(None).unwrap();
-        let output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
-        };
+        let output = browser_output(&options);
         let video = output.video(0).unwrap();
         let pixels = owned_u8_array(&[128_u8; 4 * 4 * 4]);
         let frame = WasmVideoFrame::rgba(4, 4, pixels).unwrap();
@@ -3362,21 +3328,7 @@ mod tests {
             return;
         }
         let options = WasmCreateOptions::new(None).unwrap();
-        let mut output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
-        };
+        let mut output = browser_output(&options);
         assert!(
             output
                 .set_cover_art(
@@ -3435,21 +3387,7 @@ mod tests {
             .collect();
         for cover_frame in [JsValue::from(1), JsValue::NULL] {
             options.set_cover_frame(cover_frame.clone()).unwrap();
-            let mut output = WasmMediaOutput {
-                bytes: Vec::new(),
-                mime_type: options.mime_type.clone(),
-                container: options.container,
-                max_output_bytes: options.max_output_bytes,
-                state: Rc::new(Cell::new(false)),
-                timeline: None,
-                video_timescale: 30,
-                video_frame_duration: 1,
-                video_codec: Codec::Av1,
-                browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-                browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-                cover_art: None,
-                cover_source: options.cover_source,
-            };
+            let mut output = browser_output(&options);
             let video = output.video(0).unwrap();
             for (index, frame) in frames.iter().enumerate() {
                 JsFuture::from(video.put(BigInt::from(index as u64).into(), frame, None))
@@ -3897,21 +3835,7 @@ mod tests {
             return;
         }
         let options = WasmCreateOptions::new(None).unwrap();
-        let output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
-        };
+        let output = browser_output(&options);
 
         let video = output.video(0).unwrap();
         let pixels = owned_u8_array(&[128_u8; 4 * 4 * 4]);
@@ -3984,21 +3908,7 @@ mod tests {
             return;
         }
         let options = WasmCreateOptions::new(None).unwrap();
-        let output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
-        };
+        let output = browser_output(&options);
         let track0 = output.video(0).unwrap();
         let track1 = output.video(1).unwrap();
         let pixels = owned_u8_array(&[128_u8; 4 * 4 * 4]);
@@ -4040,21 +3950,7 @@ mod tests {
             return;
         }
         let options = WasmCreateOptions::new(None).unwrap();
-        let output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
-        };
+        let output = browser_output(&options);
         let video = output.video(0).unwrap();
         // 4x4 luma plus two 2x2 chroma planes, concatenated: Y, then U, then V.
         let pixels = owned_u8_array(&[128_u8; 4 * 4 + 2 * 2 + 2 * 2]);
@@ -4113,6 +4009,8 @@ mod tests {
         assert_eq!(names, ["mp4", "webm"]);
     }
 
+    /// A browser-encoding output with the container, codecs, size limit and
+    /// cover source `options` name, timed at 30 frames per second.
     fn browser_output(options: &WasmCreateOptions) -> WasmMediaOutput {
         WasmMediaOutput {
             bytes: Vec::new(),
@@ -4461,19 +4359,8 @@ mod tests {
         }
         let options = WasmCreateOptions::new(None).unwrap();
         let mut output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type,
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
             browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Opus))),
-            cover_art: None,
-            cover_source: CoverSource::default(),
+            ..browser_output(&options)
         };
         const FRAMES_PER_BUFFER: u64 = 4_800;
         const BUFFERS: u64 = 5;
@@ -4657,21 +4544,7 @@ mod tests {
     /// Encodes `seconds` of a 48 kHz stereo tone through a browser output's
     /// track 0 and returns the finished file and the PCM that was put.
     async fn browser_audio_output(options: WasmCreateOptions) -> (Vec<u8>, Vec<f32>) {
-        let mut output = WasmMediaOutput {
-            bytes: Vec::new(),
-            mime_type: options.mime_type.clone(),
-            container: options.container,
-            max_output_bytes: options.max_output_bytes,
-            state: Rc::new(Cell::new(false)),
-            timeline: None,
-            video_timescale: 30,
-            video_frame_duration: 1,
-            video_codec: Codec::Av1,
-            browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(options.audio_codec))),
-            cover_art: None,
-            cover_source: options.cover_source,
-        };
+        let mut output = browser_output(&options);
         const FRAMES_PER_BUFFER: u64 = 4_800;
         const BUFFERS: u64 = 10;
         let input: Vec<f32> = (0..FRAMES_PER_BUFFER * BUFFERS)

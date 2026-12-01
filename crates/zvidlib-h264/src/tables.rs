@@ -13,30 +13,21 @@ pub(crate) const ZIGZAG8: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// The position of each 4x4 luma block (in decoding order, Figure 6-10) in
-/// 4x4-block units: (x, y).
-pub(crate) const BLK_XY: [(u8, u8); 16] = [
-    (0, 0),
-    (1, 0),
-    (0, 1),
-    (1, 1),
-    (2, 0),
-    (3, 0),
-    (2, 1),
-    (3, 1),
-    (0, 2),
-    (1, 2),
-    (0, 3),
-    (1, 3),
-    (2, 2),
-    (3, 2),
-    (2, 3),
-    (3, 3),
-];
-
 /// The decoding-order index of the 4x4 luma block at (x, y) in 4x4 units,
 /// indexed `[y * 4 + x]`.
 pub(crate) const BLK_INDEX: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
+/// The position of each 4x4 luma block (in decoding order, Figure 6-10) in
+/// 4x4-block units: (x, y). The inverse of [`BLK_INDEX`].
+pub(crate) const BLK_XY: [(u8, u8); 16] = {
+    let mut xy = [(0, 0); 16];
+    let mut raster = 0;
+    while raster < 16 {
+        xy[BLK_INDEX[raster] as usize] = ((raster % 4) as u8, (raster / 4) as u8);
+        raster += 1;
+    }
+    xy
+};
 
 /// `normAdjust4x4` (8-315): `v[m][class]`, with class 0 for both
 /// coordinates even, 1 for one odd and 2 for both odd.

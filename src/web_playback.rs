@@ -751,6 +751,41 @@ impl PrefetchVideoSource for WebCodecsVideoSource {
     }
 }
 
+/// Implements [`PlaybackVideoSource`] and [`PrefetchVideoSource`] for a
+/// two-variant enum by forwarding every call to whichever source it holds.
+macro_rules! forward_video_source {
+    ($name:ident { $first:ident, $second:ident }) => {
+        impl PlaybackVideoSource for $name {
+            fn get_exact(
+                &mut self,
+                frame: FrameIndex,
+                cancellation: &CancellationToken,
+            ) -> Result<VideoFrame> {
+                match self {
+                    Self::$first(source) => source.get_exact(frame, cancellation),
+                    Self::$second(source) => source.get_exact(frame, cancellation),
+                }
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                match self {
+                    Self::$first(source) => source.reset(),
+                    Self::$second(source) => source.reset(),
+                }
+            }
+        }
+
+        impl PrefetchVideoSource for $name {
+            fn prefetch(&mut self, frame: FrameIndex) -> IoFuture<'_, ()> {
+                match self {
+                    Self::$first(source) => source.prefetch(frame),
+                    Self::$second(source) => source.prefetch(frame),
+                }
+            }
+        }
+    };
+}
+
 /// On-demand video, decoded through `WebCodecs` when the browser supports the
 /// track and on the crate's software decoder otherwise.
 pub(crate) enum BrowserVideoSource {
@@ -758,34 +793,10 @@ pub(crate) enum BrowserVideoSource {
     Software(OnDemandVideoSource<RangeSource>),
 }
 
-impl PlaybackVideoSource for BrowserVideoSource {
-    fn get_exact(
-        &mut self,
-        frame: FrameIndex,
-        cancellation: &CancellationToken,
-    ) -> Result<VideoFrame> {
-        match self {
-            Self::WebCodecs(source) => source.get_exact(frame, cancellation),
-            Self::Software(source) => source.get_exact(frame, cancellation),
-        }
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::WebCodecs(source) => source.reset(),
-            Self::Software(source) => source.reset(),
-        }
-    }
-}
-
-impl PrefetchVideoSource for BrowserVideoSource {
-    fn prefetch(&mut self, frame: FrameIndex) -> IoFuture<'_, ()> {
-        match self {
-            Self::WebCodecs(source) => source.prefetch(frame),
-            Self::Software(source) => source.prefetch(frame),
-        }
-    }
-}
+forward_video_source!(BrowserVideoSource {
+    WebCodecs,
+    Software
+});
 
 /// A playback's video: the whole track's, or a cued WebM's, decoded a span at
 /// a time.
@@ -794,34 +805,7 @@ pub(crate) enum PlaybackVideo {
     Cued(Box<CuedVideoSource<PageSource, BrowserVideoSource>>),
 }
 
-impl PlaybackVideoSource for PlaybackVideo {
-    fn get_exact(
-        &mut self,
-        frame: FrameIndex,
-        cancellation: &CancellationToken,
-    ) -> Result<VideoFrame> {
-        match self {
-            Self::Whole(source) => source.get_exact(frame, cancellation),
-            Self::Cued(source) => source.get_exact(frame, cancellation),
-        }
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::Whole(source) => source.reset(),
-            Self::Cued(source) => source.reset(),
-        }
-    }
-}
-
-impl PrefetchVideoSource for PlaybackVideo {
-    fn prefetch(&mut self, frame: FrameIndex) -> IoFuture<'_, ()> {
-        match self {
-            Self::Whole(source) => source.prefetch(frame),
-            Self::Cued(source) => source.prefetch(frame),
-        }
-    }
-}
+forward_video_source!(PlaybackVideo { Whole, Cued });
 
 /// What a playback's audio comes from: the input's audio track, or silence
 /// when it has none.

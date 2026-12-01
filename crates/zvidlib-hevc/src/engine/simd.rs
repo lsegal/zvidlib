@@ -1939,161 +1939,82 @@ pub(crate) mod in_loop {
         use super::Ops;
         use core::arch::x86_64::*;
 
+        /// Implements [`Ops`] for a single-register `i32` vector newtype by
+        /// mapping each operation onto its x86 intrinsic under `$feat`.
+        macro_rules! impl_ops {
+            (
+                $ty:ident, $feat:literal, $lanes:expr,
+                splat: $splat:ident, load: $load:ident, store: $store:ident,
+                add: $add:ident, sub: $sub:ident, min: $min:ident, max: $max:ident,
+                and: $and:ident, or: $or:ident, andnot: $andnot:ident,
+                cmpgt: $cmpgt:ident, cmpeq: $cmpeq:ident, sra: $sra:ident, sll: $sll:ident $(,)?
+            ) => {
+                impl Ops for $ty {
+                    const LANES: usize = $lanes;
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn splat(v: i32) -> Self {
+                        $ty($splat(v))
+                    }
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn load(src: *const i32) -> Self {
+                        unsafe { $ty($load(src.cast())) }
+                    }
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn store(self, dst: *mut i32) {
+                        unsafe { $store(dst.cast(), self.0) }
+                    }
+                    impl_ops!(@bin $ty, $feat, add $add, sub $sub, min $min, max $max,
+                        and $and, or $or, andnot $andnot, cmpgt $cmpgt, cmpeq $cmpeq);
+                    impl_ops!(@shift $ty, $feat, sra $sra, sll $sll);
+                }
+            };
+            (@bin $ty:ident, $feat:literal, $($name:ident $intr:ident),*) => {
+                $(
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn $name(self, o: Self) -> Self {
+                        $ty($intr(self.0, o.0))
+                    }
+                )*
+            };
+            (@shift $ty:ident, $feat:literal, $($name:ident $intr:ident),*) => {
+                $(
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn $name(self, n: i32) -> Self {
+                        $ty($intr(self.0, _mm_cvtsi32_si128(n)))
+                    }
+                )*
+            };
+        }
+
         /// 4 x `i32` over SSE4.1.
         #[derive(Clone, Copy)]
         pub(super) struct V4(pub __m128i);
 
-        impl Ops for V4 {
-            const LANES: usize = 4;
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn splat(v: i32) -> Self {
-                V4(_mm_set1_epi32(v))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn load(src: *const i32) -> Self {
-                unsafe { V4(_mm_loadu_si128(src.cast())) }
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn store(self, dst: *mut i32) {
-                unsafe { _mm_storeu_si128(dst.cast(), self.0) }
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn add(self, o: Self) -> Self {
-                V4(_mm_add_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn sub(self, o: Self) -> Self {
-                V4(_mm_sub_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn min(self, o: Self) -> Self {
-                V4(_mm_min_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn max(self, o: Self) -> Self {
-                V4(_mm_max_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn and(self, o: Self) -> Self {
-                V4(_mm_and_si128(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn or(self, o: Self) -> Self {
-                V4(_mm_or_si128(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn andnot(self, o: Self) -> Self {
-                V4(_mm_andnot_si128(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn cmpgt(self, o: Self) -> Self {
-                V4(_mm_cmpgt_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn cmpeq(self, o: Self) -> Self {
-                V4(_mm_cmpeq_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn sra(self, n: i32) -> Self {
-                V4(_mm_sra_epi32(self.0, _mm_cvtsi32_si128(n)))
-            }
-            #[inline]
-            #[target_feature(enable = "sse4.1")]
-            unsafe fn sll(self, n: i32) -> Self {
-                V4(_mm_sll_epi32(self.0, _mm_cvtsi32_si128(n)))
-            }
-        }
+        impl_ops!(
+            V4, "sse4.1", 4,
+            splat: _mm_set1_epi32, load: _mm_loadu_si128, store: _mm_storeu_si128,
+            add: _mm_add_epi32, sub: _mm_sub_epi32, min: _mm_min_epi32, max: _mm_max_epi32,
+            and: _mm_and_si128, or: _mm_or_si128, andnot: _mm_andnot_si128,
+            cmpgt: _mm_cmpgt_epi32, cmpeq: _mm_cmpeq_epi32, sra: _mm_sra_epi32, sll: _mm_sll_epi32,
+        );
 
         /// 8 x `i32` over AVX2.
         #[derive(Clone, Copy)]
         pub(super) struct V8(pub __m256i);
 
-        impl Ops for V8 {
-            const LANES: usize = 8;
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn splat(v: i32) -> Self {
-                V8(_mm256_set1_epi32(v))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn load(src: *const i32) -> Self {
-                unsafe { V8(_mm256_loadu_si256(src.cast())) }
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn store(self, dst: *mut i32) {
-                unsafe { _mm256_storeu_si256(dst.cast(), self.0) }
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn add(self, o: Self) -> Self {
-                V8(_mm256_add_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn sub(self, o: Self) -> Self {
-                V8(_mm256_sub_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn min(self, o: Self) -> Self {
-                V8(_mm256_min_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn max(self, o: Self) -> Self {
-                V8(_mm256_max_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn and(self, o: Self) -> Self {
-                V8(_mm256_and_si256(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn or(self, o: Self) -> Self {
-                V8(_mm256_or_si256(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn andnot(self, o: Self) -> Self {
-                V8(_mm256_andnot_si256(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn cmpgt(self, o: Self) -> Self {
-                V8(_mm256_cmpgt_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn cmpeq(self, o: Self) -> Self {
-                V8(_mm256_cmpeq_epi32(self.0, o.0))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn sra(self, n: i32) -> Self {
-                V8(_mm256_sra_epi32(self.0, _mm_cvtsi32_si128(n)))
-            }
-            #[inline]
-            #[target_feature(enable = "avx2")]
-            unsafe fn sll(self, n: i32) -> Self {
-                V8(_mm256_sll_epi32(self.0, _mm_cvtsi32_si128(n)))
-            }
-        }
+        impl_ops!(
+            V8, "avx2", 8,
+            splat: _mm256_set1_epi32, load: _mm256_loadu_si256, store: _mm256_storeu_si256,
+            add: _mm256_add_epi32, sub: _mm256_sub_epi32, min: _mm256_min_epi32,
+            max: _mm256_max_epi32, and: _mm256_and_si256, or: _mm256_or_si256,
+            andnot: _mm256_andnot_si256, cmpgt: _mm256_cmpgt_epi32, cmpeq: _mm256_cmpeq_epi32,
+            sra: _mm256_sra_epi32, sll: _mm256_sll_epi32,
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -2576,36 +2497,26 @@ pub(crate) mod in_loop {
             blend(keep, clip1(q0.sub(d)), q0).store(out_q[0].as_mut_ptr()); // eq. 8-398
             let half_lo = V::splat(-(tc >> 1));
             let half_hi = V::splat(tc >> 1);
-            if dep == 1 {
-                // equations 8-399 / 8-400.
-                let dp = p2
-                    .add(p0)
-                    .add(one)
-                    .sra(1)
-                    .sub(p1)
-                    .add(d)
-                    .sra(1)
-                    .max(half_lo)
-                    .min(half_hi);
-                blend(keep, clip1(p1.add(dp)), p1).store(out_p[1].as_mut_ptr());
-            } else {
-                p1.store(out_p[1].as_mut_ptr());
-            }
-            if deq == 1 {
-                // equations 8-401 / 8-402.
-                let dq = q2
-                    .add(q0)
-                    .add(one)
-                    .sra(1)
-                    .sub(q1)
-                    .sub(d)
-                    .sra(1)
-                    .max(half_lo)
-                    .min(half_hi);
-                blend(keep, clip1(q1.add(dq)), q1).store(out_q[1].as_mut_ptr());
-            } else {
-                q1.store(out_q[1].as_mut_ptr());
-            }
+            // Second-sample update of one side, equations 8-399 / 8-400 (p,
+            // `side_d` = delta) and 8-401 / 8-402 (q, `side_d` = -delta).
+            let filter_x1 = |enabled: bool, x0: V, x1: V, x2: V, side_d: V, out: &mut [i32; 4]| {
+                if enabled {
+                    let dx = x2
+                        .add(x0)
+                        .add(one)
+                        .sra(1)
+                        .sub(x1)
+                        .add(side_d)
+                        .sra(1)
+                        .max(half_lo)
+                        .min(half_hi);
+                    blend(keep, clip1(x1.add(dx)), x1).store(out.as_mut_ptr());
+                } else {
+                    x1.store(out.as_mut_ptr());
+                }
+            };
+            filter_x1(dep == 1, p0, p1, p2, d, &mut out_p[1]);
+            filter_x1(deq == 1, q0, q1, q2, zero.sub(d), &mut out_q[1]);
             p2.store(out_p[2].as_mut_ptr());
             q2.store(out_q[2].as_mut_ptr());
         }
@@ -2658,25 +2569,6 @@ pub(crate) mod in_loop {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn filter_luma_rows_neon(
-        p: &LumaSeg,
-        q: &LumaSeg,
-        de: u8,
-        dep: u8,
-        deq: u8,
-        tc: i32,
-        bit_depth: u8,
-        out_p: &mut LumaSegOut,
-        out_q: &mut LumaSegOut,
-    ) {
-        unsafe {
-            filter_luma_rows_simd::<arm::V4>(p, q, de, dep, deq, tc, bit_depth, out_p, out_q);
-        }
-    }
-
     /// §8.7.2.5.7 luma filtering of one four-row edge segment.
     ///
     /// `p[i][k]` / `q[i][k]` are the segment's samples (`i` = distance from
@@ -2705,7 +2597,9 @@ pub(crate) mod in_loop {
             },
             #[cfg(target_arch = "aarch64")]
             ISA_NEON => unsafe {
-                filter_luma_rows_neon(p, q, de, dep, deq, tc, bit_depth, out_p, out_q);
+                // NEON is architecturally guaranteed on aarch64, so the generic
+                // kernel needs no `target_feature` wrapper.
+                filter_luma_rows_simd::<arm::V4>(p, q, de, dep, deq, tc, bit_depth, out_p, out_q);
             },
             _ => filter_luma_rows_scalar(p, q, de, dep, deq, tc, bit_depth, out_p, out_q),
         }
@@ -2787,19 +2681,6 @@ pub(crate) mod in_loop {
         unsafe { filter_chroma_rows_simd::<x86::V4>(p, q, tc, bit_depth, out_p0, out_q0) }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    unsafe fn filter_chroma_rows_neon(
-        p: &ChromaSeg,
-        q: &ChromaSeg,
-        tc: i32,
-        bit_depth: u8,
-        out_p0: &mut [i32; 4],
-        out_q0: &mut [i32; 4],
-    ) {
-        unsafe { filter_chroma_rows_simd::<arm::V4>(p, q, tc, bit_depth, out_p0, out_q0) }
-    }
-
     /// §8.7.2.5.7 chroma filtering of one four-row edge segment, producing
     /// `p0'` / `q0'` for each row.
     #[inline]
@@ -2818,7 +2699,7 @@ pub(crate) mod in_loop {
             },
             #[cfg(target_arch = "aarch64")]
             ISA_NEON => unsafe {
-                filter_chroma_rows_neon(p, q, tc, bit_depth, out_p0, out_q0);
+                filter_chroma_rows_simd::<arm::V4>(p, q, tc, bit_depth, out_p0, out_q0);
             },
             _ => filter_chroma_rows_scalar(p, q, tc, bit_depth, out_p0, out_q0),
         }

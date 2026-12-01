@@ -10,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -48,10 +46,11 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
-use super::avc;
-use super::decode_worker::Command;
+use super::decode_worker::{
+    LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
+};
 use super::engine::hvcc::HvccRecord;
-use super::hevc_annexb::{annex_b_parameter_sets, annex_b_sample};
+use super::nv12::nv12_row_to_rgba;
 use super::p016::p016_to_planar;
 use super::planar::{
     PlanarConverter, nv12_to_planar, vp8_frame_is_shown, vp8_sample, vp9_dimensions, vp9_frame,
@@ -90,22 +89,13 @@ pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
 }
 
 fn probe(format: Format, dimensions: VideoDimensions) -> bool {
-    let (ready_tx, ready_rx) = sync_channel(1);
-    if thread::Builder::new()
-        .name("zvidlib-mf-probe".into())
-        .spawn(move || {
-            let result = MfRuntime::start().and_then(|_runtime| {
-                let (device, _) = create_d3d_device()?;
-                require_hardware(&device, format, dimensions)?;
-                create_transform(format).map(|_| ())
-            });
-            let _ = ready_tx.send(result);
+    probe_on_thread("zvidlib-mf-probe", move || {
+        MfRuntime::start().and_then(|_runtime| {
+            let (device, _) = create_d3d_device()?;
+            require_hardware(&device, format, dimensions)?;
+            create_transform(format).map(|_| ())
         })
-        .is_err()
-    {
-        return false;
-    }
-    matches!(ready_rx.recv(), Ok(Ok(())))
+    })
 }
 
 pub fn create(
@@ -113,15 +103,11 @@ pub fn create(
     limits: &Limits,
     record: &HvccRecord,
 ) -> Result<Box<dyn VideoDecoder>> {
-    HardwareDecoder::spawn(
-        configuration.clone(),
-        *limits,
-        Bitstream::Hevc {
-            nal_length_size: record.length_size,
-            parameter_sets: annex_b_parameter_sets(record),
-        },
+    spawn(
+        configuration,
+        limits,
+        Bitstream::Hevc(LengthPrefixed::hevc(record)),
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 /// Creates a Media Foundation H.264 decoder configured from `record`'s parameter sets.
@@ -130,15 +116,11 @@ pub fn create_h264(
     limits: &Limits,
     record: &AvcConfigurationRecord,
 ) -> Result<Box<dyn VideoDecoder>> {
-    HardwareDecoder::spawn(
-        configuration.clone(),
-        *limits,
-        Bitstream::H264 {
-            nal_length_size: record.length_size,
-            parameter_sets: avc::annex_b_parameter_sets(record),
-        },
+    spawn(
+        configuration,
+        limits,
+        Bitstream::H264(LengthPrefixed::h264(record)),
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 /// Creates a Media Foundation VP8 decoder whose pictures are converted by `convert`, so the
@@ -148,8 +130,7 @@ pub fn create_vp8(
     limits: &Limits,
     convert: PlanarConverter,
 ) -> Result<Box<dyn VideoDecoder>> {
-    HardwareDecoder::spawn(configuration.clone(), *limits, Bitstream::Vp8 { convert })
-        .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+    spawn(configuration, limits, Bitstream::Vp8 { convert })
 }
 
 /// Creates a Media Foundation VP9 decoder for profile 0, or for 10-bit profile 2 when the track's
@@ -171,16 +152,36 @@ pub fn create_vp9(
             "D3D11 has no {bit_depth}-bit VP9 decoder profile"
         )));
     }
-    HardwareDecoder::spawn(
-        configuration.clone(),
-        *limits,
+    spawn(
+        configuration,
+        limits,
         Bitstream::Vp9 {
             bit_depth,
             inspector: Box::default(),
             shapes: HashMap::new(),
         },
     )
-    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
+/// Starts the worker thread that owns the transform and its D3D11 device and decodes
+/// `bitstream`.
+fn spawn(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    bitstream: Bitstream,
+) -> Result<Box<dyn VideoDecoder>> {
+    let names = WorkerNames {
+        thread: format!(
+            "zvidlib-mf-{}",
+            bitstream.format().name().to_ascii_lowercase()
+        ),
+        startup: "Media Foundation worker",
+        requests: "Media Foundation decoder worker",
+    };
+    let (configuration, limits) = (configuration.clone(), *limits);
+    WorkerDecoder::spawn(names, move || {
+        DecoderCore::new(configuration, limits, bitstream)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,18 +249,10 @@ impl Format {
 
 /// What differs between the codecs this backend decodes.
 enum Bitstream {
-    /// Length-prefixed H.264 access units, rewritten to Annex B with the parameter sets ahead of
-    /// every random-access sample. Pictures are converted with [`copy_nv12_to_rgba`].
-    H264 {
-        nal_length_size: usize,
-        parameter_sets: Vec<u8>,
-    },
-    /// Length-prefixed HEVC access units, rewritten to Annex B with the parameter sets ahead of
-    /// every random-access sample. Pictures are converted with [`copy_nv12_to_rgba`].
-    Hevc {
-        nal_length_size: usize,
-        parameter_sets: Vec<u8>,
-    },
+    /// Length-prefixed H.264 access units. Pictures are converted with [`copy_nv12_to_rgba`].
+    H264(LengthPrefixed),
+    /// Length-prefixed HEVC access units. Pictures are converted with [`copy_nv12_to_rgba`].
+    Hevc(LengthPrefixed),
     /// One VP8 frame per sample, passed through unchanged. Pictures are cropped from the whole
     /// decoded surface, which keeps odd dimensions exact, and converted by `convert`.
     Vp8 { convert: PlanarConverter },
@@ -278,148 +271,12 @@ enum Bitstream {
 impl Bitstream {
     fn format(&self) -> Format {
         match self {
-            Self::H264 { .. } => Format::H264,
-            Self::Hevc { .. } => Format::Hevc,
+            Self::H264(_) => Format::H264,
+            Self::Hevc(_) => Format::Hevc,
             Self::Vp8 { .. } => Format::Vp8,
             Self::Vp9 { bit_depth, .. } => {
                 Format::vp9(*bit_depth).expect("created for a bit depth D3D11 decodes")
             }
-        }
-    }
-}
-
-struct HardwareDecoder {
-    commands: SyncSender<Command>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl HardwareDecoder {
-    fn spawn(
-        configuration: VideoDecoderConfig,
-        limits: Limits,
-        bitstream: Bitstream,
-    ) -> Result<Self> {
-        let (command_tx, command_rx) = sync_channel(1);
-        let (ready_tx, ready_rx) = sync_channel(1);
-        let thread_name = format!(
-            "zvidlib-mf-{}",
-            bitstream.format().name().to_ascii_lowercase()
-        );
-        let worker = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let core = DecoderCore::new(configuration, limits, bitstream);
-                match core {
-                    Ok(core) => {
-                        if ready_tx.send(Ok(())).is_ok() {
-                            run_worker(core, command_rx);
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                }
-            })
-            .map_err(|error| codec(format!("could not start Media Foundation worker: {error}")))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                commands: command_tx,
-                worker: Some(worker),
-            }),
-            Ok(Err(error)) => {
-                let _ = worker.join();
-                Err(error)
-            }
-            Err(_) => {
-                let _ = worker.join();
-                Err(codec(
-                    "Media Foundation worker stopped during initialization",
-                ))
-            }
-        }
-    }
-
-    fn request(
-        &self,
-        make: impl FnOnce(SyncSender<Result<Vec<DecodedVideoFrame>>>) -> Command,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        let (response_tx, response_rx) = sync_channel(1);
-        self.commands
-            .send(make(response_tx))
-            .map_err(|_| codec("Media Foundation decoder worker is not running"))?;
-        response_rx
-            .recv()
-            .map_err(|_| codec("Media Foundation decoder worker stopped unexpectedly"))?
-    }
-}
-
-impl VideoDecoder for HardwareDecoder {
-    fn submit(
-        &mut self,
-        sample: &EncodedVideoSample,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        self.request(|response| Command::Submit {
-            sample: sample.clone(),
-            cancellation: cancellation.clone(),
-            response,
-        })
-    }
-
-    fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
-        self.request(|response| Command::Drain {
-            cancellation: cancellation.clone(),
-            response,
-        })
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.request(|response| Command::Reset { response })
-            .map(|_| ())
-    }
-
-    /// Forwards the hint to the worker and waits for it, so that a sample submitted after this
-    /// returns is drained under the setting the caller asked for. The command channel is FIFO,
-    /// so the wait is not what orders it; it is what keeps a dropped worker visible here rather
-    /// than silently leaving the decoder converting frames nobody wants.
-    fn set_output_wanted(&mut self, wanted: bool) {
-        let _ = self.request(|response| Command::SetOutputWanted { wanted, response });
-    }
-}
-
-impl Drop for HardwareDecoder {
-    fn drop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn run_worker(mut core: DecoderCore, commands: Receiver<Command>) {
-    while let Ok(command) = commands.recv() {
-        match command {
-            Command::Submit {
-                sample,
-                cancellation,
-                response,
-            } => {
-                let _ = response.send(core.submit(&sample, &cancellation));
-            }
-            Command::Drain {
-                cancellation,
-                response,
-            } => {
-                let _ = response.send(core.drain(&cancellation));
-            }
-            Command::Reset { response } => {
-                let _ = response.send(core.reset().map(|()| Vec::new()));
-            }
-            Command::SetOutputWanted { wanted, response } => {
-                core.set_output_wanted(wanted);
-                let _ = response.send(Ok(Vec::new()));
-            }
-            Command::Stop => return,
         }
     }
 }
@@ -527,6 +384,146 @@ impl DecoderCore {
         self.bitstream.format().name()
     }
 
+    fn collect_output(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        let name = self.name();
+        let mut frames = Vec::new();
+        loop {
+            check_canceled(cancellation)?;
+            let mut data = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(None),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            };
+            let mut status = 0;
+            let result = unsafe {
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut data), &mut status)
+            };
+            let sample = unsafe { ManuallyDrop::take(&mut data.pSample) };
+            let _events = unsafe { ManuallyDrop::take(&mut data.pEvents) };
+            match result {
+                Ok(()) => {
+                    let sample = sample.ok_or_else(|| {
+                        codec("Media Foundation reported output without a video sample")
+                    })?;
+                    if let Some(frame) = self.take_output(&sample)? {
+                        frames.push(frame);
+                    }
+                }
+                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(frames),
+                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    set_output_type(&self.transform, self.bitstream.format())?;
+                }
+                Err(error) => {
+                    return Err(windows_error(
+                        &format!("Media Foundation could not produce {name} output"),
+                        error,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Pairs a decoded sample with the presentation identity its timestamp names, and reads its
+    /// picture back when output is wanted.
+    ///
+    /// A sample nobody wants still consumes its identity, so the frames that follow keep their
+    /// own, and dropping it releases the decoder's surface; only the D3D11 staging copy and the
+    /// conversion of a picture nothing will draw are skipped. A hidden VP8 frame's sample has no
+    /// identity and is dropped the same way.
+    fn take_output(&mut self, sample: &IMFSample) -> Result<Option<DecodedVideoFrame>> {
+        let name = self.name();
+        let token = unsafe { sample.GetSampleTime() }.map_err(|error| {
+            windows_error(&format!("decoded {name} frame has no timestamp"), error)
+        })?;
+        let presentation_index = self.identities.remove(&token);
+        let shape = match &mut self.bitstream {
+            Bitstream::Vp9 { shapes, .. } => shapes.remove(&token),
+            _ => None,
+        };
+        if presentation_index.is_none() && !self.hidden.remove(&token) {
+            return Err(codec(format!(
+                "decoded {name} frame timestamp does not match a submitted sample"
+            )));
+        }
+        // VP8 never reorders, so a hidden frame submitted before this sample's frame can no
+        // longer be output.
+        self.hidden.retain(|&hidden| hidden > token);
+        let Some(presentation_index) = presentation_index.filter(|_| self.output_wanted) else {
+            return Ok(None);
+        };
+        let frame = self.convert_output(sample, shape)?;
+        Ok(Some(DecodedVideoFrame {
+            presentation_index,
+            frame,
+        }))
+    }
+
+    fn convert_output(
+        &mut self,
+        sample: &IMFSample,
+        shape: Option<FrameShape>,
+    ) -> Result<VideoFrame> {
+        let name = self.name();
+        let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|error| {
+            windows_error(&format!("decoded {name} frame has no buffer"), error)
+        })?;
+        let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|error| {
+            windows_error(&format!("decoded {name} frame is not D3D11-backed"), error)
+        })?;
+        let mut raw_texture = ptr::null_mut::<c_void>();
+        unsafe {
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw_texture)
+                .map_err(|error| windows_error("could not access decoded D3D11 texture", error))?;
+        }
+        if raw_texture.is_null() {
+            return Err(codec("decoded D3D11 texture was null"));
+        }
+        let source = unsafe { ID3D11Texture2D::from_raw(raw_texture) };
+        let source_subresource = unsafe { dxgi.GetSubresourceIndex() }
+            .map_err(|error| windows_error("could not query decoded texture index", error))?;
+        match &self.bitstream {
+            Bitstream::H264(_) | Bitstream::Hevc(_) => copy_nv12_to_rgba(
+                &self._device,
+                &self.context,
+                &source,
+                source_subresource,
+                &self.configuration,
+                &self.limits,
+            ),
+            Bitstream::Vp8 { convert } => convert(
+                copy_to_planar(
+                    &self._device,
+                    &self.context,
+                    &source,
+                    source_subresource,
+                    self.configuration.coded_dimensions,
+                    8,
+                )?,
+                &self.configuration,
+                &self.limits,
+            ),
+            Bitstream::Vp9 { .. } => {
+                let shape = shape.ok_or_else(|| codec("decoded VP9 frame has no frame header"))?;
+                let planes = copy_to_planar(
+                    &self._device,
+                    &self.context,
+                    &source,
+                    source_subresource,
+                    vp9_dimensions(shape, &self.limits)?,
+                    shape.bit_depth,
+                )?;
+                vp9_frame(planes, shape, &self.limits)
+            }
+        }
+    }
+}
+
+impl WorkerCore for DecoderCore {
     fn submit(
         &mut self,
         sample: &EncodedVideoSample,
@@ -535,34 +532,18 @@ impl DecoderCore {
         check_canceled(cancellation)?;
         let name = self.name();
         let (data, shown) = match &mut self.bitstream {
-            Bitstream::H264 {
-                nal_length_size,
-                parameter_sets,
-            } => (
-                Cow::Owned(avc::annex_b_sample(
-                    sample,
-                    *nal_length_size,
-                    parameter_sets,
-                    self.limits.max_allocation_bytes,
-                )?),
+            Bitstream::H264(source) => (
+                Cow::Owned(source.h264_sample(sample, self.limits.max_allocation_bytes)?),
                 true,
             ),
-            Bitstream::Hevc {
-                nal_length_size,
-                parameter_sets,
-            } => {
+            Bitstream::Hevc(source) => {
                 if sample.data.len() as u64 > self.limits.max_allocation_bytes {
                     return Err(Error::new(
                         ErrorKind::ResourceLimit,
                         "HEVC access unit exceeds the allocation limit",
                     ));
                 }
-                let annex_b = annex_b_sample(
-                    sample,
-                    *nal_length_size,
-                    parameter_sets,
-                    self.limits.max_allocation_bytes,
-                )?;
+                let annex_b = source.hevc_sample(sample, self.limits.max_allocation_bytes)?;
                 (Cow::Owned(annex_b), true)
             }
             Bitstream::Vp8 { .. } => (
@@ -684,146 +665,8 @@ impl DecoderCore {
         Ok(())
     }
 
-    fn collect_output(
-        &mut self,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<DecodedVideoFrame>> {
-        let name = self.name();
-        let mut frames = Vec::new();
-        loop {
-            check_canceled(cancellation)?;
-            let mut data = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(None),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            };
-            let mut status = 0;
-            let result = unsafe {
-                self.transform
-                    .ProcessOutput(0, std::slice::from_mut(&mut data), &mut status)
-            };
-            let sample = unsafe { ManuallyDrop::take(&mut data.pSample) };
-            let _events = unsafe { ManuallyDrop::take(&mut data.pEvents) };
-            match result {
-                Ok(()) => {
-                    let sample = sample.ok_or_else(|| {
-                        codec("Media Foundation reported output without a video sample")
-                    })?;
-                    if let Some(frame) = self.take_output(&sample)? {
-                        frames.push(frame);
-                    }
-                }
-                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(frames),
-                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    set_output_type(&self.transform, self.bitstream.format())?;
-                }
-                Err(error) => {
-                    return Err(windows_error(
-                        &format!("Media Foundation could not produce {name} output"),
-                        error,
-                    ));
-                }
-            }
-        }
-    }
-
     fn set_output_wanted(&mut self, wanted: bool) {
         self.output_wanted = wanted;
-    }
-
-    /// Pairs a decoded sample with the presentation identity its timestamp names, and reads its
-    /// picture back when output is wanted.
-    ///
-    /// A sample nobody wants still consumes its identity, so the frames that follow keep their
-    /// own, and dropping it releases the decoder's surface; only the D3D11 staging copy and the
-    /// conversion of a picture nothing will draw are skipped. A hidden VP8 frame's sample has no
-    /// identity and is dropped the same way.
-    fn take_output(&mut self, sample: &IMFSample) -> Result<Option<DecodedVideoFrame>> {
-        let name = self.name();
-        let token = unsafe { sample.GetSampleTime() }.map_err(|error| {
-            windows_error(&format!("decoded {name} frame has no timestamp"), error)
-        })?;
-        let presentation_index = self.identities.remove(&token);
-        let shape = match &mut self.bitstream {
-            Bitstream::Vp9 { shapes, .. } => shapes.remove(&token),
-            _ => None,
-        };
-        if presentation_index.is_none() && !self.hidden.remove(&token) {
-            return Err(codec(format!(
-                "decoded {name} frame timestamp does not match a submitted sample"
-            )));
-        }
-        // VP8 never reorders, so a hidden frame submitted before this sample's frame can no
-        // longer be output.
-        self.hidden.retain(|&hidden| hidden > token);
-        let Some(presentation_index) = presentation_index.filter(|_| self.output_wanted) else {
-            return Ok(None);
-        };
-        let frame = self.convert_output(sample, shape)?;
-        Ok(Some(DecodedVideoFrame {
-            presentation_index,
-            frame,
-        }))
-    }
-
-    fn convert_output(
-        &mut self,
-        sample: &IMFSample,
-        shape: Option<FrameShape>,
-    ) -> Result<VideoFrame> {
-        let name = self.name();
-        let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|error| {
-            windows_error(&format!("decoded {name} frame has no buffer"), error)
-        })?;
-        let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|error| {
-            windows_error(&format!("decoded {name} frame is not D3D11-backed"), error)
-        })?;
-        let mut raw_texture = ptr::null_mut::<c_void>();
-        unsafe {
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw_texture)
-                .map_err(|error| windows_error("could not access decoded D3D11 texture", error))?;
-        }
-        if raw_texture.is_null() {
-            return Err(codec("decoded D3D11 texture was null"));
-        }
-        let source = unsafe { ID3D11Texture2D::from_raw(raw_texture) };
-        let source_subresource = unsafe { dxgi.GetSubresourceIndex() }
-            .map_err(|error| windows_error("could not query decoded texture index", error))?;
-        match &self.bitstream {
-            Bitstream::H264 { .. } | Bitstream::Hevc { .. } => copy_nv12_to_rgba(
-                &self._device,
-                &self.context,
-                &source,
-                source_subresource,
-                &self.configuration,
-                &self.limits,
-            ),
-            Bitstream::Vp8 { convert } => convert(
-                copy_to_planar(
-                    &self._device,
-                    &self.context,
-                    &source,
-                    source_subresource,
-                    self.configuration.coded_dimensions,
-                    8,
-                )?,
-                &self.configuration,
-                &self.limits,
-            ),
-            Bitstream::Vp9 { .. } => {
-                let shape = shape.ok_or_else(|| codec("decoded VP9 frame has no frame header"))?;
-                let planes = copy_to_planar(
-                    &self._device,
-                    &self.context,
-                    &source,
-                    source_subresource,
-                    vp9_dimensions(shape, &self.limits)?,
-                    shape.bit_depth,
-                )?;
-                vp9_frame(planes, shape, &self.limits)
-            }
-        }
     }
 }
 
@@ -1268,21 +1111,7 @@ fn copy_nv12_to_rgba(
         let luma = unsafe { std::slice::from_raw_parts(base.add(y * row_pitch), width) };
         let chroma =
             unsafe { std::slice::from_raw_parts(base.add((height + y / 2) * row_pitch), width) };
-        for x in 0..width {
-            let y_scaled = i32::from(luma[x]) * 8 - 128;
-            let u_scaled = i32::from(chroma[x & !1]) * 8 - 1024;
-            let v_scaled = i32::from(chroma[(x & !1) + 1]) * 8 - 1024;
-            let y_term = multiply_high(y_scaled, 9_539);
-            let at = y * stride + x * 4;
-            rgba[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, 13_075)));
-            rgba[at + 1] = clip_u8(
-                y_term
-                    .saturating_add(multiply_high(u_scaled, -3_209))
-                    .saturating_add(multiply_high(v_scaled, -6_660)),
-            );
-            rgba[at + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, 16_525)));
-            rgba[at + 3] = 255;
-        }
+        nv12_row_to_rgba(luma, chroma, width, &mut rgba[y * stride..]);
     }
     color_convert.record(readback::Phase::ColorConvert);
     readback::count_frame();
@@ -1306,14 +1135,6 @@ fn check_canceled(cancellation: &CancellationToken) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn multiply_high(left: i32, right: i32) -> i32 {
-    left.saturating_mul(right) >> 16
-}
-
-fn clip_u8(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
 }
 
 fn windows_error(context: &str, error: windows::core::Error) -> Error {

@@ -594,28 +594,51 @@ pub fn interp_luma_block_with(
     n_pb_h: usize,
     bit_depth: u8,
 ) -> Result<Vec<i32>, InterPredError> {
-    if n_pb_w == 0 || n_pb_h == 0 {
-        return Err(InterPredError::EmptyBlock);
-    }
-    if !(0..=3).contains(&x_frac) {
-        return Err(InterPredError::InvalidFraction(x_frac));
-    }
-    if !(0..=3).contains(&y_frac) {
-        return Err(InterPredError::InvalidFraction(y_frac));
-    }
-    if !(8..=16).contains(&bit_depth) {
-        return Err(InterPredError::InvalidBitDepth(bit_depth));
-    }
-    Ok(interp_block::<8>(
+    interp_block_checked(
         isa,
+        &LUMA_FILTER,
         plane,
         x_int,
         y_int,
-        (x_frac != 0).then(|| &LUMA_FILTER[x_frac as usize]),
-        (y_frac != 0).then(|| &LUMA_FILTER[y_frac as usize]),
+        x_frac,
+        y_frac,
         n_pb_w,
         n_pb_h,
         bit_depth,
+    )
+}
+
+/// Validates the [`interp_luma_block_with`] / [`interp_chroma_block_with`]
+/// inputs, then runs [`interp_block`] with the phases selected from
+/// `filter` (one `N`-tap row per fractional phase, so the valid fractions
+/// are `0..filter.len()`).
+#[allow(clippy::too_many_arguments)]
+fn interp_block_checked<const N: usize>(
+    isa: Isa,
+    filter: &[[i32; N]],
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    block_w: usize,
+    block_h: usize,
+    bit_depth: u8,
+) -> Result<Vec<i32>, InterPredError> {
+    if block_w == 0 || block_h == 0 {
+        return Err(InterPredError::EmptyBlock);
+    }
+    let phase = |frac: i32| match usize::try_from(frac) {
+        Ok(i) if i < filter.len() => Ok((i != 0).then(|| &filter[i])),
+        _ => Err(InterPredError::InvalidFraction(frac)),
+    };
+    let hk = phase(x_frac)?;
+    let vk = phase(y_frac)?;
+    if !(8..=16).contains(&bit_depth) {
+        return Err(InterPredError::InvalidBitDepth(bit_depth));
+    }
+    Ok(interp_block::<N>(
+        isa, plane, x_int, y_int, hk, vk, block_w, block_h, bit_depth,
     ))
 }
 
@@ -1188,29 +1211,18 @@ pub fn interp_chroma_block_with(
     block_h: usize,
     bit_depth: u8,
 ) -> Result<Vec<i32>, InterPredError> {
-    if block_w == 0 || block_h == 0 {
-        return Err(InterPredError::EmptyBlock);
-    }
-    if !(0..=7).contains(&x_frac) {
-        return Err(InterPredError::InvalidFraction(x_frac));
-    }
-    if !(0..=7).contains(&y_frac) {
-        return Err(InterPredError::InvalidFraction(y_frac));
-    }
-    if !(8..=16).contains(&bit_depth) {
-        return Err(InterPredError::InvalidBitDepth(bit_depth));
-    }
-    Ok(interp_block::<4>(
+    interp_block_checked(
         isa,
+        &CHROMA_FILTER,
         plane,
         x_int,
         y_int,
-        (x_frac != 0).then(|| &CHROMA_FILTER[x_frac as usize]),
-        (y_frac != 0).then(|| &CHROMA_FILTER[y_frac as usize]),
+        x_frac,
+        y_frac,
         block_w,
         block_h,
         bit_depth,
-    ))
+    )
 }
 
 // ---------------------------------------------------------------------------

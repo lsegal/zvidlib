@@ -60,6 +60,19 @@ exclude_patterns = [
   # the one-to-one correspondence with the reference tables they reproduce.
   "crates/zvidlib-vp8/src/tables.rs",
   "crates/zvidlib-vp9-decoder/src/vp9_dec/tables.rs",
+  # AAC spectral and scalefactor Huffman codebooks and scalefactor band
+  # offsets transcribed from ISO/IEC 14496-3 Annex 4.A and 4.5.4. Constants
+  # only: each codebook repeats one `(codeword, length)` shape with different
+  # values, and no other crate carries these tables to share them with.
+  "crates/zvidlib-aac-encoder/src/software/tables.rs",
+  # H.264 CAVLC and CABAC tables (clauses 9.2 and 9.3): tables_gen.rs is
+  # generated and must not be edited by hand, and the encoder's tables/cabac.rs
+  # holds only the CABAC initialization and probability state tables. Both
+  # repeat the same spec tables (rangeTabLPS is also H.265's table 9-52 in
+  # zvidlib-hevc-syntax), but the decoder, encoder and HEVC crates do not
+  # depend on each other, so each keeps its own transcription.
+  "crates/zvidlib-h264/src/tables_gen.rs",
+  "crates/zvidlib-h264-encoder/src/tables/cabac.rs",
 ]
 
 test_patterns = [
