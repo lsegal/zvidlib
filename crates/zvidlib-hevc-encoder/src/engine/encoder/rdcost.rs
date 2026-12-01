@@ -426,7 +426,7 @@ pub(crate) fn satd_scalar(
 /// Shared by the scalar and vectorized tiled SATD paths. Always inlined so the tile kernel
 /// is called directly and, inside a `target_feature` function, compiled with its features.
 #[inline(always)]
-pub(super) fn sum_tiles<const N: usize>(
+fn sum_tiles<const N: usize>(
     src_stride: usize,
     pred_stride: usize,
     w: usize,

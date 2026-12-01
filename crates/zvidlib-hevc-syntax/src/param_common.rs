@@ -21,7 +21,8 @@ impl ExtensionPresence {
     /// True when at least one extension flag is set or `extension_4bits`
     /// is non-zero, i.e. when at least one extension body follows.
     pub(crate) fn has_body(self) -> bool {
-        self.range || self.multilayer || self.three_d || self.scc || self.extension_4bits != 0
+        let any_flag = [self.range, self.multilayer, self.three_d, self.scc].contains(&true);
+        any_flag || self.extension_4bits != 0
     }
 
     /// True when the SCC body can be decoded in place: it is signaled

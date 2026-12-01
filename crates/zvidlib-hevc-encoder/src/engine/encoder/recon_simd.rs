@@ -849,7 +849,7 @@ mod x86 {
         tail(&mut dst[i..], &a[i..], &b[i..]);
     }
 
-    /// Defines a Candidate A kernel at `N` lanes over [`band_offset_row_staged`]: `$classify`
+    /// Defines a Candidate A kernel at `N` lanes over `band_offset_row_staged`: `$classify`
     /// yields the bands and errors of `N` samples as two vectors, and `$store` writes a
     /// vector to a staging buffer.
     macro_rules! band_offset_staged_kernel {
