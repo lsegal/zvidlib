@@ -426,8 +426,6 @@ macro_rules! predict_entry_point {
 macro_rules! dispatch {
     ($level:expr, [$avx2:path, $sse41:path, $neon:path, $scalar:path]($($arg:expr),* $(,)?)) => {
         match $level {
-            // SAFETY: a `SimdLevel` other than `Scalar` reaches a kernel only
-            // once `SimdLevel::is_supported` has confirmed the host runs it.
             #[cfg(target_arch = "x86_64")]
             SimdLevel::Avx2 => unsafe { $avx2($($arg),*) },
             #[cfg(target_arch = "x86_64")]

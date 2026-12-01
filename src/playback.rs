@@ -1349,8 +1349,6 @@ mod tests {
             SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
             uncompressed_video_decoder_factory,
         };
-        use std::future::Future;
-        use std::task::Context;
 
         const FRAMES: usize = 24;
         const GROUP: usize = 8;
@@ -1603,9 +1601,9 @@ mod tests {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        fn run_natively<F: Future<Output = ()>>(future: F) {
+        fn run_natively<F: std::future::Future<Output = ()>>(future: F) {
             let mut future = std::pin::pin!(future);
-            let mut context = Context::from_waker(std::task::Waker::noop());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             while future.as_mut().poll(&mut context).is_pending() {}
         }
 

@@ -194,83 +194,6 @@ fn check_block(plane: &[u8], stride: usize, w: usize, h: usize) {
     );
 }
 
-/// A block distortion kernel: `(src, src_stride, pred, pred_stride, w, h) -> cost`.
-type MetricKernel = unsafe fn(&[u8], usize, &[u8], usize, usize, usize) -> u32;
-
-/// The portable form of [`MetricKernel`], which has no preconditions beyond its own asserts.
-type ScalarMetricKernel = fn(&[u8], usize, &[u8], usize, usize, usize) -> u32;
-
-/// One distortion metric's implementation on every instruction set [`dispatch_metric`] can
-/// route a block to.
-struct MetricKernels {
-    /// Narrowest block the AVX2 kernel is used for; see [`metric_isa_code`].
-    avx2_min_w: usize,
-    #[cfg(target_arch = "x86_64")]
-    avx2: MetricKernel,
-    #[cfg(target_arch = "x86_64")]
-    sse41: MetricKernel,
-    #[cfg(target_arch = "aarch64")]
-    neon: MetricKernel,
-    scalar: ScalarMetricKernel,
-}
-
-const SAD_KERNELS: MetricKernels = MetricKernels {
-    avx2_min_w: SAD_AVX2_MIN_W,
-    #[cfg(target_arch = "x86_64")]
-    avx2: x86::sad_avx2,
-    #[cfg(target_arch = "x86_64")]
-    sse41: x86::sad_sse41,
-    #[cfg(target_arch = "aarch64")]
-    neon: neon::sad,
-    scalar: sad_scalar,
-};
-
-const SATD_KERNELS: MetricKernels = MetricKernels {
-    avx2_min_w: SATD_AVX2_MIN_W,
-    #[cfg(target_arch = "x86_64")]
-    avx2: x86::satd_avx2,
-    #[cfg(target_arch = "x86_64")]
-    sse41: x86::satd_sse41,
-    #[cfg(target_arch = "aarch64")]
-    neon: neon::satd_8x8_tiles,
-    scalar: satd_8x8_tiles_scalar,
-};
-
-/// Runs `kernels` on the instruction set [`metric_isa_code`] picks for a `w`-wide block.
-///
-/// Callers must have passed both blocks through [`check_block`] first. Always inlined, so with
-/// a `const` kernel table every arm is a direct call, exactly as a hand-written match would be.
-#[inline(always)]
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    allow(unreachable_code)
-)]
-fn dispatch_metric(
-    kernels: &MetricKernels,
-    src: &[u8],
-    src_stride: usize,
-    pred: &[u8],
-    pred_stride: usize,
-    w: usize,
-    h: usize,
-) -> u32 {
-    let kernel: MetricKernel = match metric_isa_code(isa_code(), w, kernels.avx2_min_w) {
-        #[cfg(target_arch = "x86_64")]
-        ISA_AVX2 => kernels.avx2,
-        #[cfg(target_arch = "x86_64")]
-        ISA_SSE41 => kernels.sse41,
-        #[cfg(target_arch = "aarch64")]
-        ISA_NEON => kernels.neon,
-        _ => return (kernels.scalar)(src, src_stride, pred, pred_stride, w, h),
-    };
-    // SAFETY: the caller ran `check_block` on both blocks, so they are fully in bounds.
-    // `ISA_AVX2` is only produced by `detect_isa` after `is_x86_feature_detected!("avx2")`;
-    // `ISA_SSE41` only after SSE4.1 was detected, either by `detect_isa` or by
-    // `metric_isa_code`'s own probe when it redirected a narrow block off AVX2; and NEON is
-    // part of the aarch64 baseline this code is compiled for.
-    unsafe { kernel(src, src_stride, pred, pred_stride, w, h) }
-}
-
 /// Sum of absolute differences between a `w` x `h` source block and a prediction block.
 ///
 /// Both planes are addressed by their own stride so callers can point at a picture buffer
@@ -285,7 +208,27 @@ pub(crate) fn sad(
 ) -> u32 {
     check_block(src, src_stride, w, h);
     check_block(pred, pred_stride, w, h);
-    dispatch_metric(&SAD_KERNELS, src, src_stride, pred, pred_stride, w, h)
+    match metric_isa_code(isa_code(), w, SAD_AVX2_MIN_W) {
+        #[cfg(target_arch = "x86_64")]
+        ISA_AVX2 => {
+            // SAFETY: `check_block` proved both blocks are fully in bounds, and the dispatch
+            // code was only produced by `detect_isa` after `is_x86_feature_detected!("avx2")`.
+            unsafe { x86::sad_avx2(src, src_stride, pred, pred_stride, w, h) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        ISA_SSE41 => {
+            // SAFETY: as above, with SSE4.1 detected — either by `detect_isa` or by
+            // `metric_isa_code`'s own probe when it redirected a narrow block off AVX2.
+            unsafe { x86::sad_sse41(src, src_stride, pred, pred_stride, w, h) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        ISA_NEON => {
+            // SAFETY: `check_block` proved both blocks are fully in bounds, and NEON is part
+            // of the aarch64 baseline this code is compiled for.
+            unsafe { neon::sad(src, src_stride, pred, pred_stride, w, h) }
+        }
+        _ => sad_scalar(src, src_stride, pred, pred_stride, w, h),
+    }
 }
 
 /// Sums of absolute differences between one source block and several candidate predictions
@@ -381,7 +324,27 @@ pub(crate) fn satd(
         // scalar form is already short enough that vectorizing it buys nothing measurable.
         return satd_4x4_tiles_scalar(src, src_stride, pred, pred_stride, w, h);
     }
-    dispatch_metric(&SATD_KERNELS, src, src_stride, pred, pred_stride, w, h)
+    match metric_isa_code(isa_code(), w, SATD_AVX2_MIN_W) {
+        #[cfg(target_arch = "x86_64")]
+        ISA_AVX2 => {
+            // SAFETY: `check_block` proved both blocks are fully in bounds, and the dispatch
+            // code was only produced by `detect_isa` after `is_x86_feature_detected!("avx2")`.
+            unsafe { x86::satd_avx2(src, src_stride, pred, pred_stride, w, h) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        ISA_SSE41 => {
+            // SAFETY: as above, with SSE4.1 detected — either by `detect_isa` or by
+            // `metric_isa_code`'s own probe when it redirected a narrow block off AVX2.
+            unsafe { x86::satd_sse41(src, src_stride, pred, pred_stride, w, h) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        ISA_NEON => {
+            // SAFETY: `check_block` proved both blocks are fully in bounds, and NEON is part
+            // of the aarch64 baseline this code is compiled for.
+            unsafe { neon::satd_8x8_tiles(src, src_stride, pred, pred_stride, w, h) }
+        }
+        _ => satd_8x8_tiles_scalar(src, src_stride, pred, pred_stride, w, h),
+    }
 }
 
 /// Portable SAD, and the reference every vectorized SAD path is checked against.
@@ -420,54 +383,6 @@ pub(crate) fn satd_scalar(
     }
 }
 
-/// Sums `tile(src_offset, pred_offset)` over every `N`x`N` tile of a `w` x `h` block in raster
-/// order, where the offsets locate the tile's top-left sample in each plane.
-///
-/// Shared by the scalar and vectorized tiled SATD paths. Always inlined so the tile kernel
-/// is called directly and, inside a `target_feature` function, compiled with its features.
-#[inline(always)]
-pub(super) fn sum_tiles<const N: usize>(
-    src_stride: usize,
-    pred_stride: usize,
-    w: usize,
-    h: usize,
-    mut tile: impl FnMut(usize, usize) -> u32,
-) -> u32 {
-    let mut sum = 0u32;
-    for y in (0..h).step_by(N) {
-        for x in (0..w).step_by(N) {
-            sum += tile(y * src_stride + x, y * pred_stride + x);
-        }
-    }
-    sum
-}
-
-/// Defines a [`MetricKernel`] that sums the SATD `$tile` computes for one 8x8 tile, given
-/// pointers to its top-left samples, over every tile of a block. The callers' bounds checks
-/// (see [`dispatch_metric`]) cover every tile [`sum_tiles`] yields.
-macro_rules! satd_8x8_tiles_kernel {
-    ($(#[$attr:meta])* $vis:vis fn $name:ident => $tile:ident) => {
-        $(#[$attr])*
-        $vis unsafe fn $name(
-            src: &[u8],
-            src_stride: usize,
-            pred: &[u8],
-            pred_stride: usize,
-            w: usize,
-            h: usize,
-        ) -> u32 {
-            super::sum_tiles::<8>(src_stride, pred_stride, w, h, |s, p| {
-                // SAFETY: the caller bounds-checked the whole block, so every tile offset
-                // `sum_tiles` yields stays inside both planes, and the kernel's instruction set
-                // is available wherever this function may be called.
-                unsafe {
-                    $tile(src.as_ptr().add(s), src_stride, pred.as_ptr().add(p), pred_stride)
-                }
-            })
-        }
-    };
-}
-
 fn satd_8x8_tiles_scalar(
     src: &[u8],
     src_stride: usize,
@@ -476,9 +391,18 @@ fn satd_8x8_tiles_scalar(
     w: usize,
     h: usize,
 ) -> u32 {
-    sum_tiles::<8>(src_stride, pred_stride, w, h, |s, p| {
-        satd_8x8_scalar(&src[s..], src_stride, &pred[p..], pred_stride)
-    })
+    let mut sum = 0u32;
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            sum += satd_8x8_scalar(
+                &src[y * src_stride + x..],
+                src_stride,
+                &pred[y * pred_stride + x..],
+                pred_stride,
+            );
+        }
+    }
+    sum
 }
 
 fn satd_4x4_tiles_scalar(
@@ -489,58 +413,18 @@ fn satd_4x4_tiles_scalar(
     w: usize,
     h: usize,
 ) -> u32 {
-    sum_tiles::<4>(src_stride, pred_stride, w, h, |s, p| {
-        satd_4x4_scalar(&src[s..], src_stride, &pred[p..], pred_stride)
-    })
-}
-
-/// The three-stage, eight-wide butterfly network shared by the 8-point Hadamard transform and
-/// the x86 unpack transpose. Each stage pairs neighbors `(0, 1)`, `(2, 3)`, `(4, 5)`, `(6, 7)`
-/// and combines every pair with both of that stage's operations, which may be scalar
-/// operations or lane-wise vector intrinsics.
-macro_rules! butterfly8 {
-    ($v:expr, $a1:expr, $b1:expr, $a2:expr, $b2:expr, $a3:expr, $b3:expr) => {{
-        let v = $v;
-        let a = [
-            $a1(v[0], v[1]),
-            $a1(v[2], v[3]),
-            $a1(v[4], v[5]),
-            $a1(v[6], v[7]),
-            $b1(v[0], v[1]),
-            $b1(v[2], v[3]),
-            $b1(v[4], v[5]),
-            $b1(v[6], v[7]),
-        ];
-        let b = [
-            $a2(a[0], a[1]),
-            $a2(a[2], a[3]),
-            $b2(a[0], a[1]),
-            $b2(a[2], a[3]),
-            $a2(a[4], a[5]),
-            $a2(a[6], a[7]),
-            $b2(a[4], a[5]),
-            $b2(a[6], a[7]),
-        ];
-        [
-            $a3(b[0], b[1]),
-            $a3(b[2], b[3]),
-            $a3(b[4], b[5]),
-            $a3(b[6], b[7]),
-            $b3(b[0], b[1]),
-            $b3(b[2], b[3]),
-            $b3(b[4], b[5]),
-            $b3(b[6], b[7]),
-        ]
-    }};
-}
-
-/// The 8-point Hadamard butterfly over eight values combined with `$add` and `$sub`. Every
-/// SATD path runs this exact pairing, which is what keeps the vectorized sums bit-identical
-/// to the scalar reference.
-macro_rules! hadamard8_butterfly {
-    ($add:expr, $sub:expr, $v:expr) => {
-        butterfly8!($v, $add, $sub, $add, $sub, $add, $sub)
-    };
+    let mut sum = 0u32;
+    for y in (0..h).step_by(4) {
+        for x in (0..w).step_by(4) {
+            sum += satd_4x4_scalar(
+                &src[y * src_stride + x..],
+                src_stride,
+                &pred[y * pred_stride + x..],
+                pred_stride,
+            );
+        }
+    }
+    sum
 }
 
 /// In-place 4-point Hadamard butterfly, the same pairing the vectorized paths use.
@@ -557,29 +441,43 @@ fn hadamard4(v: &mut [i32; 4]) {
 
 /// In-place 8-point Hadamard butterfly, the same pairing the vectorized paths use.
 fn hadamard8(v: &mut [i32; 8]) {
-    *v = hadamard8_butterfly!(|a: i32, b: i32| a + b, |a: i32, b: i32| a - b, *v);
+    let a0 = v[0] + v[1];
+    let a1 = v[2] + v[3];
+    let a2 = v[4] + v[5];
+    let a3 = v[6] + v[7];
+    let a4 = v[0] - v[1];
+    let a5 = v[2] - v[3];
+    let a6 = v[4] - v[5];
+    let a7 = v[6] - v[7];
+    let b0 = a0 + a1;
+    let b1 = a2 + a3;
+    let b2 = a0 - a1;
+    let b3 = a2 - a3;
+    let b4 = a4 + a5;
+    let b5 = a6 + a7;
+    let b6 = a4 - a5;
+    let b7 = a6 - a7;
+    v[0] = b0 + b1;
+    v[1] = b2 + b3;
+    v[2] = b4 + b5;
+    v[3] = b6 + b7;
+    v[4] = b0 - b1;
+    v[5] = b2 - b3;
+    v[6] = b4 - b5;
+    v[7] = b6 - b7;
 }
 
-/// Scalar SATD over one `N`x`N` tile: a 2-D Hadamard of the differences, whose absolute sum
-/// is rounded down by `SHIFT` bits (x264's normalization).
-#[inline(always)]
-fn satd_nxn_scalar<const N: usize, const SHIFT: u32>(
-    src: &[u8],
-    src_stride: usize,
-    pred: &[u8],
-    pred_stride: usize,
-    hadamard: fn(&mut [i32; N]),
-) -> u32 {
-    let mut d = [[0i32; N]; N];
+fn satd_4x4_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
+    let mut d = [[0i32; 4]; 4];
     for (y, row) in d.iter_mut().enumerate() {
         for (x, cell) in row.iter_mut().enumerate() {
             *cell = i32::from(src[y * src_stride + x]) - i32::from(pred[y * pred_stride + x]);
         }
     }
     for row in d.iter_mut() {
-        hadamard(row);
+        hadamard4(row);
     }
-    let mut cols = [[0i32; N]; N];
+    let mut cols = [[0i32; 4]; 4];
     for (y, row) in d.iter().enumerate() {
         for (x, cell) in row.iter().enumerate() {
             cols[x][y] = *cell;
@@ -587,18 +485,34 @@ fn satd_nxn_scalar<const N: usize, const SHIFT: u32>(
     }
     let mut sum = 0u32;
     for col in cols.iter_mut() {
-        hadamard(col);
+        hadamard4(col);
         sum += col.iter().map(|v| v.unsigned_abs()).sum::<u32>();
     }
-    (sum + (1 << (SHIFT - 1))) >> SHIFT
-}
-
-fn satd_4x4_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
-    satd_nxn_scalar::<4, 1>(src, src_stride, pred, pred_stride, hadamard4)
+    (sum + 1) >> 1
 }
 
 fn satd_8x8_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
-    satd_nxn_scalar::<8, 2>(src, src_stride, pred, pred_stride, hadamard8)
+    let mut d = [[0i32; 8]; 8];
+    for (y, row) in d.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = i32::from(src[y * src_stride + x]) - i32::from(pred[y * pred_stride + x]);
+        }
+    }
+    for row in d.iter_mut() {
+        hadamard8(row);
+    }
+    let mut cols = [[0i32; 8]; 8];
+    for (y, row) in d.iter().enumerate() {
+        for (x, cell) in row.iter().enumerate() {
+            cols[x][y] = *cell;
+        }
+    }
+    let mut sum = 0u32;
+    for col in cols.iter_mut() {
+        hadamard8(col);
+        sum += col.iter().map(|v| v.unsigned_abs()).sum::<u32>();
+    }
+    (sum + 2) >> 2
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -833,32 +747,68 @@ mod x86 {
         }
     }
 
-    /// Transposes an 8x8 `i16` matrix held one row per vector with the three rounds of
-    /// unpacks x86 provides at 16-, 32- and 64-bit granularity. Every unpack is lane-local, so
-    /// on 256-bit vectors this transposes each 128-bit half independently.
-    ///
-    /// The unpack transpose is the same pairing network as the Hadamard butterfly, with the
-    /// low and high unpacks in place of the sum and difference; only the order the last stage
-    /// yields its rows in differs, so the result is reordered rather than recomputed.
-    macro_rules! transpose8_unpack {
-        ($r:expr, $lo16:ident, $hi16:ident, $lo32:ident, $hi32:ident, $lo64:ident, $hi64:ident) => {{
-            let h = butterfly8!($r, $lo16, $hi16, $lo32, $hi32, $lo64, $hi64);
-            [h[0], h[4], h[1], h[5], h[2], h[6], h[3], h[7]]
+    /// One stage of the 8-point Hadamard butterfly over eight `i16` vectors.
+    macro_rules! hadamard8_vectors {
+        ($add:ident, $sub:ident, $v:expr) => {{
+            let v = $v;
+            let a0 = $add(v[0], v[1]);
+            let a1 = $add(v[2], v[3]);
+            let a2 = $add(v[4], v[5]);
+            let a3 = $add(v[6], v[7]);
+            let a4 = $sub(v[0], v[1]);
+            let a5 = $sub(v[2], v[3]);
+            let a6 = $sub(v[4], v[5]);
+            let a7 = $sub(v[6], v[7]);
+            let b0 = $add(a0, a1);
+            let b1 = $add(a2, a3);
+            let b2 = $sub(a0, a1);
+            let b3 = $sub(a2, a3);
+            let b4 = $add(a4, a5);
+            let b5 = $add(a6, a7);
+            let b6 = $sub(a4, a5);
+            let b7 = $sub(a6, a7);
+            [
+                $add(b0, b1),
+                $add(b2, b3),
+                $add(b4, b5),
+                $add(b6, b7),
+                $sub(b0, b1),
+                $sub(b2, b3),
+                $sub(b4, b5),
+                $sub(b6, b7),
+            ]
         }};
     }
 
     /// Transposes an 8x8 `i16` matrix held one row per 128-bit vector.
     #[target_feature(enable = "sse4.1")]
     unsafe fn transpose8_epi16(r: [__m128i; 8]) -> [__m128i; 8] {
-        transpose8_unpack!(
-            r,
-            _mm_unpacklo_epi16,
-            _mm_unpackhi_epi16,
-            _mm_unpacklo_epi32,
-            _mm_unpackhi_epi32,
-            _mm_unpacklo_epi64,
-            _mm_unpackhi_epi64
-        )
+        let a0 = _mm_unpacklo_epi16(r[0], r[1]);
+        let a1 = _mm_unpacklo_epi16(r[2], r[3]);
+        let a2 = _mm_unpacklo_epi16(r[4], r[5]);
+        let a3 = _mm_unpacklo_epi16(r[6], r[7]);
+        let a4 = _mm_unpackhi_epi16(r[0], r[1]);
+        let a5 = _mm_unpackhi_epi16(r[2], r[3]);
+        let a6 = _mm_unpackhi_epi16(r[4], r[5]);
+        let a7 = _mm_unpackhi_epi16(r[6], r[7]);
+        let b0 = _mm_unpacklo_epi32(a0, a1);
+        let b1 = _mm_unpackhi_epi32(a0, a1);
+        let b2 = _mm_unpacklo_epi32(a2, a3);
+        let b3 = _mm_unpackhi_epi32(a2, a3);
+        let b4 = _mm_unpacklo_epi32(a4, a5);
+        let b5 = _mm_unpackhi_epi32(a4, a5);
+        let b6 = _mm_unpacklo_epi32(a6, a7);
+        let b7 = _mm_unpackhi_epi32(a6, a7);
+        [
+            _mm_unpacklo_epi64(b0, b2),
+            _mm_unpackhi_epi64(b0, b2),
+            _mm_unpacklo_epi64(b1, b3),
+            _mm_unpackhi_epi64(b1, b3),
+            _mm_unpacklo_epi64(b4, b6),
+            _mm_unpackhi_epi64(b4, b6),
+            _mm_unpacklo_epi64(b5, b7),
+            _mm_unpackhi_epi64(b5, b7),
+        ]
     }
 
     /// SSE4.1 SATD over one 8x8 tile. Every intermediate fits in `i16`: a 2-D 8x8 Hadamard of
@@ -879,9 +829,9 @@ mod x86 {
                     _mm_cvtepu8_epi16(_mm_loadl_epi64(pred.add(y * pred_stride) as *const __m128i));
                 *row = _mm_sub_epi16(s, p);
             }
-            let rows = hadamard8_butterfly!(_mm_add_epi16, _mm_sub_epi16, rows);
+            let rows = hadamard8_vectors!(_mm_add_epi16, _mm_sub_epi16, rows);
             let rows = transpose8_epi16(rows);
-            let rows = hadamard8_butterfly!(_mm_add_epi16, _mm_sub_epi16, rows);
+            let rows = hadamard8_vectors!(_mm_add_epi16, _mm_sub_epi16, rows);
             let ones = _mm_set1_epi16(1);
             let mut acc = _mm_setzero_si128();
             for row in rows {
@@ -893,10 +843,29 @@ mod x86 {
         }
     }
 
-    satd_8x8_tiles_kernel! {
-        /// SSE4.1 SATD: every 8x8 tile through `satd_8x8_sse41`.
-        #[target_feature(enable = "sse4.1")]
-        pub(super) fn satd_sse41 => satd_8x8_sse41
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn satd_sse41(
+        src: &[u8],
+        src_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        w: usize,
+        h: usize,
+    ) -> u32 {
+        unsafe {
+            let mut sum = 0u32;
+            for y in (0..h).step_by(8) {
+                for x in (0..w).step_by(8) {
+                    sum += satd_8x8_sse41(
+                        src.as_ptr().add(y * src_stride + x),
+                        src_stride,
+                        pred.as_ptr().add(y * pred_stride + x),
+                        pred_stride,
+                    );
+                }
+            }
+            sum
+        }
     }
 
     /// AVX2 SATD over two horizontally adjacent 8x8 tiles at once. Every shuffle below is
@@ -920,17 +889,34 @@ mod x86 {
                 ));
                 *row = _mm256_sub_epi16(s, p);
             }
-            let rows = hadamard8_butterfly!(_mm256_add_epi16, _mm256_sub_epi16, rows);
-            let rows = transpose8_unpack!(
-                rows,
-                _mm256_unpacklo_epi16,
-                _mm256_unpackhi_epi16,
-                _mm256_unpacklo_epi32,
-                _mm256_unpackhi_epi32,
-                _mm256_unpacklo_epi64,
-                _mm256_unpackhi_epi64
-            );
-            let rows = hadamard8_butterfly!(_mm256_add_epi16, _mm256_sub_epi16, rows);
+            let rows = hadamard8_vectors!(_mm256_add_epi16, _mm256_sub_epi16, rows);
+            let a0 = _mm256_unpacklo_epi16(rows[0], rows[1]);
+            let a1 = _mm256_unpacklo_epi16(rows[2], rows[3]);
+            let a2 = _mm256_unpacklo_epi16(rows[4], rows[5]);
+            let a3 = _mm256_unpacklo_epi16(rows[6], rows[7]);
+            let a4 = _mm256_unpackhi_epi16(rows[0], rows[1]);
+            let a5 = _mm256_unpackhi_epi16(rows[2], rows[3]);
+            let a6 = _mm256_unpackhi_epi16(rows[4], rows[5]);
+            let a7 = _mm256_unpackhi_epi16(rows[6], rows[7]);
+            let b0 = _mm256_unpacklo_epi32(a0, a1);
+            let b1 = _mm256_unpackhi_epi32(a0, a1);
+            let b2 = _mm256_unpacklo_epi32(a2, a3);
+            let b3 = _mm256_unpackhi_epi32(a2, a3);
+            let b4 = _mm256_unpacklo_epi32(a4, a5);
+            let b5 = _mm256_unpackhi_epi32(a4, a5);
+            let b6 = _mm256_unpacklo_epi32(a6, a7);
+            let b7 = _mm256_unpackhi_epi32(a6, a7);
+            let rows = [
+                _mm256_unpacklo_epi64(b0, b2),
+                _mm256_unpackhi_epi64(b0, b2),
+                _mm256_unpacklo_epi64(b1, b3),
+                _mm256_unpackhi_epi64(b1, b3),
+                _mm256_unpacklo_epi64(b4, b6),
+                _mm256_unpackhi_epi64(b4, b6),
+                _mm256_unpacklo_epi64(b5, b7),
+                _mm256_unpackhi_epi64(b5, b7),
+            ];
+            let rows = hadamard8_vectors!(_mm256_add_epi16, _mm256_sub_epi16, rows);
             let ones = _mm256_set1_epi16(1);
             let mut acc = _mm256_setzero_si256();
             for row in rows {
@@ -1021,6 +1007,38 @@ mod neon {
         }
     }
 
+    /// The 8-point Hadamard butterfly over eight `int16x8_t` vectors, matching `hadamard8`.
+    unsafe fn hadamard8_vectors(v: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        unsafe {
+            let a0 = vaddq_s16(v[0], v[1]);
+            let a1 = vaddq_s16(v[2], v[3]);
+            let a2 = vaddq_s16(v[4], v[5]);
+            let a3 = vaddq_s16(v[6], v[7]);
+            let a4 = vsubq_s16(v[0], v[1]);
+            let a5 = vsubq_s16(v[2], v[3]);
+            let a6 = vsubq_s16(v[4], v[5]);
+            let a7 = vsubq_s16(v[6], v[7]);
+            let b0 = vaddq_s16(a0, a1);
+            let b1 = vaddq_s16(a2, a3);
+            let b2 = vsubq_s16(a0, a1);
+            let b3 = vsubq_s16(a2, a3);
+            let b4 = vaddq_s16(a4, a5);
+            let b5 = vaddq_s16(a6, a7);
+            let b6 = vsubq_s16(a4, a5);
+            let b7 = vsubq_s16(a6, a7);
+            [
+                vaddq_s16(b0, b1),
+                vaddq_s16(b2, b3),
+                vaddq_s16(b4, b5),
+                vaddq_s16(b6, b7),
+                vsubq_s16(b0, b1),
+                vsubq_s16(b2, b3),
+                vsubq_s16(b4, b5),
+                vsubq_s16(b6, b7),
+            ]
+        }
+    }
+
     /// Transposes an 8x8 `i16` matrix held one row per vector.
     unsafe fn transpose8_s16(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
         unsafe {
@@ -1065,9 +1083,9 @@ mod neon {
                 // `i16` is exactly the signed difference of the two samples.
                 *row = vreinterpretq_s16_u16(vsubl_u8(s, p));
             }
-            let rows = hadamard8_butterfly!(vaddq_s16, vsubq_s16, rows);
+            let rows = hadamard8_vectors(rows);
             let rows = transpose8_s16(rows);
-            let rows = hadamard8_butterfly!(vaddq_s16, vsubq_s16, rows);
+            let rows = hadamard8_vectors(rows);
             let mut acc = vdupq_n_u32(0);
             for row in rows {
                 // Pairwise-widen before accumulating: eight lanes of up to 16320 would
@@ -1078,9 +1096,28 @@ mod neon {
         }
     }
 
-    satd_8x8_tiles_kernel! {
-        /// NEON SATD: every 8x8 tile through `satd_8x8`.
-        pub(super) fn satd_8x8_tiles => satd_8x8
+    pub(super) unsafe fn satd_8x8_tiles(
+        src: &[u8],
+        src_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        w: usize,
+        h: usize,
+    ) -> u32 {
+        unsafe {
+            let mut sum = 0u32;
+            for y in (0..h).step_by(8) {
+                for x in (0..w).step_by(8) {
+                    sum += satd_8x8(
+                        src.as_ptr().add(y * src_stride + x),
+                        src_stride,
+                        pred.as_ptr().add(y * pred_stride + x),
+                        pred_stride,
+                    );
+                }
+            }
+            sum
+        }
     }
 }
 
