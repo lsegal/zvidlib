@@ -211,20 +211,14 @@ use sad::arm::sad16_neon;
 #[cfg(target_arch = "x86_64")]
 use sad::x86::{sad16_avx2, sad16_sse41};
 
-/// Expands to a `match` over `$isa` that calls the matching wrapper and
-/// evaluates to its result in `Some`, or to `None` on scalar or on an
-/// instruction set this build has no wrapper for.
+/// Calls the matching wrapper and evaluates to its result in `Some`, or to
+/// `None` on scalar or on an instruction set this build has no wrapper for;
+/// see [`zvidlib_core::simd_dispatch!`].
 macro_rules! dispatch {
     ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?)) => {
-        match $isa {
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => Some(unsafe { $sse($($arg),*) }),
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => Some(unsafe { $avx($($arg),*) }),
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => Some(unsafe { $neon($($arg),*) }),
-            _ => None,
-        }
+        zvidlib_core::simd_dispatch!(
+            $isa, [$sse, $avx, $neon]($($arg),*), |result| Some(result), None
+        )
     };
 }
 

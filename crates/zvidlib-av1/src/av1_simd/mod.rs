@@ -242,21 +242,10 @@ simd_entry_points! {
     ) = filters::box_stats_row, avx2 = Avx2;
 }
 
-/// Expands to a `match` over `$isa` that calls the matching wrapper, evaluating
-/// to `$fallback` on scalar or on an instruction set this build cannot reach.
-macro_rules! dispatch {
-    ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?), $fallback:expr) => {
-        match $isa {
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => unsafe { $sse($($arg),*) },
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => unsafe { $avx($($arg),*) },
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => unsafe { $neon($($arg),*) },
-            _ => $fallback,
-        }
-    };
-}
+// `dispatch!` is `zvidlib_core::simd_dispatch!`: a `match` on the instruction
+// set that calls its entry point, or evaluates the fallback on scalar and on
+// instruction sets this build has no entry point for.
+use zvidlib_core::simd_dispatch as dispatch;
 
 // ---------------------------------------------------------------------
 // Safe dispatchers used by the AV1 transform and filter modules

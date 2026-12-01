@@ -91,23 +91,10 @@ fn narrow(isa: SimdIsa, width: usize) -> SimdIsa {
 // `av1_simd`.
 use zvidlib_core::simd_entry_points;
 
-/// Calls the entry point for `isa`, or evaluates `$fallback` when `isa` is
-/// scalar or not one this build can reach.
-macro_rules! dispatch {
-    ($isa:expr, [$sse:ident, $avx:ident, $neon:ident]($($arg:expr),* $(,)?), $fallback:expr) => {
-        match $isa {
-            // SAFETY: `isa` came from `crate::simd`, which only reports an
-            // instruction set this host supports.
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => unsafe { $sse($($arg),*) },
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => unsafe { $avx($($arg),*) },
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => unsafe { $neon($($arg),*) },
-            _ => $fallback,
-        }
-    };
-}
+// `dispatch!` is `zvidlib_core::simd_dispatch!`: a `match` on the instruction
+// set that calls its entry point, or evaluates the fallback on scalar and on
+// instruction sets this build has no entry point for.
+use zvidlib_core::simd_dispatch as dispatch;
 
 simd_entry_points! {
     #[allow(clippy::too_many_arguments)]

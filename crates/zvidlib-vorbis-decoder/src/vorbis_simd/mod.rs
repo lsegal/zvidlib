@@ -147,23 +147,16 @@ entry_points! {
     ];
 }
 
-/// Expands to a `match` on `$isa` that calls the matching entry point, or the
-/// scalar reference on a host or target without one.
+/// Calls the entry point for `$isa`, or the scalar reference with the same
+/// arguments on a host or target without one; see
+/// [`zvidlib_core::simd_dispatch!`].
 ///
 /// Every caller passes either [`active_isa`] or an instruction set taken from
 /// [`crate::simd::available`], both of which this host can execute, which is
 /// what makes the `unsafe` calls sound.
 macro_rules! dispatch {
     ($isa:expr, [$sse:ident, $avx:ident, $neon:ident], $scalar:path, ($($arg:expr),*)) => {
-        match $isa {
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Avx2 => unsafe { $avx($($arg),*) },
-            #[cfg(target_arch = "x86_64")]
-            SimdIsa::Sse41 => unsafe { $sse($($arg),*) },
-            #[cfg(target_arch = "aarch64")]
-            SimdIsa::Neon => unsafe { $neon($($arg),*) },
-            _ => $scalar($($arg),*),
-        }
+        zvidlib_core::simd_dispatch!($isa, [$sse, $avx, $neon]($($arg),*), $scalar($($arg),*))
     };
 }
 

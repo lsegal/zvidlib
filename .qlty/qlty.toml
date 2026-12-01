@@ -48,6 +48,9 @@ exclude_patterns = [
   "crates/zvidlib-av1-decoder/src/av1_dec/tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_tables.rs",
   "crates/zvidlib-av1/src/av1_cdf_previous_slices.rs",
+  # AV1 8-bit Dc_Qlookup/Ac_Qlookup (spec 7.12.2), split out of av1_intra.rs
+  # so that file keeps its logic in scope. Constants only.
+  "crates/zvidlib-av1/src/av1_intra/qlookup.rs",
   # Vorbis encoder codebooks, floor and mode setup tables marked @generated:
   # tools/vorbis_encoder/gen_tables.py writes them from libvorbis, and they must
   # not be edited by hand. Hand-written tables/mod.rs and tables/types.rs stay
