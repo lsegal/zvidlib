@@ -347,8 +347,8 @@ impl VorbisCodebook {
         // Generate a canonical list of codewords given the set of codeword lengths.
         let code_words = synthesize_codewords(&code_lens)?;
 
-        // Generate the values associated for each codeword.
-        // TODO: Should unused entries be 0 or actually the correct value?
+        // The value of each codeword is its entry number. Unused entries (length 0) get no
+        // codeword, so the builder skips them and their value is never looked up.
         let values: Vec<u32> = (0..codebook_entries).collect();
 
         // Finally, generate the codebook with a reverse (LSb) bit order.

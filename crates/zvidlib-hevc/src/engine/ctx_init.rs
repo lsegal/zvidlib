@@ -7,7 +7,7 @@
 //! * The 8-bit `initValue` tables for every context-coded syntax
 //!   element of clauses 7.3.8.1 through 7.3.8.12 (except
 //!   `end_of_slice_segment_flag`, `end_of_subset_one_bit` and
-//!   `pcm_flag`, which use the §9.3.2.2 NOTE 2 non-adapting
+//!   `pcm_flag`, which use the §9.3.2.2 Note 2 non-adapting
 //!   `ctxTable == 0` state — [`ContextModel::terminate_state`]).
 //!   Each constant is laid out flat over the table's printed ctxIdx
 //!   axis, exactly as in the spec.
@@ -56,7 +56,7 @@
 //! because a conforming I slice never decodes them. [`SliceContexts`]
 //! still materializes those banks so the array shape is
 //! `initType`-independent; at `initType == 0` they are populated with
-//! the §9.3.2.2 NOTE 2 non-adapting state
+//! the §9.3.2.2 Note 2 non-adapting state
 //! ([`ContextModel::terminate_state`], `pStateIdx = 63`,
 //! `valMps = 0`), which no table-derived context can take
 //! (equations 9-4..9-6 bound `pStateIdx` to 0..=62), making an

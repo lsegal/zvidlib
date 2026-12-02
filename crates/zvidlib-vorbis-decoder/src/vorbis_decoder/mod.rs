@@ -319,7 +319,9 @@ impl Decoder for VorbisDecoder {
         let imdct_short = Imdct::new((1 << ident.bs0_exp) >> 1);
         let imdct_long = Imdct::new((1 << ident.bs1_exp) >> 1);
 
-        // TODO: Should this be half the block size?
+        // The buffer capacity, not the packet length. A packet renders (prev_n + n) / 4 frames
+        // (section 4.3.8), at most half the long block size, so a full long block is more than
+        // enough.
         let duration = 1u64 << ident.bs1_exp;
 
         let dsp = Dsp {

@@ -38,7 +38,7 @@ use crate::encoder::bitwriter::BitWriter;
 #[derive(Debug)]
 pub struct CabacEncoder {
     /// `ivlLow` — low end of the current sub-interval (10-bit register
-    /// per the §9.3.5.2 NOTE; `u32` gives headroom).
+    /// per the §9.3.5.2 Note; `u32` gives headroom).
     low: u32,
     /// `ivlCurrRange` — width of the current sub-interval (9 bits).
     range: u32,

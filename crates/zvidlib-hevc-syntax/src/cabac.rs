@@ -176,7 +176,7 @@ impl ContextModel {
         }
     }
 
-    /// The non-adapting state described in §9.3.2.2 NOTE 2 for
+    /// The non-adapting state described in §9.3.2.2 Note 2 for
     /// `ctxTable == 0`, `ctxIdx == 0` (the `end_of_slice_segment_flag`
     /// / `end_of_subset_one_bit` / `pcm_flag` decision when emulated
     /// through DecodeDecision): `pStateIdx = 63`, `valMps = 0`.
@@ -300,7 +300,7 @@ impl<'a> CabacEngine<'a> {
     /// decoding of `coeff_sign_flag[ ]` / `coeff_abs_level_remaining[
     /// ]` (and the §7.3.8.13 palette escape group) when
     /// `escapeDataPresent == 1`. After alignment every bypass bin
-    /// consumes exactly one stream bit (the NOTE's shift-register
+    /// consumes exactly one stream bit (the Note's shift-register
     /// view); bypass decoding itself never changes `ivlCurrRange`, so
     /// repeated invocations inside one aligned run are no-ops.
     pub fn align_bypass(&mut self) {
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn terminate_state_is_non_adapting() {
-        // §9.3.2.2 NOTE 2: pStateIdx = 63, valMps = 0.
+        // §9.3.2.2 Note 2: pStateIdx = 63, valMps = 0.
         let c = ContextModel::terminate_state();
         assert_eq!(c.p_state_idx, 63);
         assert_eq!(c.val_mps, 0);

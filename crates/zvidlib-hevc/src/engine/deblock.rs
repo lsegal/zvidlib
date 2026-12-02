@@ -305,7 +305,7 @@ impl BoundaryStrength {
 ///
 /// The reference-picture comparison uses the picture identities
 /// (`ref_poc_lX`), not the `RefIdxLX` list positions, and is order- and
-/// list-independent (spec NOTE 1): block p uses reference-picture set
+/// list-independent (spec Note 1): block p uses reference-picture set
 /// `{ p.l0?, p.l1? }`, block q uses `{ q.l0?, q.l1? }`.
 fn different_refs_or_count(
     p: &crate::engine::motion::MotionCell,

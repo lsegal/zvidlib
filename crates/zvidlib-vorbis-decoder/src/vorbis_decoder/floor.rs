@@ -523,6 +523,12 @@ impl Floor1 {
         floor1_x_list.push(0);
         floor1_x_list.push(1 << rangebits);
 
+        // Section 7.2.2 requires every element to be unique, including the two set above, so a
+        // read value of 0 is a duplicate. (1 << rangebits does not fit in rangebits bits, so it
+        // can never be read.)
+        floor1_x_list_unique.insert(0);
+        floor1_x_list_unique.insert(1 << rangebits);
+
         for &class_idx in &floor1_partition_class_list[..floor1_partitions] {
             let class = &floor1_classes[class_idx as usize];
 
@@ -753,7 +759,11 @@ fn get_range(multiplier: u8) -> u32 {
 fn find_neighbors(vec: &[u32], x: usize) -> (usize, usize) {
     let bound = vec[x];
 
-    let mut low = u32::MIN; // TODO: Should be -1?
+    // Section 9.2.4 has no candidate below the first element, so the spec's search starts below
+    // every value. Starting at 0 with a strict comparison is equivalent here: element 0 of the X
+    // list is always 0 and every element is unique, so the only value this skips is element 0
+    // itself, which is the default result.
+    let mut low = u32::MIN;
     let mut high = u32::MAX;
 
     let mut res: (usize, usize) = (0, 0);
@@ -821,5 +831,59 @@ fn render_line(x0: u32, y0: i32, x1: u32, y1: i32, n: usize, v: &mut [f32]) {
         };
 
         *v = FLOOR1_INVERSE_DB_TABLE[y as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Packs `(value, bits)` fields least-significant bit first, as Vorbis does.
+    fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for &(value, bits) in fields {
+            for i in 0..bits {
+                if pos % 8 == 0 {
+                    out.push(0);
+                }
+                if (value >> i) & 1 == 1 {
+                    *out.last_mut().unwrap() |= 1 << (pos % 8);
+                }
+                pos += 1;
+            }
+        }
+        // Trailing zero bytes so the reader never runs out mid-read.
+        out.extend_from_slice(&[0; 8]);
+        out
+    }
+
+    /// A floor 1 setup with one partition of one class with one dimension, `rangebits` = 4,
+    /// and a single read X value of `x`.
+    fn setup_with_x(x: u32) -> Vec<u8> {
+        pack(&[
+            (1, 5), // floor1_partitions
+            (0, 4), // partition class 0
+            (0, 3), // class dimensions - 1
+            (0, 2), // class subclass bits
+            (0, 8), // subclass book (unused)
+            (0, 2), // floor1_multiplier - 1
+            (4, 4), // rangebits
+            (x, 4), // the read X value
+        ])
+    }
+
+    #[test]
+    fn x_list_accepts_a_unique_value() {
+        let data = setup_with_x(5);
+        let setup = Floor1::read_setup(&mut BitReaderRtl::new(&data), 1).unwrap();
+        assert_eq!(setup.floor1_x_list, [0, 16, 5]);
+        assert_eq!(setup.floor1_x_list_neighbors[2], (0, 1));
+    }
+
+    #[test]
+    fn x_list_rejects_a_duplicate_of_the_implicit_zero() {
+        let data = setup_with_x(0);
+        assert!(Floor1::read_setup(&mut BitReaderRtl::new(&data), 1).is_err());
     }
 }

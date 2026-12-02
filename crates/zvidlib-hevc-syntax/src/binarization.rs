@@ -499,7 +499,7 @@ where
 
 // ---------------------------------------------------------------------
 // §9.3.3.3 — Exp-Golomb of order k (bypass-coded, MSB-first prefix then
-// suffix). Per the §9.3.3.3 NOTE the EGk prefix uses 1's and 0's in the
+// suffix). Per the §9.3.3.3 Note the EGk prefix uses 1's and 0's in the
 // reverse meaning of the §9.2 EG0 prefix: it is a unary run of `1` bins
 // terminated by a single `0`, followed by `prefix_ones + k` suffix bits.
 // ---------------------------------------------------------------------
@@ -531,7 +531,7 @@ pub fn decode_eg_k(engine: &mut CabacEngine<'_>, k: u32) -> Result<u32, CabacErr
 /// [`decode_eg_k`] so the §7.3.8.9 `abs_mvd_minus2` EG1 escape can be
 /// composed and unit-tested without driving the arithmetic engine's
 /// range/offset state. The decode follows the equation-9-13 do-while:
-/// per the §9.3.3.3 NOTE the EGk unary prefix uses 1's and 0's in the
+/// per the §9.3.3.3 Note the EGk unary prefix uses 1's and 0's in the
 /// reverse meaning of the §9.2 EG0 prefix, so the prefix is a run of
 /// `1` bins terminated by a single `0`. Count those leading `1` bins
 /// (`prefix_ones`), then read `prefix_ones + k` suffix bins, yielding
@@ -7609,7 +7609,7 @@ mod tests {
         // §9.3.3.3 EG1 (k = 1) decode across a battery of bin strings,
         // confirming the closure reader implements the do-while shared
         // with the engine-driven `decode_eg_k`. The EGk unary prefix is a
-        // run of `1` bins terminated by a `0` (the §9.3.3.3 NOTE), then
+        // run of `1` bins terminated by a `0` (the §9.3.3.3 Note), then
         // prefix_ones + k suffix bits:
         //   "0 s"          prefix_ones=0 → suffix 1 bit
         //   "1 0 s1 s0"    prefix_ones=1 → base 2, suffix 2 bits
