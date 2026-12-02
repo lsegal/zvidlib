@@ -198,7 +198,7 @@ impl PocState {
             0
         } else if !self.seen {
             // No prevTid0Pic yet (and not an MSB-reset IRAP): prev values
-            // are 0 per the IDR NOTE-1 boundary condition.
+            // are 0 per the IDR Note 1 boundary condition.
             poc_msb(poc_lsb, 0, 0, max_poc_lsb)
         } else {
             poc_msb(poc_lsb, self.prev_poc_lsb, self.prev_poc_msb, max_poc_lsb)
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn idr_poc_is_zero() {
-        // §8.3.1 NOTE 1: an IDR has poc_lsb inferred 0, NoRaslOutputFlag 1
+        // §8.3.1 Note 1: an IDR has poc_lsb inferred 0, NoRaslOutputFlag 1
         // ⇒ PicOrderCntVal == 0.
         let mut st = PocState::new();
         let poc = st.decode_picture_poc(NalKind::new(NalKind::IDR_N_LP), 0, true, 0, 256);

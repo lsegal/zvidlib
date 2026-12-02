@@ -46,7 +46,8 @@ impl Iterator for BitSetIterator<'_> {
     }
 }
 
-// TODO: When const generics allow division, switch to that.
+// A macro rather than a const-generic type: the backing array length is `$size >> 5`, and stable
+// Rust does not allow arithmetic on a const generic parameter in an array length.
 macro_rules! decl_bitset {
     ($name:ident, $size:expr) => {
         #[derive(Default)]

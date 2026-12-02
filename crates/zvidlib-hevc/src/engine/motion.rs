@@ -77,7 +77,7 @@ fn reconstruct_component(mvp: i32, mvd: i32, integer_mv: bool) -> i32 {
 /// `integer_mv` is `true` for the §8.5.3.2.1 step-5 integer path
 /// (reference picture is the current picture, or `use_integer_mv_flag`),
 /// `false` for the step-4 fractional path. The result is guaranteed to
-/// lie in `[−2^15, 2^15 − 1]` per spec NOTE 1 / NOTE 2.
+/// lie in `[−2^15, 2^15 − 1]` per spec Note 1 / Note 2.
 #[must_use]
 pub fn reconstruct_mv(mvp: Mv, mvd: Mv, integer_mv: bool) -> Mv {
     [
@@ -870,7 +870,7 @@ pub struct MotionCell {
     pub pred_flag_l1: bool,
     /// A reference-picture identity for list 0 (e.g. the POC) — the
     /// §8.7.2.4 "different reference pictures" test compares these, not
-    /// the `RefIdxLX` list positions (NOTE 1). `i32::MIN` when unused.
+    /// the `RefIdxLX` list positions (Note 1). `i32::MIN` when unused.
     pub ref_poc_l0: i32,
     /// A reference-picture identity for list 1; `i32::MIN` when unused.
     pub ref_poc_l1: i32,

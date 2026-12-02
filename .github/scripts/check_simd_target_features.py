@@ -71,7 +71,7 @@ REPORT_LIMIT = 20
 # A global symbol definition. Local labels (`LBB0_3:`, `Ltmp4:`) are skipped:
 # the enclosing *function* is what a report has to name, and on Mach-O every
 # local label starts with `L`.
-SYMBOL_DEF = re.compile(r"^([A-Za-z_$][A-Za-z0-9_$.]*):\s*$")
+SYMBOL_DEF = re.compile(r"^([A-Za-z_$][\w$.]*):\s*$", re.ASCII)
 
 # A branch with a symbolic target. `bl`/`b` are the aarch64 spellings; they cost
 # nothing to accept and keep the parser honest if this is ever pointed at an
