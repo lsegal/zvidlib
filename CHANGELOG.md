@@ -3,7 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
-- The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable.
+- The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).
 
 ## 0.5.793 - 2026-12-02
 
