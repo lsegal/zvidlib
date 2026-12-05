@@ -5,6 +5,10 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - The pure-Rust HEVC encoder now codes P pictures with motion-compensated inter prediction (skip, merge and AMVP prediction units over 2Nx2N, 2NxN and Nx2N partitions, quarter-sample motion), with an IDR picture every keyframe interval: one second by default, or set with four big-endian bytes after the QP byte or the bitrate. At the same QP, moving content codes two and a half to five times smaller, and target-bitrate rate control splits each interval's budget between I and P pictures. An interval of one keeps the previous all-IDR output, and lossless PCM output is unchanged (issue #772).
 
+## 0.5.797 - 2026-12-05
+
+- `WebmDemuxer` now reads HEVC (`V_MPEGH/ISO/HEVC`) video tracks from Matroska files instead of rejecting them as an unsupported codec (issue #773), so `.mkv` files from cameras, OBS and downloads open and decode like the same stream in MP4, B-frames included. The track's `CodecPrivate` becomes the `hvcC` box an MP4 HEVC track carries, a missing or malformed `HEVCDecoderConfigurationRecord` is rejected with an error naming what is wrong, and each frame's decode timestamp is rebuilt from the presentation timestamps Matroska stores.
+
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).
 

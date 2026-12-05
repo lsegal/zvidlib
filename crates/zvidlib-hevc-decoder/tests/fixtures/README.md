@@ -85,3 +85,19 @@ digests were computed by applying that matrix, as documented in
 Python script, with each 10-bit sample shifted up by one bit to the matrix's
 11-bit scale. As above, FFmpeg is only the offline fixture generator and is not
 a build, test, or runtime dependency.
+
+`bbb_hevc_main_128x72.mp4` is 24 frames of the bundled sample as HEVC Main with
+B-frames and a key frame every 12 frames, and `bbb_hevc_main_128x72.mkv` and
+`bbb_hevc_main10_128x72.mkv` are FFmpeg's Matroska remuxes of it and of
+`bbb_hevc_main10_128x72.mp4`, which `matroska_hevc.rs` decodes against the MP4s
+(issue #773). They were generated offline with
+
+```sh
+ffmpeg -i ../../../../examples/media/BigBuckBunny.mp4 -an -frames:v 24 \
+  -vf scale=128:72 -c:v libx265 -preset medium -crf 28 \
+  -x265-params "keyint=12:min-keyint=12:scenecut=0:bframes=3" \
+  -tag:v hvc1 bbb_hevc_main_128x72.mp4
+for f in bbb_hevc_main_128x72 bbb_hevc_main10_128x72; do
+  ffmpeg -i "$f.mp4" -c copy "$f.mkv"
+done
+```
