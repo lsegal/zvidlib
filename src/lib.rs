@@ -223,6 +223,11 @@ pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
 };
+#[cfg(feature = "mp3-decoder")]
+#[doc(no_inline)]
+pub use mp3::NativeMp3Decoder;
+#[doc(no_inline)]
+pub use mp3::{MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets};
 #[doc(no_inline)]
 pub use mp4::{CoverArt, CoverArtFormat};
 #[doc(no_inline)]
@@ -237,11 +242,6 @@ pub use opus::native_opus_audio_encoder_factory;
 pub use opus::{
     OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusHead, opus_packet_samples, opus_preroll_packets,
 };
-#[cfg(feature = "mp3-decoder")]
-#[doc(no_inline)]
-pub use mp3::NativeMp3Decoder;
-#[doc(no_inline)]
-pub use mp3::{MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets};
 #[doc(no_inline)]
 pub use output::{MediaOutput, OutputOptions};
 #[doc(no_inline)]

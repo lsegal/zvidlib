@@ -237,7 +237,9 @@ impl Track {
     /// `Audio` element gives: MPEG audio has no configuration record.
     fn mp3_sample_rate(&self) -> Result<u32> {
         if self.kind != TrackKind::Audio || self.codec != Codec::Mp3 {
-            return Err(unsupported("an MP3 sample rate requires an MP3 audio track"));
+            return Err(unsupported(
+                "an MP3 sample rate requires an MP3 audio track",
+            ));
         }
         self.sample_rate
             .filter(|&rate| rate > 0)

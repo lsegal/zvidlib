@@ -347,7 +347,8 @@ pub(crate) struct BrowserAudioSource {
 
 impl BrowserAudioSource {
     /// Fails with [`ErrorKind::Unsupported`] unless `audio` is an AAC track
-    /// this browser decodes through `WebCodecs`, or an Opus or Vorbis track.
+    /// this browser decodes through `WebCodecs`, or an Opus, Vorbis or MP3
+    /// track.
     /// `index` is how the track is indexed: whole, with its timing on the
     /// decoded sample clock as its container gives it, or in a cued WebM's
     /// spans. Reads no packet but an Opus track's last, whose first two bytes
@@ -360,10 +361,13 @@ impl BrowserAudioSource {
         budget_bytes: u64,
         limits: Limits,
     ) -> Result<Self> {
-        if !matches!(audio.codec, Codec::Aac | Codec::Opus | Codec::Vorbis) {
+        if !matches!(
+            audio.codec,
+            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Mp3
+        ) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus and Vorbis audio tracks",
+                "on-demand playback supports AAC, Opus, Vorbis and MP3 audio tracks",
             ));
         }
         let config = WebAudioDecoderConfig::for_track(&audio)?;
@@ -516,7 +520,8 @@ pub(crate) enum AudioIndex {
 
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
-/// `vorbis-decoder` feature is, and AAC never does.
+/// `vorbis-decoder` feature is, MP3 when the `mp3-decoder` feature is, and AAC
+/// never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -528,6 +533,10 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         Codec::Vorbis => Ok(Some(Box::new(crate::NativeVorbisDecoder::new(
             &track.vorbis_config()?,
             limits,
+        )?))),
+        #[cfg(feature = "mp3-decoder")]
+        Codec::Mp3 => Ok(Some(Box::new(crate::NativeMp3Decoder::for_track(
+            track, limits,
         )?))),
         _ => {
             let _ = limits;

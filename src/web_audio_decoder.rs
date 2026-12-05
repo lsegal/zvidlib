@@ -1,12 +1,13 @@
 //! Browser audio decoding for the `web` target: exact sample reads over an
-//! input MP4's AAC or Opus track or an input WebM's Opus or Vorbis track.
+//! input MP4's AAC, Opus or MP3 track or an input WebM or Matroska file's
+//! Opus, Vorbis or MP3 track.
 //!
 //! Reads go through the same [`AudioSampleReader`] native callers use, so
 //! priming, padding, edits and preroll are handled identically. What decodes
 //! the packets it asks for is the browser's `WebCodecs` `AudioDecoder` when it
 //! supports the track, and the crate's own software decoder otherwise - the
-//! same arrangement [`crate::web_decoder`] has for video. Opus and Vorbis have
-//! software decoders on every target; AAC has none in the browser build, so an
+//! same arrangement [`crate::web_decoder`] has for video. Opus, Vorbis and MP3
+//! have software decoders on every target; AAC has none in the browser build, so an
 //! AAC track the browser cannot decode is unsupported.
 //!
 //! A `WebCodecs` decoder may reset its state when it is flushed, so each read
@@ -49,7 +50,7 @@ pub struct WebAudioDecoderConfig {
 }
 
 impl WebAudioDecoderConfig {
-    /// The configuration for `track`, an AAC, Opus or Vorbis track.
+    /// The configuration for `track`, an AAC, Opus, Vorbis or MP3 track.
     pub fn for_track(track: &Track) -> Result<Self> {
         match track.codec {
             Codec::Aac => {
@@ -87,9 +88,20 @@ impl WebAudioDecoderConfig {
                     description: Some(config.to_codec_private()),
                 })
             }
+            // MPEG audio needs no description: every frame header describes
+            // itself. WebCodecs names the whole family `mp3`, Layers I and II
+            // included.
+            Codec::Mp3 => Ok(Self {
+                codec: "mp3".to_owned(),
+                sample_rate: track.audio_sample_rate()?,
+                channels: track.channels.ok_or_else(|| {
+                    Error::new(ErrorKind::MalformedMedia, "MP3 track has no channel count")
+                })?,
+                description: None,
+            }),
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
-                "browser audio decoding supports AAC, Opus and Vorbis tracks",
+                "browser audio decoding supports AAC, Opus, Vorbis and MP3 tracks",
             )),
         }
     }
@@ -163,6 +175,15 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "vorbis-decoder"))]
             Codec::Vorbis => (None, crate::VORBIS_PREROLL_PACKETS),
+            #[cfg(feature = "mp3-decoder")]
+            Codec::Mp3 => (
+                Some(Box::new(crate::NativeMp3Decoder::for_track(
+                    &track, *limits,
+                )?)),
+                track.mp3_preroll_packets(),
+            ),
+            #[cfg(not(feature = "mp3-decoder"))]
+            Codec::Mp3 => (None, track.mp3_preroll_packets()),
             _ => (None, AAC_PREROLL_PACKETS),
         };
 

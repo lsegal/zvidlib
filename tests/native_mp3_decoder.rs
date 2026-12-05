@@ -1,0 +1,256 @@
+//! `NativeMp3Decoder` on MPEG audio in MP4 (`mp4a` with `esds` object type
+//! `0x6B`, and a QuickTime `.mp3` sample entry) and Matroska (`A_MPEG/L3`)
+//! against FFmpeg's decode (#771).
+//!
+//! Each fixture is read through the exact-range reader and held to FFmpeg's
+//! decode of three windows of its presentation timeline, recorded in
+//! `tests/fixtures/codec/mp3_reference.bin` by
+//! `tools/mp3_reference/make_reference.py`. FFmpeg trims each track as its
+//! container says - the MP4 edit list, or the Matroska `CodecDelay` and the
+//! last block's `DiscardPadding` - so the presentation lengths match FFmpeg's
+//! exactly. MP3 decoders are not bit-exact with each other, so the PCM is
+//! compared by signal-to-noise ratio, and each window must match the reference
+//! clearly better than it does one sample early or late, which pins the
+//! encoder delay and the decoder's filterbank delay to the sample.
+//!
+//! A read of any range must also return exactly the samples a decode of the
+//! whole track has there, however the reads before it left the decoder: the
+//! preroll covers the bit reservoir and the filterbank's overlap.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+use zvidlib::io::MemorySource;
+use zvidlib::{
+    AudioPacketProvider, AudioSampleReader, CancellationToken, Codec, Limits, NativeMp3Decoder,
+    SampleRange, TrackAudioPacketProvider,
+};
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = Box::pin(future);
+    loop {
+        match Pin::new(&mut future).poll(&mut context) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+/// Frames in each reference window.
+const WINDOW: u64 = 512;
+
+/// The signal-to-noise ratio, in dB, every window must reach against FFmpeg's
+/// decode. Symphonia and FFmpeg agree to 125 dB or more on the Layer III
+/// fixtures and about 109 dB on the Layer II one; a window a sample off is far
+/// below this.
+const MIN_SNR_DB: f32 = 90.0;
+
+/// How much closer to the reference a window must be than the same window one
+/// sample early or late.
+const MIN_ALIGNMENT_MARGIN_DB: f32 = 10.0;
+
+struct Fixture {
+    name: &'static str,
+    bytes: &'static [u8],
+    sample_rate: u32,
+    channels: u16,
+    /// FFmpeg's decoded length after trimming.
+    presentation_length: u64,
+}
+
+const FIXTURES: [Fixture; 4] = [
+    // libmp3lame through FFmpeg's MP4 muxer: `mp4a` with esds object type
+    // 0x6B, and an edit list trimming 1105 samples of encoder and decoder
+    // delay.
+    Fixture {
+        name: "mp3_stereo_44k.mp4",
+        bytes: include_bytes!("fixtures/codec/mp3_stereo_44k.mp4"),
+        sample_rate: 44_100,
+        channels: 2,
+        presentation_length: 44_100,
+    },
+    // MPEG-2 Layer III at 32 kbit/s in Matroska: 576-sample frames whose
+    // main data reaches back across several frames, with CodecDelay and
+    // DiscardPadding.
+    Fixture {
+        name: "mp3_mono_22k.mkv",
+        bytes: include_bytes!("fixtures/codec/mp3_mono_22k.mkv"),
+        sample_rate: 22_050,
+        channels: 1,
+        presentation_length: 22_050,
+    },
+    // Variable bit rate through FFmpeg's QuickTime muxer: a `.mp3` sample
+    // entry with no configuration box.
+    Fixture {
+        name: "mp3_vbr_48k.mov",
+        bytes: include_bytes!("fixtures/codec/mp3_vbr_48k.mov"),
+        sample_rate: 48_000,
+        channels: 2,
+        presentation_length: 48_000,
+    },
+    // MPEG-1 Layer II in `mp4a` with esds object type 0x6B, trimmed by
+    // FFmpeg's 481-sample encoder delay.
+    Fixture {
+        name: "mp2_stereo_48k.mp4",
+        bytes: include_bytes!("fixtures/codec/mp2_stereo_48k.mp4"),
+        sample_rate: 48_000,
+        channels: 2,
+        presentation_length: 47_903,
+    },
+];
+
+fn window_starts(length: u64) -> [u64; 3] {
+    [0, length / 2 + 333, length - WINDOW]
+}
+
+/// The fixture's reference windows, in [`window_starts`] order.
+fn reference_windows(index: usize) -> Vec<Vec<f32>> {
+    let bytes = include_bytes!("fixtures/codec/mp3_reference.bin");
+    let mut offset = 0;
+    let mut windows = Vec::new();
+    for (position, fixture) in FIXTURES.iter().enumerate() {
+        for _ in 0..3 {
+            let len = WINDOW as usize * usize::from(fixture.channels) * 4;
+            if position == index {
+                windows.push(
+                    bytes[offset..offset + len]
+                        .chunks_exact(4)
+                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect(),
+                );
+            }
+            offset += len;
+        }
+    }
+    assert_eq!(offset, bytes.len(), "reference size");
+    windows
+}
+
+fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeMp3Decoder> {
+    let limits = Limits::default();
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let (track, timing) =
+        block_on(zvidlib::container::open_audio_track(&source, 0, &limits)).unwrap();
+    assert_eq!(track.codec, Codec::Mp3, "{}", fixture.name);
+    assert_eq!(track.audio_sample_rate().unwrap(), fixture.sample_rate);
+    assert_eq!(track.channels, Some(fixture.channels));
+    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
+
+    // The on-demand provider indexes the same intervals without reading.
+    let provider = TrackAudioPacketProvider::new(track.clone(), source.clone()).unwrap();
+    assert_eq!(provider.len(), packets.len());
+    for (index, packet) in packets.iter().enumerate() {
+        assert_eq!(provider.decoded_range(index), packet.decoded_range);
+        assert_eq!(&*provider.read(index).unwrap(), packet.data.as_slice());
+    }
+
+    AudioSampleReader::new(
+        NativeMp3Decoder::for_track(&track, limits).unwrap(),
+        packets,
+        fixture.sample_rate,
+        fixture.channels,
+        timing,
+        track.mp3_preroll_packets(),
+        limits,
+    )
+    .unwrap()
+}
+
+fn read(reader: &mut AudioSampleReader<NativeMp3Decoder>, start: u64, len: u64) -> Vec<f32> {
+    reader
+        .get_range(
+            SampleRange::new(start, start + len).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .samples
+}
+
+fn snr_db(actual: &[f32], expected: &[f32]) -> f32 {
+    assert_eq!(actual.len(), expected.len());
+    let signal: f64 = expected.iter().map(|&s| f64::from(s).powi(2)).sum();
+    let noise: f64 = actual
+        .iter()
+        .zip(expected)
+        .map(|(&a, &e)| (f64::from(a) - f64::from(e)).powi(2))
+        .sum();
+    (10.0 * (signal / noise.max(1e-30)).log10()) as f32
+}
+
+#[test]
+fn mp3_tracks_decode_like_ffmpeg() {
+    for (index, fixture) in FIXTURES.iter().enumerate() {
+        let mut reader = open_reader(fixture);
+        assert_eq!(
+            reader.presentation_length(),
+            fixture.presentation_length,
+            "{}",
+            fixture.name
+        );
+        let length = fixture.presentation_length;
+        let channels = usize::from(fixture.channels);
+        let whole = read(&mut reader, 0, length);
+        for (start, expected) in window_starts(length).into_iter().zip(reference_windows(index)) {
+            let at = |offset: u64| {
+                let first = offset as usize * channels;
+                &whole[first..first + WINDOW as usize * channels]
+            };
+            let snr = snr_db(at(start), &expected);
+            assert!(
+                snr >= MIN_SNR_DB,
+                "{} window at {start}: {snr:.1} dB against FFmpeg",
+                fixture.name
+            );
+            let mut neighbors = Vec::new();
+            if start + WINDOW < length {
+                neighbors.push(snr_db(at(start + 1), &expected));
+            }
+            if start > 0 {
+                neighbors.push(snr_db(at(start - 1), &expected));
+            }
+            for neighbor in neighbors {
+                assert!(
+                    snr - neighbor >= MIN_ALIGNMENT_MARGIN_DB,
+                    "{} window at {start}: {snr:.1} dB, but {neighbor:.1} dB a sample off",
+                    fixture.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mp3_range_reads_match_a_whole_decode() {
+    for fixture in &FIXTURES {
+        let length = fixture.presentation_length;
+        let channels = usize::from(fixture.channels);
+        let whole = read(&mut open_reader(fixture), 0, length);
+        let slice =
+            |start: u64, len: u64| &whole[start as usize * channels..(start + len) as usize * channels];
+        // Fresh readers, which decode from a reset with preroll, at windows
+        // on and off frame boundaries.
+        for (start, len) in [(0, 100), (1152 * 7 + 5, 999), (length / 3, 2048), (length - 77, 77)] {
+            assert_eq!(
+                read(&mut open_reader(fixture), start, len),
+                slice(start, len),
+                "{} fresh read of {start}+{len}",
+                fixture.name
+            );
+        }
+        // One reader seeking backwards and forwards.
+        let mut reader = open_reader(fixture);
+        for (start, len) in [(length - 3000, 3000), (10, 4000), (length / 2, 1), (length / 2 - 600, 1200)] {
+            assert_eq!(
+                read(&mut reader, start, len),
+                slice(start, len),
+                "{} seek to {start}+{len}",
+                fixture.name
+            );
+        }
+    }
+}

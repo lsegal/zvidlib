@@ -23,8 +23,8 @@ pub use decoder::NativeMp3Decoder;
 mod decoder {
     use super::Mp3FrameHeader;
     use crate::{
-        AudioBuffer, AudioDecoder, CancellationToken, EncodedAudioSample, Error, ErrorKind,
-        Limits, Result,
+        AudioBuffer, AudioDecoder, CancellationToken, EncodedAudioSample, Error, ErrorKind, Limits,
+        Result,
     };
     use symphonia_bundle_mp3::MpaDecoder;
     use symphonia_core::audio::{AudioBufferRef, SampleBuffer};

@@ -43,7 +43,9 @@ impl Mp3FrameHeader {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| malformed("MPEG audio frame is shorter than its header"))?;
         if header[0] != 0xff || header[1] & 0xe0 != 0xe0 {
-            return Err(malformed("MPEG audio frame does not start with a sync word"));
+            return Err(malformed(
+                "MPEG audio frame does not start with a sync word",
+            ));
         }
         let version = match (header[1] >> 3) & 3 {
             0 => 25,
