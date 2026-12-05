@@ -53,7 +53,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
-| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | None | None | None |
+| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | None | WebCodecs, falling back to pure Rust | None |
 
 ### Containers
 
@@ -223,7 +223,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC audio decodes through WebCodecs, and Opus and Vorbis audio through WebCodecs or zvidlib's software decoders. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
+Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC audio decodes through WebCodecs, and Opus, Vorbis and FLAC audio through WebCodecs or zvidlib's software decoders. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
 
 Record a canvas to WebM (or `"mp4"`) with synchronized Opus audio:
 

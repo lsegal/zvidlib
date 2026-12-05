@@ -35,7 +35,7 @@
 //! is usually in hardware (issue #680), and otherwise on the crate's software
 //! decoders, which are synchronous and so sit behind the reads directly. AAC
 //! audio has no software decoder in the browser build, so it always decodes
-//! through `WebCodecs`. Opus and Vorbis audio decode through `WebCodecs` where
+//! through `WebCodecs`. Opus, Vorbis and FLAC audio decode through `WebCodecs` where
 //! the browser supports them, and on the crate's software decoders otherwise.
 //!
 //! An input with no audio track plays on a clock of its own (issue #681): the
@@ -320,15 +320,15 @@ impl AudioOutputBackend for AudioContextBackend {
     }
 }
 
-/// An AAC, Opus or Vorbis track's presentation samples, decoded from packets
+/// An AAC, Opus, Vorbis or FLAC track's presentation samples, decoded from packets
 /// a [`TrackSampleLoader`] loads on demand.
 ///
 /// `WebCodecs` decodes asynchronously, so it cannot sit behind the
 /// controller's synchronous reads. [`PrefetchAudioSource::prefetch`] decodes
 /// the range it is asked for and a readahead past it instead, and
 /// [`PlaybackAudioSource::read`] answers from those samples, reporting
-/// [`ErrorKind::WouldBlock`] for anything not decoded yet. An Opus or Vorbis
-/// track the browser cannot decode, or decodes out of line with its packets,
+/// [`ErrorKind::WouldBlock`] for anything not decoded yet. An Opus, Vorbis or
+/// FLAC track the browser cannot decode, or decodes out of line with its packets,
 /// goes through the crate's software decoder instead, as
 /// [`crate::web_audio_decoder`] arranges for `MediaInput`.
 pub(crate) struct BrowserAudioSource {
@@ -347,7 +347,8 @@ pub(crate) struct BrowserAudioSource {
 
 impl BrowserAudioSource {
     /// Fails with [`ErrorKind::Unsupported`] unless `audio` is an AAC track
-    /// this browser decodes through `WebCodecs`, or an Opus or Vorbis track.
+    /// this browser decodes through `WebCodecs`, or an Opus, Vorbis or FLAC
+    /// track.
     /// `index` is how the track is indexed: whole, with its timing on the
     /// decoded sample clock as its container gives it, or in a cued WebM's
     /// spans. Reads no packet but an Opus track's last, whose first two bytes
@@ -360,10 +361,13 @@ impl BrowserAudioSource {
         budget_bytes: u64,
         limits: Limits,
     ) -> Result<Self> {
-        if !matches!(audio.codec, Codec::Aac | Codec::Opus | Codec::Vorbis) {
+        if !matches!(
+            audio.codec,
+            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Flac
+        ) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus and Vorbis audio tracks",
+                "on-demand playback supports AAC, Opus, Vorbis and FLAC audio tracks",
             ));
         }
         let config = WebAudioDecoderConfig::for_track(&audio)?;
@@ -516,7 +520,8 @@ pub(crate) enum AudioIndex {
 
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
-/// `vorbis-decoder` feature is, and AAC never does.
+/// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, and
+/// AAC never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -527,6 +532,11 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         #[cfg(feature = "vorbis-decoder")]
         Codec::Vorbis => Ok(Some(Box::new(crate::NativeVorbisDecoder::new(
             &track.vorbis_config()?,
+            limits,
+        )?))),
+        #[cfg(feature = "flac-decoder")]
+        Codec::Flac => Ok(Some(Box::new(crate::NativeFlacDecoder::new(
+            &track.flac_config()?,
             limits,
         )?))),
         _ => {
@@ -1319,8 +1329,8 @@ impl WasmOnDemandPlayback {
     /// playback or a seek reaches them. The video decodes through `WebCodecs`
     /// when the browser supports the track, and on the crate's software
     /// decoder otherwise; `videoDecoder` says which. AAC audio decodes through
-    /// `WebCodecs`, and Opus and Vorbis audio through `WebCodecs` where the
-    /// browser supports them and the crate's software decoders otherwise.
+    /// `WebCodecs`, and Opus, Vorbis and FLAC audio through `WebCodecs` where
+    /// the browser supports them and the crate's software decoders otherwise.
     pub fn open(source: JsValue, options: Option<JsValue>) -> Promise {
         future_to_promise(async move { Ok(Self::open_inner(source, options).await?.into()) })
     }
@@ -2760,6 +2770,81 @@ mod tests {
                 audio.is_software(),
                 software || !browser_decodes_vorbis().await
             );
+        }
+    }
+
+    /// Issue #777: an MP4 `fLaC` track and a Matroska `A_FLAC` track play on
+    /// demand, through `WebCodecs` where the browser decodes FLAC and through
+    /// the pure-Rust decoder either way, and their reads are the samples an
+    /// eager decode of the whole track gives.
+    #[wasm_bindgen_test(async)]
+    async fn flac_audio_plays_on_demand_through_webcodecs_or_software() {
+        for bytes in [
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s16_stereo_44k.mp4")
+                .as_slice(),
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s24_5_1_48k.mkv")
+                .as_slice(),
+        ] {
+            let limits = Limits::default();
+            let source = MemorySource::new(bytes.to_vec());
+            let (track, timing) = crate::container::open_audio_track(&source, 0, &limits)
+                .await
+                .unwrap();
+            assert_eq!(track.codec, Codec::Flac);
+            let config = WebAudioDecoderConfig::for_track(&track).unwrap();
+            assert_eq!(config.codec, "flac");
+            let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
+                JsAudioDecoder::is_config_supported(&config.to_js()),
+            ))
+            .await
+            .unwrap()
+            .unchecked_into();
+            let browser_decodes = support.get_supported().unwrap_or(false);
+            let mut eager = WebAudioDecodeSession::open(bytes, 0, &limits)
+                .await
+                .unwrap();
+            let length = eager.presentation_length();
+            let cancellation = CancellationToken::new();
+
+            for software in [false, true] {
+                let reader = make_suspending_reader(bytes);
+                let mut audio = BrowserAudioSource::open(
+                    track.clone(),
+                    AudioIndex::Whole(timing.clone()),
+                    RangeSource::open(reader).await.unwrap(),
+                    64 * 1024,
+                    limits,
+                )
+                .await
+                .unwrap();
+                if software {
+                    audio.use_software();
+                }
+                assert_eq!(audio.presentation_length(), length);
+                assert_eq!(audio.sample_rate(), config.sample_rate);
+                for wanted in [
+                    SampleRange::new(0, 4_096).unwrap(),
+                    SampleRange::new(length - 2_000, length).unwrap(),
+                    SampleRange::new(length / 2, length / 2 + 1).unwrap(),
+                ] {
+                    audio.reset().unwrap();
+                    audio.prefetch(wanted).await.unwrap();
+                    let got = audio.read(wanted, &cancellation).unwrap().samples;
+                    let expected = eager
+                        .get_range(wanted, &cancellation)
+                        .await
+                        .unwrap()
+                        .samples;
+                    let largest = largest_difference(&got, &expected);
+                    assert!(
+                        largest < 1e-4,
+                        "[{}, {}) differs by {largest} (software: {software})",
+                        wanted.start,
+                        wanted.end
+                    );
+                }
+                assert_eq!(audio.is_software(), software || !browser_decodes);
+            }
         }
     }
 
