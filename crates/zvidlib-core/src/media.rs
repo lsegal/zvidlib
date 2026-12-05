@@ -70,6 +70,14 @@ pub enum Codec {
     /// it has no MP4 sample entry; Matroska and WebM carry its three setup
     /// headers Xiph-laced as `CodecPrivate`. See `crate::VorbisConfig`.
     Vorbis,
+    /// MPEG audio: MPEG-1, MPEG-2 and MPEG-2.5 Layer III (MP3), and the
+    /// Layer I and II streams the same MP4 mappings carry. MP4 carries it in
+    /// an `mp4a` sample entry whose `esds` names object type `0x6B` (MPEG-1
+    /// audio) or `0x69` (MPEG-2 audio), with no decoder-specific information,
+    /// or in a `.mp3` sample entry with no configuration box at all; Matroska
+    /// and WebM carry Layer III as `A_MPEG/L3` with no `CodecPrivate`. Every
+    /// packet is one MPEG audio frame. See `crate::NativeMp3Decoder`.
+    Mp3,
 }
 
 /// CPU video pixel formats supported by the portable media layer.

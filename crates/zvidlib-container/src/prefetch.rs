@@ -302,6 +302,21 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         self.audio_packet_provider(decoded_ranges)
     }
 
+    /// An [`AudioPacketProvider`] for an MP3 track, answering from this
+    /// loader's cache, with each packet's decoded interval taken from its
+    /// frame length or the track's sample durations, as
+    /// [`Track::to_encoded_audio_samples`] gives them. Reads no packet data.
+    /// Fails if the track is not an MP3 audio track.
+    pub fn mp3_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio || self.track.codec != Codec::Mp3 {
+            return Err(unsupported(
+                "an MP3 audio packet provider requires an MP3 audio track",
+            ));
+        }
+        let decoded_ranges = self.track.mp3_decoded_ranges()?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
     /// An [`AudioPacketProvider`] for a Vorbis track, answering from this
     /// loader's cache, without reading any packet to learn its interval.
     ///

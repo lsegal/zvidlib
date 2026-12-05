@@ -226,10 +226,54 @@ impl Track {
                 Ok(OPUS_SAMPLE_RATE)
             }
             Codec::Vorbis => Ok(self.vorbis_config()?.sample_rate),
+            Codec::Mp3 => self.mp3_sample_rate(),
             _ => Err(unsupported(
-                "audio packets require an AAC, Opus or Vorbis track",
+                "audio packets require an AAC, Opus, Vorbis or MP3 track",
             )),
         }
+    }
+
+    /// An MP3 track's sample rate, which its sample entry or Matroska
+    /// `Audio` element gives: MPEG audio has no configuration record.
+    fn mp3_sample_rate(&self) -> Result<u32> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Mp3 {
+            return Err(unsupported("an MP3 sample rate requires an MP3 audio track"));
+        }
+        self.sample_rate
+            .filter(|&rate| rate > 0)
+            .ok_or_else(|| malformed("MP3 track has no sample rate"))
+    }
+
+    /// How many packets before the first one a read needs an
+    /// [`crate::AudioSampleReader`] over this MP3 track decodes after a
+    /// reset: [`crate::mp3_preroll_packets`] for the track's packet sizes.
+    /// Reads no packet data.
+    pub fn mp3_preroll_packets(&self) -> usize {
+        crate::mp3::mp3_preroll_packets(self.samples.iter().map(|sample| sample.size as usize))
+    }
+
+    /// The decoded PCM interval of every MP3 packet. Reads no sample data.
+    ///
+    /// A track with no configuration box - a `.mp3` sample entry, or a
+    /// Matroska `A_MPEG/L3` track, whose timestamps are too coarse to time a
+    /// frame by - is Layer III, and each packet is one frame of
+    /// [`crate::mp3_frame_samples`] samples. An `mp4a` track's `esds` may
+    /// name Layer I, II or III, so its packets take the sample table's
+    /// durations, as an AAC track's do.
+    pub(crate) fn mp3_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
+        let sample_rate = self.mp3_sample_rate()?;
+        if !self.decoder_config.is_empty() {
+            return self.table_decoded_ranges(&self.samples, sample_rate);
+        }
+        let frame = u64::from(crate::mp3::mp3_frame_samples(3, sample_rate));
+        (0..self.samples.len() as u64)
+            .map(|index| {
+                let start = index
+                    .checked_mul(frame)
+                    .ok_or_else(|| limit("audio track timing overflow"))?;
+                crate::SampleRange::new(start, start + frame)
+            })
+            .collect()
     }
 
     /// Reads every indexed audio packet - AAC access units, Opus or Vorbis
@@ -250,11 +294,11 @@ impl Track {
         } else {
             None
         };
-        // An AAC packet's interval comes from the sample table alone.
-        let aac_ranges = if self.codec == Codec::Aac {
-            Some(self.aac_decoded_ranges(sample_rate)?)
-        } else {
-            None
+        // An AAC or MP3 packet's interval comes from the sample table alone.
+        let aac_ranges = match self.codec {
+            Codec::Aac => Some(self.aac_decoded_ranges(sample_rate)?),
+            Codec::Mp3 => Some(self.mp3_decoded_ranges()?),
+            _ => None,
         };
         let mut total_bytes = 0_u64;
         let mut decoded_start = 0_u64;
@@ -545,7 +589,7 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
     }
 }
 
-/// An [`AudioPacketProvider`] that reads an AAC or Vorbis track's compressed
+/// An [`AudioPacketProvider`] that reads an AAC, Vorbis or MP3 track's compressed
 /// packets from a [`ByteSource`] on demand, holding only `track`'s index (and
 /// whatever `S` itself caches) rather than every packet's bytes.
 ///
@@ -555,7 +599,8 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
 /// rather than block.
 ///
 /// [`Self::new`] builds the whole index without reading any packet. An AAC
-/// packet's decoded interval comes from the track's sample durations, and a
+/// packet's decoded interval comes from the track's sample durations, an MP3
+/// packet's from its frame length or the sample durations, and a
 /// Vorbis packet's from the block sizes of it and the packet before it, which
 /// [`Track::vorbis_packet_heads`] names. An Opus packet's interval is in its
 /// own table-of-contents byte, which only the packet has, so Opus tracks use
@@ -568,21 +613,23 @@ pub struct TrackAudioPacketProvider<S> {
 }
 
 impl<S: ByteSource + Send> TrackAudioPacketProvider<S> {
-    /// Fails if `track` is not an AAC or Vorbis audio track; reads no packet
-    /// data.
+    /// Fails if `track` is not an AAC, Vorbis or MP3 audio track; reads no
+    /// packet data.
     pub fn new(track: Track, source: S) -> Result<Self> {
-        if track.kind != TrackKind::Audio || !matches!(track.codec, Codec::Aac | Codec::Vorbis) {
+        if track.kind != TrackKind::Audio
+            || !matches!(track.codec, Codec::Aac | Codec::Vorbis | Codec::Mp3)
+        {
             return Err(unsupported(
-                "an on-demand audio packet provider requires an AAC or Vorbis audio track",
+                "an on-demand audio packet provider requires an AAC, Vorbis or MP3 audio track",
             ));
         }
         if track.samples.is_empty() {
             return Err(malformed("audio track contains no samples"));
         }
-        let decoded_ranges = if track.codec == Codec::Vorbis {
-            track.vorbis_decoded_ranges()?
-        } else {
-            track.aac_decoded_ranges(track.audio_sample_rate()?)?
+        let decoded_ranges = match track.codec {
+            Codec::Vorbis => track.vorbis_decoded_ranges()?,
+            Codec::Mp3 => track.mp3_decoded_ranges()?,
+            _ => track.aac_decoded_ranges(track.audio_sample_rate()?)?,
         };
         Ok(Self {
             track,

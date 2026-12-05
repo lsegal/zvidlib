@@ -996,16 +996,20 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 "compressed or encrypted WebM audio tracks are unsupported",
             ));
         }
-        let private = codec_private
-            .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
         // The codec's own header is authoritative for the format; the Audio
-        // element only has to agree with it.
+        // element only has to agree with it. MPEG audio has no header outside
+        // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
+            Codec::Mp3 => mp3_track_format(sampling_frequency, channels)?,
             Codec::Opus => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
                 let head = OpusHead::from_identification_header(private)?;
                 (head.to_dops(), u16::from(head.channels), OPUS_SAMPLE_RATE)
             }
             _ => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
                 let config = VorbisConfig::from_codec_private(private)?;
                 (
                     private.to_vec(),
@@ -1112,8 +1116,32 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "A_OPUS" => Some(Codec::Opus),
         "A_VORBIS" => Some(Codec::Vorbis),
+        "A_MPEG/L3" => Some(Codec::Mp3),
         _ => None,
     }
+}
+
+/// The decoder configuration, channels and sample rate of an `A_MPEG/L3`
+/// track, from its `Audio` element: MPEG audio carries no `CodecPrivate`, so
+/// the track's configuration is empty, as an MP4 `.mp3` sample entry's is.
+/// `Channels` defaults to one, as Matroska specifies.
+fn mp3_track_format(
+    sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+) -> Result<(Vec<u8>, u16, u32)> {
+    let sample_rate = sampling_frequency
+        .filter(|rate| rate.is_finite() && *rate >= 1.0 && rate.fract() == 0.0)
+        .and_then(|rate| u32::try_from(rate as u64).ok())
+        .ok_or_else(|| malformed("A_MPEG/L3 track has no valid SamplingFrequency"))?;
+    let channels = match channels.unwrap_or(1) {
+        channels @ 1..=2 => channels as u16,
+        _ => {
+            return Err(unsupported(
+                "A_MPEG/L3 tracks must have one or two channels",
+            ));
+        }
+    };
+    Ok((Vec::new(), channels, sample_rate))
 }
 
 /// Wraps a track's `CodecPrivate` in the MP4 box a [`Track`] carries, so

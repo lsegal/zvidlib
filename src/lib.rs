@@ -32,6 +32,7 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod mp3;
 pub mod output;
 pub mod playback;
 pub mod previews;
@@ -236,6 +237,11 @@ pub use opus::native_opus_audio_encoder_factory;
 pub use opus::{
     OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusHead, opus_packet_samples, opus_preroll_packets,
 };
+#[cfg(feature = "mp3-decoder")]
+#[doc(no_inline)]
+pub use mp3::NativeMp3Decoder;
+#[doc(no_inline)]
+pub use mp3::{MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets};
 #[doc(no_inline)]
 pub use output::{MediaOutput, OutputOptions};
 #[doc(no_inline)]
