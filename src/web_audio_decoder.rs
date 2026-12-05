@@ -642,6 +642,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// MP3 in an MP4 `mp4a` entry and in Matroska (#771): the browser's
+    /// `WebCodecs` decoder, when it decodes MP3 in line with the track, and
+    /// the software decoder return the same trimmed presentation, at any
+    /// range.
+    #[wasm_bindgen_test]
+    async fn software_and_webcodecs_reads_agree_on_mp3_tracks() {
+        let fixtures: [(&[u8], u64, usize); 2] = [
+            (
+                include_bytes!("../tests/fixtures/codec/mp3_stereo_44k.mp4"),
+                44_100,
+                2,
+            ),
+            (
+                include_bytes!("../tests/fixtures/codec/mp3_mono_22k.mkv"),
+                22_050,
+                1,
+            ),
+        ];
+        for (bytes, length, channels) in fixtures {
+            let mut software = WebAudioDecodeSession::open_with(
+                bytes,
+                0,
+                &Limits::default(),
+                BackendChoice::SoftwareOnly,
+            )
+            .await
+            .unwrap();
+            assert!(software.is_software());
+            assert_eq!(software.presentation_length(), length);
+            let all = read(&mut software, 0, length).await;
+            assert_eq!(all.len(), length as usize * channels);
+            assert!(all.iter().any(|&sample| sample.abs() > 0.01));
+
+            let mut session = WebAudioDecodeSession::open(bytes, 0, &Limits::default())
+                .await
+                .unwrap();
+            assert_eq!(session.presentation_length(), length);
+            for (start, end) in [
+                (0, 1_000),
+                (length / 2 + 7, length / 2 + 3_000),
+                (length - 500, length),
+            ] {
+                let got = read(&mut session, start, end).await;
+                let expected = &all[start as usize * channels..end as usize * channels];
+                assert_eq!(got.len(), expected.len());
+                // MP3 decoders are not bit-exact; the browser's and Symphonia's
+                // agree far closer than this.
+                let largest = got
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(largest < 1e-3, "[{start}, {end}) differs by {largest}");
+            }
+        }
+    }
+
     #[wasm_bindgen_test]
     fn a_decode_that_does_not_fill_its_packets_is_refused() {
         let packets: Vec<EncodedAudioSample> = (0..2)
