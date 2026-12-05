@@ -1493,15 +1493,94 @@ mod tests {
     }
 
     #[test]
-    fn measure_b_pictures_against_ippp() {
+    fn b_pictures_are_smaller_than_ippp_at_equal_or_better_quality() {
+        // The same moving sequence as IDR + P pictures (IPPP), and with one,
+        // two and three B pictures between anchors, all at the same QP. Every
+        // B structure has to cost fewer bytes after the IDR picture and reach
+        // at least the IPPP PSNR. Measured (17 pictures, 128x96):
+        //
+        // | QP | IPPP              | 1 B               | 2 B               | 3 B               |
+        // |----|-------------------|-------------------|-------------------|-------------------|
+        // | 12 | 23335 B, 50.99 dB | 19655 B, 51.41 dB | 18923 B, 51.50 dB | 17331 B, 51.72 dB |
+        // | 22 |  8515 B, 45.37 dB |  7460 B, 45.98 dB |  7307 B, 46.01 dB |  6877 B, 46.20 dB |
+        // | 32 |  3468 B, 38.78 dB |  3239 B, 39.26 dB |  3338 B, 39.53 dB |  3258 B, 39.54 dB |
+        // | 42 |  1595 B, 31.98 dB |  1524 B, 32.33 dB |  1563 B, 32.48 dB |  1544 B, 32.51 dB |
         let (width, height) = (128, 96);
         let frames: Vec<Planes> = (0..17).map(|i| moving_frame(width, height, i)).collect();
         for qp in [12, 22, 32, 42] {
-            for b in [0, 1, 2, 3] {
-                let (_, recons, sizes) = encode_reordered(&frames, width, height, qp, false, b);
-                let bytes: usize = sizes[1..].iter().sum();
-                eprintln!("qp {qp} b {b}: {bytes} B {:.3} dB", psnr(&frames, &recons));
+            let point = |b_pictures| {
+                let (_, recons, sizes) =
+                    encode_reordered(&frames, width, height, qp, false, b_pictures);
+                (sizes[1..].iter().sum::<usize>(), psnr(&frames, &recons))
+            };
+            let (p_bytes, p_psnr) = point(0);
+            eprintln!("qp {qp}: IPPP {p_bytes} B {p_psnr:.2} dB");
+            for b_pictures in [1, 2, 3] {
+                let (bytes, quality) = point(b_pictures);
+                eprintln!("qp {qp}: {b_pictures} B {bytes} B {quality:.2} dB");
+                assert!(
+                    bytes < p_bytes,
+                    "qp {qp}, {b_pictures} B: {bytes} bytes against {p_bytes} for IPPP"
+                );
+                assert!(
+                    quality >= p_psnr,
+                    "qp {qp}, {b_pictures} B: {quality:.2} dB against {p_psnr:.2} dB for IPPP"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn every_b_tool_is_exercised() {
+        // List-0, list-1 and bi-predicted AMVP units, merge units resolving to
+        // bi-prediction, and skip CUs are each chosen somewhere in the B
+        // pictures of a moving sequence, so the decode tests above cover
+        // each of them.
+        let (width, height) = (128, 96);
+        let frames: Vec<Planes> = (0..3).map(|i| moving_frame(width, height, i)).collect();
+        let (_, recons, _) = encode_reordered(&frames, width, height, 26, false, 1);
+        let (l0, l1) = (
+            InterReference::new(&recons[0], 0),
+            InterReference::new(&recons[2], 2),
+        );
+        let (y, cb, cr) = &frames[1];
+        let mut seen = std::collections::HashSet::new();
+        for search in [super::super::ModeSearch::Rdo, super::super::ModeSearch::RateDistortion] {
+            for qp in [18, 26, 34] {
+                let (records, _, _) = super::super::run_decision_pass(
+                    y,
+                    cb,
+                    cr,
+                    width,
+                    height,
+                    qp,
+                    search,
+                    Some(References::b(1, &l0, &l1)),
+                );
+                for cu in records.iter().filter_map(|r| r.inter.as_ref()) {
+                    if cu.skip {
+                        seen.insert("skip");
+                    }
+                    for (pu, motion) in cu.pus.iter().zip(&cu.motion) {
+                        match pu {
+                            PuSyntax::Amvp { idc, .. } => {
+                                seen.insert(match idc {
+                                    InterPredIdc::PredL0 => "amvp L0",
+                                    InterPredIdc::PredL1 => "amvp L1",
+                                    InterPredIdc::PredBi => "amvp bi",
+                                });
+                            }
+                            PuSyntax::Merge(_) if motion.pred_flag_l0 && motion.pred_flag_l1 => {
+                                seen.insert("bi merge");
+                            }
+                            PuSyntax::Merge(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        for tool in ["skip", "amvp L0", "amvp L1", "amvp bi", "bi merge"] {
+            assert!(seen.contains(tool), "{tool} never chosen: {seen:?}");
         }
     }
 

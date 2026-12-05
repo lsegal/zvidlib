@@ -3,11 +3,11 @@ use super::engine::encoder::rdo::DistortionBackend;
 use super::engine::{
     encoder::{
         lossy::{
-            encode_idr_residual_au, encode_idr_residual_au_rate_constrained, encode_p_residual_au,
-            encode_p_residual_au_rate_constrained,
+            Prediction, ReferencePicture, encode_idr_residual_au_reordered,
+            encode_inter_residual_au,
         },
         pcm::encode_idr_pcm_au,
-        ratecontrol::RateController,
+        ratecontrol::{PictureKind, RateController},
         rdo::{DecisionConfig, decide_picture},
         recon::{ReconConfig, ReconstructedPicture, SourcePlanes, reconstruct_picture},
     },
@@ -126,12 +126,17 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
     // frame rate the configuration declares and the picture it is
     // spreading the budget over.
     let keyframe_interval = keyframe_frames(operating_point, c.timescale, c.frame_duration);
+    let b_pictures = match operating_point {
+        OperatingPoint::LosslessPcm => 0,
+        _ => B_PICTURES,
+    };
     let mode = EncoderMode::new(
         operating_point,
         c.timescale,
         c.frame_duration,
         pixels,
         keyframe_interval,
+        b_pictures,
     );
     let (y, cb, cr) = blank_planes(d.width as usize, d.height as usize);
     // The declared `hvcC` has to carry the parameter sets the samples
@@ -146,7 +151,9 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         &cr,
         d.width as usize,
         d.height as usize,
-        None,
+        CodedPicture::Idr {
+            b_pictures: b_pictures as u32,
+        },
     )?
     .0;
     Ok(Box::new(HevcEncoder {
@@ -158,11 +165,22 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
             decoder_config: hvcc_box(&au)?,
         },
         next_index: 0,
+        next_decode: 0,
+        finished: false,
         limits: *limits,
-        reference: None,
+        anchor: None,
+        previous_anchor: None,
+        pending: Vec::new(),
         keyframe_interval,
+        b_pictures,
     }))
 }
+
+/// B pictures between consecutive anchor (I or P) pictures of a lossy
+/// stream. Two buys more quality per byte than one on the moving sequences
+/// `lossy::inter`'s tests measure, while a third adds little and holds back
+/// one more frame.
+const B_PICTURES: u64 = 2;
 
 /// The keyframe interval `point` asks for, in pictures: what it names, one
 /// second (rounded up to a whole picture) for zero, and one for the lossless
@@ -381,18 +399,43 @@ struct HevcEncoder {
     mode: EncoderMode,
     config: EncoderConfig,
     next_index: u64,
+    /// The decoding position of the next coded picture.
+    next_decode: u64,
+    finished: bool,
     limits: Limits,
-    /// The previous picture as a *decoder* would hold it: prediction plus
-    /// coded residual, with the in-loop filters applied per [`ReconConfig`].
-    /// The mode search predicts from this, never from the source picture it
-    /// was handed — see [`super::engine::encoder::recon`] — and the next P
-    /// picture's inter prediction reads it.
-    reference: Option<ReconstructedPicture>,
+    /// The latest anchor (I or P) picture as a *decoder* would hold it:
+    /// prediction plus coded residual, with the in-loop filters applied per
+    /// [`ReconConfig`], and its `PicOrderCntVal`. The mode search predicts
+    /// from this, never from the source picture it was handed — see
+    /// [`super::engine::encoder::recon`] — and the next anchor and the B
+    /// pictures before it read it.
+    anchor: Option<(ReconstructedPicture, i32)>,
+    /// The anchor before [`Self::anchor`], which the B pictures between the
+    /// two predict from as their list-0 reference.
+    previous_anchor: Option<(ReconstructedPicture, i32)>,
+    /// Converted input frames waiting for the anchor after them, with their
+    /// indexes.
+    pending: Vec<(u64, Planes)>,
     /// Pictures from one IDR picture to the next: each picture whose index is
-    /// a multiple of this is an IDR picture, and the rest are P pictures
-    /// predicted from the picture before them.
+    /// a multiple of this is an IDR picture, and the rest are P and B
+    /// pictures.
     keyframe_interval: u64,
+    /// The most B pictures between two anchors: [`B_PICTURES`] for a lossy
+    /// stream, and 0 for the PCM writer's all-IDR one.
+    b_pictures: u64,
 }
+
+/// One frame's planar 8-bit 4:2:0 samples: Y, Cb, Cr.
+type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// How a frame is coded once its turn in decoding order comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Idr,
+    P,
+    B,
+}
+
 impl VideoEncoder for HevcEncoder {
     fn config(&self) -> &EncoderConfig {
         &self.config
@@ -409,6 +452,12 @@ impl VideoEncoder for HevcEncoder {
         source: FrameSource<'a>,
     ) -> EncoderFuture<'a, Vec<EncodedSample>> {
         Box::pin(async move {
+            if self.finished {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "cannot encode HEVC frames after finish",
+                ));
+            }
             if index.0 != self.next_index {
                 return Err(invalid_input(
                     "HEVC encoder frame indexes must be consecutive and start at zero",
@@ -432,89 +481,191 @@ impl VideoEncoder for HevcEncoder {
                     "HEVC input frame does not match the configured RGBA8 limited format",
                 ));
             }
-            let (y, cb, cr) = rgba_to_yuv420(frame, source.orientation)?;
-            let d = self.configuration.coded_dimensions;
-            // `PicOrderCntVal`, counted from the keyframe interval's IDR
-            // picture; every other picture predicts from the one before it.
-            let poc = self.next_index % self.keyframe_interval;
-            let prediction = match (poc, self.reference.as_ref()) {
-                (0, _) | (_, None) => None,
-                (poc, Some(reference)) => Some((reference, poc as i32)),
-            };
-            let keyframe = prediction.is_none();
-            let (au, reconstruction) = encode_picture(
-                self.mode.writer(),
-                &y,
-                &cb,
-                &cr,
-                d.width as usize,
-                d.height as usize,
-                prediction,
-            )?;
-            let data = length_prefixed_vcl(&au)?;
-            // Close the loop on what the picture actually cost the stream,
-            // which is the sample the muxer writes rather than the whole
-            // access unit: the parameter sets ahead of it are declared once in
-            // the `hvcC` and are not what a bitrate is spent on.
-            self.mode.observe(data.len() as u64 * 8, keyframe);
-            if data.len() as u64 > self.limits.max_allocation_bytes {
-                return Err(limit(
-                    "HEVC access unit exceeds configured allocation limit",
+            let planes = rgba_to_yuv420(frame, source.orientation)?;
+            self.next_index += 1;
+            let mut order = Vec::new();
+            if index.0 % self.keyframe_interval == 0 {
+                // Frames waiting for an anchor take the last one before the
+                // key frame: B pictures never predict across an IDR picture.
+                order = self.flush();
+                order.push((index.0, planes, FrameKind::Idr));
+            } else if self.b_pictures == 0 {
+                order.push((index.0, planes, FrameKind::P));
+            } else {
+                self.pending.push((index.0, planes));
+                if self.pending.len() as u64 > self.b_pictures {
+                    order = self.flush();
+                }
+            }
+            self.code_all(order)
+        })
+    }
+    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
+        Box::pin(async move {
+            if self.finished {
+                return Ok(Vec::new());
+            }
+            self.finished = true;
+            let order = self.flush();
+            self.code_all(order)
+        })
+    }
+}
+
+impl HevcEncoder {
+    /// The waiting frames in coding order: the last as a P anchor, then the
+    /// others as the B pictures shown before it.
+    fn flush(&mut self) -> Vec<(u64, Planes, FrameKind)> {
+        let mut pending = std::mem::take(&mut self.pending);
+        let Some((index, anchor)) = pending.pop() else {
+            return Vec::new();
+        };
+        let mut order = vec![(index, anchor, FrameKind::P)];
+        order.extend(
+            pending
+                .into_iter()
+                .map(|(index, planes)| (index, planes, FrameKind::B)),
+        );
+        order
+    }
+
+    fn code_all(&mut self, order: Vec<(u64, Planes, FrameKind)>) -> Result<Vec<EncodedSample>> {
+        order
+            .into_iter()
+            .map(|(index, planes, kind)| self.code(index, &planes, kind))
+            .collect()
+    }
+
+    /// Code input frame `index` as the next sample in decoding order.
+    fn code(&mut self, index: u64, planes: &Planes, kind: FrameKind) -> Result<EncodedSample> {
+        let (y, cb, cr) = planes;
+        let d = self.configuration.coded_dimensions;
+        // `PicOrderCntVal`, counted from the keyframe interval's IDR picture.
+        // `keyframe_frames` holds the interval below 2^31.
+        let poc = (index % self.keyframe_interval) as i32;
+        fn reference((picture, poc): &(ReconstructedPicture, i32)) -> ReferencePicture<'_> {
+            ReferencePicture {
+                picture,
+                poc: *poc,
+            }
+        }
+        let picture = match (kind, &self.anchor, &self.previous_anchor) {
+            (FrameKind::P, Some(anchor), _) => CodedPicture::Inter {
+                poc,
+                prediction: Prediction::P(reference(anchor)),
+            },
+            (FrameKind::B, Some(future), Some(past)) => CodedPicture::Inter {
+                poc,
+                prediction: Prediction::B {
+                    past: reference(past),
+                    future: reference(future),
+                },
+            },
+            (FrameKind::Idr, ..) => CodedPicture::Idr {
+                b_pictures: self.b_pictures as u32,
+            },
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "HEVC inter picture coded without its reference",
                 ));
             }
-            let tick = self
-                .next_index
+        };
+        let (au, reconstruction) = encode_picture(
+            self.mode.writer(),
+            y,
+            cb,
+            cr,
+            d.width as usize,
+            d.height as usize,
+            picture,
+        )?;
+        let data = length_prefixed_vcl(&au)?;
+        // Close the loop on what the picture actually cost the stream,
+        // which is the sample the muxer writes rather than the whole access
+        // unit: the parameter sets ahead of it are declared once in the
+        // `hvcC` and are not what a bitrate is spent on.
+        self.mode.observe(
+            data.len() as u64 * 8,
+            match kind {
+                FrameKind::Idr => PictureKind::Key,
+                FrameKind::P => PictureKind::P,
+                FrameKind::B => PictureKind::B,
+            },
+        );
+        if data.len() as u64 > self.limits.max_allocation_bytes {
+            return Err(limit(
+                "HEVC access unit exceeds configured allocation limit",
+            ));
+        }
+        let timestamp = |position: u64| {
+            position
                 .checked_mul(u64::from(self.configuration.frame_duration))
-                .ok_or_else(|| limit("HEVC timeline overflows"))?;
-            let tick = i64::try_from(tick).map_err(|_| limit("HEVC timeline overflows"))?;
-            self.next_index += 1;
-            // The reference for the next picture is the reconstruction of
-            // this one, not its source. The residual writer reconstructs as it
-            // codes and hands that picture back, because a lossy stream's
-            // reconstruction cannot be recovered from the source. The PCM
-            // writer does not: its output is the source, so the reconstruction
-            // is rebuilt here from the mode decision.
-            self.reference = Some(match reconstruction {
+                .and_then(|tick| i64::try_from(tick).ok())
+                .ok_or_else(|| limit("HEVC timeline overflows"))
+        };
+        // Decode times count samples, so the track starts at zero alongside
+        // its audio; presentation times are the input frames' own, so a B
+        // picture shown before the anchor decoded ahead of it carries a
+        // negative composition offset.
+        let (dts, pts) = (timestamp(self.next_decode)?, timestamp(index)?);
+        self.next_decode += 1;
+        // The reference for later pictures is the reconstruction of this
+        // one, not its source. The residual writer reconstructs as it codes
+        // and hands that picture back, because a lossy stream's
+        // reconstruction cannot be recovered from the source. The PCM writer
+        // does not: its output is the source, so the reconstruction is
+        // rebuilt here from the mode decision. Nothing predicts from a B
+        // picture, so its reconstruction is dropped.
+        if kind != FrameKind::B {
+            let reconstruction = match reconstruction {
                 Some(reconstruction) => reconstruction,
                 None => {
+                    let previous = self.anchor.as_ref().map(|(picture, _)| picture);
                     let decision = decide_picture(
-                        &y,
+                        y,
                         d.width as usize,
                         d.width as usize,
                         d.height as usize,
-                        self.reference.as_ref().map(|r| r.y.as_slice()),
+                        previous.map(|r| r.y.as_slice()),
                         DecisionConfig::default(),
                     );
                     reconstruct_picture(
                         SourcePlanes {
-                            y: &y,
-                            cb: &cb,
-                            cr: &cr,
+                            y,
+                            cb,
+                            cr,
                             width: d.width as usize,
                             height: d.height as usize,
                         },
-                        self.reference.as_ref(),
+                        previous,
                         &decision,
                         ReconConfig::default(),
                     )
                 }
-            });
-            Ok(vec![EncodedSample {
-                data,
-                dts: tick,
-                pts: tick,
-                duration: self.configuration.frame_duration,
-                is_sync: keyframe,
-                dependency: if keyframe {
-                    SampleDependency::INDEPENDENT
-                } else {
-                    SampleDependency::DEPENDENT
+            };
+            self.previous_anchor = match kind {
+                FrameKind::Idr => None,
+                _ => self.anchor.take(),
+            };
+            self.anchor = Some((reconstruction, poc));
+        }
+        Ok(EncodedSample {
+            data,
+            dts,
+            pts,
+            duration: self.configuration.frame_duration,
+            is_sync: kind == FrameKind::Idr,
+            dependency: match kind {
+                FrameKind::Idr => SampleDependency::INDEPENDENT,
+                FrameKind::P => SampleDependency::DEPENDENT,
+                // Nothing predicts from a B picture.
+                FrameKind::B => SampleDependency {
+                    is_depended_on: 2,
+                    ..SampleDependency::DEPENDENT
                 },
-            }])
+            },
         })
-    }
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -601,6 +752,7 @@ impl EncoderMode {
         frame_duration: u32,
         pixels: u64,
         keyframe_interval: u64,
+        b_pictures: u64,
     ) -> Self {
         match point {
             OperatingPoint::LosslessPcm => Self::Pcm,
@@ -609,7 +761,8 @@ impl EncoderMode {
                 bits_per_second, ..
             } => Self::RateControlled(
                 RateController::new(bits_per_second, timescale, frame_duration, pixels)
-                    .with_keyframe_interval(keyframe_interval),
+                    .with_keyframe_interval(keyframe_interval)
+                    .with_b_pictures(b_pictures),
             ),
         }
     }
@@ -624,11 +777,11 @@ impl EncoderMode {
     }
 
     /// Fold what a picture cost back into the QP the next one uses, where
-    /// there is a loop to close. `keyframe` is whether the picture was an IDR
-    /// picture, whose share of the budget is larger.
-    fn observe(&mut self, coded_bits: u64, keyframe: bool) {
+    /// there is a loop to close. `kind` is the picture's kind, whose share of
+    /// the budget it is judged against.
+    fn observe(&mut self, coded_bits: u64, kind: PictureKind) {
         if let Self::RateControlled(rate_control) = self {
-            rate_control.observe_picture(coded_bits, keyframe);
+            rate_control.observe_kind(coded_bits, kind);
         }
     }
 }
@@ -727,11 +880,22 @@ fn target_bitrate(bits_per_second: [u8; 4], keyframe_interval: u32) -> Option<Op
     }
 }
 
+/// Which picture [`encode_picture`] codes.
+#[derive(Clone, Copy)]
+enum CodedPicture<'a> {
+    /// An IDR picture opening a stream with up to `b_pictures` B pictures
+    /// between anchors, whose parameter sets it carries.
+    Idr { b_pictures: u32 },
+    /// A P or B picture at `PicOrderCntVal` `poc`.
+    Inter {
+        poc: i32,
+        prediction: Prediction<'a>,
+    },
+}
+
 /// Encode one access unit through `writer`, with the reconstruction that
-/// writer produced when it produces one: an IDR picture when `prediction` is
-/// `None`, and otherwise a P picture predicted from the reference picture it
-/// names, at the `PicOrderCntVal` beside it. The PCM writer only codes IDR
-/// pictures and is never handed a prediction.
+/// writer produced when it produces one. The PCM writer only codes IDR
+/// pictures and is never handed an inter picture.
 fn encode_picture(
     writer: PictureWriter,
     y: &[u8],
@@ -739,24 +903,39 @@ fn encode_picture(
     cr: &[u8],
     width: usize,
     height: usize,
-    prediction: Option<(&ReconstructedPicture, i32)>,
+    picture: CodedPicture<'_>,
 ) -> Result<(Vec<u8>, Option<ReconstructedPicture>)> {
-    let coded = match (writer, prediction) {
-        (PictureWriter::Pcm, _) => {
+    let (qp, rate_constrained) = match writer {
+        PictureWriter::Pcm => {
             return encode_idr_pcm_au(y, cb, cr, width, height)
                 .map(|au| (au, None))
                 .map_err(|e| invalid_input(e.to_string()));
         }
-        (PictureWriter::FixedQp(qp), None) => encode_idr_residual_au(y, cb, cr, width, height, qp),
-        (PictureWriter::FixedQp(qp), Some((reference, poc))) => {
-            encode_p_residual_au(y, cb, cr, width, height, qp, reference, poc)
-        }
-        (PictureWriter::RateConstrained(qp), None) => {
-            encode_idr_residual_au_rate_constrained(y, cb, cr, width, height, qp)
-        }
-        (PictureWriter::RateConstrained(qp), Some((reference, poc))) => {
-            encode_p_residual_au_rate_constrained(y, cb, cr, width, height, qp, reference, poc)
-        }
+        PictureWriter::FixedQp(qp) => (qp, false),
+        PictureWriter::RateConstrained(qp) => (qp, true),
+    };
+    let coded = match picture {
+        CodedPicture::Idr { b_pictures } => encode_idr_residual_au_reordered(
+            y,
+            cb,
+            cr,
+            width,
+            height,
+            qp,
+            rate_constrained,
+            b_pictures,
+        ),
+        CodedPicture::Inter { poc, prediction } => encode_inter_residual_au(
+            y,
+            cb,
+            cr,
+            width,
+            height,
+            qp,
+            rate_constrained,
+            poc,
+            prediction,
+        ),
     };
     coded
         .map(|(au, reconstruction)| (au, Some(reconstruction)))
@@ -887,7 +1066,9 @@ fn support_error(s: CodecSupport) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::engine::encoder::lossy::encode_idr_residual_au_rate_constrained;
+    use super::super::engine::encoder::lossy::{
+        encode_idr_residual_au, encode_idr_residual_au_rate_constrained,
+    };
     use super::super::engine::hvcc::parse_hvcc;
     use super::*;
     use crate::{

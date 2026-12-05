@@ -19,6 +19,20 @@
 //! judged against its own kind's share, which is what keeps the shared QP
 //! from lurching coarser at every keyframe and finer at every P picture.
 //!
+//! ## B pictures
+//!
+//! With B pictures between the anchors, the pictures after the IDR picture
+//! are of two kinds again: the P anchors, predicted from the anchor before
+//! them, and the B pictures between anchors, predicted from both anchors
+//! around them and never predicted from, which cost less than a P picture at
+//! the same QP. They get their own share the same way: with `P` P pictures
+//! and `B` B pictures in an interval and a P picture `Q` times the size of a
+//! B picture, each picture's share is its kind's weight — `R` for the I
+//! picture, 1 for a P picture, `1 / Q` for a B picture — over
+//! `R + P + B / Q`. `Q` is measured like `R`, the mean P picture since the
+//! last I picture against the mean B picture, and how many pictures of each
+//! kind an interval holds follows from where the encoder puts its anchors.
+//!
 //! The model is the standard one — a quantizer step doubles the rate every six
 //! QP, so `bits(qp) ~= K * 2^(-qp/6)` — used in the only way an encoder with
 //! no lookahead can use it: `K` is whatever the *previous* picture's actual
@@ -61,6 +75,22 @@ const INITIAL_KEY_RATIO_Q8: u64 = 5 * 256;
 /// The range the measured I/P size ratio is held to, in Q8: an I picture is
 /// never budgeted less than a P picture, nor more than 32 of them.
 const KEY_RATIO_RANGE_Q8: core::ops::RangeInclusive<u64> = 256..=32 * 256;
+/// The P/B size ratio a stream with B pictures opens with, in Q8.
+const INITIAL_B_RATIO_Q8: u64 = 2 * 256;
+/// The range the measured P/B size ratio is held to, in Q8: a B picture is
+/// never budgeted more than a P picture, nor less than an eighth of one.
+const B_RATIO_RANGE_Q8: core::ops::RangeInclusive<u64> = 256..=8 * 256;
+
+/// Which kind of picture a budget share or an observation is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureKind {
+    /// The IDR picture opening a keyframe interval.
+    Key,
+    /// A P anchor picture.
+    P,
+    /// A B picture between two anchors.
+    B,
+}
 
 /// A one-step per-picture QP feedback loop against a target bitrate.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +109,14 @@ pub struct RateController {
     /// What the P pictures since it cost, and how many there were.
     p_bits: u64,
     p_count: u64,
+    /// The most B pictures between two anchors; 0 for a stream of I and P
+    /// pictures.
+    b_pictures: u64,
+    /// The P/B size ratio the budget is split by, in Q8.
+    b_ratio_q8: u64,
+    /// What the B pictures since the last I picture cost, and how many.
+    b_bits: u64,
+    b_count: u64,
 }
 
 impl RateController {
@@ -100,6 +138,10 @@ impl RateController {
             key_bits: 0,
             p_bits: 0,
             p_count: 0,
+            b_pictures: 0,
+            b_ratio_q8: INITIAL_B_RATIO_Q8,
+            b_bits: 0,
+            b_count: 0,
         }
     }
 
@@ -112,17 +154,52 @@ impl RateController {
         self
     }
 
+    /// The same controller for a stream with up to `b_pictures` B pictures
+    /// between consecutive anchors, placed as the encoder places them: every
+    /// `b_pictures + 1`-th picture after the IDR picture is a P anchor, and a
+    /// shorter run at the end of an interval ends on one.
+    #[must_use]
+    pub fn with_b_pictures(mut self, b_pictures: u64) -> Self {
+        self.b_pictures = b_pictures;
+        self
+    }
+
+    /// How many P and B pictures follow the IDR picture of one interval.
+    fn interval_counts(&self) -> (u128, u128) {
+        let after_key = u128::from(self.keyframe_interval.saturating_sub(1));
+        let run = u128::from(self.b_pictures) + 1;
+        let b = after_key / run * (run - 1) + (after_key % run).saturating_sub(1);
+        (after_key - b, b)
+    }
+
     /// The bits the next picture is allowed: the per-picture budget for an
     /// all-intra stream, and otherwise its kind's share of the keyframe
-    /// interval's budget (see the module documentation).
+    /// interval's budget (see the module documentation). `keyframe` is
+    /// whether it is the IDR picture, and otherwise it is a P picture.
     pub fn target_bits(&self, keyframe: bool) -> u64 {
+        self.target_bits_for(if keyframe {
+            PictureKind::Key
+        } else {
+            PictureKind::P
+        })
+    }
+
+    /// [`Self::target_bits`] for a picture of any kind.
+    pub fn target_bits_for(&self, kind: PictureKind) -> u64 {
         let n = u128::from(self.keyframe_interval);
         if n <= 1 {
             return self.picture_bits;
         }
         let ratio = u128::from(self.key_ratio_q8);
-        let share_q8 = if keyframe { ratio } else { 256 };
-        let denominator = ratio + (n - 1) * 256;
+        // A B picture's weight, 1 / Q, in Q8.
+        let b_weight = 256 * 256 / u128::from(self.b_ratio_q8);
+        let share_q8 = match kind {
+            PictureKind::Key => ratio,
+            PictureKind::P => 256,
+            PictureKind::B => b_weight,
+        };
+        let (p, b) = self.interval_counts();
+        let denominator = ratio + p * 256 + b * b_weight;
         let bits = u128::from(self.picture_bits) * n * share_q8 / denominator;
         u64::try_from(bits).unwrap_or(u64::MAX).max(1)
     }
@@ -148,12 +225,40 @@ impl RateController {
     /// against its kind's share of the budget, and its size updates the I/P
     /// ratio the shares are drawn by.
     pub fn observe_picture(&mut self, coded_bits: u64, keyframe: bool) {
+        self.observe_kind(
+            coded_bits,
+            if keyframe {
+                PictureKind::Key
+            } else {
+                PictureKind::P
+            },
+        );
+    }
+
+    /// [`Self::observe`] for a picture of any kind: the picture is judged
+    /// against its kind's share of the budget, and its size updates the
+    /// ratio between its kind and the one it is measured against.
+    pub fn observe_kind(&mut self, coded_bits: u64, kind: PictureKind) {
         let coded = coded_bits.max(1);
-        let target = self.target_bits(keyframe);
-        if keyframe {
+        let target = self.target_bits_for(kind);
+        if kind == PictureKind::Key {
             self.key_bits = coded;
             self.p_bits = 0;
             self.p_count = 0;
+            self.b_bits = 0;
+            self.b_count = 0;
+        } else if kind == PictureKind::B {
+            self.b_bits = self.b_bits.saturating_add(coded);
+            self.b_count += 1;
+            if self.p_count > 0 {
+                // The mean P picture against the mean B picture since the
+                // last I picture, folded in a quarter at a time.
+                let measured = (u128::from(self.p_bits) * 256 * u128::from(self.b_count)
+                    / (u128::from(self.b_bits.max(1)) * u128::from(self.p_count)))
+                .min(u128::from(*B_RATIO_RANGE_Q8.end())) as u64;
+                self.b_ratio_q8 = ((self.b_ratio_q8 * 3 + measured) / 4)
+                    .clamp(*B_RATIO_RANGE_Q8.start(), *B_RATIO_RANGE_Q8.end());
+            }
         } else if self.key_bits > 0 {
             self.p_bits = self.p_bits.saturating_add(coded);
             self.p_count += 1;
@@ -263,6 +368,63 @@ mod tests {
         let qp = c.qp();
         let share = c.target_bits(false);
         c.observe_picture(share, false);
+        assert!((c.qp() - qp).abs() <= 1);
+    }
+
+    #[test]
+    fn b_pictures_take_their_own_share_of_the_interval() {
+        let c = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64)
+            .with_keyframe_interval(30)
+            .with_b_pictures(2);
+        // 29 pictures after the IDR picture: nine runs of P + 2 B, then two
+        // pictures ending on a P anchor.
+        assert_eq!(c.interval_counts(), (10, 19));
+        let (key, p, b) = (
+            c.target_bits_for(PictureKind::Key),
+            c.target_bits_for(PictureKind::P),
+            c.target_bits_for(PictureKind::B),
+        );
+        assert!(key > p && p > b, "shares {key} > {p} > {b}");
+        let interval = key + 10 * p + 19 * b;
+        let budget = 30 * c.picture_bits();
+        assert!(
+            interval.abs_diff(budget) * 100 <= budget,
+            "the shares add up to the interval's budget: {interval} vs {budget}"
+        );
+        // Without B pictures the split is the I/P one.
+        let ippp = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64)
+            .with_keyframe_interval(30);
+        assert_eq!(ippp.interval_counts(), (29, 0));
+        assert_eq!(
+            ippp.target_bits_for(PictureKind::P),
+            ippp.target_bits(false)
+        );
+    }
+
+    #[test]
+    fn the_p_b_split_follows_the_measured_size_ratio() {
+        let mut c = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64)
+            .with_keyframe_interval(13)
+            .with_b_pictures(1);
+        let opening = c.target_bits_for(PictureKind::B);
+        // B pictures a sixth of the P pictures: their share shrinks.
+        for _ in 0..4 {
+            c.observe_kind(200_000, PictureKind::Key);
+            for _ in 0..6 {
+                c.observe_kind(30_000, PictureKind::P);
+                c.observe_kind(5_000, PictureKind::B);
+            }
+        }
+        let b = c.target_bits_for(PictureKind::B);
+        assert!(b < opening, "{b} vs {opening}");
+        let p = c.target_bits_for(PictureKind::P);
+        assert!(
+            (5 * 256..=7 * 256).contains(&(p * 256 / b)),
+            "the P/B split approaches the measured 6x: {p} vs {b}"
+        );
+        // A B picture that hits its own share leaves the QP alone.
+        let qp = c.qp();
+        c.observe_kind(b, PictureKind::B);
         assert!((c.qp() - qp).abs() <= 1);
     }
 
