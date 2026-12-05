@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.831 - 2026-12-05
+
 ## 0.5.830 - 2026-12-05
 - An MP3 track remuxed from an `.mp3` with the encoder's Xing/Info frame kept as its first packet, and no MP4 edit list or Matroska `CodecDelay`/`DiscardPadding`, now plays gaplessly: the frame's LAME tag gives the encoder delay and padding, so the track presents exactly the encoded audio, with no leading frame of silence and no trailing padding. Tracks whose container gives the timing keep it (issue #789).
 
