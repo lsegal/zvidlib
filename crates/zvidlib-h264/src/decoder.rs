@@ -9,7 +9,7 @@ use crate::bitreader::unescape_rbsp;
 use crate::deblock::deblock;
 use crate::error::{H264Error, Res, malformed, unsupported};
 use crate::params::{Pps, Sps};
-use crate::picture::{Frame, MbInfo, MbMotion, RefPic, SliceParams};
+use crate::picture::{Frame, MbInfo, MbMotion, RefPic, SliceParams, Structure};
 use crate::slice::{Mmco, SliceHeader, SliceType};
 use crate::slice_data::{Coeffs, SliceDecoder, SliceTools};
 use crate::transform::{LevelScale4, LevelScale8, level_scale4, level_scale8};
@@ -30,22 +30,28 @@ pub struct DecodedPicture {
     pub matrix_coefficients: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Marking {
-    Unused,
-    Short,
-    Long(u32),
-}
-
+/// A frame store of the decoded picture buffer: a decoded frame, or the one
+/// or two fields decoded into it.
 #[derive(Debug)]
 struct StoredPic {
     id: i32,
     frame: Arc<Frame>,
     motion: Arc<Vec<MbMotion>>,
-    poc: i32,
+    /// The POCs of the top and bottom fields (both for a frame).
+    field_poc: [i32; 2],
+    /// The fields decoded so far, as [`Structure`] bits.
+    fields: u8,
+    /// The fields were decoded as field pictures.
+    field_picture: bool,
     frame_num: u32,
-    marking: Marking,
+    /// The fields marked used for reference, as [`Structure`] bits.
+    reference: u8,
+    /// `LongTermFrameIdx` when the reference fields are long-term ones.
+    long_idx: Option<u32>,
     needed_for_output: bool,
+    /// A first field that its second field may still join; it is not output
+    /// until then.
+    open: bool,
     /// Increases at every IDR picture and memory_management_control_operation
     /// 5, so output order sorts across POC resets.
     epoch: u64,
@@ -53,35 +59,69 @@ struct StoredPic {
 }
 
 impl StoredPic {
-    fn is_short(&self) -> bool {
-        self.marking == Marking::Short
+    /// `PicOrderCnt` of the frame: the lower POC of its decoded fields.
+    fn poc(&self) -> i32 {
+        match self.fields {
+            1 => self.field_poc[0],
+            2 => self.field_poc[1],
+            _ => self.field_poc[0].min(self.field_poc[1]),
+        }
     }
 
-    fn long_idx(&self) -> Option<u32> {
-        match self.marking {
-            Marking::Long(idx) => Some(idx),
-            _ => None,
+    /// Whether the fields in `mask` include a short-term reference field.
+    fn is_short(&self, mask: u8) -> bool {
+        self.reference & mask != 0 && self.long_idx.is_none()
+    }
+
+    fn is_long(&self, mask: u8) -> bool {
+        self.reference & mask != 0 && self.long_idx.is_some()
+    }
+
+    fn is_ref(&self) -> bool {
+        self.reference != 0
+    }
+
+    /// The frame or one of its fields as a reference list entry.
+    fn entry(&self, structure: Structure) -> RefPic {
+        let poc = match structure {
+            Structure::Frame => self.poc(),
+            field => self.field_poc[field.parity()],
+        };
+        RefPic {
+            id: self.id * 4 + structure as i32,
+            structure,
+            poc,
+            field_poc: self.field_poc,
+            long_term: self.long_idx.is_some(),
+            frame: self.frame.clone(),
+            motion: self.motion.clone(),
+            field_picture: self.field_picture,
         }
     }
 }
 
-/// The picture being decoded.
 struct Current {
     hdr: SliceHeader,
     sps: Sps,
+    structure: Structure,
     frame: Frame,
     mbs: Vec<MbInfo>,
     motion: Vec<MbMotion>,
     slices: Vec<SliceParams>,
+    /// `PicOrderCnt` of the frame or field, and of the frame's two fields.
     poc: i32,
+    field_poc: [i32; 2],
+    /// The frame store the picture decodes into.
     id: i32,
+    /// A second field, decoded into its first field's frame store.
+    second_field: bool,
     scale4: Box<[LevelScale4; 6]>,
     scale8: Box<[LevelScale8; 2]>,
     scaling_pps: Vec<u8>,
 }
 
-/// A frame-coded H.264 decoder for 8-bit 4:2:0 Constrained Baseline, Main
-/// and High streams.
+/// An H.264 decoder for 8-bit 4:2:0 Constrained Baseline, Main and High
+/// streams, frame-coded or interlaced.
 pub struct H264Decoder {
     sps: HashMap<u32, Sps>,
     pps: HashMap<u32, Vec<u8>>,
@@ -189,8 +229,12 @@ impl H264Decoder {
     /// Finishes the current picture and outputs every remaining picture.
     pub fn flush(&mut self) -> Result<(), H264Error> {
         self.finish_picture()?;
+        // A trailing first field is output on its own.
+        for pic in &mut self.dpb {
+            pic.open = false;
+        }
         while self.bump() {}
-        self.dpb.retain(|p| p.marking != Marking::Unused);
+        self.dpb.retain(|p| p.is_ref());
         Ok(())
     }
 
@@ -217,6 +261,8 @@ impl H264Decoder {
             // Clause 7.4.1.2.4: first VCL NAL unit of a new primary coded picture.
             let header_changed = hdr.frame_num != prev.frame_num
                 || hdr.pps_id != prev.pps_id
+                || hdr.field_pic != prev.field_pic
+                || hdr.bottom_field != prev.bottom_field
                 || (hdr.nal_ref_idc == 0) != (prev.nal_ref_idc == 0);
             let idr_changed = hdr.is_idr() != prev.is_idr()
                 || (hdr.is_idr() && hdr.idr_pic_id != prev.idr_pic_id);
@@ -231,6 +277,17 @@ impl H264Decoder {
             self.start_picture(&hdr, &sps, &pps, &pps_rbsp)?;
         }
         self.decode_slice(rbsp, hdr, &pps)
+    }
+
+    /// The structure of the picture a slice header belongs to.
+    fn structure(hdr: &SliceHeader) -> Structure {
+        if !hdr.field_pic {
+            Structure::Frame
+        } else if hdr.bottom_field {
+            Structure::Bottom
+        } else {
+            Structure::Top
+        }
     }
 
     fn start_picture(
@@ -251,36 +308,88 @@ impl H264Decoder {
         if !self.started && !hdr.is_idr() && hdr.slice_type != SliceType::I {
             return Err(malformed("decoding must start at an IDR or I picture"));
         }
-        if hdr.is_idr() {
-            // An IDR picture outputs everything before it first.
-            while self.bump() {}
-            for pic in &mut self.dpb {
-                pic.marking = Marking::Unused;
+        let structure = Self::structure(hdr);
+        // A field of the other parity with the same frame_num, and the same
+        // reference use, completes the first field before it.
+        let pair = self.dpb.iter().position(|p| {
+            p.open
+                && structure.is_field()
+                && p.fields == (structure as u8 ^ 3)
+                && p.frame_num == hdr.frame_num
+                && p.sps_id == sps.id
+                && (p.reference != 0) == (hdr.nal_ref_idc != 0)
+        });
+        // An unpaired first field stays for reference but is not output.
+        for pic in &mut self.dpb {
+            if pic.open && pair.is_none() {
+                pic.open = false;
+                pic.needed_for_output = false;
             }
-            self.dpb.retain(|p| p.needed_for_output);
-            self.epoch += 1;
-            self.prev_ref_frame_num = 0;
-            self.max_long_term_idx = None;
-        } else if self.started {
-            self.fill_frame_num_gap(hdr, sps)?;
         }
-        let poc = self.picture_order_count(hdr, sps);
+        self.dpb
+            .retain(|p| p.is_ref() || p.needed_for_output || p.open);
+        let pair = self.dpb.iter().position(|p| p.open);
         let width = sps.coded_width() as usize;
         let height = sps.coded_height() as usize;
         let mb_count = (sps.width_mbs * sps.height_mbs) as usize;
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let (id, frame, motion, second_field) = match pair {
+            Some(index) => {
+                let first = &self.dpb[index];
+                (
+                    first.id,
+                    (*first.frame).clone(),
+                    (*first.motion).clone(),
+                    true,
+                )
+            }
+            None => {
+                if hdr.is_idr() {
+                    // An IDR picture outputs everything before it first.
+                    while self.bump() {}
+                    for pic in &mut self.dpb {
+                        pic.reference = 0;
+                        pic.long_idx = None;
+                    }
+                    self.dpb.retain(|p| p.needed_for_output);
+                    self.epoch += 1;
+                    self.prev_ref_frame_num = 0;
+                    self.max_long_term_idx = None;
+                } else if self.started {
+                    self.fill_frame_num_gap(hdr, sps)?;
+                }
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1) & 0x1FFF_FFFF;
+                (
+                    id,
+                    Frame::new(width, height),
+                    vec![MbMotion::default(); mb_count],
+                    false,
+                )
+            }
+        };
+        let (poc, field_poc) = self.picture_order_count(hdr, sps, structure);
+        let field_poc = match pair {
+            Some(index) => {
+                let mut pocs = self.dpb[index].field_poc;
+                pocs[structure.parity()] = field_poc[structure.parity()];
+                pocs
+            }
+            None => field_poc,
+        };
         let scale4 = Box::new(std::array::from_fn(|i| level_scale4(&pps.scaling.list4[i])));
         let scale8 = Box::new(std::array::from_fn(|i| level_scale8(&pps.scaling.list8[i])));
         self.current = Some(Current {
             hdr: hdr.clone(),
             sps: sps.clone(),
-            frame: Frame::new(width, height),
+            structure,
+            frame,
             mbs: vec![MbInfo::default(); mb_count],
-            motion: vec![MbMotion::default(); mb_count],
+            motion,
             slices: Vec::new(),
             poc,
+            field_poc,
             id,
+            second_field,
             scale4,
             scale8,
             scaling_pps: pps_rbsp.to_vec(),
@@ -289,9 +398,14 @@ impl H264Decoder {
         Ok(())
     }
 
-    /// PicOrderCnt of the current frame (8.2.1); also updates the state the
-    /// next picture's derivation needs.
-    fn picture_order_count(&mut self, hdr: &SliceHeader, sps: &Sps) -> i32 {
+    /// PicOrderCnt of the current frame or field (8.2.1) and its field POCs;
+    /// also updates the state the next picture's derivation needs.
+    fn picture_order_count(
+        &mut self,
+        hdr: &SliceHeader,
+        sps: &Sps,
+        structure: Structure,
+    ) -> (i32, [i32; 2]) {
         let max_frame_num = sps.max_frame_num() as i32;
         let (top, bottom);
         match sps.poc_type {
@@ -310,7 +424,12 @@ impl H264Decoder {
                     self.prev_poc_msb
                 };
                 top = msb + lsb;
-                bottom = top + hdr.delta_poc_bottom;
+                // A bottom field's own lsb is its POC.
+                bottom = if structure == Structure::Frame {
+                    top + hdr.delta_poc_bottom
+                } else {
+                    top
+                };
                 if hdr.nal_ref_idc != 0 {
                     self.prev_poc_msb = msb;
                     self.prev_poc_lsb = lsb;
@@ -347,8 +466,21 @@ impl H264Decoder {
                     if hdr.nal_ref_idc == 0 {
                         expected += sps.offset_for_non_ref_pic;
                     }
-                    top = expected + hdr.delta_poc[0];
-                    bottom = top + sps.offset_for_top_to_bottom_field + hdr.delta_poc[1];
+                    match structure {
+                        Structure::Frame => {
+                            top = expected + hdr.delta_poc[0];
+                            bottom = top + sps.offset_for_top_to_bottom_field + hdr.delta_poc[1];
+                        }
+                        Structure::Top => {
+                            top = expected + hdr.delta_poc[0];
+                            bottom = top;
+                        }
+                        Structure::Bottom => {
+                            bottom =
+                                expected + sps.offset_for_top_to_bottom_field + hdr.delta_poc[0];
+                            top = bottom;
+                        }
+                    }
                 } else {
                     let temp = if hdr.is_idr() {
                         0
@@ -364,7 +496,12 @@ impl H264Decoder {
             }
         }
         self.prev_frame_num = hdr.frame_num;
-        top.min(bottom)
+        let poc = match structure {
+            Structure::Frame => top.min(bottom),
+            Structure::Top => top,
+            Structure::Bottom => bottom,
+        };
+        (poc, [top, bottom])
     }
 
     /// The decoding process for gaps in frame_num (8.2.5.2).
@@ -378,7 +515,7 @@ impl H264Decoder {
         let Some(source) = self
             .dpb
             .iter()
-            .filter(|p| p.marking != Marking::Unused)
+            .filter(|p| p.is_ref())
             .max_by_key(|p| p.id)
             .map(|p| (p.frame.clone(), p.motion.clone()))
         else {
@@ -395,15 +532,19 @@ impl H264Decoder {
             }
             self.sliding_window(sps, frame_num);
             let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
+            self.next_id = self.next_id.wrapping_add(1) & 0x1FFF_FFFF;
             self.dpb.push(StoredPic {
                 id,
                 frame: source.0.clone(),
                 motion: Arc::new(vec![MbMotion::default(); source.1.len()]),
-                poc: 0,
+                field_poc: [0, 0],
+                fields: 3,
+                field_picture: false,
                 frame_num,
-                marking: Marking::Short,
+                reference: 3,
+                long_idx: None,
                 needed_for_output: false,
+                open: false,
                 epoch: self.epoch,
                 sps_id: sps.id,
             });
@@ -427,19 +568,15 @@ impl H264Decoder {
     /// picture with `frame_num`.
     fn sliding_window(&mut self, sps: &Sps, frame_num: u32) {
         let max = sps.max_frame_num();
-        let refs = self
-            .dpb
-            .iter()
-            .filter(|p| p.marking != Marking::Unused)
-            .count();
+        let refs = self.dpb.iter().filter(|p| p.is_ref()).count();
         if refs as u32 >= sps.max_num_ref_frames.max(1) {
             if let Some(oldest) = self
                 .dpb
                 .iter_mut()
-                .filter(|p| p.is_short())
+                .filter(|p| p.is_short(3))
                 .min_by_key(|p| Self::frame_num_wrap(p.frame_num, frame_num, max))
             {
-                oldest.marking = Marking::Unused;
+                oldest.reference = 0;
             }
         }
     }
@@ -453,8 +590,29 @@ impl H264Decoder {
             current.scaling_pps = self.pps[&hdr.pps_id].clone();
         }
         let lists = self.ref_lists(&hdr, &sps)?;
+        // An MBAFF frame's field macroblocks use each frame entry's field of
+        // their own parity, then the other one (8.4.2.1).
+        let field_refs: [[Vec<RefPic>; 2]; 2] = if hdr.mbaff {
+            std::array::from_fn(|parity| {
+                std::array::from_fn(|list| {
+                    lists[list]
+                        .iter()
+                        .flat_map(|r| [r.field(parity), r.field(1 - parity)])
+                        .collect()
+                })
+            })
+        } else {
+            Default::default()
+        };
         let current = self.current.as_mut().expect("a picture is being decoded");
-        let tools = slice_tools(&hdr, pps, &lists, current.poc);
+        let tools = slice_tools(
+            &hdr,
+            pps,
+            &lists,
+            &field_refs,
+            current.poc,
+            current.field_poc,
+        );
         current.slices.push(SliceParams {
             disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
             alpha_offset: hdr.alpha_offset,
@@ -476,18 +634,97 @@ impl H264Decoder {
             mbs: &mut current.mbs,
             motion: &mut current.motion,
             refs: &lists,
+            field_refs: &field_refs,
+            structure: current.structure,
             scale4: &current.scale4,
             scale8: &current.scale8,
             tools,
             mb_addr: 0,
             mb_x: 0,
             mb_y: 0,
+            mb_field: false,
             qp: 0,
             prev_qp_delta_nonzero: false,
             coeffs: Coeffs::new(),
             pcm: [0; 384],
         };
         decoder.decode(rbsp)
+    }
+
+    /// The initial reference lists of a slice (8.2.4.2), before
+    /// modification, unsized.
+    fn initial_lists(&self, hdr: &SliceHeader, sps: &Sps) -> [Vec<RefPic>; 2] {
+        let current = self.current.as_ref().expect("a picture is being decoded");
+        let structure = current.structure;
+        let max = sps.max_frame_num();
+        let cur_poc = current.poc;
+        // Frames need both fields marked; fields any (8.2.4.2.2, 8.2.4.2.5).
+        let candidate = |p: &&StoredPic| match structure {
+            Structure::Frame => p.reference == 3 && !p.open,
+            _ => p.is_ref() && (!p.open || p.id == current.id),
+        };
+        let mut short: Vec<&StoredPic> = self
+            .dpb
+            .iter()
+            .filter(candidate)
+            .filter(|p| p.long_idx.is_none())
+            .collect();
+        let mut long: Vec<&StoredPic> = self
+            .dpb
+            .iter()
+            .filter(candidate)
+            .filter(|p| p.long_idx.is_some())
+            .collect();
+        long.sort_by_key(|p| p.long_idx);
+        let ordered: [Vec<&StoredPic>; 2] = if hdr.slice_type == SliceType::P {
+            short.sort_by_key(|p| {
+                std::cmp::Reverse(Self::frame_num_wrap(p.frame_num, hdr.frame_num, max))
+            });
+            [short, Vec::new()]
+        } else {
+            let mut before: Vec<&StoredPic> = short
+                .iter()
+                .copied()
+                .filter(|p| p.poc() <= cur_poc)
+                .collect();
+            let mut after: Vec<&StoredPic> = short
+                .iter()
+                .copied()
+                .filter(|p| p.poc() > cur_poc)
+                .collect();
+            before.sort_by_key(|p| std::cmp::Reverse(p.poc()));
+            after.sort_by_key(|p| p.poc());
+            [
+                before.iter().chain(after.iter()).copied().collect(),
+                after.iter().chain(before.iter()).copied().collect(),
+            ]
+        };
+        let lists = if hdr.slice_type == SliceType::P { 1 } else { 2 };
+        let mut result: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
+        for list in 0..lists {
+            match structure {
+                Structure::Frame => {
+                    result[list] = ordered[list]
+                        .iter()
+                        .chain(long.iter())
+                        .map(|p| p.entry(Structure::Frame))
+                        .collect();
+                }
+                field => {
+                    result[list] = alternate_fields(&ordered[list], field);
+                    result[list].extend(alternate_fields(&long, field));
+                }
+            }
+        }
+        if result[1].len() > 1
+            && result[0]
+                .iter()
+                .map(|p| p.id)
+                .eq(result[1].iter().map(|p| p.id))
+        {
+            result[1].swap(0, 1);
+        }
+        result
     }
 
     /// The reference picture lists of a slice (8.2.4), modified and sized to
@@ -497,99 +734,81 @@ impl H264Decoder {
             return Ok([Vec::new(), Vec::new()]);
         }
         let current = self.current.as_ref().expect("a picture is being decoded");
-        let max = sps.max_frame_num();
-        let cur_poc = current.poc;
-        let to_ref = |p: &StoredPic| RefPic {
-            id: p.id,
-            poc: p.poc,
-            long_term: p.long_idx().is_some(),
-            frame: p.frame.clone(),
-            motion: p.motion.clone(),
-        };
-        let mut short: Vec<&StoredPic> = self.dpb.iter().filter(|p| p.is_short()).collect();
-        let mut long: Vec<&StoredPic> =
-            self.dpb.iter().filter(|p| p.long_idx().is_some()).collect();
-        long.sort_by_key(|p| p.long_idx());
-        let mut lists: [Vec<&StoredPic>; 2] = [Vec::new(), Vec::new()];
-        if hdr.slice_type == SliceType::P {
-            short.sort_by_key(|p| {
-                std::cmp::Reverse(Self::frame_num_wrap(p.frame_num, hdr.frame_num, max))
-            });
-            lists[0] = short.into_iter().chain(long.iter().copied()).collect();
+        let structure = current.structure;
+        let initial = self.initial_lists(hdr, sps);
+        let field = structure.is_field();
+        let max_pic_num = sps.max_frame_num() << u32::from(field);
+        let curr_pic_num = if field {
+            2 * hdr.frame_num + 1
         } else {
-            let mut before: Vec<&StoredPic> =
-                short.iter().copied().filter(|p| p.poc < cur_poc).collect();
-            let mut after: Vec<&StoredPic> =
-                short.iter().copied().filter(|p| p.poc > cur_poc).collect();
-            before.sort_by_key(|p| std::cmp::Reverse(p.poc));
-            after.sort_by_key(|p| p.poc);
-            lists[0] = before
-                .iter()
-                .chain(after.iter())
-                .chain(long.iter())
-                .copied()
-                .collect();
-            lists[1] = after
-                .iter()
-                .chain(before.iter())
-                .chain(long.iter())
-                .copied()
-                .collect();
-            if lists[1].len() > 1
-                && lists[0]
-                    .iter()
-                    .map(|p| p.id)
-                    .eq(lists[1].iter().map(|p| p.id))
-            {
-                lists[1].swap(0, 1);
+            hdr.frame_num
+        };
+        // The structure a picture number names: the current parity for odd
+        // field numbers, the other one for even.
+        let named = |num: u32| -> (u32, Structure) {
+            if !field {
+                (num, Structure::Frame)
+            } else if num & 1 == 1 {
+                (num >> 1, structure)
+            } else {
+                (num >> 1, Structure::field(1 - structure.parity()))
             }
-        }
+        };
         let mut result: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
         for list in 0..2 {
             let active = hdr.num_ref_idx_active[list] as usize;
             if active == 0 {
                 continue;
             }
-            let mut entries: Vec<Option<&StoredPic>> =
-                lists[list].iter().copied().map(Some).collect();
+            let mut entries: Vec<Option<RefPic>> =
+                initial[list].iter().cloned().map(Some).collect();
             entries.resize(active.max(entries.len()), None);
             entries.truncate(active);
             // Modification (8.2.4.3).
-            let mut pred = hdr.frame_num as i32;
+            let mut pred = curr_pic_num as i64;
             for (index, &(idc, value)) in hdr.ref_list_modification[list].iter().enumerate() {
                 if index >= active {
                     break;
                 }
-                let target: Option<&StoredPic> = if idc < 2 {
-                    let diff = value as i32 + 1;
-                    let mut no_wrap = if idc == 0 { pred - diff } else { pred + diff };
-                    if no_wrap < 0 {
-                        no_wrap += max as i32;
-                    } else if no_wrap >= max as i32 {
-                        no_wrap -= max as i32;
+                let target: Option<RefPic> = if idc < 2 {
+                    let diff = i64::from(value) + 1;
+                    let max = i64::from(max_pic_num);
+                    if diff > max {
+                        return Err(malformed("abs_diff_pic_num_minus1 is out of range"));
                     }
-                    pred = no_wrap;
-                    let pic_num = if no_wrap > hdr.frame_num as i32 {
-                        no_wrap - max as i32
-                    } else {
-                        no_wrap
-                    };
-                    self.dpb.iter().find(|p| {
-                        p.is_short()
-                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
-                    })
+                    pred = if idc == 0 { pred - diff } else { pred + diff };
+                    pred = pred.rem_euclid(max);
+                    let (frame_num, pic_structure) = named(pred as u32);
+                    self.dpb
+                        .iter()
+                        .find(|p| {
+                            p.frame_num == frame_num
+                                && p.is_short(pic_structure as u8)
+                                && (!p.open || p.id == current.id)
+                                && (field || p.reference == 3)
+                        })
+                        .map(|p| p.entry(pic_structure))
                 } else {
-                    self.dpb.iter().find(|p| p.long_idx() == Some(value))
+                    let (idx, pic_structure) = named(value);
+                    self.dpb
+                        .iter()
+                        .find(|p| {
+                            p.long_idx == Some(idx)
+                                && p.is_long(pic_structure as u8)
+                                && (field || p.reference == 3)
+                        })
+                        .map(|p| p.entry(pic_structure))
                 };
                 let Some(target) = target else {
                     return Err(malformed(
                         "reference list modification names a missing picture",
                     ));
                 };
+                let target_id = target.id;
                 entries.insert(index, Some(target));
                 let mut k = index + 1;
                 while k < entries.len() {
-                    if entries[k].is_some_and(|p| p.id == target.id) {
+                    if entries[k].as_ref().is_some_and(|p| p.id == target_id) {
                         entries.remove(k);
                     } else {
                         k += 1;
@@ -598,10 +817,10 @@ impl H264Decoder {
                 entries.truncate(active);
             }
             // Entries no picture fills are concealed with the first one.
-            let fallback = entries.iter().flatten().next().copied();
+            let fallback = entries.iter().flatten().next().cloned();
             for entry in entries {
-                if let Some(pic) = entry.or(fallback) {
-                    result[list].push(to_ref(pic));
+                if let Some(pic) = entry.or_else(|| fallback.clone()) {
+                    result[list].push(pic);
                 }
             }
             if result[list].is_empty() {
@@ -616,6 +835,7 @@ impl H264Decoder {
             return Ok(());
         };
         let sps = current.sps.clone();
+        let structure = current.structure;
         deblock(
             &mut current.frame,
             &current.mbs,
@@ -623,55 +843,104 @@ impl H264Decoder {
             &current.slices,
             sps.width_mbs as usize,
             sps.height_mbs as usize,
+            structure,
+            current.hdr.mbaff,
         );
         let hdr = current.hdr.clone();
-        let mut marking = Marking::Unused;
+        let bits = structure as u8;
         let mmco5 = hdr.has_mmco5();
+        let existing = current
+            .second_field
+            .then(|| self.dpb.iter().position(|p| p.id == current.id))
+            .flatten();
+        let mut long_idx = existing.and_then(|i| self.dpb[i].long_idx);
         if hdr.nal_ref_idc != 0 {
-            marking = Marking::Short;
             if hdr.is_idr() {
                 if hdr.long_term_reference {
-                    marking = Marking::Long(0);
+                    long_idx = Some(0);
                     self.max_long_term_idx = Some(0);
                 }
             } else if let Some(ops) = &hdr.mmcos {
-                marking = self.apply_mmcos(ops, &hdr, &sps)?;
-            } else {
+                if let Some(idx) = self.apply_mmcos(ops, &hdr, &sps, structure, current.id)? {
+                    long_idx = Some(idx);
+                }
+            } else if !existing.is_some_and(|i| self.dpb[i].is_ref()) {
+                // The second field of a reference frame joins its first.
                 self.sliding_window(&sps, hdr.frame_num);
             }
         }
-        let mut poc = current.poc;
+        let mut field_poc = current.field_poc;
         if mmco5 {
             // The picture's POC becomes relative to itself (8.2.1), and the
             // pictures before it are output first.
-            poc = 0;
+            match structure {
+                Structure::Frame => {
+                    let temp = field_poc[0].min(field_poc[1]);
+                    field_poc = [field_poc[0] - temp, field_poc[1] - temp];
+                }
+                field => field_poc[field.parity()] = 0,
+            }
             while self.bump() {}
             self.epoch += 1;
             self.prev_poc_msb = 0;
-            self.prev_poc_lsb = 0;
+            self.prev_poc_lsb = if structure == Structure::Bottom {
+                0
+            } else {
+                field_poc[0]
+            };
             self.prev_frame_num_offset = 0;
             self.prev_frame_num = 0;
         }
         if hdr.nal_ref_idc != 0 {
             self.prev_ref_frame_num = if mmco5 { 0 } else { hdr.frame_num };
         }
-        let pic = StoredPic {
-            id: current.id,
-            frame: Arc::new(current.frame),
-            motion: Arc::new(current.motion),
-            poc,
-            frame_num: if mmco5 { 0 } else { hdr.frame_num },
-            marking,
-            needed_for_output: true,
-            epoch: self.epoch,
-            sps_id: sps.id,
-        };
-        self.make_room(&sps);
-        self.dpb.push(pic);
-        let reorder = sps.max_num_reorder_frames;
-        if let Some(reorder) = reorder {
-            while self.dpb.iter().filter(|p| p.needed_for_output).count() > reorder as usize {
-                self.bump();
+        let reference = if hdr.nal_ref_idc != 0 { bits } else { 0 };
+        match existing {
+            Some(index) => {
+                let pic = &mut self.dpb[index];
+                pic.frame = Arc::new(current.frame);
+                pic.motion = Arc::new(current.motion);
+                pic.field_poc[structure.parity()] = field_poc[structure.parity()];
+                pic.fields |= bits;
+                pic.reference |= reference;
+                pic.long_idx = if pic.reference != 0 { long_idx } else { None };
+                pic.open = false;
+                if mmco5 {
+                    pic.frame_num = 0;
+                    pic.epoch = self.epoch;
+                }
+            }
+            None => {
+                let pic = StoredPic {
+                    id: current.id,
+                    frame: Arc::new(current.frame),
+                    motion: Arc::new(current.motion),
+                    field_poc,
+                    fields: bits,
+                    field_picture: structure.is_field(),
+                    frame_num: if mmco5 { 0 } else { hdr.frame_num },
+                    reference,
+                    long_idx: if reference != 0 { long_idx } else { None },
+                    needed_for_output: true,
+                    open: structure.is_field(),
+                    epoch: self.epoch,
+                    sps_id: sps.id,
+                };
+                self.make_room(&sps);
+                self.dpb.push(pic);
+            }
+        }
+        if let Some(reorder) = sps.max_num_reorder_frames {
+            while self
+                .dpb
+                .iter()
+                .filter(|p| p.needed_for_output && !p.open)
+                .count()
+                > reorder as usize
+            {
+                if !self.bump() {
+                    break;
+                }
             }
         }
         Ok(())
@@ -680,15 +949,16 @@ impl H264Decoder {
     /// Removes pictures that are neither referenced nor waiting for output,
     /// then outputs pictures until the DPB has room for one more.
     fn make_room(&mut self, sps: &Sps) {
-        self.dpb
-            .retain(|p| p.marking != Marking::Unused || p.needed_for_output);
+        self.dpb.retain(|p| p.is_ref() || p.needed_for_output);
         let size = sps.max_dpb_frames() as usize;
         while self.dpb.len() >= size {
             if !self.bump() {
                 // Every stored picture is a reference: a stream that keeps
                 // more than the DPB holds loses its oldest.
-                if let Some(oldest) = self.dpb.iter().map(|p| p.id).min() {
+                if let Some(oldest) = self.dpb.iter().filter(|p| !p.open).map(|p| p.id).min() {
                     self.dpb.retain(|p| p.id != oldest);
+                } else {
+                    break;
                 }
             }
         }
@@ -700,8 +970,8 @@ impl H264Decoder {
             .dpb
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.needed_for_output)
-            .min_by_key(|(_, p)| (p.epoch, p.poc))
+            .filter(|(_, p)| p.needed_for_output && !p.open)
+            .min_by_key(|(_, p)| (p.epoch, p.poc()))
             .map(|(i, _)| i)
         else {
             return false;
@@ -709,92 +979,156 @@ impl H264Decoder {
         let pic = &mut self.dpb[index];
         pic.needed_for_output = false;
         let sps = self.sps.get(&pic.sps_id);
-        let picture = crop(&pic.frame, pic.poc, sps);
+        let picture = crop(&pic.frame, pic.poc(), sps);
         self.output.push(picture);
-        if self.dpb[index].marking == Marking::Unused {
+        if !self.dpb[index].is_ref() {
             self.dpb.remove(index);
         }
         true
     }
 
-    fn apply_mmcos(&mut self, ops: &[Mmco], hdr: &SliceHeader, sps: &Sps) -> Res<Marking> {
-        let max = sps.max_frame_num();
-        let cur_pic_num = hdr.frame_num as i32;
-        let mut marking = Marking::Short;
+    /// Applies a picture's memory management control operations (8.2.5.4),
+    /// returning the long-term frame index it assigns the current picture.
+    fn apply_mmcos(
+        &mut self,
+        ops: &[Mmco],
+        hdr: &SliceHeader,
+        sps: &Sps,
+        structure: Structure,
+        current_id: i32,
+    ) -> Res<Option<u32>> {
+        let field = structure.is_field();
+        let max_pic_num = sps.max_frame_num() << u32::from(field);
+        let curr_pic_num = if field {
+            2 * hdr.frame_num + 1
+        } else {
+            hdr.frame_num
+        };
+        // The frame_num (or long-term index) and fields a picture number
+        // names.
+        let named = |num: u32| -> (u32, u8) {
+            if !field {
+                (num, 3)
+            } else if num & 1 == 1 {
+                (num >> 1, structure as u8)
+            } else {
+                (num >> 1, structure as u8 ^ 3)
+            }
+        };
+        let short_num = |diff: u32| {
+            (i64::from(curr_pic_num) - i64::from(diff) - 1).rem_euclid(i64::from(max_pic_num))
+                as u32
+        };
+        let mut assigned = None;
         for op in ops {
             match *op {
                 Mmco::ForgetShort(diff) => {
-                    let pic_num = cur_pic_num - (diff as i32 + 1);
-                    for p in &mut self.dpb {
-                        if p.is_short()
-                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
-                        {
-                            p.marking = Marking::Unused;
-                        }
+                    let (frame_num, mask) = named(short_num(diff));
+                    if let Some(p) = self
+                        .dpb
+                        .iter_mut()
+                        .find(|p| p.frame_num == frame_num && p.is_short(3))
+                    {
+                        p.reference &= !mask;
                     }
                 }
                 Mmco::ForgetLong(num) => {
-                    for p in &mut self.dpb {
-                        if p.long_idx() == Some(num) {
-                            p.marking = Marking::Unused;
+                    let (idx, mask) = named(num);
+                    if let Some(p) = self.dpb.iter_mut().find(|p| p.long_idx == Some(idx)) {
+                        p.reference &= !mask;
+                        if p.reference == 0 {
+                            p.long_idx = None;
                         }
                     }
                 }
                 Mmco::ShortToLong(diff, idx) => {
-                    let pic_num = cur_pic_num - (diff as i32 + 1);
-                    let target = self.dpb.iter().position(|p| {
-                        p.is_short()
-                            && Self::frame_num_wrap(p.frame_num, hdr.frame_num, max) == pic_num
-                    });
+                    let (frame_num, _) = named(short_num(diff));
+                    let target = self
+                        .dpb
+                        .iter()
+                        .position(|p| p.frame_num == frame_num && p.is_short(3));
                     if let Some(target) = target {
+                        let target_id = self.dpb[target].id;
                         for p in &mut self.dpb {
-                            if p.long_idx() == Some(idx) {
-                                p.marking = Marking::Unused;
+                            if p.long_idx == Some(idx) && p.id != target_id {
+                                p.reference = 0;
+                                p.long_idx = None;
                             }
                         }
-                        self.dpb[target].marking = Marking::Long(idx);
+                        self.dpb[target].long_idx = Some(idx);
                     }
                 }
                 Mmco::MaxLongTermIdx(plus1) => {
                     self.max_long_term_idx = plus1.checked_sub(1);
                     for p in &mut self.dpb {
-                        if let Some(idx) = p.long_idx() {
+                        if let Some(idx) = p.long_idx {
                             if self.max_long_term_idx.is_none_or(|max| idx > max) {
-                                p.marking = Marking::Unused;
+                                p.reference = 0;
+                                p.long_idx = None;
                             }
                         }
                     }
                 }
                 Mmco::ForgetAll => {
                     for p in &mut self.dpb {
-                        p.marking = Marking::Unused;
+                        p.reference = 0;
+                        p.long_idx = None;
                     }
                     self.max_long_term_idx = None;
                 }
                 Mmco::CurrentToLong(idx) => {
                     for p in &mut self.dpb {
-                        if p.long_idx() == Some(idx) {
-                            p.marking = Marking::Unused;
+                        if p.long_idx == Some(idx) && p.id != current_id {
+                            p.reference = 0;
+                            p.long_idx = None;
                         }
                     }
-                    marking = Marking::Long(idx);
+                    assigned = Some(idx);
                 }
             }
         }
-        Ok(marking)
+        Ok(assigned)
     }
 }
 
-/// Implicit weights and temporal direct scale factors (8.4.1.2.3 and
-/// 8.4.2.3.1).
-fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: i32) -> SliceTools {
-    let mut tools = SliceTools {
-        implicit: Vec::new(),
-        dist_scale: Vec::new(),
-    };
-    if hdr.slice_type != SliceType::B {
-        return tools;
+/// The fields of the frames in `frames`, alternating parities starting with
+/// `structure`'s (8.2.4.2.5): each takes the next frame that has a reference
+/// field of that parity, and when one parity runs out the other's remaining
+/// fields follow.
+fn alternate_fields(frames: &[&StoredPic], structure: Structure) -> Vec<RefPic> {
+    let same = structure as u8;
+    let other = same ^ 3;
+    let mut result = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < frames.len() || j < frames.len() {
+        while i < frames.len() && frames[i].reference & same == 0 {
+            i += 1;
+        }
+        if i < frames.len() {
+            result.push(frames[i].entry(structure));
+            i += 1;
+        }
+        while j < frames.len() && frames[j].reference & other == 0 {
+            j += 1;
+        }
+        if j < frames.len() {
+            result.push(frames[j].entry(Structure::field(1 - structure.parity())));
+            j += 1;
+        }
     }
+    result
+}
+
+/// Implicit bi-prediction weights `(w0, w1)` per `[refIdxL0][refIdxL1]`.
+type ImplicitWeights = Vec<Vec<(i32, i32)>>;
+
+/// Implicit weights and temporal direct scale factors (8.4.1.2.3 and
+/// 8.4.2.3.1) of reference lists seen from `cur_poc`.
+fn list_tools(
+    pps: &Pps,
+    lists: [&[RefPic]; 2],
+    cur_poc: i32,
+) -> (ImplicitWeights, Vec<Option<i32>>) {
     let scale = |pic0: &RefPic, pic1: &RefPic| -> Option<i32> {
         let diff = pic1.poc - pic0.poc;
         if diff == 0 {
@@ -805,8 +1139,10 @@ fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: 
         let tx = (16384 + (td / 2).abs()) / td;
         Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
     };
+    let mut dist_scale = Vec::new();
+    let mut implicit = Vec::new();
     if let Some(pic1) = lists[1].first() {
-        tools.dist_scale = lists[0]
+        dist_scale = lists[0]
             .iter()
             .map(|pic0| {
                 if pic0.long_term {
@@ -818,7 +1154,7 @@ fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: 
             .collect();
     }
     if pps.weighted_bipred_idc == 2 {
-        tools.implicit = lists[0]
+        implicit = lists[0]
             .iter()
             .map(|pic0| {
                 lists[1]
@@ -837,6 +1173,37 @@ fn slice_tools(hdr: &SliceHeader, pps: &Pps, lists: &[Vec<RefPic>; 2], cur_poc: 
                     .collect()
             })
             .collect();
+    }
+    (implicit, dist_scale)
+}
+
+/// The per-slice weights and direct scale factors, for the frame (or field)
+/// lists and, in an MBAFF frame, for each parity's field lists.
+fn slice_tools(
+    hdr: &SliceHeader,
+    pps: &Pps,
+    lists: &[Vec<RefPic>; 2],
+    field_refs: &[[Vec<RefPic>; 2]; 2],
+    cur_poc: i32,
+    field_poc: [i32; 2],
+) -> SliceTools {
+    let mut tools = SliceTools {
+        implicit: Vec::new(),
+        dist_scale: Vec::new(),
+        implicit_field: [Vec::new(), Vec::new()],
+        dist_scale_field: [Vec::new(), Vec::new()],
+        poc: cur_poc,
+    };
+    if hdr.slice_type != SliceType::B {
+        return tools;
+    }
+    (tools.implicit, tools.dist_scale) = list_tools(pps, [&lists[0], &lists[1]], cur_poc);
+    if hdr.mbaff {
+        for parity in 0..2 {
+            let refs = &field_refs[parity];
+            (tools.implicit_field[parity], tools.dist_scale_field[parity]) =
+                list_tools(pps, [&refs[0], &refs[1]], field_poc[parity]);
+        }
     }
     tools
 }

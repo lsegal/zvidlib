@@ -4,7 +4,7 @@
 use crate::error::{Res, malformed};
 use crate::inter::{self, RefPlane, Weighting};
 use crate::intra::{self, Neighbors};
-use crate::picture::MbKind;
+use crate::picture::{MbKind, MbMotion, Structure};
 use crate::slice::SliceType;
 use crate::slice_data::{MbType, SliceDecoder};
 use crate::tables::{BLK_INDEX, BLK_XY, CHROMA_QP};
@@ -23,6 +23,24 @@ const UNAVAILABLE: NbMotion = NbMotion {
     mv: [0, 0],
 };
 
+/// How a co-located vector's vertical component converts to the current
+/// macroblock's units (`vertMvScale`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VertScale {
+    One,
+    FrameToField,
+    FieldToFrame,
+}
+
+/// The co-located block of direct prediction: its vector, reference index
+/// (-1 for intra) and the picture that index referenced.
+struct Colocated {
+    mv: [i32; 2],
+    ref_idx: i32,
+    ref_id: i32,
+    scale: VertScale,
+}
+
 fn median(a: i32, b: i32, c: i32) -> i32 {
     a.max(b).min(a.min(b).max(c))
 }
@@ -33,7 +51,11 @@ fn min_positive(x: i32, y: i32) -> i32 {
 
 impl SliceDecoder<'_> {
     fn nb_motion(&self, list: usize, x: isize, y: isize) -> NbMotion {
-        let Some((addr, blk)) = self.nb4(x, y) else {
+        self.nb_motion_at(list, self.nb4(x, y))
+    }
+
+    fn nb_motion_at(&self, list: usize, nb: Option<(usize, usize)>) -> NbMotion {
+        let Some((addr, blk)) = nb else {
             return UNAVAILABLE;
         };
         let motion = &self.motion[addr];
@@ -52,10 +74,22 @@ impl SliceDecoder<'_> {
             };
         }
         let mv = motion.mv[list][blk];
-        NbMotion {
+        let mut nb = NbMotion {
             ref_idx,
             mv: [i32::from(mv[0]), i32::from(mv[1])],
+        };
+        // In an MBAFF frame a neighbor of the other kind is converted to the
+        // current macroblock's frame or field units (8.4.1.3.1).
+        if self.field_mismatch(addr) {
+            if self.mb_field {
+                nb.ref_idx *= 2;
+                nb.mv[1] /= 2;
+            } else {
+                nb.ref_idx >>= 1;
+                nb.mv[1] *= 2;
+            }
         }
+        nb
     }
 
     /// Neighbor C of a partition at (x, y) of width w, replaced by D when it
@@ -70,7 +104,7 @@ impl SliceDecoder<'_> {
             self.nb_motion(list, cx as isize, y as isize - 1)
         };
         if c.ref_idx == -2 {
-            self.nb_motion(list, x as isize - 1, y as isize - 1)
+            self.nb_motion_at(list, self.nb4_d(x as isize, y as isize))
         } else {
             c
         }
@@ -121,7 +155,7 @@ impl SliceDecoder<'_> {
     }
 
     fn ref_id(&self, list: usize, ref_idx: i32) -> Res<i32> {
-        self.refs[list]
+        self.ref_list(list)
             .get(ref_idx as usize)
             .map(|r| r.id)
             .ok_or_else(|| malformed("prediction references a missing reference picture"))
@@ -147,43 +181,95 @@ impl SliceDecoder<'_> {
         Ok(())
     }
 
-    /// The co-located motion for 4x4 block `blk` (raster): (mvCol,
-    /// refIdxCol, the picture refIdxCol references).
-    fn colocated(&self, blk: usize) -> Res<([i32; 2], i32, i32)> {
+    /// The co-located motion of 8x8 block `b8` (8.4.1.2.1), for the
+    /// 4x4 block `blk` (raster) of the current macroblock.
+    fn colocated(&self, b8: usize, blk: usize) -> Res<Colocated> {
         let col_pic = self.refs[1]
             .first()
             .ok_or_else(|| malformed("direct prediction without a list 1 reference"))?;
-        let col = &col_pic.motion[self.mb_addr];
+        let width = self.width_mbs;
+        let (x8, y8) = (b8 % 2, b8 / 2);
+        let col_field =
+            col_pic.field_picture || col_pic.motion.get(self.mb_addr).is_some_and(|m| m.field);
+        let corner = |row: usize| row * 4 + x8 * 3;
+        let (addr, col_b8, col_blk, scale) = if col_field && !self.mb_field {
+            // A frame macroblock from a field: the field whose POC is
+            // closest, its rows covering the current macroblock's.
+            let poc = self.tools.poc;
+            let [top, bottom] = col_pic.field_poc;
+            let parity = usize::from(
+                (i64::from(top) - i64::from(poc)).abs()
+                    >= (i64::from(bottom) - i64::from(poc)).abs(),
+            );
+            let half = self.mb_y & 1;
+            (
+                ((self.mb_y & !1) + parity) * width + self.mb_x,
+                half * 2 + x8,
+                corner(half * 2 + y8),
+                VertScale::FieldToFrame,
+            )
+        } else if col_field {
+            // Field to field: the same macroblock of the co-located field,
+            // which a field picture finds in its own rows unless the field
+            // is of the other parity.
+            let mut row = self.mb_y;
+            if self.structure.is_field()
+                && col_pic.field_picture
+                && col_pic.structure.parity() != self.structure.parity()
+            {
+                row = (row & !1) + col_pic.structure.parity();
+            }
+            let col_blk = if self.sps.direct_8x8_inference {
+                corner(y8 * 3)
+            } else {
+                blk
+            };
+            (row * width + self.mb_x, b8, col_blk, VertScale::One)
+        } else if self.mb_field {
+            // A field macroblock from a frame: the two frame macroblocks
+            // covering its rows.
+            (
+                ((self.mb_y & !1) + y8) * width + self.mb_x,
+                y8 * 2 + x8,
+                corner(y8 * 2),
+                VertScale::FrameToField,
+            )
+        } else {
+            let col_blk = if self.sps.direct_8x8_inference {
+                corner(y8 * 3)
+            } else {
+                blk
+            };
+            (self.mb_addr, b8, col_blk, VertScale::One)
+        };
+        let col = col_pic
+            .motion
+            .get(addr)
+            .copied()
+            .unwrap_or_else(MbMotion::default);
         if col.intra {
-            return Ok(([0, 0], -1, -1));
+            return Ok(Colocated {
+                mv: [0, 0],
+                ref_idx: -1,
+                ref_id: -1,
+                scale,
+            });
         }
-        let b8 = (blk / 8) * 2 + (blk % 4) / 2;
-        let list = if col.ref_idx[0][b8] >= 0 { 0 } else { 1 };
-        let mv = col.mv[list][blk];
-        Ok((
-            [i32::from(mv[0]), i32::from(mv[1])],
-            i32::from(col.ref_idx[list][b8]),
-            col.ref_id[list][b8],
-        ))
+        let list = if col.ref_idx[0][col_b8] >= 0 { 0 } else { 1 };
+        let mv = col.mv[list][col_blk];
+        Ok(Colocated {
+            mv: [i32::from(mv[0]), i32::from(mv[1])],
+            ref_idx: i32::from(col.ref_idx[list][col_b8]),
+            ref_id: col.ref_id[list][col_b8],
+            scale,
+        })
     }
 
-    /// The 4x4 blocks of 8x8 block `b8` and the co-located block each takes
-    /// its motion from.
-    fn direct_blocks(&self, b8: usize) -> [(usize, usize); 4] {
+    /// The 4x4 blocks (raster) of 8x8 block `b8`.
+    fn blocks_of(b8: usize) -> [usize; 4] {
         let bx = (b8 % 2) * 2;
         let by = (b8 / 2) * 2;
-        let corner = (by / 2) * 3 * 4 + (bx / 2) * 3;
-        std::array::from_fn(|k| {
-            let blk = (by + k / 2) * 4 + bx + k % 2;
-            (
-                blk,
-                if self.sps.direct_8x8_inference {
-                    corner
-                } else {
-                    blk
-                },
-            )
-        })
+        std::array::from_fn(|k| (by + k / 2) * 4 + bx + k % 2)
     }
 
     /// Direct-mode motion for the 8x8 blocks in `mask` (8.4.1.2).
@@ -230,12 +316,12 @@ impl SliceDecoder<'_> {
             if mask & (1 << b8) == 0 {
                 continue;
             }
-            for (blk, col_blk) in self.direct_blocks(b8) {
-                let (mv_col, ref_col, _) = self.colocated(col_blk)?;
+            for blk in Self::blocks_of(b8) {
+                let col = self.colocated(b8, blk)?;
                 let col_zero = col_short_term
-                    && ref_col == 0
-                    && (-1..=1).contains(&mv_col[0])
-                    && (-1..=1).contains(&mv_col[1]);
+                    && col.ref_idx == 0
+                    && (-1..=1).contains(&col.mv[0])
+                    && (-1..=1).contains(&col.mv[1]);
                 for list in 0..2 {
                     let mv = if direct_zero || refs[list] < 0 || (refs[list] == 0 && col_zero) {
                         [0, 0]
@@ -254,24 +340,51 @@ impl SliceDecoder<'_> {
         Ok(())
     }
 
+    /// `refIdxL0` of temporal direct prediction: the lowest index in the
+    /// current list 0 of the picture the co-located block referenced, as a
+    /// frame for frame macroblocks and as a field for field macroblocks.
+    fn map_col_to_list0(&self, col: &Colocated) -> i32 {
+        if col.ref_idx < 0 {
+            return 0;
+        }
+        let target = if self.mb_field {
+            if col.ref_id & 3 == Structure::Frame as i32 {
+                (col.ref_id & !3) | Structure::field(self.parity()) as i32
+            } else {
+                col.ref_id
+            }
+        } else {
+            col.ref_id | 3
+        };
+        self.ref_list(0)
+            .iter()
+            .position(|r| r.id == target)
+            .unwrap_or(0) as i32
+    }
+
     fn temporal_direct(&mut self, mask: u8) -> Res<()> {
         let id1 = self.ref_id(1, 0)?;
+        let mbaff_field = self.mb_field && self.structure == Structure::Frame;
         for b8 in 0..4 {
             if mask & (1 << b8) == 0 {
                 continue;
             }
             let mut ref0 = 0i32;
-            for (blk, col_blk) in self.direct_blocks(b8) {
-                let (mv_col, ref_col, col_id) = self.colocated(col_blk)?;
-                ref0 = if ref_col < 0 {
-                    0
+            for blk in Self::blocks_of(b8) {
+                let col = self.colocated(b8, blk)?;
+                ref0 = self.map_col_to_list0(&col);
+                let mut mv_col = col.mv;
+                match col.scale {
+                    VertScale::One => {}
+                    VertScale::FrameToField => mv_col[1] /= 2,
+                    VertScale::FieldToFrame => mv_col[1] *= 2,
+                }
+                let dist_scale = if mbaff_field {
+                    &self.tools.dist_scale_field[self.mb_y & 1]
                 } else {
-                    self.refs[0]
-                        .iter()
-                        .position(|r| r.id == col_id)
-                        .unwrap_or(0) as i32
+                    &self.tools.dist_scale
                 };
-                let (mv0, mv1) = match self.tools.dist_scale.get(ref0 as usize).copied().flatten() {
+                let (mv0, mv1) = match dist_scale.get(ref0 as usize).copied().flatten() {
                     Some(dsf) => {
                         let mv0 = [(dsf * mv_col[0] + 128) >> 8, (dsf * mv_col[1] + 128) >> 8];
                         (mv0, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]])
@@ -295,6 +408,7 @@ impl SliceDecoder<'_> {
     /// The weighting of a prediction from `ref_idx` = (L0, L1), each -1 when
     /// unused, for component `comp`.
     fn weighting(&self, ref_idx: [i32; 2], comp: usize) -> Weighting {
+        let mbaff_field = self.mb_field && self.structure == Structure::Frame;
         let explicit = match self.hdr.slice_type {
             SliceType::P => self.pps.weighted_pred,
             SliceType::B => self.pps.weighted_bipred_idc == 1,
@@ -315,7 +429,9 @@ impl SliceDecoder<'_> {
                 if ref_idx[list] < 0 {
                     continue;
                 }
-                let Some(entry) = table.lists[list].get(ref_idx[list] as usize) else {
+                // MBAFF field macroblocks share their frame's weights.
+                let index = ref_idx[list] >> i32::from(mbaff_field);
+                let Some(entry) = table.lists[list].get(index as usize) else {
                     return Weighting::Default;
                 };
                 let (weight, offset) = if comp == 0 {
@@ -333,7 +449,12 @@ impl SliceDecoder<'_> {
             && ref_idx[0] >= 0
             && ref_idx[1] >= 0
         {
-            let (w0, w1) = self.tools.implicit[ref_idx[0] as usize][ref_idx[1] as usize];
+            let implicit = if mbaff_field {
+                &self.tools.implicit_field[self.mb_y & 1]
+            } else {
+                &self.tools.implicit
+            };
+            let (w0, w1) = implicit[ref_idx[0] as usize][ref_idx[1] as usize];
             return Weighting::Weighted {
                 log_wd: 5,
                 w: [w0, w1],
@@ -352,17 +473,21 @@ impl SliceDecoder<'_> {
             i32::from(motion.ref_idx[0][b8]),
             i32::from(motion.ref_idx[1][b8]),
         ];
-        let px = self.mb_x * 16 + x4 * 4;
-        let py = self.mb_y * 16 + y4 * 4;
+        let (offset, stride, x0, y0) = self.luma_view();
+        let (coffset, cstride, cx0, cy0) = self.chroma_view();
+        let px = x0 + x4 * 4;
+        let py = y0 + y4 * 4;
         let (w, h) = (w4 * 4, h4 * 4);
         let mut luma = [[0i32; 256]; 2];
         let mut chroma = [[[0i32; 64]; 2]; 2];
         let mut used = [false; 2];
+        let parity = self.parity();
         for list in 0..2 {
             if ref_idx[list] < 0 {
                 continue;
             }
-            let reference = self.refs[list]
+            let reference = self
+                .ref_list(list)
                 .get(ref_idx[list] as usize)
                 .ok_or_else(|| malformed("prediction references a missing reference picture"))?;
             used[list] = true;
@@ -371,12 +496,37 @@ impl SliceDecoder<'_> {
                 i32::from(motion.mv[list][blk][1]),
             ];
             let frame = &reference.frame;
+            // A field reference is every other line of its frame.
+            let (field, ref_parity) = match reference.structure {
+                Structure::Frame => (false, 0),
+                structure => (true, structure.parity()),
+            };
+            let plane = |index: usize| {
+                let (width, height) = if index == 0 {
+                    (frame.width, frame.height)
+                } else {
+                    (frame.width / 2, frame.height / 2)
+                };
+                if field {
+                    RefPlane {
+                        samples: &frame.planes[index],
+                        offset: ref_parity * width,
+                        stride: width * 2,
+                        width,
+                        height: height / 2,
+                    }
+                } else {
+                    RefPlane {
+                        samples: &frame.planes[index],
+                        offset: 0,
+                        stride: width,
+                        width,
+                        height,
+                    }
+                }
+            };
             inter::luma(
-                RefPlane {
-                    samples: &frame.planes[0],
-                    width: frame.width,
-                    height: frame.height,
-                },
+                plane(0),
                 px as isize,
                 py as isize,
                 mv,
@@ -384,16 +534,19 @@ impl SliceDecoder<'_> {
                 h,
                 &mut luma[list],
             );
+            // A field predicting from the field of the other parity shifts
+            // its chroma vector by a quarter chroma line (Table 8-9).
+            let chroma_mv = if field {
+                [mv[0], mv[1] + 2 * (parity as i32 - ref_parity as i32)]
+            } else {
+                mv
+            };
             for c in 0..2 {
                 inter::chroma(
-                    RefPlane {
-                        samples: &frame.planes[1 + c],
-                        width: frame.width / 2,
-                        height: frame.height / 2,
-                    },
-                    (px / 2) as isize,
-                    (py / 2) as isize,
-                    mv,
+                    plane(1 + c),
+                    (cx0 + x4 * 2) as isize,
+                    (cy0 + y4 * 2) as isize,
+                    chroma_mv,
                     w / 2,
                     h / 2,
                     &mut chroma[list][c],
@@ -403,7 +556,6 @@ impl SliceDecoder<'_> {
         if !used[0] && !used[1] {
             return Err(malformed("inter block predicts from neither list"));
         }
-        let stride = self.frame.width;
         let luma_weighting = self.weighting(ref_idx, 0);
         inter::combine(
             used[0].then_some(&luma[0][..]),
@@ -412,10 +564,10 @@ impl SliceDecoder<'_> {
             w,
             h,
             16,
-            &mut self.frame.planes[0][py * stride + px..],
+            &mut self.frame.planes[0][offset + py * stride + px..],
             stride,
         );
-        let cstride = stride / 2;
+        let (cpx, cpy) = (cx0 + x4 * 2, cy0 + y4 * 2);
         for c in 0..2 {
             let weighting = self.weighting(ref_idx, 1 + c);
             inter::combine(
@@ -425,7 +577,7 @@ impl SliceDecoder<'_> {
                 w / 2,
                 h / 2,
                 8,
-                &mut self.frame.planes[1 + c][(py / 2) * cstride + px / 2..],
+                &mut self.frame.planes[1 + c][coffset + cpy * cstride + cpx..],
                 cstride,
             );
         }
@@ -471,8 +623,7 @@ impl SliceDecoder<'_> {
 
     fn add_luma_residual(&mut self, intra: bool) -> Res<()> {
         let qp = i32::from(self.mbs[self.mb_addr].qp);
-        let stride = self.frame.width;
-        let (x0, y0) = (self.mb_x * 16, self.mb_y * 16);
+        let (offset, stride, x0, y0) = self.luma_view();
         if self.mbs[self.mb_addr].transform8x8 {
             let scale = &self.scale8[usize::from(!intra)];
             for b8 in 0..4 {
@@ -481,7 +632,7 @@ impl SliceDecoder<'_> {
                     let (x, y) = (x0 + (b8 % 2) * 8, y0 + (b8 / 2) * 8);
                     idct8_add(
                         &self.coeffs.luma8[b8],
-                        &mut self.frame.planes[0][y * stride + x..],
+                        &mut self.frame.planes[0][offset + y * stride + x..],
                         stride,
                     );
                 }
@@ -494,7 +645,7 @@ impl SliceDecoder<'_> {
                     let (x, y) = (x0 + (blk % 4) * 4, y0 + (blk / 4) * 4);
                     idct4_add(
                         &self.coeffs.luma[blk],
-                        &mut self.frame.planes[0][y * stride + x..],
+                        &mut self.frame.planes[0][offset + y * stride + x..],
                         stride,
                     );
                 }
@@ -514,8 +665,7 @@ impl SliceDecoder<'_> {
     }
 
     fn add_chroma_residual(&mut self, intra: bool) {
-        let cstride = self.frame.width / 2;
-        let (x0, y0) = (self.mb_x * 8, self.mb_y * 8);
+        let (offset, cstride, x0, y0) = self.chroma_view();
         for comp in 0..2 {
             let dc_nz = self.coeffs.chroma_dc_nz[comp];
             let ac_nz = self.coeffs.chroma_ac_nz[comp];
@@ -540,7 +690,7 @@ impl SliceDecoder<'_> {
                 let (x, y) = (x0 + (blk % 2) * 4, y0 + (blk / 2) * 4);
                 idct4_add(
                     block,
-                    &mut self.frame.planes[1 + comp][y * cstride + x..],
+                    &mut self.frame.planes[1 + comp][offset + y * cstride + x..],
                     cstride,
                 );
                 // Mark the block so `Coeffs::clear` zeroes it.
@@ -549,18 +699,58 @@ impl SliceDecoder<'_> {
         }
     }
 
+    /// Whether the sample at (`xn`, `yn`) relative to the current
+    /// macroblock may be used for intra prediction.
+    fn intra_sample(&self, xn: isize, yn: isize, chroma: bool) -> bool {
+        self.intra_avail(self.locate(xn, yn, chroma).map(|(addr, _, _)| addr))
+    }
+
+    /// Whether the `n` samples left of rows `y`.. may be used for intra
+    /// prediction; in an MBAFF frame they can come from two macroblocks.
+    fn intra_left(&self, y: isize, n: isize, chroma: bool) -> bool {
+        if !self.hdr.mbaff {
+            return self.intra_sample(-1, y, chroma);
+        }
+        (y..y + n).all(|row| self.intra_sample(-1, row, chroma))
+    }
+
+    /// The neighbors an `n`x`n` luma block at (`x`, `y`) (4x4 units) of the
+    /// current macroblock predicts from.
+    fn block_neighbors(&self, x: usize, y: usize, n: usize) -> Neighbors {
+        let (xs, ys) = (x as isize * 4, y as isize * 4);
+        let size = n as isize * 4;
+        let top_right = if y > 0 && x + n < 4 {
+            // Inside the macroblock: decoded only if earlier in block order.
+            BLK_INDEX[(y - 1) * 4 + x + n] < BLK_INDEX[y * 4 + x]
+        } else if y > 0 {
+            false
+        } else {
+            self.intra_sample(xs + size, -1, false)
+        };
+        let left = x > 0 || self.intra_left(ys, size, false);
+        Neighbors {
+            left,
+            left_lower: left,
+            top: y > 0 || self.intra_sample(xs, -1, false),
+            top_right,
+            top_left: match (x > 0, y > 0) {
+                (true, true) => true,
+                _ => self.intra_sample(xs - 1, ys - 1, false),
+            },
+        }
+    }
+
     pub(crate) fn reconstruct_intra(&mut self, mb_type: &MbType) -> Res<()> {
-        let a = self.intra_avail(self.mb_a());
-        let b = self.intra_avail(self.mb_b());
-        let c = self.intra_avail(self.mb_c());
-        let d = self.intra_avail(self.mb_d());
-        let stride = self.frame.width;
-        let (x0, y0) = (self.mb_x * 16, self.mb_y * 16);
+        let a = self.intra_left(0, 16, false);
+        let b = self.intra_sample(0, -1, false);
+        let d = self.intra_sample(-1, -1, false);
+        let (offset, stride, x0, y0) = self.luma_view();
         let qp = i32::from(self.mbs[self.mb_addr].qp);
         match (mb_type, self.mbs[self.mb_addr].kind) {
             (MbType::I16x16 { mode, .. }, _) => {
                 let avail = Neighbors {
                     left: a,
+                    left_lower: a,
                     top: b,
                     top_right: false,
                     top_left: d,
@@ -568,7 +758,8 @@ impl SliceDecoder<'_> {
                 if !intra16x16_mode_available(*mode, a, b, d) {
                     return Err(malformed("Intra_16x16 prediction uses unavailable samples"));
                 }
-                intra::predict16x16(&mut self.frame.planes[0], stride, x0, y0, *mode, avail);
+                let plane = &mut self.frame.planes[0][offset..];
+                intra::predict16x16(plane, stride, x0, y0, *mode, avail);
                 let mut dc = self.coeffs.luma_dc;
                 if self.coeffs.luma_dc_nz {
                     luma_dc(&mut dc, &self.scale4[0], qp);
@@ -585,41 +776,23 @@ impl SliceDecoder<'_> {
                     }
                     block[0] = dc[blk];
                     let (x, y) = (x0 + (blk % 4) * 4, y0 + (blk / 4) * 4);
-                    idct4_add(block, &mut self.frame.planes[0][y * stride + x..], stride);
+                    idct4_add(block, &mut plane[y * stride + x..], stride);
                     self.coeffs.luma_nz |= 1 << blk;
                 }
             }
             (_, MbKind::I8x8) => {
                 let scale = &self.scale8[0];
                 for b8 in 0..4 {
-                    let avail = Neighbors {
-                        left: b8 % 2 == 1 || a,
-                        top: b8 >= 2 || b,
-                        top_right: match b8 {
-                            0 => b,
-                            1 => c,
-                            2 => true,
-                            _ => false,
-                        },
-                        top_left: match b8 {
-                            0 => d,
-                            1 => b,
-                            2 => a,
-                            _ => true,
-                        },
-                    };
                     let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
+                    let avail = self.block_neighbors(bx, by, 2);
                     let mode = self.mbs[self.mb_addr].intra_modes[by * 4 + bx];
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
-                    intra::predict8x8(&mut self.frame.planes[0], stride, x, y, mode, avail);
+                    let plane = &mut self.frame.planes[0][offset..];
+                    intra::predict8x8(plane, stride, x, y, mode, avail);
                     if self.coeffs.luma8_nz & (1 << b8) != 0 {
                         scale8(&mut self.coeffs.luma8[b8], scale, qp);
-                        idct8_add(
-                            &self.coeffs.luma8[b8],
-                            &mut self.frame.planes[0][y * stride + x..],
-                            stride,
-                        );
+                        idct8_add(&self.coeffs.luma8[b8], &mut plane[y * stride + x..], stride);
                     }
                 }
             }
@@ -627,32 +800,18 @@ impl SliceDecoder<'_> {
                 let scale = &self.scale4[0];
                 for k in 0..16 {
                     let (bx, by) = (usize::from(BLK_XY[k].0), usize::from(BLK_XY[k].1));
-                    let top_right = if by == 0 {
-                        if bx < 3 { b } else { c }
-                    } else {
-                        bx < 3 && BLK_INDEX[(by - 1) * 4 + bx + 1] < BLK_INDEX[by * 4 + bx]
-                    };
-                    let avail = Neighbors {
-                        left: bx > 0 || a,
-                        top: by > 0 || b,
-                        top_right,
-                        top_left: match (bx > 0, by > 0) {
-                            (true, true) => true,
-                            (false, true) => a,
-                            (true, false) => b,
-                            (false, false) => d,
-                        },
-                    };
+                    let avail = self.block_neighbors(bx, by, 1);
                     let raster = by * 4 + bx;
                     let mode = self.mbs[self.mb_addr].intra_modes[raster];
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
-                    intra::predict4x4(&mut self.frame.planes[0], stride, x, y, mode, avail);
+                    let plane = &mut self.frame.planes[0][offset..];
+                    intra::predict4x4(plane, stride, x, y, mode, avail);
                     if self.coeffs.luma_nz & (1 << raster) != 0 {
                         scale4(&mut self.coeffs.luma[raster], scale, qp, false);
                         idct4_add(
                             &self.coeffs.luma[raster],
-                            &mut self.frame.planes[0][y * stride + x..],
+                            &mut plane[y * stride + x..],
                             stride,
                         );
                     }
@@ -660,24 +819,32 @@ impl SliceDecoder<'_> {
             }
         }
         let mode = self.mbs[self.mb_addr].chroma_pred_mode;
-        if !intra_chroma_mode_available(mode, a, b, d) {
+        // Chroma DC predicts each 4x4 block from its own rows, so an MBAFF
+        // frame can use half of the left column.
+        let left_upper = self.intra_left(0, 4, true);
+        let left_lower = self.intra_left(4, 4, true);
+        let left = left_upper && left_lower;
+        let top = self.intra_sample(0, -1, true);
+        let top_left = self.intra_sample(-1, -1, true);
+        if !intra_chroma_mode_available(mode, left, top, top_left) {
             return Err(malformed(
                 "chroma intra prediction uses unavailable samples",
             ));
         }
         let avail = Neighbors {
-            left: a,
-            top: b,
+            left: if mode == 0 { left_upper } else { left },
+            left_lower: if mode == 0 { left_lower } else { left },
+            top,
             top_right: false,
-            top_left: d,
+            top_left,
         };
-        let cstride = stride / 2;
+        let (offset, cstride, cx0, cy0) = self.chroma_view();
         for comp in 0..2 {
             intra::predict_chroma(
-                &mut self.frame.planes[1 + comp],
+                &mut self.frame.planes[1 + comp][offset..],
                 cstride,
-                x0 / 2,
-                y0 / 2,
+                cx0,
+                cy0,
                 mode,
                 avail,
             );

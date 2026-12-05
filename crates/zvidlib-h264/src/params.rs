@@ -154,7 +154,14 @@ pub(crate) struct Sps {
     pub(crate) max_num_ref_frames: u32,
     pub(crate) gaps_in_frame_num_allowed: bool,
     pub(crate) width_mbs: u32,
+    /// The frame height in macroblocks (twice the map units when fields
+    /// can be coded).
     pub(crate) height_mbs: u32,
+    /// `frame_mbs_only_flag`: every picture is a frame of frame macroblocks.
+    pub(crate) frame_mbs_only: bool,
+    /// `mb_adaptive_frame_field_flag`: frames may switch between frame and
+    /// field macroblock pairs (MBAFF).
+    pub(crate) mbaff: bool,
     pub(crate) direct_8x8_inference: bool,
     /// Frame cropping in luma samples: left, right, top, bottom.
     pub(crate) crop: [u32; 4],
@@ -229,18 +236,21 @@ impl Sps {
         let width_mbs = r.ue_max(1023, "pic_width_in_mbs_minus1")? + 1;
         let height_map_units = r.ue_max(1023, "pic_height_in_map_units_minus1")? + 1;
         let frame_mbs_only = r.flag()?;
-        if !frame_mbs_only {
-            return Err(unsupported(
-                "interlaced coding (field pictures, MBAFF or PAFF) is not supported",
-            ));
-        }
-        let height_mbs = height_map_units;
+        let mbaff = !frame_mbs_only && r.flag()?;
+        let height_mbs = if frame_mbs_only {
+            height_map_units
+        } else {
+            height_map_units * 2
+        };
         let direct_8x8_inference = r.flag()?;
         let mut crop = [0u32; 4];
         if r.flag()? {
-            for value in &mut crop {
-                // CropUnitX = CropUnitY = 2 for 4:2:0 frames.
-                *value = r.ue_max(8192, "frame_crop_offset")? * 2;
+            // CropUnitX is 2 for 4:2:0; CropUnitY is 2 for frames and 4 when
+            // fields can be coded.
+            let unit_y = if frame_mbs_only { 2 } else { 4 };
+            for (k, value) in crop.iter_mut().enumerate() {
+                let unit = if k < 2 { 2 } else { unit_y };
+                *value = r.ue_max(8192, "frame_crop_offset")? * unit;
             }
         }
         if crop[0] + crop[1] >= width_mbs * 16 || crop[2] + crop[3] >= height_mbs * 16 {
@@ -263,6 +273,8 @@ impl Sps {
             gaps_in_frame_num_allowed,
             width_mbs,
             height_mbs,
+            frame_mbs_only,
+            mbaff,
             direct_8x8_inference,
             crop,
             color: ColorDescription::default(),
