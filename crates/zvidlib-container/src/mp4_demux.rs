@@ -204,6 +204,11 @@ impl Mp4Demuxer {
                 let sample = &track.samples[index];
                 (sample.pts, sample.dts, index)
             });
+            // An MP3 track with no edit list may keep the encoder's Info
+            // frame as its first packet, whose LAME tag times it instead.
+            if track.edits.is_empty() {
+                track.mp3_info_frame = track.read_mp3_info_frame(source).await?;
+            }
         }
         Ok(demuxer)
     }
@@ -1008,6 +1013,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         presentation_order: Vec::new(),
         vorbis_packet_heads: Vec::new(),
         flac_block_sizes: Vec::new(),
+        mp3_info_frame: None,
     })
 }
 
@@ -2259,6 +2265,7 @@ mod tests {
         let unrecorded = Track {
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            mp3_info_frame: None,
             ..track
         };
         let error =
@@ -2386,6 +2393,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            mp3_info_frame: None,
         };
         (track, bytes)
     }

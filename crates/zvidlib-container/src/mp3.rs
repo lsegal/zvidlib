@@ -117,6 +117,95 @@ pub fn mp3_preroll_packets(packet_sizes: impl IntoIterator<Item = usize>) -> usi
     (2 + MAX_RESERVOIR_BYTES.div_ceil(main_data)).min(MAX_MP3_PREROLL_PACKETS)
 }
 
+/// The decoder delay of an MPEG audio Layer III decoder, in samples: how far
+/// its output lags its input, which a LAME tag's encoder delay and padding
+/// leave out.
+pub const MP3_DECODER_DELAY: u32 = 529;
+
+/// The largest Xing/Info frame [`Mp3InfoFrame::parse`] is given: one MPEG-1
+/// Layer III frame at 320 kbit/s and 32 kHz, with padding, is 1441 bytes, so
+/// no Layer III frame is longer than twice that.
+pub const MAX_MP3_INFO_FRAME_BYTES: usize = 2_882;
+
+/// A Xing or Info frame that carries a LAME tag: the frame an MP3 encoder
+/// writes ahead of the audio, with no audio of its own, to record the
+/// encoder's delay and padding. An `.mp3` file normally starts with one, and
+/// a muxer that keeps it when remuxing into MP4 or Matroska leaves it as the
+/// track's first packet, where it decodes to one frame of silence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mp3InfoFrame {
+    /// The samples per channel the frame itself decodes to.
+    pub frame_samples: u32,
+    /// The samples the encoder added before the source audio.
+    pub encoder_delay: u32,
+    /// The samples the encoder added after the source audio to fill the
+    /// last frame.
+    pub encoder_padding: u32,
+}
+
+impl Mp3InfoFrame {
+    /// Reads a Layer III frame's Xing or Info header and its LAME tag (the
+    /// LAME tag specification's "Info Tag" revision 0, which FFmpeg's
+    /// `Lavc`/`Lavf` tags share). `None` when `frame` is not a Layer III
+    /// frame, has no Xing or Info header, or carries no LAME tag after it.
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        let header = Mp3FrameHeader::parse(frame).ok()?;
+        if header.layer != 3 {
+            return None;
+        }
+        // The Xing header follows the side information, whose length
+        // depends on the version and channel mode (ISO/IEC 11172-3 2.4.1.7,
+        // ISO/IEC 13818-3 2.4.1.7); LAME places it there with or without a
+        // CRC.
+        let side_info = match (header.version, header.channels) {
+            (1, 1) => 17,
+            (1, _) => 32,
+            (_, 1) => 9,
+            _ => 17,
+        };
+        let mut cursor = 4 + side_info;
+        let tag = frame.get(cursor..cursor + 4)?;
+        if tag != b"Xing" && tag != b"Info" {
+            return None;
+        }
+        let flags = u32::from_be_bytes(frame.get(cursor + 4..cursor + 8)?.try_into().ok()?);
+        cursor += 8;
+        // Frame count, byte count, seek table, quality.
+        for (bit, length) in [(1, 4), (2, 4), (4, 100), (8, 4)] {
+            if flags & bit != 0 {
+                cursor += length;
+            }
+        }
+        let lame = frame.get(cursor..cursor + 24)?;
+        if !matches!(&lame[..4], b"LAME" | b"Lavc" | b"Lavf") {
+            return None;
+        }
+        // Version string (9), revision and VBR method, lowpass, peak
+        // amplitude (4), two replay gains (2 each), encoding flags and
+        // bitrate: the delay and padding follow as two 12-bit fields.
+        let timing = &lame[21..24];
+        let encoder_delay = (u32::from(timing[0]) << 4) | (u32::from(timing[1]) >> 4);
+        let encoder_padding = (u32::from(timing[1] & 0x0f) << 8) | u32::from(timing[2]);
+        Some(Self {
+            frame_samples: header.samples(),
+            encoder_delay,
+            encoder_padding,
+        })
+    }
+
+    /// The decoded samples before the source audio: the Info frame's own,
+    /// the encoder delay and the [`MP3_DECODER_DELAY`].
+    pub const fn priming(&self) -> u32 {
+        self.frame_samples + self.encoder_delay + MP3_DECODER_DELAY
+    }
+
+    /// The decoded samples after the source audio: the encoder padding less
+    /// the [`MP3_DECODER_DELAY`] the priming already counted.
+    pub const fn padding(&self) -> u32 {
+        self.encoder_padding.saturating_sub(MP3_DECODER_DELAY)
+    }
+}
+
 fn malformed(message: &str) -> Error {
     Error::new(ErrorKind::MalformedMedia, message)
 }
@@ -181,5 +270,67 @@ mod tests {
         assert_eq!(mp3_preroll_packets([24; 4]), 45);
         assert_eq!(mp3_preroll_packets([2; 4]), MAX_MP3_PREROLL_PACKETS);
         assert_eq!(mp3_preroll_packets([]), 2);
+    }
+    /// A 128 kbit/s MPEG-1 Layer III frame at 44.1 kHz holding an Info
+    /// header with `flags` and a LAME tag naming `encoder`, `delay` and
+    /// `padding`, after `side_info` bytes of side information.
+    fn info_frame(mode: u8, side_info: usize, encoder: &[u8; 4], flags: u32, delay: u32, padding: u32) -> Vec<u8> {
+        let mut frame = vec![0xff, 0xfb, 0x90, mode];
+        frame.resize(4 + side_info, 0);
+        frame.extend_from_slice(b"Info");
+        frame.extend_from_slice(&flags.to_be_bytes());
+        for (bit, length) in [(1, 4), (2, 4), (4, 100), (8, 4)] {
+            if flags & bit != 0 {
+                frame.extend(std::iter::repeat_n(0x11, length));
+            }
+        }
+        let mut lame = [0_u8; 36];
+        lame[..4].copy_from_slice(encoder);
+        lame[21] = (delay >> 4) as u8;
+        lame[22] = ((delay & 0x0f) << 4) as u8 | (padding >> 8) as u8;
+        lame[23] = padding as u8;
+        frame.extend_from_slice(&lame);
+        frame.resize(417, 0);
+        frame
+    }
+
+    #[test]
+    fn reads_the_lame_tag_of_an_info_frame() {
+        let frame = info_frame(0x64, 32, b"LAME", 0x0f, 576, 1_234);
+        let info = Mp3InfoFrame::parse(&frame).unwrap();
+        assert_eq!(
+            info,
+            Mp3InfoFrame {
+                frame_samples: 1152,
+                encoder_delay: 576,
+                encoder_padding: 1_234
+            }
+        );
+        assert_eq!(info.priming(), 1152 + 576 + 529);
+        assert_eq!(info.padding(), 1_234 - 529);
+        // A mono frame's side information is 17 bytes, and FFmpeg's tag
+        // works the same way with no optional Xing fields.
+        let frame = info_frame(0xc4, 17, b"Lavc", 0, 1_105, 300);
+        let info = Mp3InfoFrame::parse(&frame).unwrap();
+        assert_eq!((info.encoder_delay, info.encoder_padding), (1_105, 300));
+        assert_eq!(info.padding(), 0);
+    }
+
+    #[test]
+    fn ignores_frames_without_an_info_header_or_lame_tag() {
+        // An audio frame.
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x64];
+        frame.resize(417, 0x55);
+        assert_eq!(Mp3InfoFrame::parse(&frame), None);
+        // A Xing header with no LAME tag after it.
+        let frame = info_frame(0x64, 32, b"\0\0\0\0", 0x03, 576, 1_234);
+        assert_eq!(Mp3InfoFrame::parse(&frame), None);
+        // A tag cut short.
+        let frame = info_frame(0x64, 32, b"LAME", 0x0f, 576, 1_234);
+        assert_eq!(Mp3InfoFrame::parse(&frame[..170]), None);
+        // A Layer II frame is never an Info frame.
+        let mut frame = info_frame(0x64, 32, b"LAME", 0, 576, 1_234);
+        frame[1] = 0xfd;
+        assert_eq!(Mp3InfoFrame::parse(&frame), None);
     }
 }

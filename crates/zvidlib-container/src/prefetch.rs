@@ -782,6 +782,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            mp3_info_frame: None,
         };
         let source = SuspendingSource::new(bytes);
         (track, source)
