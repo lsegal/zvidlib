@@ -2249,8 +2249,8 @@ mod tests {
     /// 4-byte NAL unit lengths, and one VPS, SPS and PPS array.
     fn hvcc_record() -> Vec<u8> {
         let mut record = vec![
-            1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0,
-            0, 0x0f, 3,
+            1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0,
+            0x0f, 3,
         ];
         for (nal_type, payload) in [
             (32_u8, &[0x40, 0x01, 0x0c, 0x01][..]),
@@ -2302,7 +2302,13 @@ mod tests {
     /// A length-prefixed IDR_W_RADL or TRAIL_R slice NAL unit, distinct per
     /// frame.
     fn hevc_sample(index: u8, idr: bool) -> Vec<u8> {
-        let nal = [if idr { 19 << 1 } else { 1 << 1 }, 0x01, 0xaf, index, index ^ 0x5a];
+        let nal = [
+            if idr { 19 << 1 } else { 1 << 1 },
+            0x01,
+            0xaf,
+            index,
+            index ^ 0x5a,
+        ];
         let mut sample = u32::try_from(nal.len()).unwrap().to_be_bytes().to_vec();
         sample.extend_from_slice(&nal);
         sample
@@ -2503,7 +2509,9 @@ mod tests {
         length_size[21] = 0xfe;
         assert!(message_for(Some(&length_size)).contains("NAL unit length size is 3 bytes"));
         assert!(message_for(Some(&record[..25])).contains("parameter-set array is truncated"));
-        assert!(message_for(Some(&record[..record.len() - 1])).contains("parameter set is truncated"));
+        assert!(
+            message_for(Some(&record[..record.len() - 1])).contains("parameter set is truncated")
+        );
         let mut extra_arrays = record.clone();
         extra_arrays[22] = 4;
         assert!(message_for(Some(&extra_arrays)).contains("parameter-set array is truncated"));
