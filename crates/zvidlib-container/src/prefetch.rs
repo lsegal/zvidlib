@@ -202,8 +202,9 @@ impl<S: ByteSource> TrackSampleLoader<S> {
     /// The intervals are the caller's because how they are known without
     /// reading every packet depends on the codec, as [`AudioPacketProvider`]
     /// explains. An AAC track should use [`Self::aac_packet_provider`], an
-    /// Opus track [`Self::opus_packet_provider`] and a Vorbis track
-    /// [`Self::vorbis_packet_provider`], which derive them for the codec.
+    /// Opus track [`Self::opus_packet_provider`], a Vorbis track
+    /// [`Self::vorbis_packet_provider`] and a FLAC track
+    /// [`Self::flac_packet_provider`], which derive them for the codec.
     /// Fails if the track is not an audio track or `decoded_ranges` does not
     /// have one interval per sample.
     pub fn audio_packet_provider(
@@ -299,6 +300,22 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         let decoded_ranges = self
             .track
             .aac_decoded_ranges(self.track.audio_sample_rate()?)?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
+    /// An [`AudioPacketProvider`] for a FLAC track, answering from this
+    /// loader's cache, with each frame's decoded interval its block size: the
+    /// sample durations of an MP4 track, or the block sizes a WebM track
+    /// records as [`Track::flac_block_sizes`]. The intervals are the ones
+    /// [`Track::to_encoded_audio_samples`] gives, and building them reads no
+    /// packet data. Fails if the track is not a FLAC audio track.
+    pub fn flac_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio || self.track.codec != Codec::Flac {
+            return Err(unsupported(
+                "a FLAC audio packet provider requires a FLAC audio track",
+            ));
+        }
+        let decoded_ranges = self.track.flac_decoded_ranges()?;
         self.audio_packet_provider(decoded_ranges)
     }
 
@@ -749,6 +766,7 @@ mod tests {
             presentation_order: (0..sizes.len()).collect(),
             samples,
             vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
         };
         let source = SuspendingSource::new(bytes);
         (track, source)

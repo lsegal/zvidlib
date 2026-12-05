@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
 - The pure-Rust H.264 decoder now decodes interlaced streams, field pictures (PAFF) and MBAFF frames alike, so broadcast captures, AVCHD camcorder files and TV recordings play with `HardwarePreference::Avoid`, on Linux without NVDEC, and in the WebAssembly fallback; interlaced pictures come out as woven frames matching FFmpeg's and the hardware backends' (issue #774).
 
 ## 0.5.803 - 2026-12-05

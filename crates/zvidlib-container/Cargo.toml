@@ -15,6 +15,7 @@ exclude = ["/tests"]
 zvidlib-core = { workspace = true }
 zvidlib-opus-syntax = { workspace = true }
 zvidlib-vorbis-syntax = { workspace = true }
+zvidlib-flac-syntax = { workspace = true }
 zvidlib-av1-syntax = { workspace = true }
 
 [dev-dependencies]
