@@ -53,7 +53,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
-| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | None | None | None |
+| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | None | WebCodecs, falling back to pure Rust | None |
 
 ### Containers
 
