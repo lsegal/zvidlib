@@ -1875,18 +1875,25 @@ mod tests {
         output
     }
 
-    /// Issue #771: an `A_MPEG/L3` track has no `CodecPrivate`; its rate and
-    /// channels come from the `Audio` element, and each block is one frame
-    /// of 1152 samples at MPEG-1 rates or 576 below them, whatever its
-    /// millisecond timestamps round to.
+    /// Issues #771 and #788: an `A_MPEG/L1`, `A_MPEG/L2` or `A_MPEG/L3`
+    /// track has no `CodecPrivate`; its rate and channels come from the
+    /// `Audio` element, and each block is one frame whatever its millisecond
+    /// timestamps round to: 384 samples for Layer I, 1152 for Layer II at
+    /// any rate, and 1152 for Layer III at MPEG-1 rates or 576 below them.
     #[test]
-    fn mpeg_layer_3_tracks_index_one_frame_per_block() {
-        for (rate, channels, frame) in [(44_100.0, Some(2), 1152), (22_050.0, None, 576)] {
+    fn mpeg_audio_tracks_index_one_frame_per_block() {
+        for (codec_id, layer, rate, channels, frame) in [
+            ("A_MPEG/L3", 3, 44_100.0, Some(2), 1152),
+            ("A_MPEG/L3", 3, 22_050.0, None, 576),
+            ("A_MPEG/L2", 2, 48_000.0, Some(2), 1152),
+            ("A_MPEG/L2", 2, 24_000.0, Some(1), 1152),
+            ("A_MPEG/L1", 1, 32_000.0, Some(2), 384),
+        ] {
             let bytes = file(
                 "matroska",
                 &[
                     info(None, None),
-                    tracks(&[mp3_entry(1, "A_MPEG/L3", Some(rate), channels)]),
+                    tracks(&[mp3_entry(1, codec_id, Some(rate), channels)]),
                     cluster(
                         0,
                         &[
@@ -1902,7 +1909,8 @@ mod tests {
             let source = MemorySource::new(bytes.clone());
             let demuxer = open(bytes).unwrap();
             let track = &demuxer.tracks[0];
-            assert_eq!(track.codec, Codec::Mp3);
+            assert_eq!(track.codec, Codec::Mp3, "{codec_id}");
+            assert_eq!(track.mpeg_audio_layer, Some(layer), "{codec_id}");
             assert!(track.decoder_config.is_empty());
             assert_eq!(track.sample_rate, Some(rate as u32));
             assert_eq!(track.channels, Some(channels.unwrap_or(1) as u16));
@@ -1915,7 +1923,8 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 ranges,
-                [(0, frame), (frame, 2 * frame), (2 * frame, 3 * frame)]
+                [(0, frame), (frame, 2 * frame), (2 * frame, 3 * frame)],
+                "{codec_id} at {rate} Hz"
             );
             assert_eq!(packets[2].data, [0xff, 0xfb, 3]);
         }

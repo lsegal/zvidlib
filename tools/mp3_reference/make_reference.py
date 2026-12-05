@@ -22,7 +22,6 @@ this from the repository root with that directory:
       ffmpeg -v error -c:a mp2float -i "$fixture" -f f32le \\
         "/tmp/mp3_reference/$(basename "${fixture%.*}").f32"
     done
-
     python3 tools/mp3_reference/make_reference.py /tmp/mp3_reference
 
 The Layer II fixtures are decoded with FFmpeg's floating-point `mp2float`
