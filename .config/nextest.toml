@@ -20,13 +20,17 @@
 # which is VideoToolbox on `macos-latest`, and `vp9_conformance` failed
 # `native_hevc_encoder`'s AVFoundation decode when the two overlapped (#624).
 # Every `zvidlib-h264-decoder` unit test can open one, since H.264 has no
-# software decoder for `Prefer` to fall back to.
+# software decoder for `Prefer` to fall back to. `native_h264_software_encoder`
+# decodes its output through AVFoundation, and VideoToolbox refused to create
+# `native_h264_encoder`'s hardware encoder (OSStatus -12903) while that decode
+# ran beside it.
 hardware = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = '''
     binary(vp9_hardware) | binary(native_hevc_encoder) | binary(native_hevc_hardware)
-    | binary(native_h264_encoder) | binary(vp9_conformance) | binary(preview_index)
+    | binary(native_h264_encoder) | binary(native_h264_software_encoder)
+    | binary(vp9_conformance) | binary(preview_index)
     | (kind(lib) & test(/videotoolbox|windows_mf|nvdec|media_foundation|audiotoolbox|hardware/))
     | (kind(lib) & binary_id(zvidlib-h264-decoder))
 '''
