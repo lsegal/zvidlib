@@ -773,18 +773,21 @@ impl WasmCreateOptions {
     }
 
     /// The browser audio codec for [`WasmAudioStream::put`]: `"aac"` (AAC-LC),
-    /// `"opus"` or `"vorbis"`. An `"mp4"` output defaults to AAC and takes AAC
-    /// or Opus; MP4 has no widely supported mapping for Vorbis. A `"webm"`
-    /// output defaults to Opus and takes Opus or Vorbis; WebM permits no AAC.
-    /// AAC and Opus encode through `WebCodecs`, Opus through zvidlib's own
-    /// encoder where the browser has no `AudioEncoder`, and Vorbis, which no
-    /// browser encodes, always through zvidlib's own encoder. Opus is encoded
-    /// from 48 kHz PCM, the rate it decodes at.
+    /// `"opus"`, `"vorbis"` or `"flac"`. An `"mp4"` output defaults to AAC and
+    /// takes AAC, Opus or FLAC; MP4 has no widely supported mapping for Vorbis.
+    /// A `"webm"` output defaults to Opus and takes Opus or Vorbis; WebM
+    /// permits no AAC and does not list FLAC. AAC and Opus encode through
+    /// `WebCodecs`, Opus through zvidlib's own encoder where the browser has no
+    /// `AudioEncoder`, and Vorbis and FLAC, which browsers do not encode,
+    /// always through zvidlib's own encoders. Opus is encoded from 48 kHz PCM,
+    /// the rate it decodes at; FLAC losslessly as 16-bit samples at the rate
+    /// it is given.
     #[wasm_bindgen(getter, js_name = audioCodec)]
     pub fn audio_codec(&self) -> String {
         match self.audio_codec {
             Codec::Opus => "opus".to_owned(),
             Codec::Vorbis => "vorbis".to_owned(),
+            Codec::Flac => "flac".to_owned(),
             _ => "aac".to_owned(),
         }
     }
@@ -795,6 +798,7 @@ impl WasmCreateOptions {
             "aac" => Codec::Aac,
             "opus" => Codec::Opus,
             "vorbis" => Codec::Vorbis,
+            "flac" => Codec::Flac,
             other => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
@@ -803,6 +807,12 @@ impl WasmCreateOptions {
             }
         };
         match (self.container, codec) {
+            (Container::WebM, Codec::Flac) => {
+                return Err(js_error(
+                    ErrorKind::Unsupported,
+                    "WebM does not list FLAC; write it to an mp4 output",
+                ));
+            }
             (Container::WebM, Codec::Aac) => {
                 return Err(js_error(ErrorKind::Unsupported, WEBM_AUDIO_UNSUPPORTED));
             }
@@ -1231,9 +1241,10 @@ pub fn video_encode_support(
 
 /// Reports whether this browser build can encode `codec`: `"aac"` (AAC-LC,
 /// the default), which needs the browser's `WebCodecs` `AudioEncoder`, or
-/// `"opus"` or `"vorbis"`, which zvidlib encodes itself where the browser
-/// cannot. Which container can carry the codec is `CreateOptions.audioCodec`'s
-/// concern: MP4 takes AAC or Opus, WebM Opus or Vorbis.
+/// `"opus"`, `"vorbis"` or `"flac"`, which zvidlib encodes itself where the
+/// browser cannot. Which container can carry the codec is
+/// `CreateOptions.audioCodec`'s concern: MP4 takes AAC, Opus or FLAC, WebM
+/// Opus or Vorbis.
 ///
 /// `hardware` accepts the same values as [`video_encode_support`], for the
 /// same reason: `WebCodecs`' own `isConfigSupported()` is asynchronous and
@@ -1259,6 +1270,7 @@ pub fn audio_encode_support(
         None | Some("aac") => (Codec::Aac, CodecProfile::AacLowComplexity),
         Some("opus") => (Codec::Opus, CodecProfile::Opus),
         Some("vorbis") => (Codec::Vorbis, CodecProfile::Vorbis),
+        Some("flac") => (Codec::Flac, CodecProfile::Flac),
         Some(other) => {
             return Err(js_error(
                 ErrorKind::Unsupported,
@@ -2200,11 +2212,11 @@ async fn encode_browser_audio_frame(
 }
 
 /// Whether `codec` is encoded by zvidlib's own encoder rather than
-/// `WebCodecs`: always for Vorbis, which no browser encodes, and for Opus
-/// where the browser has no `AudioEncoder`.
+/// `WebCodecs`: always for Vorbis and FLAC, which browsers do not encode, and
+/// for Opus where the browser has no `AudioEncoder`.
 fn encodes_in_software(codec: Codec) -> bool {
     match codec {
-        Codec::Vorbis => true,
+        Codec::Vorbis | Codec::Flac => true,
         Codec::Opus => {
             !Reflect::has(&js_sys::global(), &JsValue::from_str("AudioEncoder")).unwrap_or(false)
         }
@@ -2212,8 +2224,8 @@ fn encodes_in_software(codec: Codec) -> bool {
     }
 }
 
-/// The crate's own software encoder for a browser audio track's `codec`, Opus
-/// or Vorbis, when the build carries the feature for it.
+/// The crate's own software encoder for a browser audio track's `codec`, Opus,
+/// Vorbis or FLAC, when the build carries the feature for it.
 fn software_audio_encoder(
     codec: Codec,
     configuration: &crate::AudioEncoderConfig,
@@ -2231,21 +2243,27 @@ fn software_audio_encoder(
             configuration,
             &Limits::default(),
         ),
+        #[cfg(feature = "flac-encoder")]
+        Codec::Flac => crate::AudioEncoderFactory::create(
+            &crate::native_flac_audio_encoder_factory(),
+            configuration,
+            &Limits::default(),
+        ),
         _ => {
             let _ = configuration;
             Err(crate::Error::new(
                 crate::ErrorKind::Unsupported,
                 format!(
                     "{codec:?} audio has no software encoder in this build; enable zvidlib's \
-                     opus-encoder or vorbis-encoder feature"
+                     opus-encoder, vorbis-encoder or flac-encoder feature"
                 ),
             ))
         }
     }
 }
 
-/// Encodes one buffer through zvidlib's own Opus or Vorbis encoder, creating
-/// it on the first call.
+/// Encodes one buffer through zvidlib's own Opus, Vorbis or FLAC encoder,
+/// creating it on the first call.
 async fn encode_software_audio_frame(
     track: &Rc<RefCell<BrowserAudioTrack>>,
     index: u64,
@@ -2261,10 +2279,10 @@ async fn encode_software_audio_frame(
             None => {
                 let configuration = crate::AudioEncoderConfig {
                     codec: state.codec,
-                    profile: if state.codec == Codec::Vorbis {
-                        CodecProfile::Vorbis
-                    } else {
-                        CodecProfile::Opus
+                    profile: match state.codec {
+                        Codec::Vorbis => CodecProfile::Vorbis,
+                        Codec::Flac => CodecProfile::Flac,
+                        _ => CodecProfile::Opus,
                     },
                     sample_rate,
                     channels,
@@ -4037,6 +4055,10 @@ mod tests {
             &options.set_audio_codec("aac".into()).unwrap_err(),
             "UNSUPPORTED",
         );
+        assert_error_code(
+            &options.set_audio_codec("flac".into()).unwrap_err(),
+            "UNSUPPORTED",
+        );
         options.set_audio_codec("vorbis".into()).unwrap();
         let mut output = browser_output(&options);
         assert!(output.audio(0).is_ok());
@@ -4326,12 +4348,13 @@ mod tests {
             audio_encode_support(None, Some("aac".into())).unwrap(),
             has_encoder
         );
-        // zvidlib encodes Opus and Vorbis itself where the browser cannot.
+        // zvidlib encodes Opus, Vorbis and FLAC itself where the browser cannot.
         assert!(audio_encode_support(None, Some("opus".into())).unwrap());
         assert!(audio_encode_support(None, Some("vorbis".into())).unwrap());
+        assert!(audio_encode_support(None, Some("flac".into())).unwrap());
         assert!(!audio_encode_support(Some("require".into()), Some("opus".into())).unwrap());
         assert_error_code(
-            &audio_encode_support(None, Some("flac".into())).unwrap_err(),
+            &audio_encode_support(None, Some("alac".into())).unwrap_err(),
             "UNSUPPORTED",
         );
     }
@@ -4347,6 +4370,8 @@ mod tests {
             "UNSUPPORTED",
         );
         assert_eq!(options.audio_codec(), "opus");
+        options.set_audio_codec("flac".into()).unwrap();
+        assert_eq!(options.audio_codec(), "flac");
     }
 
     /// Issue #524: an Opus track written through the browser's `WebCodecs`
@@ -4574,6 +4599,55 @@ mod tests {
             .unchecked_into();
         let bytes = Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
         (bytes, input)
+    }
+
+    /// Issue #776: an MP4 output carries lossless FLAC audio from zvidlib's own
+    /// encoder, which Chrome's own media stack decodes to exactly the put
+    /// samples quantized to 16 bits.
+    #[cfg(feature = "flac-encoder")]
+    #[wasm_bindgen_test(async)]
+    async fn an_mp4_output_carries_flac_audio_chrome_decodes_losslessly() {
+        let mut options = WasmCreateOptions::new(None).unwrap();
+        options.set_audio_codec("flac".into()).unwrap();
+        let (bytes, input) = browser_audio_output(options).await;
+        assert!(bytes.windows(4).any(|window| window == b"fLaC"));
+
+        let context =
+            web_sys::OfflineAudioContext::new_with_number_of_channels_and_length_and_sample_rate(
+                2, 48_000, 48_000.0,
+            )
+            .unwrap();
+        let array = Uint8Array::from(bytes.as_slice());
+        let decoded: web_sys::AudioBuffer = JsFuture::from(
+            context
+                .decode_audio_data(&array.buffer())
+                .expect("decodeAudioData must accept the call"),
+        )
+        .await
+        .expect("the browser must decode zvidlib's FLAC MP4")
+        .unchecked_into();
+        assert_eq!(decoded.number_of_channels(), 2);
+        assert_eq!(decoded.length(), 48_000);
+        for channel in 0..2 {
+            let samples = decoded.get_channel_data(channel).unwrap();
+            let expected = input
+                .iter()
+                .skip(channel as usize)
+                .step_by(2)
+                .map(|sample| (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) / 32_768.0);
+            let largest = samples
+                .iter()
+                .zip(expected)
+                .map(|(got, expected)| (got - expected).abs())
+                .fold(0.0_f32, f32::max);
+            // Chrome scales positive samples by 1/32767 rather than 1/32768,
+            // so a lossless decode lands within half a 16-bit step of each
+            // input sample, which any lossy codec would exceed.
+            assert!(
+                largest < 0.5 / 32_768.0,
+                "channel {channel} decodes up to {largest} away from the 16-bit input"
+            );
+        }
     }
 
     /// Issue #524: a WebM output carries Opus or Vorbis audio, which reads

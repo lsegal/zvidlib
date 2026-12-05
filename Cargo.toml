@@ -42,6 +42,7 @@ zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.814
 zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.814" }
 zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.814" }
 zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.814" }
+zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.814" }
 zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.814" }
 zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.814" }
 zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.814" }
@@ -252,7 +253,7 @@ opus = ["opus-decoder", "opus-encoder"]
 vorbis = ["vorbis-decoder", "vorbis-encoder"]
 aac = ["aac-decoder", "aac-encoder"]
 # FLAC decodes only, for now, so its shorthand is its decoder.
-flac = ["flac-decoder"]
+flac = ["flac-decoder", "flac-encoder"]
 # The native codecs, one feature per codec and direction. Each is additive and
 # enables only the crates that direction needs; where one crate implements both
 # directions (VP8, Opus), both features enable it. The containers, the shared
@@ -276,6 +277,8 @@ opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
 vorbis-encoder = ["dep:zvidlib-vorbis-encoder"]
 flac-decoder = ["dep:zvidlib-flac-decoder"]
+# zvidlib's own pure-Rust FLAC encoder, on every target.
+flac-encoder = ["dep:zvidlib-flac-encoder"]
 # AAC decodes through the platform's decoder (AudioToolbox on macOS, Media
 # Foundation on Windows), whose bindings it shares with the AAC encoder, and
 # through Symphonia's on Linux and the other native targets.
@@ -338,6 +341,7 @@ zvidlib-vorbis-decoder = { workspace = true, optional = true }
 zvidlib-vorbis-encoder = { workspace = true, optional = true }
 zvidlib-flac-syntax = { workspace = true }
 zvidlib-flac-decoder = { workspace = true, optional = true }
+zvidlib-flac-encoder = { workspace = true, optional = true }
 zvidlib-aac-encoder = { workspace = true, optional = true }
 zvidlib-container = { workspace = true }
 

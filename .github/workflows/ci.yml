@@ -198,6 +198,7 @@ jobs:
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-decoder/**'
               - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-flac-encoder/**'
               - 'crates/zvidlib-h264-decoder/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
@@ -274,6 +275,15 @@ jobs:
               - 'examples/media/**'
             zvidlib-core:
               - 'crates/zvidlib-core/**'
+            zvidlib-flac-encoder:
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-decoder/**'
+              - 'crates/zvidlib-flac-encoder/**'
+              - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-h264-decoder:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-build/**'
@@ -453,6 +463,7 @@ jobs:
             zvidlib-container
             zvidlib-core
             zvidlib-flac-decoder
+            zvidlib-flac-encoder
             zvidlib-flac-syntax
             zvidlib-h264-decoder
             zvidlib-h264-encoder
@@ -527,7 +538,7 @@ jobs:
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
           for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder \
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
@@ -604,7 +615,7 @@ jobs:
           set -euo pipefail
           for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder \
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
@@ -722,7 +733,7 @@ jobs:
         timeout-minutes: 15
         run: >-
           python3 .github/scripts/apt_install.py libasound2-dev
-          ${{ contains(fromJSON('["zvidlib", "zvidlib-av1", "zvidlib-av1-encoder", "zvidlib-container", "zvidlib-h264-encoder", "zvidlib-hevc-encoder", "zvidlib-opus", "zvidlib-vorbis-encoder", "zvidlib-vp8", "zvidlib-vp9-encoder"]'), matrix.package) && 'ffmpeg' || '' }}
+          ${{ contains(fromJSON('["zvidlib", "zvidlib-av1", "zvidlib-av1-encoder", "zvidlib-container", "zvidlib-flac-encoder", "zvidlib-h264-encoder", "zvidlib-hevc-encoder", "zvidlib-opus", "zvidlib-vorbis-encoder", "zvidlib-vp8", "zvidlib-vp9-encoder"]'), matrix.package) && 'ffmpeg' || '' }}
       # A release binary rather than `cargo install`, which would compile the
       # runner and its dependency tree on every run. cargo-llvm-cov records the
       # coverage that is uploaded to Qlty at the end of the job.

@@ -222,6 +222,9 @@ pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 #[cfg(feature = "flac-decoder")]
 #[doc(no_inline)]
 pub use flac::NativeFlacDecoder;
+#[cfg(feature = "flac-encoder")]
+#[doc(no_inline)]
+pub use flac::native_flac_audio_encoder_factory;
 #[doc(no_inline)]
 pub use flac::{
     FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
