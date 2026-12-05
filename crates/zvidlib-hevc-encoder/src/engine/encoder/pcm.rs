@@ -250,6 +250,32 @@ pub(crate) fn write_sps(
     pcm_loop_filter_disabled: bool,
     max_transform_hierarchy_depth_inter: u32,
 ) -> Vec<u8> {
+    write_sps_with_dpb(
+        width,
+        height,
+        level_idc,
+        sao_enabled,
+        pcm_loop_filter_disabled,
+        max_transform_hierarchy_depth_inter,
+        1,
+        0,
+    )
+}
+
+/// [`write_sps`] with explicit `sps_max_dec_pic_buffering_minus1[0]` and
+/// `sps_max_num_reorder_pics[0]`, for the residual writer's streams with B
+/// pictures, which hold two references and reorder output.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_sps_with_dpb(
+    width: usize,
+    height: usize,
+    level_idc: u8,
+    sao_enabled: bool,
+    pcm_loop_filter_disabled: bool,
+    max_transform_hierarchy_depth_inter: u32,
+    max_dec_pic_buffering_minus1: u32,
+    max_num_reorder_pics: u32,
+) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // sps_video_parameter_set_id
     w.put_bits(0, 3); // sps_max_sub_layers_minus1
@@ -264,8 +290,8 @@ pub(crate) fn write_sps(
     w.ue(0); // bit_depth_chroma_minus8
     w.ue(4); // log2_max_pic_order_cnt_lsb_minus4
     w.put_bit(1); // sps_sub_layer_ordering_info_present_flag
-    w.ue(1); // sps_max_dec_pic_buffering_minus1[0]
-    w.ue(0); // sps_max_num_reorder_pics[0]
+    w.ue(max_dec_pic_buffering_minus1); // sps_max_dec_pic_buffering_minus1[0]
+    w.ue(max_num_reorder_pics); // sps_max_num_reorder_pics[0]
     w.ue(0); // sps_max_latency_increase_plus1[0]
     w.ue(CTB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3 (16)
     w.ue(0); // log2_diff_max_min_luma_coding_block_size (CTB 16)

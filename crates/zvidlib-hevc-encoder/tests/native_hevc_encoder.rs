@@ -15,13 +15,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use zvidlib_aac_encoder::native_aac_audio_encoder_factory;
 use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions};
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
-    CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange,
-    CpuFrameSource, EncodedSample, ExactFrameReader, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig, VideoDimensions, VideoEncoder,
+    AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, CancellationToken, Codec,
+    CodecImplementation, CodecProfile, CodecSupport, ColorRange, CpuFrameSource, EncodedSample,
+    ExactFrameReader, FrameIndex, FrameSource, HardwarePreference, Limits, Orientation,
+    PixelFormat, Plane, SampleRange, VideoDecoderConfig, VideoDimensions, VideoEncoder,
     VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
@@ -160,6 +162,115 @@ fn mux(
         }
         muxer.finish().await.unwrap().into_inner()
     })
+}
+
+/// `seconds` of a 440 Hz stereo tone, AAC encoded by the native encoder,
+/// with the encoder's priming and padding.
+fn aac_track(
+    seconds: u64,
+) -> (
+    Mp4TrackConfig,
+    Vec<EncodedSample>,
+    zvidlib_core::AudioGapless,
+) {
+    const RATE: u32 = 48_000;
+    let limits = Limits::default();
+    let mut encoder = native_aac_audio_encoder_factory()
+        .create(
+            &AudioEncoderConfig {
+                codec: Codec::Aac,
+                profile: CodecProfile::AacLowComplexity,
+                sample_rate: RATE,
+                channels: 2,
+                timescale: RATE,
+                configuration: Vec::new(),
+            },
+            &limits,
+        )
+        .unwrap();
+    let frames = u64::from(RATE) * seconds;
+    let pcm = (0..frames)
+        .flat_map(|i| {
+            let v = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / RATE as f32).sin();
+            [v, v]
+        })
+        .collect();
+    let buffer =
+        AudioBuffer::new(SampleRange::new(0, frames).unwrap(), RATE, 2, pcm, &limits).unwrap();
+    let mut samples = block_on(encoder.encode(FrameIndex(0), buffer)).unwrap();
+    let drain = block_on(encoder.finish()).unwrap();
+    samples.extend(drain.samples);
+    let track = Mp4TrackConfig {
+        encoder: encoder.config().clone(),
+        format: Mp4TrackFormat::Audio { channels: 2 },
+    };
+    (track, samples, drain.gapless)
+}
+
+/// Video `samples` from `encoder` and an AAC tone as long as they are, muxed
+/// by `Mp4Muxer` into one MP4.
+fn mux_with_audio(
+    encoder: &dyn VideoEncoder,
+    dimensions: VideoDimensions,
+    samples: Vec<EncodedSample>,
+    seconds: u64,
+) -> Vec<u8> {
+    let (audio, audio_samples, gapless) = aac_track(seconds);
+    block_on(async {
+        let mut muxer = Mp4Muxer::new(
+            MemorySink::new(),
+            vec![
+                Mp4TrackConfig {
+                    encoder: encoder.config().clone(),
+                    format: Mp4TrackFormat::Video(dimensions),
+                },
+                audio,
+            ],
+            1_000,
+        )
+        .await
+        .unwrap();
+        for sample in samples {
+            muxer.write_sample(0, sample).await.unwrap();
+        }
+        for sample in audio_samples {
+            muxer.write_sample(1, sample).await.unwrap();
+        }
+        muxer.set_audio_gapless(1, gapless).unwrap();
+        muxer.finish().await.unwrap().into_inner()
+    })
+}
+
+/// RGB PSNR, in decibels, of two RGBA frames of the same size.
+fn rgb_psnr(a: &[u8], b: &[u8]) -> f64 {
+    let squared: f64 = a
+        .iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(byte, _)| byte % 4 != 3)
+        .map(|(_, (&x, &y))| (f64::from(x) - f64::from(y)).powi(2))
+        .sum();
+    let mse = squared / (a.len() as f64 * 0.75);
+    10.0 * (255.0_f64.powi(2) / mse.max(1e-9)).log10()
+}
+
+/// Asserts that `decoded`, the picture a decoder presented at `index`, is
+/// the source frame at `index`: close to it, and closer to it than to the
+/// frames either side, which a picture presented out of order is not.
+fn assert_presented_in_order(frames: &[VideoFrame], index: usize, decoded: &[u8], decoder: &str) {
+    let psnr = |i: usize| rgb_psnr(&frames[i].planes[0].data, decoded);
+    let own = psnr(index);
+    assert!(own > 30.0, "{decoder}: frame {index} at {own:.1} dB");
+    for neighbor in [index.wrapping_sub(1), index + 1] {
+        if neighbor < frames.len() {
+            let other = psnr(neighbor);
+            assert!(
+                own > other + 1.0,
+                "{decoder}: frame {index} is {own:.1} dB from its source but {other:.1} dB \
+                 from frame {neighbor}"
+            );
+        }
+    }
 }
 
 fn tool_available(name: &str) -> bool {
@@ -436,12 +547,15 @@ fn hardware_output_muxes_to_an_mp4_that_avfoundation_plays_and_decodes() {
     }
 }
 
-/// Issue #772: the software encoder's P pictures, muxed by `Mp4Muxer`, are a
-/// stream every decoder this crate is checked against plays: zvidlib's own
-/// (including from a sync sample into the middle of a keyframe interval),
-/// FFmpeg, and on macOS AVFoundation through VideoToolbox's decoder.
+/// Issues #772 and #786: the software encoder's P and B pictures, muxed by
+/// `Mp4Muxer` beside an AAC track, are a stream every decoder this crate is
+/// checked against plays in presentation order: zvidlib's own (including
+/// from a sync sample into the middle of a keyframe interval), FFmpeg, and
+/// on macOS AVFoundation through VideoToolbox's decoder. The samples are in
+/// decoding order with composition offsets, and the video track starts at
+/// time zero, as the audio does.
 #[test]
-fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode() {
+fn software_p_and_b_pictures_mux_to_an_mp4_that_decodes_in_presentation_order() {
     const FRAMES: u64 = 45;
     let (width, height) = (320, 192);
     let limits = Limits::default();
@@ -460,8 +574,18 @@ fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode
     assert_eq!(samples.len() as u64, FRAMES);
     let sync: Vec<_> = (0..samples.len()).filter(|&i| samples[i].is_sync).collect();
     assert_eq!(sync, [0, 30], "an IDR picture every 30 pictures");
+    // Decoding order: every anchor ahead of the two B pictures shown before
+    // it, decode times counting samples from zero.
+    for (position, sample) in samples.iter().enumerate() {
+        assert_eq!(sample.dts, position as i64);
+    }
+    let shown: Vec<i64> = samples.iter().map(|s| s.pts).collect();
+    assert_eq!(&shown[..7], [0, 3, 1, 2, 6, 4, 5]);
+    let mut sorted = shown.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..FRAMES as i64).collect::<Vec<_>>());
     let dimensions = configuration.coded_dimensions;
-    let bytes = mux(encoder.as_ref(), dimensions, samples);
+    let bytes = mux_with_audio(encoder.as_ref(), dimensions, samples, 2);
 
     let source = MemorySource::new(bytes.clone());
     let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
@@ -483,26 +607,15 @@ fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode
         limits,
     )
     .unwrap();
-    for index in [29, 0, 31, FRAMES - 1, 12] {
+    for index in (0..FRAMES).chain([29, 0, 31, FRAMES - 1, 12, 34]) {
         let decoded = reader
             .get(FrameIndex(index), &CancellationToken::new())
             .unwrap();
-        let reference = &frames[index as usize].planes[0].data;
-        let decoded = &decoded.planes[0].data;
-        let squared: f64 = reference
-            .iter()
-            .zip(decoded)
-            .enumerate()
-            .filter(|(byte, _)| byte % 4 != 3)
-            .map(|(_, (&a, &b))| (f64::from(a) - f64::from(b)).powi(2))
-            .sum();
-        let mse = squared / (reference.len() as f64 * 0.75);
-        let psnr = 10.0 * (255.0_f64.powi(2) / mse.max(1e-9)).log10();
-        assert!(psnr > 30.0, "frame {index}: PSNR {psnr:.1} dB");
+        assert_presented_in_order(&frames, index as usize, &decoded.planes[0].data, "zvidlib");
     }
 
     let path = std::env::temp_dir().join(format!(
-        "zvidlib-hevc-software-p-{}-{:?}.mp4",
+        "zvidlib-hevc-software-b-{}-{:?}.mp4",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -510,39 +623,48 @@ fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode
     let _cleanup = RemoveOnDrop(path.clone());
 
     if tool_available("ffmpeg") && tool_available("ffprobe") {
-        let probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-count_frames",
-                "-show_entries",
-                "stream=codec_name,profile,width,height,pix_fmt,nb_read_frames",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap();
-        let report = String::from_utf8_lossy(&probe.stdout);
-        assert!(probe.status.success(), "ffprobe failed: {report}");
+        let probe = |stream: &str, entries: &str| {
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", stream, "-count_frames"])
+                .arg("-show_entries")
+                .arg(format!("stream={entries}"))
+                .args(["-of", "default=noprint_wrappers=1"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&probe.stdout).into_owned();
+            assert!(probe.status.success(), "ffprobe failed: {report}");
+            report
+        };
+        let video = probe(
+            "v:0",
+            "codec_name,profile,width,height,pix_fmt,nb_read_frames,has_b_frames,start_time",
+        );
         for expected in [
             "codec_name=hevc",
             "profile=Main",
             "width=320",
             "height=192",
             "nb_read_frames=45",
+            "has_b_frames=2",
+            "start_time=0.000000",
         ] {
             assert!(
-                report.lines().any(|line| line == expected),
-                "{expected} not in:\n{report}"
+                video.lines().any(|line| line == expected),
+                "{expected} not in:\n{video}"
+            );
+        }
+        let audio = probe("a:0", "codec_name,start_time");
+        for expected in ["codec_name=aac", "start_time=0.000000"] {
+            assert!(
+                audio.lines().any(|line| line == expected),
+                "{expected} not in:\n{audio}"
             );
         }
         let decode = Command::new("ffmpeg")
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&path)
-            .args(["-f", "null", "-"])
+            .args(["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
             .output()
             .unwrap();
         let errors = String::from_utf8_lossy(&decode.stderr);
@@ -550,6 +672,11 @@ fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode
             decode.status.success() && errors.trim().is_empty(),
             "ffmpeg: {errors}"
         );
+        let frame_bytes = (width * height * 4) as usize;
+        assert_eq!(decode.stdout.len(), frame_bytes * FRAMES as usize);
+        for (index, decoded) in decode.stdout.chunks(frame_bytes).enumerate() {
+            assert_presented_in_order(&frames, index, decoded, "FFmpeg");
+        }
     } else {
         eprintln!("skipping the FFmpeg decode because ffmpeg/ffprobe is unavailable");
     }
@@ -570,14 +697,22 @@ fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode
             check.status.success(),
             "AVFoundation could not read the file:\n{report}{errors}"
         );
+        let times = (0..FRAMES)
+            .map(|index| format!("{index}/30"))
+            .collect::<Vec<_>>()
+            .join(",");
         for expected in [
-            "asset_playable=true",
-            "track_decodable=true",
-            "codec=hvc1",
-            "decoded_frames=45",
+            "asset_playable=true".to_owned(),
+            "track_decodable=true".to_owned(),
+            "codec=hvc1".to_owned(),
+            "track_start=0.000".to_owned(),
+            "track_duration=1.500".to_owned(),
+            "audio_start=0.000".to_owned(),
+            "decoded_frames=45".to_owned(),
+            format!("presentation_times={times}"),
         ] {
             assert!(
-                report.lines().any(|line| line == expected),
+                report.lines().any(|line| *line == expected),
                 "{expected} not in:\n{report}"
             );
         }

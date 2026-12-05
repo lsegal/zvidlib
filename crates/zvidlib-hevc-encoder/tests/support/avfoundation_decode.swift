@@ -47,6 +47,11 @@ do {
     let timeRange = try await track.load(.timeRange)
     print("track_start=\(String(format: "%.3f", timeRange.start.seconds))")
     print("track_duration=\(String(format: "%.3f", timeRange.duration.seconds))")
+    if let audio = try await asset.loadTracks(withMediaType: .audio).first {
+        let audioRange = try await audio.load(.timeRange)
+        print("audio_start=\(String(format: "%.3f", audioRange.start.seconds))")
+        print("audio_duration=\(String(format: "%.3f", audioRange.duration.seconds))")
+    }
 
     // Decoding to pixel buffers is what makes this a decode rather than a demux: with
     // output settings, every sample goes through VideoToolbox's HEVC decoder.
@@ -62,16 +67,22 @@ do {
     guard reader.startReading() else {
         fail("startReading: \(reader.error.map { "\($0)" } ?? "unknown error")")
     }
+    // The reader returns decoded pictures in presentation order, so their
+    // timestamps show whether composition offsets were applied.
     var decoded = 0
+    var times: [String] = []
     while let buffer = output.copyNextSampleBuffer() {
         if CMSampleBufferGetImageBuffer(buffer) != nil {
             decoded += 1
+            let time = CMSampleBufferGetPresentationTimeStamp(buffer)
+            times.append("\(time.value)/\(time.timescale)")
         }
     }
     guard reader.status == .completed else {
         fail("reading stopped after \(decoded) frames: \(reader.error.map { "\($0)" } ?? "status \(reader.status.rawValue)")")
     }
     print("decoded_frames=\(decoded)")
+    print("presentation_times=\(times.joined(separator: ","))")
 } catch {
     fail("\(error)")
 }
