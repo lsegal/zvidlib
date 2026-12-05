@@ -26,9 +26,9 @@ pub struct DerivedCodecString {
 
 /// Derives a WebCodecs `codec` string and [`CodecProfile`] from a track's
 /// complete raw codec configuration box (including its size/fourcc header):
-/// `avcC`, `hvcC`, `av1C` or Opus's `dOps`. Vorbis has no MP4 box, so its
-/// configuration is the Xiph-laced `CodecPrivate` [`crate::VorbisConfig`]
-/// reads.
+/// `avcC`, `hvcC`, `av1C`, Opus's `dOps` or FLAC's `dfLa`. Vorbis has no MP4
+/// box, so its configuration is the Xiph-laced `CodecPrivate`
+/// [`crate::VorbisConfig`] reads.
 pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<DerivedCodecString> {
     match codec {
         Codec::Hevc => derive_hevc(decoder_config),
@@ -56,7 +56,7 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
             codec_string: "vp8".to_owned(),
             profile: CodecProfile::Vp8,
         }),
-        // Opus and Vorbis each have a single codec string; the configuration
+        // Opus, Vorbis and FLAC each have a single codec string; the configuration
         // is still checked so a track the browser is handed is one zvidlib
         // could also decode itself.
         Codec::Opus => {
@@ -73,6 +73,13 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
                 profile: CodecProfile::Vorbis,
             })
         }
+        Codec::Flac => {
+            crate::FlacConfig::from_dfla(decoder_config)?;
+            Ok(DerivedCodecString {
+                codec_string: "flac".into(),
+                profile: CodecProfile::Flac,
+            })
+        }
         Codec::Vp9 => {
             let config = Vp9CodecConfig::parse(decoder_config)?;
             Ok(DerivedCodecString {
@@ -82,11 +89,11 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
         }
         Codec::UncompressedVideo | Codec::Aac => Err(Error::new(
             ErrorKind::Unsupported,
-            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus and Vorbis",
+            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus, Vorbis and FLAC",
         )),
         _ => Err(Error::new(
             ErrorKind::Unsupported,
-            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus and Vorbis",
+            "codec string derivation only supports H.264, HEVC, AV1, VP8, VP9, Opus, Vorbis and FLAC",
         )),
     }
 }
