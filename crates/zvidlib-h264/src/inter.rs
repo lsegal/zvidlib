@@ -1,20 +1,28 @@
 //! Fractional sample interpolation (clause 8.4.2.2) and weighted sample
 //! prediction (clause 8.4.2.3).
 
-/// A reference plane: samples, stride (= width) and height.
+/// A reference plane: a frame plane, or one field of it (every other line
+/// from `offset`, with twice the frame's stride).
 #[derive(Clone, Copy)]
 pub(crate) struct RefPlane<'a> {
     pub(crate) samples: &'a [u8],
+    pub(crate) offset: usize,
+    pub(crate) stride: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
 }
 
 impl RefPlane<'_> {
     #[inline]
+    fn index(&self, x: usize, y: usize) -> usize {
+        self.offset + y * self.stride + x
+    }
+
+    #[inline]
     fn at(&self, x: isize, y: isize) -> i32 {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
-        i32::from(self.samples[y * self.width + x])
+        i32::from(self.samples[self.index(x, y)])
     }
 }
 
@@ -56,7 +64,7 @@ pub(crate) fn luma(
     for r in 0..wh {
         let sy = y_int + r as isize - 2;
         if inside {
-            let base = sy as usize * plane.width + (x_int - 2) as usize;
+            let base = plane.index((x_int - 2) as usize, sy as usize);
             for c in 0..ww {
                 win[r * PAD + c] = i32::from(plane.samples[base + c]);
             }
@@ -154,12 +162,12 @@ pub(crate) fn chroma(
         for c in 0..w {
             let (px, py) = (x_int + c as isize, y_int + r as isize);
             let (a, b, cc, d) = if inside {
-                let i = py as usize * plane.width + px as usize;
+                let i = plane.index(px as usize, py as usize);
                 (
                     i32::from(plane.samples[i]),
                     i32::from(plane.samples[i + 1]),
-                    i32::from(plane.samples[i + plane.width]),
-                    i32::from(plane.samples[i + plane.width + 1]),
+                    i32::from(plane.samples[i + plane.stride]),
+                    i32::from(plane.samples[i + plane.stride + 1]),
                 )
             } else {
                 (

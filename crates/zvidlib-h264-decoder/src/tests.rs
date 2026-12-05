@@ -4,6 +4,10 @@ use zvidlib_core::io::MemorySource;
 
 const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/bbb_h264_high_256x140.mp4");
 const FIXTURE_DIGESTS: &str = include_str!("../tests/fixtures/bbb_h264_high_256x140_rgba.sha256");
+const INTERLACED_FIXTURE: &[u8] =
+    include_bytes!("../tests/fixtures/interlaced_h264_high_176x144.mp4");
+const INTERLACED_DIGESTS: &str =
+    include_str!("../tests/fixtures/interlaced_h264_high_176x144_rgba.sha256");
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
@@ -19,20 +23,37 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 /// The 48-frame High-profile fixture (two 24-frame GOPs with B-frames and B-pyramid) and the
 /// RGBA digest of each of its frames as FFmpeg decodes it.
 fn fixture_vector(hardware: HardwarePreference) -> VideoDecoderConformanceVector {
-    let expected = FIXTURE_DIGESTS
+    vector(
+        "H.264 High 256x140 with B-frames",
+        FIXTURE,
+        FIXTURE_DIGESTS,
+        (256, 140),
+        hardware,
+    )
+}
+
+/// An MP4 track and the RGBA digest of each of its frames as FFmpeg decodes it.
+fn vector(
+    name: &str,
+    fixture: &[u8],
+    digests: &str,
+    (width, height): (u32, u32),
+    hardware: HardwarePreference,
+) -> VideoDecoderConformanceVector {
+    let expected = digests
         .lines()
         .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
         .collect::<Vec<_>>();
     let limits = Limits::default();
     block_on(VideoDecoderConformanceVector::from_mp4(
-        "H.264 High 256x140 with B-frames",
-        &MemorySource::new(FIXTURE.to_vec()),
+        name,
+        &MemorySource::new(fixture.to_vec()),
         Mp4DemuxerOptions::default(),
         1,
         VideoDecoderConfig {
             codec: Codec::H264,
             profile: CodecProfile::H264High,
-            coded_dimensions: VideoDimensions::new(256, 140, &limits).unwrap(),
+            coded_dimensions: VideoDimensions::new(width, height, &limits).unwrap(),
             output_format: PixelFormat::Rgba8,
             color_range: ColorRange::Limited,
             hardware,
@@ -282,4 +303,29 @@ fn software_decoder_matches_ffmpeg_and_seeks_exactly() {
     );
     let report = verify_video_decoder_conformance(&factory, &vector, limits).unwrap();
     assert_eq!(report.frames_verified, 3 * 48);
+}
+
+/// An interlaced (MBAFF, top field first) x264 track decodes in pure Rust when
+/// hardware is avoided, frame for frame as FFmpeg decodes it.
+#[test]
+fn software_decoder_decodes_interlaced_streams_like_ffmpeg() {
+    use zvidlib_container::verify_video_decoder_conformance;
+
+    let limits = Limits::default();
+    let vector = vector(
+        "H.264 High 176x144 interlaced",
+        INTERLACED_FIXTURE,
+        INTERLACED_DIGESTS,
+        (176, 144),
+        HardwarePreference::Avoid,
+    );
+    let factory = native_h264_video_decoder_factory();
+    assert_eq!(
+        factory.capability(&vector.configuration),
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software
+        }
+    );
+    let report = verify_video_decoder_conformance(&factory, &vector, limits).unwrap();
+    assert_eq!(report.frames_verified, 3 * 24);
 }

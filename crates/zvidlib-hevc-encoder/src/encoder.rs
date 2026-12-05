@@ -2,7 +2,10 @@
 use super::engine::encoder::rdo::DistortionBackend;
 use super::engine::{
     encoder::{
-        lossy::{encode_idr_residual_au, encode_idr_residual_au_rate_constrained},
+        lossy::{
+            encode_idr_residual_au, encode_idr_residual_au_rate_constrained, encode_p_residual_au,
+            encode_p_residual_au_rate_constrained,
+        },
         pcm::encode_idr_pcm_au,
         ratecontrol::RateController,
         rdo::{DecisionConfig, decide_picture},
@@ -21,9 +24,11 @@ use crate::{
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point: empty
 /// for lossless PCM, one `SliceQpY` byte in `0..=51` for a fixed quantizer, or
-/// four big-endian bytes of target bitrate in bits a second, optionally
-/// followed by four big-endian bytes of keyframe interval in frames (zero
-/// meaning one second).
+/// four big-endian bytes of target bitrate in bits a second. Either lossy form
+/// may be followed by four big-endian bytes of keyframe interval in frames
+/// (zero, or leaving them out, meaning one second). The software encoder
+/// codes an IDR picture at each keyframe and motion-compensated P pictures
+/// between them; an interval of one makes every picture an IDR picture.
 ///
 /// `Avoid` always selects the dependency-free software encoder, which takes
 /// every operating point. `Prefer` and `Require` ask for a platform encoder,
@@ -120,7 +125,14 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
     // A target bitrate leaves the QP to rate control, which needs the
     // frame rate the configuration declares and the picture it is
     // spreading the budget over.
-    let mode = EncoderMode::new(operating_point, c.timescale, c.frame_duration, pixels);
+    let keyframe_interval = keyframe_frames(operating_point, c.timescale, c.frame_duration);
+    let mode = EncoderMode::new(
+        operating_point,
+        c.timescale,
+        c.frame_duration,
+        pixels,
+        keyframe_interval,
+    );
     let (y, cb, cr) = blank_planes(d.width as usize, d.height as usize);
     // The declared `hvcC` has to carry the parameter sets the samples
     // actually reference, so probe with the writer this encoder will use
@@ -134,6 +146,7 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         &cr,
         d.width as usize,
         d.height as usize,
+        None,
     )?
     .0;
     Ok(Box::new(HevcEncoder {
@@ -147,7 +160,29 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         next_index: 0,
         limits: *limits,
         reference: None,
+        keyframe_interval,
     }))
+}
+
+/// The keyframe interval `point` asks for, in pictures: what it names, one
+/// second (rounded up to a whole picture) for zero, and one for the lossless
+/// PCM writer, which codes no P pictures. Held below `2^31` so a picture's
+/// `PicOrderCntVal`, counted from its IDR picture, stays in range.
+fn keyframe_frames(point: OperatingPoint, timescale: u32, frame_duration: u32) -> u64 {
+    let requested = match point {
+        OperatingPoint::LosslessPcm => return 1,
+        OperatingPoint::Lossy {
+            keyframe_interval, ..
+        }
+        | OperatingPoint::TargetBitrate {
+            keyframe_interval, ..
+        } => keyframe_interval,
+    };
+    let frames = match requested {
+        0 => timescale.div_ceil(frame_duration.max(1)),
+        frames => frames,
+    };
+    u64::from(frames).clamp(1, i32::MAX as u64)
 }
 
 /// The platform encoders, behind one interface so the factory reads the same
@@ -350,8 +385,13 @@ struct HevcEncoder {
     /// The previous picture as a *decoder* would hold it: prediction plus
     /// coded residual, with the in-loop filters applied per [`ReconConfig`].
     /// The mode search predicts from this, never from the source picture it
-    /// was handed — see [`super::engine::encoder::recon`].
+    /// was handed — see [`super::engine::encoder::recon`] — and the next P
+    /// picture's inter prediction reads it.
     reference: Option<ReconstructedPicture>,
+    /// Pictures from one IDR picture to the next: each picture whose index is
+    /// a multiple of this is an IDR picture, and the rest are P pictures
+    /// predicted from the picture before them.
+    keyframe_interval: u64,
 }
 impl VideoEncoder for HevcEncoder {
     fn config(&self) -> &EncoderConfig {
@@ -394,6 +434,14 @@ impl VideoEncoder for HevcEncoder {
             }
             let (y, cb, cr) = rgba_to_yuv420(frame, source.orientation)?;
             let d = self.configuration.coded_dimensions;
+            // `PicOrderCntVal`, counted from the keyframe interval's IDR
+            // picture; every other picture predicts from the one before it.
+            let poc = self.next_index % self.keyframe_interval;
+            let prediction = match (poc, self.reference.as_ref()) {
+                (0, _) | (_, None) => None,
+                (poc, Some(reference)) => Some((reference, poc as i32)),
+            };
+            let keyframe = prediction.is_none();
             let (au, reconstruction) = encode_picture(
                 self.mode.writer(),
                 &y,
@@ -401,13 +449,14 @@ impl VideoEncoder for HevcEncoder {
                 &cr,
                 d.width as usize,
                 d.height as usize,
+                prediction,
             )?;
             let data = length_prefixed_vcl(&au)?;
             // Close the loop on what the picture actually cost the stream,
             // which is the sample the muxer writes rather than the whole
             // access unit: the parameter sets ahead of it are declared once in
             // the `hvcC` and are not what a bitrate is spent on.
-            self.mode.observe(data.len() as u64 * 8);
+            self.mode.observe(data.len() as u64 * 8, keyframe);
             if data.len() as u64 > self.limits.max_allocation_bytes {
                 return Err(limit(
                     "HEVC access unit exceeds configured allocation limit",
@@ -455,8 +504,12 @@ impl VideoEncoder for HevcEncoder {
                 dts: tick,
                 pts: tick,
                 duration: self.configuration.frame_duration,
-                is_sync: true,
-                dependency: SampleDependency::INDEPENDENT,
+                is_sync: keyframe,
+                dependency: if keyframe {
+                    SampleDependency::INDEPENDENT
+                } else {
+                    SampleDependency::DEPENDENT
+                },
             }])
         })
     }
@@ -511,6 +564,9 @@ enum OperatingPoint {
     Lossy {
         /// `SliceQpY`, in 0..=51.
         qp: i32,
+        /// Frames from one keyframe to the next, or zero for the encoder's
+        /// default of one second.
+        keyframe_interval: u32,
     },
     /// Every coding unit carries §7.3.8.11 quantized residual, at a
     /// `SliceQpY` [`RateController`] picks per picture so the stream tracks
@@ -520,8 +576,7 @@ enum OperatingPoint {
         /// The target, in bits a second. Nonzero.
         bits_per_second: u32,
         /// Frames from one keyframe to the next, or zero for the encoder's
-        /// default. Only platform encoders read it: the native writer makes
-        /// every picture an IDR, which already meets any interval.
+        /// default of one second.
         keyframe_interval: u32,
     },
 }
@@ -540,18 +595,22 @@ enum EncoderMode {
 }
 
 impl EncoderMode {
-    fn new(point: OperatingPoint, timescale: u32, frame_duration: u32, pixels: u64) -> Self {
+    fn new(
+        point: OperatingPoint,
+        timescale: u32,
+        frame_duration: u32,
+        pixels: u64,
+        keyframe_interval: u64,
+    ) -> Self {
         match point {
             OperatingPoint::LosslessPcm => Self::Pcm,
-            OperatingPoint::Lossy { qp } => Self::FixedQp(qp),
+            OperatingPoint::Lossy { qp, .. } => Self::FixedQp(qp),
             OperatingPoint::TargetBitrate {
                 bits_per_second, ..
-            } => Self::RateControlled(RateController::new(
-                bits_per_second,
-                timescale,
-                frame_duration,
-                pixels,
-            )),
+            } => Self::RateControlled(
+                RateController::new(bits_per_second, timescale, frame_duration, pixels)
+                    .with_keyframe_interval(keyframe_interval),
+            ),
         }
     }
 
@@ -565,10 +624,11 @@ impl EncoderMode {
     }
 
     /// Fold what a picture cost back into the QP the next one uses, where
-    /// there is a loop to close.
-    fn observe(&mut self, coded_bits: u64) {
+    /// there is a loop to close. `keyframe` is whether the picture was an IDR
+    /// picture, whose share of the budget is larger.
+    fn observe(&mut self, coded_bits: u64, keyframe: bool) {
         if let Self::RateControlled(rate_control) = self {
-            rate_control.observe(coded_bits);
+            rate_control.observe_picture(coded_bits, keyframe);
         }
     }
 }
@@ -592,8 +652,9 @@ const QP_RANGE: core::ops::RangeInclusive<u8> = 0..=51;
 
 const OPERATING_POINT_HELP: &str = "the native HEVC encoder's configuration is either empty \
      (lossless PCM), a single SliceQpY byte in 0..=51 selecting lossy residual coding at that \
-     fixed quantizer, or four big-endian bytes giving a nonzero target bitrate in bits a second, \
-     optionally followed by four big-endian bytes giving a keyframe interval in frames";
+     fixed quantizer, or four big-endian bytes giving a nonzero target bitrate in bits a second; \
+     either lossy form may be followed by four big-endian bytes giving a keyframe interval in \
+     frames";
 
 /// The backend-private configuration this encoder accepts, following the
 /// precedent [`crate::native_av1_video_encoder_factory`] set with `base_q_idx`.
@@ -622,10 +683,11 @@ const OPERATING_POINT_HELP: &str = "the native HEVC encoder's configuration is e
 /// can spend where they buy more.
 ///
 /// Eight bytes are the same bitrate followed by a big-endian keyframe
-/// interval in frames, zero meaning one second. The interval is for the
-/// platform encoders the factory selects under `Prefer` and `Require`, which
-/// predict between pictures; the native writer accepts and ignores it, because
-/// every picture it writes is already an IDR.
+/// interval in frames, and five bytes are the QP byte followed by one; zero
+/// means one second, which is also what the four- and one-byte forms use. The
+/// native writer codes an IDR picture at every keyframe and P pictures,
+/// predicted from the picture before each, in between, so an interval of one
+/// keeps every picture an IDR picture.
 ///
 /// The lengths discriminate, so the whole surface is the configuration's
 /// length and anything else is rejected.
@@ -639,7 +701,14 @@ const OPERATING_POINT_HELP: &str = "the native HEVC encoder's configuration is e
 fn parse_operating_point(configuration: &[u8]) -> Option<OperatingPoint> {
     match configuration {
         [] => Some(OperatingPoint::LosslessPcm),
-        [qp] if QP_RANGE.contains(qp) => Some(OperatingPoint::Lossy { qp: i32::from(*qp) }),
+        [qp] if QP_RANGE.contains(qp) => Some(OperatingPoint::Lossy {
+            qp: i32::from(*qp),
+            keyframe_interval: 0,
+        }),
+        [qp, a, b, c, d] if QP_RANGE.contains(qp) => Some(OperatingPoint::Lossy {
+            qp: i32::from(*qp),
+            keyframe_interval: u32::from_be_bytes([*a, *b, *c, *d]),
+        }),
         [a, b, c, d] => target_bitrate([*a, *b, *c, *d], 0),
         [a, b, c, d, e, f, g, h] => {
             target_bitrate([*a, *b, *c, *d], u32::from_be_bytes([*e, *f, *g, *h]))
@@ -659,7 +728,10 @@ fn target_bitrate(bits_per_second: [u8; 4], keyframe_interval: u32) -> Option<Op
 }
 
 /// Encode one access unit through `writer`, with the reconstruction that
-/// writer produced when it produces one.
+/// writer produced when it produces one: an IDR picture when `prediction` is
+/// `None`, and otherwise a P picture predicted from the reference picture it
+/// names, at the `PicOrderCntVal` beside it. The PCM writer only codes IDR
+/// pictures and is never handed a prediction.
 fn encode_picture(
     writer: PictureWriter,
     y: &[u8],
@@ -667,20 +739,28 @@ fn encode_picture(
     cr: &[u8],
     width: usize,
     height: usize,
+    prediction: Option<(&ReconstructedPicture, i32)>,
 ) -> Result<(Vec<u8>, Option<ReconstructedPicture>)> {
-    match writer {
-        PictureWriter::Pcm => encode_idr_pcm_au(y, cb, cr, width, height)
-            .map(|au| (au, None))
-            .map_err(|e| invalid_input(e.to_string())),
-        PictureWriter::FixedQp(qp) => encode_idr_residual_au(y, cb, cr, width, height, qp)
-            .map(|(au, reconstruction)| (au, Some(reconstruction)))
-            .map_err(|e| invalid_input(e.to_string())),
-        PictureWriter::RateConstrained(qp) => {
-            encode_idr_residual_au_rate_constrained(y, cb, cr, width, height, qp)
-                .map(|(au, reconstruction)| (au, Some(reconstruction)))
-                .map_err(|e| invalid_input(e.to_string()))
+    let coded = match (writer, prediction) {
+        (PictureWriter::Pcm, _) => {
+            return encode_idr_pcm_au(y, cb, cr, width, height)
+                .map(|au| (au, None))
+                .map_err(|e| invalid_input(e.to_string()));
         }
-    }
+        (PictureWriter::FixedQp(qp), None) => encode_idr_residual_au(y, cb, cr, width, height, qp),
+        (PictureWriter::FixedQp(qp), Some((reference, poc))) => {
+            encode_p_residual_au(y, cb, cr, width, height, qp, reference, poc)
+        }
+        (PictureWriter::RateConstrained(qp), None) => {
+            encode_idr_residual_au_rate_constrained(y, cb, cr, width, height, qp)
+        }
+        (PictureWriter::RateConstrained(qp), Some((reference, poc))) => {
+            encode_p_residual_au_rate_constrained(y, cb, cr, width, height, qp, reference, poc)
+        }
+    };
+    coded
+        .map(|(au, reconstruction)| (au, Some(reconstruction)))
+        .map_err(|e| invalid_input(e.to_string()))
 }
 
 fn blank_planes(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -1037,13 +1117,28 @@ mod tests {
         );
         assert_eq!(
             parse_operating_point(&[0]),
-            Some(OperatingPoint::Lossy { qp: 0 }),
+            Some(OperatingPoint::Lossy {
+                qp: 0,
+                keyframe_interval: 0
+            }),
             "QP 0 is the finest residual step, not a lossless request"
         );
         assert_eq!(
             parse_operating_point(&[51]),
-            Some(OperatingPoint::Lossy { qp: 51 })
+            Some(OperatingPoint::Lossy {
+                qp: 51,
+                keyframe_interval: 0
+            })
         );
+        assert_eq!(
+            parse_operating_point(&[26, 0, 0, 0, 1]),
+            Some(OperatingPoint::Lossy {
+                qp: 26,
+                keyframe_interval: 1
+            }),
+            "five bytes add a big-endian keyframe interval to the QP"
+        );
+        assert_eq!(parse_operating_point(&[52, 0, 0, 0, 1]), None);
         assert_eq!(
             parse_operating_point(&[52]),
             None,
@@ -1076,7 +1171,7 @@ mod tests {
             "there is no bitrate that means no target"
         );
         assert_eq!(parse_operating_point(&[0, 0, 1]), None);
-        assert_eq!(parse_operating_point(&[0, 0, 0, 1, 0]), None);
+        assert_eq!(parse_operating_point(&[0, 0, 0, 1, 0, 0]), None);
     }
 
     #[test]
@@ -1089,6 +1184,7 @@ mod tests {
             vec![0],
             vec![26],
             vec![51],
+            vec![26, 0, 0, 0, 30],
             1_000_000_u32.to_be_bytes().to_vec(),
             [1_000_000_u32.to_be_bytes(), 30_u32.to_be_bytes()].concat(),
         ] {
@@ -1104,7 +1200,8 @@ mod tests {
             vec![255],
             vec![26, 26],
             0_u32.to_be_bytes().to_vec(),
-            vec![0, 0, 0, 1, 0],
+            vec![52, 0, 0, 0, 1],
+            vec![0, 0, 0, 1, 0, 0],
         ] {
             assert!(
                 matches!(
@@ -1321,6 +1418,12 @@ mod tests {
     /// step of it is worth about 12 percent of the rate, so no feedback loop
     /// that picks a QP per picture can promise tighter than a couple of steps
     /// on a source it cannot split.
+    ///
+    /// Every picture here is the same frame, so the stream is all IDR
+    /// pictures (a keyframe interval of one): P pictures of a still frame
+    /// cost next to nothing at any QP, and no target above that is reachable.
+    /// [`a_bitrate_configuration_with_p_pictures_tracks_the_target`] is the
+    /// same check on moving content with P pictures.
     #[test]
     fn a_bitrate_configuration_codes_a_stream_whose_size_tracks_the_target() {
         let (frame, dimensions, limits) = test_frame(64);
@@ -1328,13 +1431,10 @@ mod tests {
         let bits_per_second = (at_qp_26 as u64 * 8) * 30_000 / 1_001;
         let budget = picture_budget_bits(bits_per_second);
 
-        let sizes = coded_sizes(
-            &frame,
-            dimensions,
-            limits,
-            (bits_per_second as u32).to_be_bytes().to_vec(),
-            12,
-        );
+        let intra_only = |bits_per_second: u64| {
+            [(bits_per_second as u32).to_be_bytes(), 1_u32.to_be_bytes()].concat()
+        };
+        let sizes = coded_sizes(&frame, dimensions, limits, intra_only(bits_per_second), 12);
         // The opening picture is coded before the loop has an observation, so
         // the rate it tracks is the steady state after it.
         let settled = &sizes[6..];
@@ -1352,7 +1452,7 @@ mod tests {
             &frame,
             dimensions,
             limits,
-            ((bits_per_second / 2) as u32).to_be_bytes().to_vec(),
+            intra_only(bits_per_second / 2),
             12,
         );
         let half_mean = half[6..].iter().sum::<usize>() / half[6..].len();
@@ -1466,6 +1566,190 @@ mod tests {
                 "declared parameter set {kind} differs from the one the residual writer emits"
             );
         }
+    }
+
+    /// Frame `index` of a moving test sequence: a texture drifting by a
+    /// fractional amount each frame, and a bright square crossing it.
+    fn moving_frame(side: u32, index: u64) -> VideoFrame {
+        let limits = Limits::default();
+        let dimensions = crate::VideoDimensions::new(side, side, &limits).unwrap();
+        let side = side as usize;
+        let t = index as f64;
+        let mut pixels = vec![0_u8; side * side * 4];
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % side) as f64, (i / side) as f64);
+            let (fx, fy) = (x + t * 1.5, y + t * 0.75);
+            let texture = 120.0 + 60.0 * (fx * 0.19).sin() * (fy * 0.15).cos();
+            let (sx, sy) = (4.0 + t * 2.0, 8.0 + t);
+            let inside = x >= sx && x < sx + 12.0 && y >= sy && y < sy + 12.0;
+            let v = if inside { 220.0 } else { texture };
+            let v = v.round() as u8;
+            pixel.copy_from_slice(&[v, v.wrapping_add(25), 255 - v / 2, 255]);
+        }
+        VideoFrame::new(
+            dimensions,
+            PixelFormat::Rgba8,
+            ColorRange::Limited,
+            vec![Plane {
+                data: pixels,
+                stride: side * 4,
+            }],
+            &limits,
+        )
+        .unwrap()
+    }
+
+    /// Encode `frames` through the public factory at `configuration`.
+    fn encode_frames(frames: &[VideoFrame], configuration: Vec<u8>) -> Vec<EncodedSample> {
+        let dimensions = frames[0].dimensions;
+        let mut encoder = native_hevc_video_encoder_factory()
+            .create(
+                &encoder_config(dimensions, configuration),
+                &Limits::default(),
+            )
+            .unwrap();
+        let mut samples = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            samples.extend(
+                block_on(encoder.encode(
+                    FrameIndex(index as u64),
+                    FrameSource::Cpu(crate::CpuFrameSource {
+                        frame,
+                        orientation: crate::Orientation::TopLeft,
+                    }),
+                ))
+                .unwrap(),
+            );
+        }
+        samples
+    }
+
+    #[test]
+    fn a_keyframe_interval_codes_p_pictures_between_idr_pictures() {
+        let frames: Vec<VideoFrame> = (0..10).map(|i| moving_frame(64, i)).collect();
+        let samples = encode_frames(&frames, vec![26, 0, 0, 0, 4]);
+        let sync: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].is_sync).collect();
+        assert_eq!(sync, [0, 4, 8], "an IDR picture every four pictures");
+        for (index, sample) in samples.iter().enumerate() {
+            let expected = if index % 4 == 0 {
+                SampleDependency::INDEPENDENT
+            } else {
+                SampleDependency::DEPENDENT
+            };
+            assert_eq!(sample.dependency, expected, "picture {index}");
+            assert_eq!(sample.pts, sample.dts, "P pictures are not reordered");
+        }
+        let (key, p): (Vec<_>, Vec<_>) = samples.iter().partition(|s| s.is_sync);
+        let mean = |s: &[&EncodedSample]| s.iter().map(|s| s.data.len()).sum::<usize>() / s.len();
+        assert!(
+            mean(&p) * 2 < mean(&key),
+            "P pictures should cost well under an IDR picture: {} vs {} bytes",
+            mean(&p),
+            mean(&key)
+        );
+
+        // An interval of one keeps every picture an IDR picture.
+        let intra = encode_frames(&frames[..3], vec![26, 0, 0, 0, 1]);
+        assert!(intra.iter().all(|s| s.is_sync));
+        // The one-byte form defaults to one second, so P pictures follow.
+        let default = encode_frames(&frames[..3], vec![26]);
+        assert_eq!(
+            default.iter().map(|s| s.is_sync).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        // Lossless PCM stays all IDR.
+        let pcm = encode_frames(&frames[..3], Vec::new());
+        assert!(pcm.iter().all(|s| s.is_sync));
+    }
+
+    #[test]
+    fn a_stream_with_p_pictures_decodes_through_the_crates_own_decoder() {
+        let frames: Vec<VideoFrame> = (0..9).map(|i| moving_frame(64, i)).collect();
+        for configuration in [
+            vec![30, 0, 0, 0, 4],
+            [300_000_u32.to_be_bytes(), 4_u32.to_be_bytes()].concat(),
+        ] {
+            let mut encoder = native_hevc_video_encoder_factory()
+                .create(
+                    &encoder_config(frames[0].dimensions, configuration.clone()),
+                    &Limits::default(),
+                )
+                .unwrap();
+            let mut samples = Vec::new();
+            for (index, frame) in frames.iter().enumerate() {
+                let sample = block_on(encoder.encode(
+                    FrameIndex(index as u64),
+                    FrameSource::Cpu(crate::CpuFrameSource {
+                        frame,
+                        orientation: crate::Orientation::TopLeft,
+                    }),
+                ))
+                .unwrap()
+                .remove(0);
+                samples.push(EncodedVideoSample {
+                    presentation_index: FrameIndex(index as u64),
+                    random_access: sample.is_sync,
+                    data: sample.data,
+                });
+            }
+            let mut reader = ExactFrameReader::new(
+                &native_hevc_video_decoder_factory(),
+                VideoDecoderConfig {
+                    codec: Codec::Hevc,
+                    profile: CodecProfile::HevcMain,
+                    coded_dimensions: frames[0].dimensions,
+                    output_format: PixelFormat::Rgba8,
+                    color_range: ColorRange::Limited,
+                    hardware: HardwarePreference::Avoid,
+                    configuration: encoder.config().decoder_config.clone(),
+                },
+                samples,
+                Limits::default(),
+            )
+            .unwrap();
+            // Every picture, in order, then one in the middle of an interval
+            // again, which the reader has to reach from its IDR picture.
+            for index in (0..frames.len()).chain([6]) {
+                let decoded = reader
+                    .get(FrameIndex(index as u64), &crate::CancellationToken::new())
+                    .unwrap();
+                let psnr = frame_psnr_db(&frames[index], &decoded);
+                assert!(
+                    psnr > 28.0,
+                    "{configuration:?}: picture {index} decoded at {psnr:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bitrate_configuration_with_p_pictures_tracks_the_target() {
+        // The target is what the fixed-QP stream spends at QP 30 over the
+        // same pictures and interval, so it is reachable by construction.
+        let frames: Vec<VideoFrame> = (0..30).map(|i| moving_frame(64, i)).collect();
+        let interval = 10_u32;
+        let fixed = encode_frames(&frames, [&[30][..], &interval.to_be_bytes()].concat());
+        let mean_bits = fixed.iter().map(|s| s.data.len() as u64 * 8).sum::<u64>() / 30;
+        let bits_per_second = (mean_bits * 30_000 / 1_001) as u32;
+        let samples = encode_frames(
+            &frames,
+            [bits_per_second.to_be_bytes(), interval.to_be_bytes()].concat(),
+        );
+        // The first interval is the loop finding its feet; judge the rest.
+        let settled = &samples[10..];
+        let spent = settled.iter().map(|s| s.data.len() as u64 * 8).sum::<u64>();
+        let ratio = spent as f64 / (picture_budget_bits(u64::from(bits_per_second)) * 20) as f64;
+        let sizes: Vec<usize> = samples.iter().map(|s| s.data.len()).collect();
+        assert!(
+            (0.7..=1.3).contains(&ratio),
+            "the stream settled at {ratio:.3}x its budget, from {sizes:?}"
+        );
+        let key = samples[20].data.len();
+        let p = samples[21..30].iter().map(|s| s.data.len()).sum::<usize>() / 9;
+        assert!(
+            key > 2 * p,
+            "the IDR picture gets the larger share: {key} vs {p}"
+        );
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
