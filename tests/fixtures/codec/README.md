@@ -128,8 +128,10 @@ Xing/Info frame kept as the track's first packet and no edit list or
 `CodecDelay`, so only that frame's LAME tag times them (#789). Each
 `*_trimmed.mp4` is FFmpeg's ordinary remux of the same `.mp3`, which drops the
 Info frame and writes an edit list, and is what the Info-frame track must
-present sample for sample. `tools/mp3_reference/make_info_frame_fixtures.py`
-writes all four.
+present sample for sample. `mp3_lame_info_22k_cued.mkv` is
+`mp3_lame_info_22k.mkv`'s MP3 packets with a VP8 video track and `Cues` added,
+which `WebmCuedIndex` indexes span by span (#792).
+`tools/mp3_reference/make_info_frame_fixtures.py` writes all five.
 
 `mp3_reference.bin` is FFmpeg's decode of three 512-frame windows of each
 one's trimmed presentation timeline - the first, one starting at half its

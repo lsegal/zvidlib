@@ -26,7 +26,7 @@ use crate::io::ByteSource;
 use crate::media::Codec;
 use crate::opus::OPUS_SAMPLE_RATE;
 use crate::timeline::SampleRange;
-use crate::track::{Track, read_exact, scale_time};
+use crate::track::{Track, mp3_info_frame_timing, read_exact, scale_time};
 use crate::webm_demux::{
     Clock, Header, RawCue, Scan, TrackEntry, TrackMedia, Visit, WebmAudioTrim, WebmDemuxerOptions,
     WebmSkippedTrack, audio_timing, build_track, cued_blocks, parse_cues, parse_ebml_header,
@@ -66,6 +66,9 @@ pub struct WebmCuedIndex {
     clock: Clock,
     /// Each audio track's declared `CodecDelay`.
     codec_delays: Vec<(u32, Option<u64>)>,
+    /// The presentation time of each MP3 track's first block, when that block
+    /// is an Info frame with a LAME tag ([`Track::mp3_info_frame`]).
+    mp3_first_pts: Vec<(u32, i64)>,
     options: WebmDemuxerOptions,
 }
 
@@ -260,7 +263,7 @@ impl WebmCuedIndex {
             tracks.push(track);
             templates.push(entry);
         }
-        Ok(Some(Self {
+        let mut index = Self {
             doc_type,
             duration_seconds: info
                 .duration
@@ -275,8 +278,52 @@ impl WebmCuedIndex {
             raw_cues,
             clock,
             codec_delays,
+            mp3_first_pts: Vec::new(),
             options,
-        }))
+        };
+        index.read_mp3_info_frames(source).await?;
+        Ok(Some(index))
+    }
+
+    /// Reads the first block of each MP3 track that declares no `CodecDelay`,
+    /// which may be the encoder's Info frame, whose LAME tag then times the
+    /// track as it does for [`crate::WebmDemuxer`]. Indexes the first span to
+    /// find those blocks, and only when the file has such a track.
+    async fn read_mp3_info_frames<S: ByteSource + ?Sized>(&mut self, source: &S) -> Result<()> {
+        let candidates: Vec<u32> = self
+            .tracks
+            .iter()
+            .filter(|track| {
+                track.kind == TrackKind::Audio
+                    && track.codec == Codec::Mp3
+                    && self.codec_delay_ns(track.id).is_none()
+            })
+            .map(|track| track.id)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let first = self.index_span(source, 0).await?;
+        for id in candidates {
+            let Some(part) = first.track(id) else {
+                continue;
+            };
+            let Some(info) = part.read_mp3_info_frame(source).await? else {
+                continue;
+            };
+            if let Some(track) = self.tracks.iter_mut().find(|track| track.id == id) {
+                track.mp3_info_frame = Some(info);
+            }
+            self.mp3_first_pts.push((id, part.samples[0].pts));
+        }
+        Ok(())
+    }
+
+    fn codec_delay_ns(&self, track_id: u32) -> Option<u64> {
+        self.codec_delays
+            .iter()
+            .find(|(id, _)| *id == track_id)
+            .and_then(|&(_, delay)| delay)
     }
 
     /// How many spans the video track's cue points divide the file into.
@@ -310,7 +357,12 @@ impl WebmCuedIndex {
     /// [`crate::WebmDemuxer::audio_timing`] gives it: `CodecDelay` (or an Opus
     /// track's pre-skip) is the priming, and the `DiscardPadding` of the
     /// track's last block, in `last_span` when it is the file's last span, the
-    /// end padding. Without the last span the padding is zero.
+    /// end padding. Without the last span that padding is zero.
+    ///
+    /// An MP3 track that declares neither, and whose first block is an Info
+    /// frame with a LAME tag ([`Track::mp3_info_frame`]), is trimmed by that
+    /// tag's priming and padding whether or not `last_span` is given; with it,
+    /// the tag is also checked against the track's length.
     pub fn audio_timing(
         &self,
         track_id: u32,
@@ -321,15 +373,21 @@ impl WebmCuedIndex {
             .iter()
             .find(|track| track.id == track_id && track.kind == TrackKind::Audio)
             .ok_or_else(|| invalid("no such WebM audio track"))?;
-        let codec_delay_ns = self
-            .codec_delays
-            .iter()
-            .find(|(id, _)| *id == track_id)
-            .and_then(|&(_, delay)| delay);
+        let codec_delay_ns = self.codec_delay_ns(track_id);
+        let last_span = last_span.filter(|span| span.is_last);
         let discard_padding_ns = last_span
-            .filter(|span| span.is_last)
             .and_then(|span| span.audio_trims.iter().find(|trim| trim.track == track_id))
             .map_or(0, |trim| trim.discard_padding_ns);
+        if codec_delay_ns.is_none()
+            && discard_padding_ns == 0
+            && let Some(info) = track.mp3_info_frame
+        {
+            let decoded_length = match last_span {
+                Some(span) => self.mp3_decoded_length(span, track, info)?,
+                None => None,
+            };
+            return mp3_info_frame_timing(info, decoded_length.unwrap_or(u64::MAX));
+        }
         audio_timing(
             track,
             &WebmAudioTrim {
@@ -338,6 +396,32 @@ impl WebmCuedIndex {
                 discard_padding_ns,
             },
         )
+    }
+
+    /// How many samples the Info-frame MP3 track `track` decodes to, from the
+    /// time of its last block in the last span `span` and that block's frame
+    /// length. `None` when the span holds none of its blocks.
+    fn mp3_decoded_length(
+        &self,
+        span: &WebmCueSpan,
+        track: &Track,
+        info: crate::Mp3InfoFrame,
+    ) -> Result<Option<u64>> {
+        let first_pts = self
+            .mp3_first_pts
+            .iter()
+            .find(|(id, _)| *id == track.id)
+            .map(|&(_, pts)| pts);
+        let last = span
+            .track(track.id)
+            .and_then(|part| part.samples.iter().map(|sample| sample.pts).max());
+        let (Some(first_pts), Some(last)) = (first_pts, last) else {
+            return Ok(None);
+        };
+        let ticks = u64::try_from(last - first_pts)
+            .map_err(|_| malformed("a WebM audio block precedes the track's first"))?;
+        let start = scale_time(ticks, track.timescale, track.audio_sample_rate()?)?;
+        Ok(Some(start.saturating_add(u64::from(info.frame_samples))))
     }
 
     /// The decoded interval of each of `span`'s packets of the Opus track
@@ -504,7 +588,7 @@ impl WebmCuedIndex {
                 continue;
             };
             let cued = cued_blocks(&track, entry.number, &self.raw_cues);
-            let (track, trim) = build_track(
+            let (mut track, trim) = build_track(
                 track_id(entry.number)?,
                 track,
                 &cued,
@@ -512,6 +596,11 @@ impl WebmCuedIndex {
                 self.clock,
                 &self.options,
             )?;
+            track.mp3_info_frame = self
+                .tracks
+                .iter()
+                .find(|indexed| indexed.id == track.id)
+                .and_then(|indexed| indexed.mp3_info_frame);
             tracks.push(track);
             audio_trims.extend(trim);
         }
@@ -881,6 +970,93 @@ mod tests {
         );
         let whole = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
         assert!(whole.cues.is_empty());
+    }
+
+    /// `mp3_lame_info_22k.mkv`'s MP3 track, whose first block is the
+    /// encoder's Info frame and which declares no `CodecDelay` or
+    /// `DiscardPadding`, with a cued VP8 track added.
+    const CUED_INFO_FRAME_MP3: &[u8] =
+        include_bytes!("../../../tests/fixtures/codec/mp3_lame_info_22k_cued.mkv");
+
+    fn open_info_frame_mp3() -> (
+        WebmDemuxer,
+        WebmCuedIndex,
+        MemorySource,
+        u32,
+        Vec<WebmCueSpan>,
+    ) {
+        let (whole, cued, source) = open(CUED_INFO_FRAME_MP3);
+        let audio = whole
+            .tracks
+            .iter()
+            .find(|track| track.codec == Codec::Mp3)
+            .unwrap()
+            .id;
+        let spans = (0..cued.span_count())
+            .map(|span| block_on(cued.index_span(&source, span)).unwrap())
+            .collect();
+        (whole, cued, source, audio, spans)
+    }
+
+    /// Issue #792: an MP3 track timed by its Info frame's LAME tag gets the
+    /// same timing through the cued index as through the whole file's.
+    #[test]
+    fn an_info_frame_mp3_track_is_timed_by_its_lame_tag() {
+        let (whole, cued, _, audio, spans) = open_info_frame_mp3();
+        assert!(cued.span_count() > 1);
+        let info = whole.track(audio).unwrap().mp3_info_frame;
+        assert!(info.is_some());
+        assert_eq!(
+            cued.tracks
+                .iter()
+                .find(|track| track.id == audio)
+                .unwrap()
+                .mp3_info_frame,
+            info
+        );
+        let samples: Vec<_> = spans
+            .iter()
+            .flat_map(|span| span.track(audio).unwrap().samples.iter().cloned())
+            .collect();
+        assert_eq!(samples, whole.track(audio).unwrap().samples);
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.track(audio).unwrap().mp3_info_frame == info)
+        );
+        let timing = whole.audio_timing(audio).unwrap();
+        assert_eq!(
+            (timing.priming, timing.padding),
+            (576 + 576 + 529, info.unwrap().padding())
+        );
+        assert_eq!(cued.audio_timing(audio, spans.last()).unwrap(), timing);
+        // The tag gives the padding before the last span is indexed.
+        assert_eq!(cued.audio_timing(audio, None).unwrap(), timing);
+        assert_eq!(cued.audio_timing(audio, spans.first()).unwrap(), timing);
+    }
+
+    /// An MP3 track's own `CodecDelay` or `DiscardPadding` times it rather
+    /// than an Info frame's LAME tag, as the whole file's index does.
+    #[test]
+    fn declared_mp3_trims_keep_their_timing() {
+        let (_, mut cued, _, audio, mut spans) = open_info_frame_mp3();
+        let last = spans.last_mut().unwrap();
+        last.audio_trims.retain(|trim| trim.track != audio);
+        last.audio_trims.push(WebmAudioTrim {
+            track: audio,
+            codec_delay_ns: None,
+            discard_padding_ns: 10_000_000,
+        });
+        let timing = cued.audio_timing(audio, spans.last()).unwrap();
+        assert_eq!((timing.priming, timing.padding), (0, 221));
+
+        for (id, delay) in &mut cued.codec_delays {
+            if *id == audio {
+                *delay = Some(1_000_000);
+            }
+        }
+        let timing = cued.audio_timing(audio, spans.first()).unwrap();
+        assert_eq!((timing.priming, timing.padding), (22, 0));
     }
 
     #[test]

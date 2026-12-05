@@ -455,3 +455,78 @@ fn opening_a_long_cued_webm_takes_as_few_reads_as_a_short_one() {
         source.reads()
     );
 }
+
+/// Issue #792: a cued Matroska whose MP3 track keeps the encoder's Info frame
+/// as its first block, and declares no `CodecDelay` or `DiscardPadding`, plays
+/// exactly the PCM LAME encoded: the Info frame's LAME tag trims its priming
+/// and end padding, as FFmpeg's edit-list remux of the same `.mp3` does.
+#[cfg(feature = "mp3-decoder")]
+#[test]
+fn plays_an_info_frame_mp3_track_of_a_cued_matroska_as_the_source_pcm() {
+    use zvidlib::io::MemorySource;
+    use zvidlib::{AudioSampleReader, CancellationToken, NativeMp3Decoder};
+
+    /// The frames of PCM LAME encoded, at 22.05 kHz mono.
+    const SOURCE_LENGTH: u64 = 20_000;
+    let bytes = include_bytes!("fixtures/codec/mp3_lame_info_22k_cued.mkv");
+    let output = Output::default();
+    let mut player = OnDemandPlayer::with_output(
+        SuspendingSource::new(bytes.to_vec()),
+        OnDemandOptions::default(),
+        opener(&output),
+    )
+    .unwrap();
+    player.play().unwrap();
+    let mut finished = false;
+    for _ in 0..200 {
+        *output.clock.lock().unwrap() += 500;
+        if player.present().unwrap().finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "playback never reached the end");
+    let mut played = vec![f32::NAN; SOURCE_LENGTH as usize];
+    for (range, samples) in output.scheduled.lock().unwrap().iter() {
+        assert_eq!(range.len() as usize, samples.len());
+        for (position, &sample) in (range.start..range.end).zip(samples) {
+            if let Some(slot) = played.get_mut(position as usize) {
+                *slot = sample;
+            }
+        }
+    }
+
+    let limits = Limits::default();
+    let trimmed =
+        MemorySource::new(include_bytes!("fixtures/codec/mp3_lame_info_22k_trimmed.mp4").to_vec());
+    let (track, timing) =
+        block_on(zvidlib::container::open_audio_track(&trimmed, 0, &limits)).unwrap();
+    let packets = block_on(track.to_encoded_audio_samples(&trimmed, &limits)).unwrap();
+    let mut reader = AudioSampleReader::new(
+        NativeMp3Decoder::for_track(&track, limits).unwrap(),
+        packets,
+        track.audio_sample_rate().unwrap(),
+        track.channels.unwrap(),
+        timing,
+        track.mp3_preroll_packets(),
+        limits,
+    )
+    .unwrap();
+    assert_eq!(reader.presentation_length(), SOURCE_LENGTH);
+    let expected = reader
+        .get_range(
+            SampleRange::new(0, SOURCE_LENGTH).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .samples;
+    assert!(
+        played == expected,
+        "the played PCM differs from the source's"
+    );
+    // The audio ends the presentation, without its end padding.
+    assert_eq!(
+        (player.duration().as_secs_f64() * 22_050.0).round() as u64,
+        SOURCE_LENGTH
+    );
+}

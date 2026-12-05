@@ -9,6 +9,10 @@ drops the Info frame and writes an edit list - is what the Info-frame track
 has to present sample for sample. That remux is always MP4: FFmpeg's Matroska
 muxer writes no CodecDelay for a remuxed `.mp3`.
 
+`mp3_lame_info_22k_cued.mkv` is the Matroska fixture's MP3 track, packet for
+packet, with a VP8 video track and `Cues` added, which `WebmCuedIndex` indexes
+span by span (#792).
+
 FFmpeg's mp3 demuxer always drops an Info frame, so this renames the frame's
 `Info` tag before the remux, which makes FFmpeg copy the frame as audio, and
 restores it in the output, where the packet's bytes are stored verbatim.
@@ -74,10 +78,33 @@ def make(work, name, rate, channels, frames, bitrate, info_ext, trimmed_ext):
         os.path.join(OUTPUT, f"{name}_trimmed.{trimmed_ext}"))
 
 
+def make_cued(work, name):
+    """Adds a cued VP8 track, a key frame every 0.3 s and a Cluster every
+    0.25 s, to the Matroska fixture `name`, keeping its MP3 packets."""
+    data = open(os.path.join(OUTPUT, f"{name}.mkv"), "rb").read()
+    if data.count(b"Info") != 1 or data.find(RENAMED) >= 0:
+        raise SystemExit(f"{name}.mkv: no unique Info tag to rename")
+    hidden = os.path.join(work, f"{name}_hidden.mkv")
+    with open(hidden, "wb") as out:
+        out.write(data.replace(b"Info", RENAMED))
+    cued = os.path.join(work, f"{name}_cued.mkv")
+    run("ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=1",
+        "-i", hidden, "-map", "0:v", "-map", "1:a", "-map_metadata", "-1",
+        "-c:v", "libvpx", "-g", "3", "-b:v", "50k", "-c:a", "copy",
+        "-cluster_time_limit", "250", "-fflags", "+bitexact", cued)
+    muxed = open(cued, "rb").read()
+    if muxed.count(RENAMED) != 1:
+        raise SystemExit(f"{cued}: the renamed Info frame is not stored once")
+    with open(os.path.join(OUTPUT, f"{name}_cued.mkv"), "wb") as out:
+        out.write(muxed.replace(RENAMED, b"Info"))
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         for fixture in FIXTURES:
             make(work, *fixture)
+        make_cued(work, "mp3_lame_info_22k")
 
 
 if __name__ == "__main__":
