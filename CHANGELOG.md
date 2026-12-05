@@ -4,6 +4,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - zvidlib can now encode FLAC: `native_flac_audio_encoder_factory` is a pure-Rust lossless encoder (16- or 24-bit, up to eight channels) behind the new `flac-encoder` feature, `Mp4Muxer` writes FLAC tracks as `fLaC` sample entries with a `dfLa` box, and a browser `mp4` output takes `audioCodec: "flac"` (issue #776).
+- FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
 
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).

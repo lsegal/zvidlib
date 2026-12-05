@@ -198,6 +198,11 @@ path = "tests/on_demand_vorbis.rs"
 required-features = ["vorbis-decoder"]
 
 [[test]]
+name = "flac_decode"
+path = "tests/flac_decode.rs"
+required-features = ["flac-decoder"]
+
+[[test]]
 name = "on_demand_playback"
 path = "tests/on_demand_playback.rs"
 required-features = ["hevc-decoder", "vp9-decoder", "vp9-encoder", "opus-encoder"]
@@ -236,7 +241,7 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac-encoder"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
 h264 = ["h264-decoder", "h264-encoder"]
@@ -247,6 +252,8 @@ hevc = ["hevc-decoder", "hevc-encoder"]
 opus = ["opus-decoder", "opus-encoder"]
 vorbis = ["vorbis-decoder", "vorbis-encoder"]
 aac = ["aac-decoder", "aac-encoder"]
+# FLAC decodes only, for now, so its shorthand is its decoder.
+flac = ["flac-decoder", "flac-encoder"]
 # The native codecs, one feature per codec and direction. Each is additive and
 # enables only the crates that direction needs; where one crate implements both
 # directions (VP8, Opus), both features enable it. The containers, the shared
@@ -269,6 +276,7 @@ opus-decoder = ["dep:zvidlib-opus"]
 opus-encoder = ["dep:zvidlib-opus"]
 vorbis-decoder = ["dep:zvidlib-vorbis-decoder"]
 vorbis-encoder = ["dep:zvidlib-vorbis-encoder"]
+flac-decoder = ["dep:zvidlib-flac-decoder"]
 # zvidlib's own pure-Rust FLAC encoder, on every target.
 flac-encoder = ["dep:zvidlib-flac-encoder"]
 # AAC decodes through the platform's decoder (AudioToolbox on macOS, Media
@@ -331,6 +339,8 @@ zvidlib-opus = { workspace = true, optional = true }
 zvidlib-vorbis-syntax = { workspace = true }
 zvidlib-vorbis-decoder = { workspace = true, optional = true }
 zvidlib-vorbis-encoder = { workspace = true, optional = true }
+zvidlib-flac-syntax = { workspace = true }
+zvidlib-flac-decoder = { workspace = true, optional = true }
 zvidlib-flac-encoder = { workspace = true, optional = true }
 zvidlib-aac-encoder = { workspace = true, optional = true }
 zvidlib-container = { workspace = true }

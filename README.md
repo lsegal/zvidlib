@@ -53,14 +53,14 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
-| **FLAC** | Pure Rust (Symphonia) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | Pure Rust | Pure Rust |
+| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | None | Pure Rust |
 
 ### Containers
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
 | **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`) |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis; FLAC (`A_FLAC`, Matroska and WebM) read only |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
@@ -313,6 +313,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | HE-AAC v1 and v2 (`NativeAacDecoder`) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) | **Platform**: AudioToolbox (mono or stereo; v2's mono core decodes to stereo) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) |
 | Opus (`NativeOpusDecoder`) | **Software**: `opus-pure` | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
+| FLAC (`NativeFlacDecoder`) | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
@@ -369,6 +370,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | Opus | `opus-decoder` | `opus-encoder` | `opus` |
 | Vorbis | `vorbis-decoder` | `vorbis-encoder` | `vorbis` |
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |
+| FLAC | `flac-decoder` | `flac-encoder` | `flac` |
 
 - `all` enables every codec feature in the table. The default features are
   `all` and `hardware`.
@@ -379,7 +381,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   host with no backend.
 - Features are additive and mix freely. The containers, the codec traits and
   the configuration records the containers read and write (`OpusHead`,
-  `VorbisConfig`, the AV1, VP9 and HEVC syntax) are built in every
+  `VorbisConfig`, `FlacConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
 - The pure-Rust H.264 decoder decodes frame-coded streams only: an interlaced

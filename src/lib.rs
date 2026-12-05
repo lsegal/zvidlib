@@ -32,6 +32,7 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod flac;
 pub mod output;
 pub mod playback;
 pub mod previews;
@@ -218,6 +219,16 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
+#[cfg(feature = "flac-decoder")]
+#[doc(no_inline)]
+pub use flac::NativeFlacDecoder;
+#[cfg(feature = "flac-encoder")]
+#[doc(no_inline)]
+pub use flac::native_flac_audio_encoder_factory;
+#[doc(no_inline)]
+pub use flac::{
+    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
+};
 #[doc(no_inline)]
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
@@ -285,9 +296,6 @@ pub use vp8::bench as vp8_encoder_bench;
 pub use zvidlib_av1::forward_transform;
 #[doc(no_inline)]
 pub use zvidlib_core::SimdIsa;
-#[cfg(feature = "flac-encoder")]
-#[doc(inline)]
-pub use zvidlib_flac_encoder::native_flac_audio_encoder_factory;
 
 /// Per-stage access to the native VP8 decoder for the criterion benchmark
 /// suite.
