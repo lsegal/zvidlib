@@ -6,6 +6,27 @@ All notable changes to zvidlib will be documented in this file.
 - Browser builds decode FLAC audio through WebCodecs (`AudioDecoder` with `codec: "flac"`) when the browser supports it, falling back to the pure-Rust FLAC decoder otherwise, in `AudioStream` reads and on-demand playback (issue #777).
 - FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
 
+## 0.5.807 - 2026-12-05
+
+## 0.5.806 - 2026-12-05
+
+## 0.5.805 - 2026-12-05
+
+## 0.5.804 - 2026-12-05
+- FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
+- The pure-Rust H.264 decoder now decodes interlaced streams, field pictures (PAFF) and MBAFF frames alike, so broadcast captures, AVCHD camcorder files and TV recordings play with `HardwarePreference::Avoid`, on Linux without NVDEC, and in the WebAssembly fallback; interlaced pictures come out as woven frames matching FFmpeg's and the hardware backends' (issue #774).
+
+## 0.5.803 - 2026-12-05
+- The pure-Rust HEVC encoder now codes P pictures with motion-compensated inter prediction (skip, merge and AMVP prediction units over 2Nx2N, 2NxN and Nx2N partitions, quarter-sample motion), with an IDR picture every keyframe interval: one second by default, or set with four big-endian bytes after the QP byte or the bitrate. At the same QP, moving content codes two and a half to five times smaller, and target-bitrate rate control splits each interval's budget between I and P pictures. An interval of one keeps the previous all-IDR output, and lossless PCM output is unchanged (issue #772).
+
+## 0.5.802 - 2026-12-05
+
+## 0.5.801 - 2026-12-05
+
+## 0.5.800 - 2026-12-05
+
+## 0.5.799 - 2026-12-05
+
 ## 0.5.798 - 2026-12-05
 
 ## 0.5.797 - 2026-12-05

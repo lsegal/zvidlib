@@ -56,6 +56,12 @@ pub(crate) struct SliceHeader {
     pub(crate) slice_type: SliceType,
     pub(crate) pps_id: u32,
     pub(crate) frame_num: u32,
+    /// `field_pic_flag`: the slice belongs to a field picture.
+    pub(crate) field_pic: bool,
+    /// `bottom_field_flag`: that field is the bottom one.
+    pub(crate) bottom_field: bool,
+    /// `MbaffFrameFlag`: a frame of adaptive frame/field macroblock pairs.
+    pub(crate) mbaff: bool,
     pub(crate) idr_pic_id: u32,
     pub(crate) poc_lsb: u32,
     pub(crate) delta_poc_bottom: i32,
@@ -120,6 +126,15 @@ impl SliceHeader {
         };
         let pps_id = r.ue_max(255, "pic_parameter_set_id")?;
         let frame_num = r.u(sps.log2_max_frame_num)?;
+        let mut field_pic = false;
+        let mut bottom_field = false;
+        if !sps.frame_mbs_only {
+            field_pic = r.flag()?;
+            if field_pic {
+                bottom_field = r.flag()?;
+            }
+        }
+        let mbaff = sps.mbaff && !field_pic;
         let idr = nal_unit_type == 5;
         let idr_pic_id = if idr {
             r.ue_max(65535, "idr_pic_id")?
@@ -131,13 +146,13 @@ impl SliceHeader {
         let mut delta_poc = [0; 2];
         if sps.poc_type == 0 {
             poc_lsb = r.u(sps.log2_max_poc_lsb)?;
-            if pps.bottom_field_pic_order_in_frame_present {
+            if pps.bottom_field_pic_order_in_frame_present && !field_pic {
                 delta_poc_bottom = r.se()?;
             }
         }
         if sps.poc_type == 1 && !sps.delta_pic_order_always_zero {
             delta_poc[0] = r.se()?;
-            if pps.bottom_field_pic_order_in_frame_present {
+            if pps.bottom_field_pic_order_in_frame_present && !field_pic {
                 delta_poc[1] = r.se()?;
             }
         }
@@ -162,10 +177,12 @@ impl SliceHeader {
             SliceType::P => num_ref_idx_active[1] = 0,
             SliceType::B => {}
         }
-        // In frame coding (the only coding supported) each list holds at most
-        // 16 references.
-        if num_ref_idx_active.iter().any(|&n| n > 16) {
-            return Err(malformed("more than 16 active references in a frame"));
+        // A frame's lists hold at most 16 references, a field's 32.
+        let max_refs = if field_pic { 32 } else { 16 };
+        if num_ref_idx_active.iter().any(|&n| n > max_refs) {
+            return Err(malformed(format!(
+                "more than {max_refs} active references in a picture"
+            )));
         }
         let mut ref_list_modification = [Vec::new(), Vec::new()];
         for list in 0..2 {
@@ -251,6 +268,9 @@ impl SliceHeader {
             slice_type,
             pps_id,
             frame_num,
+            field_pic,
+            bottom_field,
+            mbaff,
             idr_pic_id,
             poc_lsb,
             delta_poc_bottom,
