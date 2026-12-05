@@ -103,7 +103,7 @@ pub struct WebmDemuxer {
     /// `CodecPrivate` wrapped in an `av1C` box, and an A_OPUS track's is its
     /// `OpusHead` rewritten as a `dOps` box, as an MP4 track's are, and a
     /// V_MPEG4/ISO/AVC track's is its `CodecPrivate` wrapped in an `avcC`
-    /// box. A V_VP9
+    /// box and a V_MPEGH/ISO/HEVC track's in an `hvcC` box. A V_VP9
     /// track's is the `vpcC` box its `CodecPrivate` describes (see
     /// [`crate::Vp9CodecConfig`]), a V_VP8 track has none, and an A_VORBIS
     /// track's is its Xiph-laced `CodecPrivate`.
@@ -1097,6 +1097,7 @@ fn video_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "V_AV1" => Some(Codec::Av1),
         "V_MPEG4/ISO/AVC" => Some(Codec::H264),
+        "V_MPEGH/ISO/HEVC" => Some(Codec::Hevc),
         "V_VP8" => Some(Codec::Vp8),
         "V_VP9" => Some(Codec::Vp9),
         _ => None,
@@ -1152,6 +1153,22 @@ fn decoder_config(
             let mut config = Vec::with_capacity(size as usize);
             config.extend_from_slice(&size.to_be_bytes());
             config.extend_from_slice(b"avcC");
+            config.extend_from_slice(record);
+            Ok(config)
+        }
+        // An HEVC track's `CodecPrivate` is the
+        // `HEVCDecoderConfigurationRecord` an MP4 `hvcC` box holds, and its
+        // blocks are the same length-prefixed NAL units an MP4 sample is.
+        Codec::Hevc => {
+            let record = codec_private.ok_or_else(|| {
+                malformed("V_MPEGH/ISO/HEVC track has no CodecPrivate hvcC record")
+            })?;
+            validate_hevc_record(record)?;
+            let size = u32::try_from(record.len() + 8)
+                .map_err(|_| limit("V_MPEGH/ISO/HEVC CodecPrivate is too large"))?;
+            let mut config = Vec::with_capacity(size as usize);
+            config.extend_from_slice(&size.to_be_bytes());
+            config.extend_from_slice(b"hvcC");
             config.extend_from_slice(record);
             Ok(config)
         }
@@ -1504,10 +1521,50 @@ pub(crate) fn build_track(
     Ok((track, trim))
 }
 
+/// Checks that a V_MPEGH/ISO/HEVC `CodecPrivate` is a version 1
+/// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 8.3.3.1): its 23-byte
+/// header, a NAL unit length size of 1, 2 or 4 bytes, and parameter-set
+/// arrays that fit inside the record.
+fn validate_hevc_record(record: &[u8]) -> Result<()> {
+    let invalid = |reason: &str| {
+        malformed(format!(
+            "V_MPEGH/ISO/HEVC CodecPrivate is not an HEVCDecoderConfigurationRecord: {reason}"
+        ))
+    };
+    if record.len() < 23 {
+        return Err(invalid("it is shorter than the 23-byte header"));
+    }
+    if record[0] != 1 {
+        return Err(invalid("its configurationVersion is not 1"));
+    }
+    if record[21] & 0b11 == 2 {
+        return Err(invalid("its NAL unit length size is 3 bytes"));
+    }
+    let mut position = 23;
+    for _ in 0..record[22] {
+        let header = record
+            .get(position..position + 3)
+            .ok_or_else(|| invalid("a parameter-set array is truncated"))?;
+        let count = u16::from_be_bytes([header[1], header[2]]);
+        position += 3;
+        for _ in 0..count {
+            let length = record
+                .get(position..position + 2)
+                .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+                .ok_or_else(|| invalid("a parameter set is truncated"))?;
+            position += 2 + length;
+            if position > record.len() {
+                return Err(invalid("a parameter set is truncated"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a `codec` stream may store frames out of presentation order, so
 /// its blocks' timestamps are not its decode timestamps.
 fn reorders_frames(codec: Codec) -> bool {
-    matches!(codec, Codec::H264)
+    matches!(codec, Codec::H264 | Codec::Hevc)
 }
 
 /// Decode timestamps for blocks stored in decode order with presentation
@@ -2188,11 +2245,39 @@ mod tests {
         record
     }
 
+    /// A minimal HEVCDecoderConfigurationRecord: Main profile, level 3.1,
+    /// 4-byte NAL unit lengths, and one VPS, SPS and PPS array.
+    fn hvcc_record() -> Vec<u8> {
+        let mut record = vec![
+            1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 93, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0,
+            0x0f, 3,
+        ];
+        for (nal_type, payload) in [
+            (32_u8, &[0x40, 0x01, 0x0c, 0x01][..]),
+            (33, &[0x42, 0x01, 0x01, 0x01, 0x60]),
+            (34, &[0x44, 0x01, 0xc1, 0x72]),
+        ] {
+            record.push(0x80 | nal_type);
+            record.extend_from_slice(&1_u16.to_be_bytes());
+            record.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+            record.extend_from_slice(payload);
+        }
+        record
+    }
+
     fn h264_entry(codec_private: Option<&[u8]>) -> Vec<u8> {
+        reordered_video_entry("V_MPEG4/ISO/AVC", codec_private)
+    }
+
+    fn hevc_entry(codec_private: Option<&[u8]>) -> Vec<u8> {
+        reordered_video_entry("V_MPEGH/ISO/HEVC", codec_private)
+    }
+
+    fn reordered_video_entry(codec_id: &str, codec_private: Option<&[u8]>) -> Vec<u8> {
         let mut entry = Vec::new();
         write_uint(&mut entry, ebml::TRACK_NUMBER, 1);
         write_uint(&mut entry, ebml::TRACK_TYPE, 1);
-        write_string(&mut entry, ebml::CODEC_ID, "V_MPEG4/ISO/AVC");
+        write_string(&mut entry, ebml::CODEC_ID, codec_id);
         if let Some(private) = codec_private {
             write_element(&mut entry, ebml::CODEC_PRIVATE, private);
         }
@@ -2214,8 +2299,52 @@ mod tests {
         sample
     }
 
+    /// A length-prefixed IDR_W_RADL or TRAIL_R slice NAL unit, distinct per
+    /// frame.
+    fn hevc_sample(index: u8, idr: bool) -> Vec<u8> {
+        let nal = [
+            if idr { 19 << 1 } else { 1 << 1 },
+            0x01,
+            0xaf,
+            index,
+            index ^ 0x5a,
+        ];
+        let mut sample = u32::try_from(nal.len()).unwrap().to_be_bytes().to_vec();
+        sample.extend_from_slice(&nal);
+        sample
+    }
+
     #[test]
     fn h264_tracks_demux_like_the_same_stream_in_mp4() {
+        assert_reordered_track_matches_mp4(
+            Codec::H264,
+            b"avcC",
+            &avcc_record(),
+            h264_entry,
+            avc_sample,
+        );
+    }
+
+    #[test]
+    fn hevc_tracks_demux_like_the_same_stream_in_mp4() {
+        assert_reordered_track_matches_mp4(
+            Codec::Hevc,
+            b"hvcC",
+            &hvcc_record(),
+            hevc_entry,
+            hevc_sample,
+        );
+    }
+
+    /// Muxes two IBBP groups of `codec` into MP4 and builds the same stream
+    /// as a Matroska file, then checks both index alike.
+    fn assert_reordered_track_matches_mp4(
+        codec: Codec,
+        box_type: &[u8; 4],
+        record: &[u8],
+        entry: fn(Option<&[u8]>) -> Vec<u8>,
+        sample_data: fn(u8, bool) -> Vec<u8>,
+    ) {
         use crate::io::MemorySink;
         use crate::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
         use crate::{EncodedSample, EncoderConfig, Mp4Demuxer, Mp4DemuxerOptions};
@@ -2232,7 +2361,7 @@ mod tests {
                 .map(|(index, &frame)| {
                     let sync = index == 0 || index == 4;
                     EncodedSample {
-                        data: avc_sample(index as u8, sync),
+                        data: sample_data(index as u8, sync),
                         dts: index as i64 * 33,
                         pts: presentation_start + frame * 33,
                         duration: 33,
@@ -2247,19 +2376,19 @@ mod tests {
                 .collect();
 
             let mp4 = block_on(async {
-                let mut avcc = u32::try_from(avcc_record().len() + 8)
+                let mut config = u32::try_from(record.len() + 8)
                     .unwrap()
                     .to_be_bytes()
                     .to_vec();
-                avcc.extend_from_slice(b"avcC");
-                avcc.extend_from_slice(&avcc_record());
+                config.extend_from_slice(box_type);
+                config.extend_from_slice(record);
                 let mut muxer = Mp4Muxer::new(
                     MemorySink::new(),
                     vec![Mp4TrackConfig {
                         encoder: EncoderConfig {
-                            codec: Codec::H264,
+                            codec,
                             timescale: 1_000,
-                            decoder_config: avcc,
+                            decoder_config: config,
                         },
                         format: Mp4TrackFormat::Video(VideoDimensions {
                             width: 640,
@@ -2286,7 +2415,7 @@ mod tests {
                 "matroska",
                 &[
                     info(None, None),
-                    tracks(&[h264_entry(Some(&avcc_record()))]),
+                    tracks(&[entry(Some(record))]),
                     cluster(0, &blocks, true),
                 ],
                 true,
@@ -2302,7 +2431,7 @@ mod tests {
             ))
             .unwrap();
             let (from_mp4, from_mkv) = (&mp4.tracks[0], &mkv.tracks[0]);
-            assert_eq!(from_mkv.codec, Codec::H264);
+            assert_eq!(from_mkv.codec, codec);
             assert_eq!(from_mkv.kind, from_mp4.kind);
             assert_eq!(from_mkv.timescale, from_mp4.timescale);
             assert_eq!(from_mkv.duration, from_mp4.duration);
@@ -2356,6 +2485,36 @@ mod tests {
             ErrorKind::MalformedMedia
         );
         assert_eq!(open_with(Some(&[1, 0x64])), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn hevc_tracks_require_a_valid_hevc_configuration_record() {
+        let message_for = |private: Option<&[u8]>| {
+            let error = open(file(
+                "matroska",
+                &[info(None, None), tracks(&[hevc_entry(private)])],
+                true,
+            ))
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+            error.to_string()
+        };
+        assert!(message_for(None).contains("has no CodecPrivate hvcC record"));
+        let record = hvcc_record();
+        assert!(message_for(Some(&record[..10])).contains("shorter than the 23-byte header"));
+        let mut version = record.clone();
+        version[0] = 0;
+        assert!(message_for(Some(&version)).contains("configurationVersion is not 1"));
+        let mut length_size = record.clone();
+        length_size[21] = 0xfe;
+        assert!(message_for(Some(&length_size)).contains("NAL unit length size is 3 bytes"));
+        assert!(message_for(Some(&record[..25])).contains("parameter-set array is truncated"));
+        assert!(
+            message_for(Some(&record[..record.len() - 1])).contains("parameter set is truncated")
+        );
+        let mut extra_arrays = record.clone();
+        extra_arrays[22] = 4;
+        assert!(message_for(Some(&extra_arrays)).contains("parameter-set array is truncated"));
     }
 
     #[test]

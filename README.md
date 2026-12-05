@@ -59,7 +59,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
 | **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
