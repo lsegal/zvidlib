@@ -33,6 +33,7 @@ pub use zvidlib_opus as opus;
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
 pub mod flac;
+pub mod mp3;
 pub mod output;
 pub mod playback;
 pub mod previews;
@@ -233,6 +234,11 @@ pub use flac::{
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
 };
+#[cfg(feature = "mp3-decoder")]
+#[doc(no_inline)]
+pub use mp3::NativeMp3Decoder;
+#[doc(no_inline)]
+pub use mp3::{MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets};
 #[doc(no_inline)]
 pub use mp4::{CoverArt, CoverArtFormat};
 #[doc(no_inline)]

@@ -687,6 +687,9 @@ fn parse_stsd(
         b"mp4a" => (Codec::Aac, 28, TrackKind::Audio),
         b"Opus" => (Codec::Opus, 28, TrackKind::Audio),
         b"fLaC" => (Codec::Flac, 28, TrackKind::Audio),
+        // An MP3 sample entry has no configuration box: every frame header
+        // describes itself.
+        b".mp3" => (Codec::Mp3, 28, TrackKind::Audio),
         _ => return Err(unsupported("unsupported MP4 sample entry")),
     };
     if let Some(handler) = track.kind
@@ -705,6 +708,11 @@ fn parse_stsd(
             return Err(unsupported("fractional audio sample rates are unsupported"));
         }
         track.sample_rate = Some(fixed_rate >> 16);
+    }
+    if codec == Codec::Mp3 {
+        track.decoder_config = Vec::new();
+        track.codec = Some(codec);
+        return Ok(());
     }
     let config_kind = match codec {
         Codec::H264 => b"avcC",
@@ -728,6 +736,13 @@ fn parse_stsd(
         .find(|child| &child.kind == config_kind)
         .ok_or_else(|| malformed("codec configuration box is missing"))?;
     track.decoder_config = config.whole.to_vec();
+    // An `mp4a` entry carries any MPEG-4 Systems audio stream, so its `esds`
+    // object type, not the entry, says which codec it is.
+    let codec = if codec == Codec::Aac {
+        esds_audio_codec(&track.decoder_config)?
+    } else {
+        codec
+    };
     track.codec = Some(codec);
     // A sample entry rate of 0 means the rate is above what its 16.16 field
     // holds (88.2 or 96 kHz), so report the AudioSpecificConfig's instead.
@@ -1561,6 +1576,56 @@ pub(crate) fn parse_aac_config(
             "AAC esds does not contain a valid DecoderSpecificInfo descriptor",
         ))
     }
+}
+
+/// The codec an `mp4a` sample entry's `esds` box declares through its
+/// `DecoderConfigDescriptor`'s objectTypeIndication (ISO/IEC 14496-1 7.2.6.6):
+/// AAC for MPEG-4 audio (`0x40`) and the MPEG-2 AAC profiles (`0x66` to
+/// `0x68`), and [`Codec::Mp3`] for MPEG-1 (`0x6B`) and MPEG-2 (`0x69`) audio.
+/// An `esds` whose descriptors cannot be walked to an objectTypeIndication is
+/// read as AAC, as every `esds` was before other object types were known, so
+/// [`parse_aac_config`] still reports what is wrong with it.
+fn esds_audio_codec(esds: &[u8]) -> Result<Codec> {
+    match esds_object_type(esds) {
+        None | Some(0x40 | 0x66..=0x68) => Ok(Codec::Aac),
+        Some(0x69 | 0x6b) => Ok(Codec::Mp3),
+        Some(object_type) => Err(unsupported(format!(
+            "MP4 audio object type 0x{object_type:02X} is unsupported; AAC (0x40, 0x66-0x68) \
+             or MPEG audio (0x69, 0x6B) is required"
+        ))),
+    }
+}
+
+/// The objectTypeIndication of the `DecoderConfigDescriptor` in the
+/// `ES_Descriptor` an `esds` box holds, or `None` when the box is not shaped
+/// that way.
+fn esds_object_type(esds: &[u8]) -> Option<u8> {
+    let payload = esds.get(12..).filter(|_| esds.get(4..8) == Some(b"esds"))?;
+    let (length, header) = descriptor_length(payload.get(1..)?).ok()?;
+    if payload[0] != 0x03 {
+        return None;
+    }
+    let start = 1 + header;
+    let es = payload.get(start..start.checked_add(length)?)?;
+    let flags = *es.get(2)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2; // dependsOn_ES_ID
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*es.get(at)?); // URLlength and URLstring
+    }
+    if flags & 0x20 != 0 {
+        at += 2; // OCR_ES_Id
+    }
+    if *es.get(at)? != 0x04 {
+        return None;
+    }
+    let (length, header) = descriptor_length(es.get(at + 1..)?).ok()?;
+    if length == 0 {
+        return None;
+    }
+    es.get(at + 1 + header).copied()
 }
 
 fn descriptor_length(bytes: &[u8]) -> Result<(usize, usize)> {
@@ -2752,6 +2817,59 @@ mod tests {
                 block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
             assert_eq!(packets.len(), 3);
         }
+    }
+
+    /// An `esds` box whose `DecoderConfigDescriptor` names `object_type`
+    /// and carries no `DecoderSpecificInfo`, as FFmpeg writes for MP3.
+    fn esds_with_object_type(object_type: u8) -> Vec<u8> {
+        let dcd = [object_type, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut es = vec![0, 0, 0, 0x04, dcd.len() as u8];
+        es.extend_from_slice(&dcd);
+        es.extend_from_slice(&[0x06, 1, 0x02]);
+        let mut payload = vec![0x03, es.len() as u8];
+        payload.extend_from_slice(&es);
+        full_box(b"esds", 0, 0, &payload)
+    }
+
+    /// Issue #771: an `mp4a` entry is read by its `esds` object type. MPEG-1
+    /// and MPEG-2 audio are MP3 tracks timed by the sample table, the AAC
+    /// object types still read as AAC, and any other type is unsupported by
+    /// name rather than reported as a malformed AAC configuration.
+    #[test]
+    fn mp4a_entries_are_read_by_their_esds_object_type() {
+        for object_type in [0x6b, 0x69] {
+            let bytes = mux_aac(44_100, esds_with_object_type(object_type));
+            let source = MemorySource::new(bytes);
+            let demuxer =
+                block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+            let track = &demuxer.tracks[0];
+            assert_eq!(track.codec, Codec::Mp3, "0x{object_type:02x}");
+            assert_eq!(track.audio_sample_rate().unwrap(), 44_100);
+            assert_eq!(
+                track.aac_config().unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+            let packets =
+                block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+            assert_eq!(packets.len(), 3);
+            assert_eq!(
+                packets[2].decoded_range,
+                crate::SampleRange::new(2_048, 3_072).unwrap()
+            );
+        }
+
+        let source = MemorySource::new(mux_aac(48_000, aac_esds(3)));
+        let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        assert_eq!(demuxer.tracks[0].codec, Codec::Aac);
+        demuxer.tracks[0].aac_config().unwrap();
+
+        let source = MemorySource::new(mux_aac(48_000, esds_with_object_type(0xa5)));
+        let error = match block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())) {
+            Ok(_) => panic!("an AC-3 esds must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.to_string().contains("0xA5"), "{error}");
     }
 
     /// Only a sample entry rate of 0 defers to the AudioSpecificConfig: a

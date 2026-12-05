@@ -538,8 +538,8 @@ jobs:
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
           for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder \
-            h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder \
+            h264 av1 vp8 vp9 hevc opus vorbis aac flac mp3 all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
               cargo clippy -p zvidlib --all-targets --no-default-features \
@@ -615,8 +615,8 @@ jobs:
           set -euo pipefail
           for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder \
-            h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder \
+            h264 av1 vp8 vp9 hevc opus vorbis aac flac mp3 all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
               --no-default-features --features "web $feature"

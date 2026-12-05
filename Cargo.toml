@@ -218,6 +218,11 @@ path = "tests/on_demand_cued_webm.rs"
 required-features = ["vp8-decoder", "vp8-encoder", "opus-decoder", "opus-encoder"]
 
 [[test]]
+name = "native_mp3_decoder"
+path = "tests/native_mp3_decoder.rs"
+required-features = ["mp3-decoder"]
+
+[[test]]
 name = "preview_index"
 path = "tests/preview_index.rs"
 required-features = ["hevc-decoder"]
@@ -241,7 +246,7 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac", "mp3"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
 h264 = ["h264-decoder", "h264-encoder"]
@@ -254,6 +259,8 @@ vorbis = ["vorbis-decoder", "vorbis-encoder"]
 aac = ["aac-decoder", "aac-encoder"]
 # FLAC decodes only, for now, so its shorthand is its decoder.
 flac = ["flac-decoder", "flac-encoder"]
+# MP3 is decode-only, so its shorthand is its decoder.
+mp3 = ["mp3-decoder"]
 # The native codecs, one feature per codec and direction. Each is additive and
 # enables only the crates that direction needs; where one crate implements both
 # directions (VP8, Opus), both features enable it. The containers, the shared
@@ -290,6 +297,9 @@ aac-decoder = [
     "dep:windows",
 ]
 aac-encoder = ["dep:zvidlib-aac-encoder"]
+# MPEG audio (MP3, and Layers I and II) decodes through Symphonia's pure-Rust
+# decoder on every target, the browser's WebCodecs decoder aside (#771).
+mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
 # The platform hardware video backends (NVDEC, Media Foundation, VideoToolbox)
 # for whichever enabled codecs have one. Without it the enabled codecs are pure
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
@@ -344,6 +354,8 @@ zvidlib-flac-decoder = { workspace = true, optional = true }
 zvidlib-flac-encoder = { workspace = true, optional = true }
 zvidlib-aac-encoder = { workspace = true, optional = true }
 zvidlib-container = { workspace = true }
+symphonia-bundle-mp3 = { version = "0.5.5", optional = true }
+symphonia-core = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3.104", optional = true }

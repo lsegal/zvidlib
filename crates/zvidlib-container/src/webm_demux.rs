@@ -1041,16 +1041,20 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 "compressed or encrypted WebM audio tracks are unsupported",
             ));
         }
-        let private = codec_private
-            .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
         // The codec's own header is authoritative for the format; the Audio
-        // element only has to agree with it.
+        // element only has to agree with it. MPEG audio has no header outside
+        // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
+            Codec::Mp3 => mp3_track_format(sampling_frequency, channels)?,
             Codec::Opus => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
                 let head = OpusHead::from_identification_header(private)?;
                 (head.to_dops(), u16::from(head.channels), OPUS_SAMPLE_RATE)
             }
             Codec::Flac => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
                 let config = FlacConfig::from_codec_private(private)?;
                 (
                     config.to_dfla(),
@@ -1059,6 +1063,8 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 )
             }
             _ => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
                 let config = VorbisConfig::from_codec_private(private)?;
                 (
                     private.to_vec(),
@@ -1171,8 +1177,32 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
         "A_OPUS" => Some(Codec::Opus),
         "A_VORBIS" => Some(Codec::Vorbis),
         "A_FLAC" => Some(Codec::Flac),
+        "A_MPEG/L3" => Some(Codec::Mp3),
         _ => None,
     }
+}
+
+/// The decoder configuration, channels and sample rate of an `A_MPEG/L3`
+/// track, from its `Audio` element: MPEG audio carries no `CodecPrivate`, so
+/// the track's configuration is empty, as an MP4 `.mp3` sample entry's is.
+/// `Channels` defaults to one, as Matroska specifies.
+fn mp3_track_format(
+    sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+) -> Result<(Vec<u8>, u16, u32)> {
+    let sample_rate = sampling_frequency
+        .filter(|rate| rate.is_finite() && *rate >= 1.0 && rate.fract() == 0.0)
+        .and_then(|rate| u32::try_from(rate as u64).ok())
+        .ok_or_else(|| malformed("A_MPEG/L3 track has no valid SamplingFrequency"))?;
+    let channels = match channels.unwrap_or(1) {
+        channels @ 1..=2 => channels as u16,
+        _ => {
+            return Err(unsupported(
+                "A_MPEG/L3 tracks must have one or two channels",
+            ));
+        }
+    };
+    Ok((Vec::new(), channels, sample_rate))
 }
 
 /// Wraps a track's `CodecPrivate` in the MP4 box a [`Track`] carries, so
@@ -1803,6 +1833,91 @@ mod tests {
         let mut output = Vec::new();
         write_element(&mut output, ebml::TRACK_ENTRY, &entry);
         output
+    }
+
+    fn mp3_entry(number: u64, codec_id: &str, rate: Option<f64>, channels: Option<u64>) -> Vec<u8> {
+        let mut entry = Vec::new();
+        write_uint(&mut entry, ebml::TRACK_NUMBER, number);
+        write_uint(&mut entry, ebml::TRACK_TYPE, 2);
+        write_string(&mut entry, ebml::CODEC_ID, codec_id);
+        let mut audio = Vec::new();
+        if let Some(rate) = rate {
+            ebml::write_float(&mut audio, ebml::SAMPLING_FREQUENCY, rate);
+        }
+        if let Some(channels) = channels {
+            write_uint(&mut audio, ebml::CHANNELS, channels);
+        }
+        write_element(&mut entry, ebml::AUDIO, &audio);
+        let mut output = Vec::new();
+        write_element(&mut output, ebml::TRACK_ENTRY, &entry);
+        output
+    }
+
+    /// Issue #771: an `A_MPEG/L3` track has no `CodecPrivate`; its rate and
+    /// channels come from the `Audio` element, and each block is one frame
+    /// of 1152 samples at MPEG-1 rates or 576 below them, whatever its
+    /// millisecond timestamps round to.
+    #[test]
+    fn mpeg_layer_3_tracks_index_one_frame_per_block() {
+        for (rate, channels, frame) in [(44_100.0, Some(2), 1152), (22_050.0, None, 576)] {
+            let bytes = file(
+                "matroska",
+                &[
+                    info(None, None),
+                    tracks(&[mp3_entry(1, "A_MPEG/L3", Some(rate), channels)]),
+                    cluster(
+                        0,
+                        &[
+                            simple_block(1, 0, true, &[0xff, 0xfb, 1]),
+                            simple_block(1, 26, true, &[0xff, 0xfb, 2]),
+                            simple_block(1, 52, true, &[0xff, 0xfb, 3]),
+                        ],
+                        true,
+                    ),
+                ],
+                true,
+            );
+            let source = MemorySource::new(bytes.clone());
+            let demuxer = open(bytes).unwrap();
+            let track = &demuxer.tracks[0];
+            assert_eq!(track.codec, Codec::Mp3);
+            assert!(track.decoder_config.is_empty());
+            assert_eq!(track.sample_rate, Some(rate as u32));
+            assert_eq!(track.channels, Some(channels.unwrap_or(1) as u16));
+            assert_eq!(track.audio_sample_rate().unwrap(), rate as u32);
+            let packets =
+                block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+            let ranges = packets
+                .iter()
+                .map(|packet| (packet.decoded_range.start, packet.decoded_range.end))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ranges,
+                [(0, frame), (frame, 2 * frame), (2 * frame, 3 * frame)]
+            );
+            assert_eq!(packets[2].data, [0xff, 0xfb, 3]);
+        }
+    }
+
+    #[test]
+    fn mpeg_layer_3_tracks_need_a_sampling_frequency_and_at_most_two_channels() {
+        for (rate, channels, kind) in [
+            (None, Some(2), ErrorKind::MalformedMedia),
+            (Some(44_100.5), Some(2), ErrorKind::MalformedMedia),
+            (Some(44_100.0), Some(6), ErrorKind::Unsupported),
+        ] {
+            let bytes = file(
+                "matroska",
+                &[
+                    info(None, None),
+                    tracks(&[mp3_entry(1, "A_MPEG/L3", rate, channels)]),
+                    cluster(0, &[simple_block(1, 0, true, &[0xff, 0xfb])], true),
+                ],
+                true,
+            );
+            let error = open(bytes).unwrap_err();
+            assert_eq!(error.kind(), kind, "{rate:?} Hz, {channels:?} channels");
+        }
     }
 
     fn tracks(entries: &[Vec<u8>]) -> Vec<u8> {
