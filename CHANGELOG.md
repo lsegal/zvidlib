@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust HEVC encoder now codes P pictures with motion-compensated inter prediction (skip, merge and AMVP prediction units over 2Nx2N, 2NxN and Nx2N partitions, quarter-sample motion), with an IDR picture every keyframe interval: one second by default, or set with four big-endian bytes after the QP byte or the bitrate. At the same QP, moving content codes two and a half to five times smaller, and target-bitrate rate control splits each interval's budget between I and P pictures. An interval of one keeps the previous all-IDR output, and lossless PCM output is unchanged (issue #772).
 
 ## 0.5.802 - 2026-12-05
 
