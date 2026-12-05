@@ -8,7 +8,7 @@ repository.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# Tests and their fixtures are not needed to build the crate.
+# Test fixtures are not needed to build the crate.
 exclude = ["/tests"]
 
 [dependencies]
@@ -16,6 +16,3 @@ zvidlib-core = { workspace = true }
 zvidlib-flac-syntax = { workspace = true }
 symphonia-core = { workspace = true }
 symphonia-bundle-flac = { workspace = true }
-
-[dev-dependencies]
-zvidlib-container = { workspace = true }
