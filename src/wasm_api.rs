@@ -4640,8 +4640,11 @@ mod tests {
                 .zip(expected)
                 .map(|(got, expected)| (got - expected).abs())
                 .fold(0.0_f32, f32::max);
+            // Chrome scales positive samples by 1/32767 rather than 1/32768,
+            // so a lossless decode lands within half a 16-bit step of each
+            // input sample, which any lossy codec would exceed.
             assert!(
-                largest < 1.0e-6,
+                largest < 0.5 / 32_768.0,
                 "channel {channel} decodes up to {largest} away from the 16-bit input"
             );
         }

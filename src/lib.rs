@@ -262,9 +262,6 @@ pub use transfer::{
     Orientation, ResourceKind, ResourceOwnership, ScaleFilter, TransferCapability, TransferPolicy,
     TransferStage, execute_transfer, inspect_transfer,
 };
-#[cfg(feature = "flac-encoder")]
-#[doc(inline)]
-pub use zvidlib_flac_encoder::native_flac_audio_encoder_factory;
 #[cfg(feature = "vorbis-decoder")]
 #[doc(no_inline)]
 pub use vorbis::NativeVorbisDecoder;
@@ -288,6 +285,9 @@ pub use vp8::bench as vp8_encoder_bench;
 pub use zvidlib_av1::forward_transform;
 #[doc(no_inline)]
 pub use zvidlib_core::SimdIsa;
+#[cfg(feature = "flac-encoder")]
+#[doc(inline)]
+pub use zvidlib_flac_encoder::native_flac_audio_encoder_factory;
 
 /// Per-stage access to the native VP8 decoder for the criterion benchmark
 /// suite.

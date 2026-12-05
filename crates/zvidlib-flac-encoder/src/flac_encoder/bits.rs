@@ -23,7 +23,11 @@ impl BitWriter {
         if count == 0 {
             return;
         }
-        let mask = if count == 32 { u32::MAX } else { (1 << count) - 1 };
+        let mask = if count == 32 {
+            u32::MAX
+        } else {
+            (1 << count) - 1
+        };
         self.accumulator = self.accumulator << count | u64::from(value & mask);
         self.pending += count;
         while self.pending >= 8 {
@@ -82,7 +86,11 @@ impl BitWriter {
 pub(crate) fn crc8(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |crc, &byte| {
         (0..8).fold(crc ^ byte, |crc, _| {
-            if crc & 0x80 != 0 { crc << 1 ^ 0x07 } else { crc << 1 }
+            if crc & 0x80 != 0 {
+                crc << 1 ^ 0x07
+            } else {
+                crc << 1
+            }
         })
     })
 }
@@ -92,7 +100,11 @@ pub(crate) fn crc8(bytes: &[u8]) -> u8 {
 pub(crate) fn crc16(bytes: &[u8]) -> u16 {
     bytes.iter().fold(0u16, |crc, &byte| {
         (0..8).fold(crc ^ u16::from(byte) << 8, |crc, _| {
-            if crc & 0x8000 != 0 { crc << 1 ^ 0x8005 } else { crc << 1 }
+            if crc & 0x8000 != 0 {
+                crc << 1 ^ 0x8005
+            } else {
+                crc << 1
+            }
         })
     })
 }

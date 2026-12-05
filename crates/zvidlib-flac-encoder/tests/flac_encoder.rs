@@ -70,7 +70,10 @@ fn test_signal(frames: usize, channels: u16, bits: u8, sample_rate: u32) -> Vec<
 fn encode_to_mp4(pcm: &[i32], sample_rate: u32, channels: u16, bits: u8) -> Vec<u8> {
     let factory = native_flac_audio_encoder_factory();
     let mut encoder = factory
-        .create(&config(sample_rate, channels, vec![bits]), &Limits::default())
+        .create(
+            &config(sample_rate, channels, vec![bits]),
+            &Limits::default(),
+        )
         .unwrap();
     let scale = f64::from(1u32 << (bits - 1));
     block_on(async {
@@ -100,7 +103,11 @@ fn encode_to_mp4(pcm: &[i32], sample_rate: u32, channels: u16, bits: u8) -> Vec<
             )
             .unwrap();
             start += frames;
-            for sample in encoder.encode(FrameIndex(index as u64), buffer).await.unwrap() {
+            for sample in encoder
+                .encode(FrameIndex(index as u64), buffer)
+                .await
+                .unwrap()
+            {
                 muxer.write_sample(0, sample).await.unwrap();
             }
         }
@@ -215,7 +222,11 @@ fn the_sample_entry_records_the_bit_depth_and_rate() {
 fn the_factory_reports_what_it_encodes() {
     let factory = native_flac_audio_encoder_factory();
     let supported = |support: CodecSupport| support.is_supported();
-    assert!(supported(factory.capability(&config(44_100, 2, Vec::new()))));
+    assert!(supported(factory.capability(&config(
+        44_100,
+        2,
+        Vec::new()
+    ))));
     assert!(supported(factory.capability(&config(192_000, 8, vec![24]))));
     let invalid = |configuration: AudioEncoderConfig| {
         matches!(
@@ -258,12 +269,23 @@ fn input_beyond_full_scale_clamps_to_the_bit_depth() {
         .create(&config(8_000, 1, Vec::new()), &Limits::default())
         .unwrap();
     let samples = vec![2.0, -2.0, f32::NAN, 0.5];
-    let buffer =
-        AudioBuffer::new(SampleRange::new(0, 4).unwrap(), 8_000, 1, samples, &Limits::default())
-            .unwrap();
+    let buffer = AudioBuffer::new(
+        SampleRange::new(0, 4).unwrap(),
+        8_000,
+        1,
+        samples,
+        &Limits::default(),
+    )
+    .unwrap();
     let config = encoder.config().clone();
     let frames = block_on(async {
-        assert!(encoder.encode(FrameIndex(0), buffer).await.unwrap().is_empty());
+        assert!(
+            encoder
+                .encode(FrameIndex(0), buffer)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         encoder.finish().await.unwrap().samples
     });
     assert_eq!(frames.len(), 1);
@@ -319,7 +341,10 @@ fn ffmpeg_decodes_flac_mp4s_written_by_zvidlib_to_the_same_samples() {
         let report = String::from_utf8_lossy(&probe.stdout);
         assert!(probe.status.success(), "ffprobe failed: {report}");
         assert!(report.contains("codec_name=flac"), "{report}");
-        assert!(report.contains(&format!("sample_rate={sample_rate}")), "{report}");
+        assert!(
+            report.contains(&format!("sample_rate={sample_rate}")),
+            "{report}"
+        );
         assert!(report.contains(&format!("channels={channels}")), "{report}");
 
         let format = if bits == 16 { "s16le" } else { "s24le" };
@@ -345,4 +370,27 @@ fn ffmpeg_decodes_flac_mp4s_written_by_zvidlib_to_the_same_samples() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_muxer_refuses_a_flac_track_that_disagrees_with_its_streaminfo() {
+    let encoder = native_flac_audio_encoder_factory()
+        .create(&config(44_100, 2, Vec::new()), &Limits::default())
+        .unwrap();
+    let open = |timescale: u32, channels: u16| {
+        let mut config = encoder.config().clone();
+        config.timescale = timescale;
+        block_on(Mp4Muxer::new(
+            MemorySink::new(),
+            vec![Mp4TrackConfig {
+                encoder: config,
+                format: Mp4TrackFormat::Audio { channels },
+            }],
+            1_000,
+        ))
+        .map(|_| ())
+    };
+    assert!(open(44_100, 2).is_ok());
+    assert!(open(48_000, 2).is_err());
+    assert!(open(44_100, 1).is_err());
 }

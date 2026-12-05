@@ -39,7 +39,9 @@ impl FlacFrameEncoder {
     /// to FLAC's limit of 1,048,575 Hz).
     pub fn new(sample_rate: u32, channels: u16, bits_per_sample: u8) -> Result<Self, String> {
         if !(1..=8).contains(&channels) {
-            return Err(format!("FLAC encodes one to eight channels, not {channels}"));
+            return Err(format!(
+                "FLAC encodes one to eight channels, not {channels}"
+            ));
         }
         if !matches!(bits_per_sample, 16 | 24) {
             return Err(format!(
@@ -47,7 +49,9 @@ impl FlacFrameEncoder {
             ));
         }
         if sample_rate == 0 || sample_rate >= 1 << 20 {
-            return Err(format!("FLAC cannot carry a sample rate of {sample_rate} Hz"));
+            return Err(format!(
+                "FLAC cannot carry a sample rate of {sample_rate} Hz"
+            ));
         }
         Ok(Self {
             sample_rate,
@@ -166,7 +170,11 @@ impl FlacFrameEncoder {
             Assignment::MidSide => 10,
         };
         writer.write(channel_code, 4);
-        let size_code = if self.bits_per_sample == 16 { 0b100 } else { 0b110 };
+        let size_code = if self.bits_per_sample == 16 {
+            0b100
+        } else {
+            0b110
+        };
         writer.write(size_code, 3);
         writer.write(0, 1);
         write_coded_number(writer, self.frame_number);
@@ -253,7 +261,10 @@ mod tests {
         assert_eq!(coded(0x80), [0xc2, 0x80]);
         assert_eq!(coded(0x7ff), [0xdf, 0xbf]);
         assert_eq!(coded(0x800), [0xe0, 0xa0, 0x80]);
-        assert_eq!(coded(0xf_ffff_ffff), [0xfe, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf]);
+        assert_eq!(
+            coded(0xf_ffff_ffff),
+            [0xfe, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf]
+        );
     }
 
     #[test]

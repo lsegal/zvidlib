@@ -57,9 +57,11 @@ impl FlacEncoderFactory {
         match *configuration.configuration {
             [] => Ok(DEFAULT_BITS_PER_SAMPLE),
             [bits @ (16 | 24)] => Ok(bits),
-            _ => Err("native FLAC encoder configuration is either empty or one byte giving \
+            _ => Err(
+                "native FLAC encoder configuration is either empty or one byte giving \
                       the bit depth, 16 or 24"
-                .into()),
+                    .into(),
+            ),
         }
     }
 
@@ -209,13 +211,19 @@ impl AudioEncoder for NativeFlacEncoder {
                     "audio buffer exceeds the allocation limit",
                 ));
             }
-            let quantized: Vec<i32> =
-                buffer.samples.iter().map(|&sample| self.quantize(sample)).collect();
+            let quantized: Vec<i32> = buffer
+                .samples
+                .iter()
+                .map(|&sample| self.quantize(sample))
+                .collect();
             self.pending.extend(quantized);
             let block = usize::from(BLOCK_SIZE) * usize::from(self.format.channels);
             let whole = self.pending.len() / block * block;
             let pending: Vec<i32> = self.pending.drain(..whole).collect();
-            pending.chunks(block).map(|chunk| self.frame(chunk)).collect()
+            pending
+                .chunks(block)
+                .map(|chunk| self.frame(chunk))
+                .collect()
         })
     }
 

@@ -169,13 +169,16 @@ impl Subframe {
     }
 
     fn write_residual(&self, writer: &mut BitWriter) {
-        let rice = self.rice.as_ref().expect("predicted subframes have a Rice coding");
+        let rice = self
+            .rice
+            .as_ref()
+            .expect("predicted subframes have a Rice coding");
         let (method, parameter_bits) = if rice.wide { (1, 5) } else { (0, 4) };
         writer.write(method, 2);
         writer.write(rice.partition_order, 4);
         let partitions = 1usize << rice.partition_order;
-        let partition_samples = (self.residual.len() + prediction_order(&self.prediction))
-            >> rice.partition_order;
+        let partition_samples =
+            (self.residual.len() + prediction_order(&self.prediction)) >> rice.partition_order;
         let mut start = 0;
         for (partition, &parameter) in rice.parameters.iter().enumerate().take(partitions) {
             let length = if partition == 0 {
@@ -261,7 +264,12 @@ fn lpc_coefficients(samples: &[i64], max_order: usize) -> Vec<Vec<f64>> {
         coefficients.push(reflection);
         error *= 1.0 - reflection * reflection;
         // The predictor is the negated recursion result.
-        sets.push(coefficients.iter().map(|coefficient| -coefficient).collect());
+        sets.push(
+            coefficients
+                .iter()
+                .map(|coefficient| -coefficient)
+                .collect(),
+        );
         if error <= 0.0 || !error.is_finite() {
             break;
         }
@@ -272,9 +280,9 @@ fn lpc_coefficients(samples: &[i64], max_order: usize) -> Vec<Vec<f64>> {
 /// Quantizes LPC coefficients to `LPC_PRECISION` bits with the largest shift
 /// that keeps every one in range, carrying each rounding error into the next.
 fn quantize(coefficients: &[f64]) -> Option<(Vec<i32>, u32)> {
-    let largest = coefficients
-        .iter()
-        .fold(0.0f64, |largest, coefficient| largest.max(coefficient.abs()));
+    let largest = coefficients.iter().fold(0.0f64, |largest, coefficient| {
+        largest.max(coefficient.abs())
+    });
     if largest <= 0.0 || !largest.is_finite() {
         return None;
     }
@@ -344,7 +352,12 @@ fn rice_coding(residual: &[i64], block_size: usize, order: usize) -> Option<(Ric
         } else {
             partition_samples
         };
-        sums.push(residual[start..start + length].iter().map(|&value| fold(value)).sum::<u64>());
+        sums.push(
+            residual[start..start + length]
+                .iter()
+                .map(|&value| fold(value))
+                .sum::<u64>(),
+        );
         counts.push(length as u64);
         start += length;
     }
@@ -356,7 +369,9 @@ fn rice_coding(residual: &[i64], block_size: usize, order: usize) -> Option<(Ric
             .zip(&counts)
             .map(|(&sum, &count)| best_parameter(sum, count))
             .collect();
-        let wide = parameters.iter().any(|&(parameter, _)| parameter > MAX_RICE_PARAMETER);
+        let wide = parameters
+            .iter()
+            .any(|&(parameter, _)| parameter > MAX_RICE_PARAMETER);
         let parameter_bits = if wide { 5 } else { 4 };
         let bits = 2
             + 4
@@ -394,7 +409,11 @@ fn best_parameter(sum: u64, count: u64) -> (u32, u64) {
         return (0, 0);
     }
     let mean = sum / count;
-    let center = if mean == 0 { 0 } else { 63 - mean.leading_zeros() };
+    let center = if mean == 0 {
+        0
+    } else {
+        63 - mean.leading_zeros()
+    };
     (center.saturating_sub(1)..=(center + 1).min(MAX_RICE2_PARAMETER))
         .map(|parameter| (parameter, estimate(parameter)))
         .min_by_key(|&(_, bits)| bits)
@@ -416,7 +435,10 @@ mod tests {
     fn a_linear_ramp_predicts_to_a_zero_residual() {
         let samples: Vec<i64> = (0..256).map(|index| index * 3 - 300).collect();
         let subframe = choose(&samples, 16);
-        assert!(matches!(subframe.prediction, Prediction::Fixed(2) | Prediction::Lpc { .. }));
+        assert!(matches!(
+            subframe.prediction,
+            Prediction::Fixed(2) | Prediction::Lpc { .. }
+        ));
         assert!(subframe.bits < 256 * 2, "{} bits", subframe.bits);
     }
 
