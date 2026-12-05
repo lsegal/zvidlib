@@ -12,7 +12,7 @@ const TRANS_IDX_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// The number of contexts frame-coded 4:2:0 streams use (ctxIdx 0 to 459).
+/// The number of contexts 4:2:0 streams use (ctxIdx 0 to 459).
 pub(crate) const NUM_CONTEXTS: usize = 460;
 
 /// One context variable: `pStateIdx << 1 | valMPS`.
@@ -407,15 +407,31 @@ impl<'a> CabacDecoder<'a> {
     /// `cat` is the `ctxBlockCat` (0 to 5) and `max_coeff` the number of
     /// coefficients the block codes. Returns the number of non-zero
     /// coefficients.
+    /// `field` selects the contexts of field-coded blocks (field pictures and
+    /// field macroblocks).
     pub(crate) fn residual_block(
         &mut self,
         cat: usize,
         max_coeff: usize,
+        field: bool,
         coeffs: &mut [i32],
     ) -> Res<u32> {
-        const SIG_OFFSET: [usize; 6] = [105, 120, 134, 149, 152, 402];
-        const LAST_OFFSET: [usize; 6] = [166, 181, 195, 210, 213, 417];
+        const SIG_OFFSET: [[usize; 6]; 2] = [
+            [105, 120, 134, 149, 152, 402],
+            [277, 292, 306, 321, 324, 436],
+        ];
+        const LAST_OFFSET: [[usize; 6]; 2] = [
+            [166, 181, 195, 210, 213, 417],
+            [338, 353, 367, 382, 385, 451],
+        ];
         const ABS_OFFSET: [usize; 6] = [227, 237, 247, 257, 266, 426];
+        let sig_offset = SIG_OFFSET[usize::from(field)][cat];
+        let last_offset = LAST_OFFSET[usize::from(field)][cat];
+        let sig_8x8 = if field {
+            &SIG_8X8_FIELD
+        } else {
+            &SIG_8X8_FRAME
+        };
         let mut significant = [0usize; 64];
         let mut count = 0usize;
         let last_index = max_coeff - 1;
@@ -426,13 +442,13 @@ impl<'a> CabacDecoder<'a> {
                     let inc = i.min(2);
                     (inc, inc)
                 }
-                5 => (usize::from(SIG_8X8_FRAME[i]), usize::from(LAST_8X8[i])),
+                5 => (usize::from(sig_8x8[i]), usize::from(LAST_8X8[i])),
                 _ => (i, i),
             };
-            if self.decision(SIG_OFFSET[cat] + sig_inc) == 1 {
+            if self.decision(sig_offset + sig_inc) == 1 {
                 significant[count] = i;
                 count += 1;
-                if self.decision(LAST_OFFSET[cat] + last_inc) == 1 {
+                if self.decision(last_offset + last_inc) == 1 {
                     break;
                 }
             }
@@ -484,6 +500,13 @@ const SIG_8X8_FRAME: [u8; 63] = [
     0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
     7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
     13, 11, 14, 10, 12,
+];
+
+/// `ctxIdxInc` of `significant_coeff_flag` for 8x8 field blocks (Table 9-43).
+const SIG_8X8_FIELD: [u8; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8,
+    11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 14, 14, 14, 14, 14,
 ];
 
 /// `ctxIdxInc` of `last_significant_coeff_flag` for 8x8 blocks (Table 9-43).

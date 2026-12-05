@@ -1,11 +1,13 @@
 //! A pure-Rust H.264/AVC software decoder.
 //!
-//! It decodes frame-coded 8-bit 4:2:0 streams of the Constrained Baseline,
+//! It decodes 8-bit 4:2:0 streams of the Constrained Baseline,
 //! Main and High profiles: CAVLC and CABAC entropy coding, I, P and B slices
 //! with multiple references, B-frame reordering, spatial and temporal direct
 //! prediction, explicit and implicit weighted prediction, the 8x8 transform
 //! and scaling matrices, long-term references and memory management
-//! operations. Interlaced streams (field pictures, MBAFF), other chroma
+//! operations, frame-coded or interlaced: field pictures and complementary
+//! field pairs, and MBAFF frames of frame and field macroblock pairs, output
+//! as woven frames with both fields interleaved. Other chroma
 //! formats, bit depths above 8, slice groups, data partitioning and SP/SI
 //! slices are refused with [`H264Error::Unsupported`] rather than decoded
 //! wrongly.

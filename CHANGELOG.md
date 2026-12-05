@@ -5,6 +5,25 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - MP3 audio now opens and decodes: MP4 `mp4a` tracks whose `esds` names MPEG-1 or MPEG-2 audio (object type `0x6B` or `0x69`), `.mp3` sample entries, and Matroska `A_MPEG/L3` tracks read as the new `Codec::Mp3`, and `NativeMp3Decoder` (the new `mp3-decoder` feature, part of `all`) decodes them sample-exactly through `AudioSampleReader` and on-demand playback, through WebCodecs in the browser where it can. An `mp4a` track with any other unknown object type now reports an unsupported codec naming the type instead of a malformed AAC configuration (issue #771).
 
+## 0.5.805 - 2026-12-05
+
+## 0.5.804 - 2026-12-05
+- FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
+- The pure-Rust H.264 decoder now decodes interlaced streams, field pictures (PAFF) and MBAFF frames alike, so broadcast captures, AVCHD camcorder files and TV recordings play with `HardwarePreference::Avoid`, on Linux without NVDEC, and in the WebAssembly fallback; interlaced pictures come out as woven frames matching FFmpeg's and the hardware backends' (issue #774).
+
+## 0.5.803 - 2026-12-05
+- The pure-Rust HEVC encoder now codes P pictures with motion-compensated inter prediction (skip, merge and AMVP prediction units over 2Nx2N, 2NxN and Nx2N partitions, quarter-sample motion), with an IDR picture every keyframe interval: one second by default, or set with four big-endian bytes after the QP byte or the bitrate. At the same QP, moving content codes two and a half to five times smaller, and target-bitrate rate control splits each interval's budget between I and P pictures. An interval of one keeps the previous all-IDR output, and lossless PCM output is unchanged (issue #772).
+
+## 0.5.802 - 2026-12-05
+
+## 0.5.801 - 2026-12-05
+
+## 0.5.800 - 2026-12-05
+
+## 0.5.799 - 2026-12-05
+
+## 0.5.798 - 2026-12-05
+
 ## 0.5.797 - 2026-12-05
 
 - `WebmDemuxer` now reads HEVC (`V_MPEGH/ISO/HEVC`) video tracks from Matroska files instead of rejecting them as an unsupported codec (issue #773), so `.mkv` files from cameras, OBS and downloads open and decode like the same stream in MP4, B-frames included. The track's `CodecPrivate` becomes the `hvcC` box an MP4 HEVC track carries, a missing or malformed `HEVCDecoderConfigurationRecord` is rejected with an error naming what is wrong, and each frame's decode timestamp is rebuilt from the presentation timestamps Matroska stores.

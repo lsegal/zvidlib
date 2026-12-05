@@ -4,6 +4,7 @@ The fixtures of the codecs zvidlib implements live with the crate that implement
 
 - `crates/zvidlib-av1/tests/fixtures/`
 - `crates/zvidlib-av1-decoder/tests/fixtures/`
+- `crates/zvidlib-flac-decoder/tests/fixtures/`
 - `crates/zvidlib-hevc-decoder/tests/fixtures/`
 - `crates/zvidlib-opus/tests/fixtures/`
 - `crates/zvidlib-vorbis-decoder/tests/fixtures/`

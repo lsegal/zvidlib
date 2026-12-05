@@ -13,6 +13,17 @@ pub(crate) const ZIGZAG8: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// The 4x4 field scan (Table 8-13) for field macroblocks: the raster
+/// position of each scan index.
+pub(crate) const FIELD_SCAN4: [u8; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+/// The 8x8 field scan (Table 8-14).
+pub(crate) const FIELD_SCAN8: [u8; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3, 18, 41, 49, 57, 26, 11, 4, 19, 34,
+    42, 50, 58, 27, 12, 5, 20, 35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37, 45,
+    53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+];
+
 /// The decoding-order index of the 4x4 luma block at (x, y) in 4x4 units,
 /// indexed `[y * 4 + x]`.
 pub(crate) const BLK_INDEX: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];

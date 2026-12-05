@@ -29,6 +29,10 @@ use zvidlib_av1_syntax::*;
 #[allow(unused_imports)]
 use zvidlib_core::*;
 #[allow(unused_imports)]
+use zvidlib_flac_syntax as flac;
+#[allow(unused_imports)]
+use zvidlib_flac_syntax::*;
+#[allow(unused_imports)]
 use zvidlib_opus_syntax as opus;
 #[allow(unused_imports)]
 use zvidlib_opus_syntax::*;

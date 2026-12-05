@@ -12,11 +12,14 @@
 //! slices with up to six references; spatial and temporal direct prediction;
 //! explicit and implicit weighted prediction; the 8x8 transform; scaling
 //! matrices; multiple slices with deblocking offsets; constrained intra
-//! prediction with periodic intra refresh; and frame cropping.
+//! prediction with periodic intra refresh; frame cropping; and interlaced
+//! MBAFF frames (`x264 --tff`) with CAVLC and CABAC, B-frames, temporal and
+//! spatial direct prediction, weighted prediction and the 8x8 transform.
 //!
 //! Set `ZVIDLIB_H264_CONFORMANCE_DIR` to a directory of `NAME.264` bitstreams
 //! with `NAME.yuv` reference decodes (such as the ITU-T H.264.1 conformance
-//! suite with its reference YUV files) to check those too.
+//! suite with its reference YUV files) to check those too; that is what covers
+//! field pictures, which x264 does not encode.
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
@@ -123,6 +126,18 @@ reference_test!(
     "main_constrained_intra_refresh"
 );
 reference_test!(high_with_frame_cropping, "high_cropped_318x182");
+reference_test!(
+    mbaff_main_cavlc_with_b_frames_and_temporal_direct,
+    "mbaff_main_cavlc_bframes"
+);
+reference_test!(
+    mbaff_main_cabac_with_b_pyramid_temporal_direct_and_weights,
+    "mbaff_main_cabac_temporal_weighted"
+);
+reference_test!(
+    mbaff_high_cabac_with_spatial_direct_and_8x8_transform,
+    "mbaff_high_cabac_spatial_8x8"
+);
 
 #[test]
 fn decoding_from_a_later_idr_picture_matches_decoding_from_the_start() {
@@ -156,11 +171,6 @@ fn refusal(stream: &[u8]) -> String {
 }
 
 #[test]
-fn interlaced_streams_are_refused() {
-    assert!(refusal(include_bytes!("fixtures/refuse_interlaced.264")).contains("interlaced"));
-}
-
-#[test]
 fn chroma_formats_other_than_4_2_0_are_refused() {
     assert!(refusal(include_bytes!("fixtures/refuse_422.264")).contains("4:2:2"));
 }
@@ -191,7 +201,7 @@ fn conformance_directory_matches_its_reference_decodes() {
         let name = path.display();
         let pictures = match decode(&nal_units(&stream)) {
             Ok(pictures) => pictures,
-            // Interlaced, 4:2:2, FMO and similar streams are out of scope.
+            // 4:2:2, high bit depth, FMO and similar streams are out of scope.
             Err(H264Error::Unsupported(_)) => continue,
             Err(error) => panic!("{name}: {error}"),
         };

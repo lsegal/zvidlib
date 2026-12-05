@@ -60,11 +60,38 @@ impl MbKind {
     }
 }
 
+/// What a picture is: a frame or one of its fields. The values are the
+/// field bits it covers (1 top, 2 bottom).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Structure {
+    Top = 1,
+    Bottom = 2,
+    Frame = 3,
+}
+
+impl Structure {
+    /// The field parity, 0 for top and 1 for bottom; frames give 0.
+    pub(crate) fn parity(self) -> usize {
+        usize::from(self == Self::Bottom)
+    }
+
+    pub(crate) fn is_field(self) -> bool {
+        self != Self::Frame
+    }
+
+    pub(crate) fn field(parity: usize) -> Self {
+        if parity == 0 { Self::Top } else { Self::Bottom }
+    }
+}
+
 /// What later macroblocks of the same picture read about a macroblock.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MbInfo {
     /// The 1-based number of the slice that coded it; 0 when not decoded.
     pub(crate) slice: u32,
+    /// A field macroblock: every macroblock of a field picture, and the
+    /// field macroblock pairs of an MBAFF frame.
+    pub(crate) field: bool,
     pub(crate) kind: MbKind,
     pub(crate) transform8x8: bool,
     /// `coded_block_pattern`: luma in bits 0-3, chroma in bits 4-5.
@@ -90,6 +117,7 @@ impl Default for MbInfo {
     fn default() -> Self {
         Self {
             slice: 0,
+            field: false,
             kind: MbKind::None,
             transform8x8: false,
             cbp: 0,
@@ -110,9 +138,12 @@ impl Default for MbInfo {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MbMotion {
     pub(crate) intra: bool,
+    /// A field macroblock, whose vectors and references are in field units.
+    pub(crate) field: bool,
     /// `refIdxLX` per 8x8 block, -1 when the list is unused.
     pub(crate) ref_idx: [[i8; 4]; 2],
-    /// The picture each 8x8 block references per list, -1 when unused.
+    /// The picture each 8x8 block references per list (see [`RefPic::id`]),
+    /// -1 when unused.
     pub(crate) ref_id: [[i32; 4]; 2],
     /// Motion vectors per 4x4 block (raster) and list, quarter samples.
     pub(crate) mv: [[[i16; 2]; 16]; 2],
@@ -122,6 +153,7 @@ impl Default for MbMotion {
     fn default() -> Self {
         Self {
             intra: true,
+            field: false,
             ref_idx: [[-1; 4]; 2],
             ref_id: [[-1; 4]; 2],
             mv: [[[0; 2]; 16]; 2],
@@ -129,14 +161,39 @@ impl Default for MbMotion {
     }
 }
 
-/// A reference picture as one list entry sees it.
+/// A reference picture as one list entry sees it: a frame or one field of a
+/// stored frame.
 #[derive(Clone, Debug)]
 pub(crate) struct RefPic {
+    /// The picture's identity: four times its frame store's id plus its
+    /// [`Structure`] bits, so the two fields of a frame and the frame itself
+    /// are different pictures.
     pub(crate) id: i32,
+    pub(crate) structure: Structure,
+    /// `PicOrderCnt` of the frame or field.
     pub(crate) poc: i32,
+    /// The POCs of the frame's top and bottom fields.
+    pub(crate) field_poc: [i32; 2],
     pub(crate) long_term: bool,
     pub(crate) frame: Arc<Frame>,
+    /// The stored motion, indexed like the current picture's macroblocks
+    /// (field macroblock rows interleaved, see `SliceDecoder`).
     pub(crate) motion: Arc<Vec<MbMotion>>,
+    /// The frame was decoded as two field pictures.
+    pub(crate) field_picture: bool,
+}
+
+impl RefPic {
+    /// The field of parity `parity` of this frame.
+    pub(crate) fn field(&self, parity: usize) -> RefPic {
+        let structure = Structure::field(parity);
+        RefPic {
+            id: (self.id & !3) | structure as i32,
+            structure,
+            poc: self.field_poc[parity],
+            ..self.clone()
+        }
+    }
 }
 
 /// The deblocking parameters of one slice.
