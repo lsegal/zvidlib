@@ -328,3 +328,102 @@ fn mp3_tracks_play_on_demand() {
         }
     }
 }
+
+/// A LAME `.mp3` remuxed with its Xing/Info frame kept as the track's first
+/// packet and no edit list or `CodecDelay` (#789), next to FFmpeg's ordinary
+/// MP4 remux of the same `.mp3`, which reads the LAME tag itself and writes an
+/// edit list. Made by
+/// `tools/mp3_reference/make_info_frame_fixtures.py`.
+struct InfoFrameFixture {
+    name: &'static str,
+    info: &'static [u8],
+    trimmed: &'static [u8],
+    /// The frames of PCM LAME encoded.
+    source_length: u64,
+    channels: u16,
+    /// The Info frame's samples, LAME's encoder delay and the 529-sample
+    /// decoder delay.
+    priming: u32,
+}
+
+const INFO_FRAME_FIXTURES: [InfoFrameFixture; 2] = [
+    // MPEG-1 Layer III at 44.1 kHz in MP4, written with no edit list.
+    InfoFrameFixture {
+        name: "mp3_lame_info_44k.mp4",
+        info: include_bytes!("fixtures/codec/mp3_lame_info_44k.mp4"),
+        trimmed: include_bytes!("fixtures/codec/mp3_lame_info_44k_trimmed.mp4"),
+        source_length: 44_100,
+        channels: 2,
+        priming: 1152 + 576 + 529,
+    },
+    // MPEG-2 Layer III at 22.05 kHz in Matroska, with neither `CodecDelay`
+    // nor `DiscardPadding`; its Info frame is 576 samples long.
+    InfoFrameFixture {
+        name: "mp3_lame_info_22k.mkv",
+        info: include_bytes!("fixtures/codec/mp3_lame_info_22k.mkv"),
+        trimmed: include_bytes!("fixtures/codec/mp3_lame_info_22k_trimmed.mp4"),
+        source_length: 20_000,
+        channels: 1,
+        priming: 576 + 576 + 529,
+    },
+];
+
+fn open_bytes(bytes: &[u8]) -> (AudioSampleReader<NativeMp3Decoder>, zvidlib::AudioTrackTiming) {
+    let limits = Limits::default();
+    let source = MemorySource::new(bytes.to_vec());
+    let (track, timing) =
+        block_on(zvidlib::container::open_audio_track(&source, 0, &limits)).unwrap();
+    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
+    let reader = AudioSampleReader::new(
+        NativeMp3Decoder::for_track(&track, limits).unwrap(),
+        packets,
+        track.audio_sample_rate().unwrap(),
+        track.channels.unwrap(),
+        timing.clone(),
+        track.mp3_preroll_packets(),
+        limits,
+    )
+    .unwrap();
+    (reader, timing)
+}
+
+#[test]
+fn mp3_tracks_are_trimmed_by_an_in_stream_lame_info_frame() {
+    for fixture in &INFO_FRAME_FIXTURES {
+        let (mut info, timing) = open_bytes(fixture.info);
+        assert!(timing.edits.is_empty(), "{}", fixture.name);
+        assert_eq!(timing.priming, fixture.priming, "{}", fixture.name);
+        // The track presents exactly the PCM LAME encoded.
+        assert_eq!(
+            info.presentation_length(),
+            fixture.source_length,
+            "{}",
+            fixture.name
+        );
+        // FFmpeg's own edit-list trim of the same encode is unchanged and
+        // presents the same samples: no
+        // leading Info-frame silence or delay, and no trailing padding.
+        let (mut trimmed, trimmed_timing) = open_bytes(fixture.trimmed);
+        assert_ne!(trimmed_timing, timing, "{}", fixture.name);
+        let length = trimmed.presentation_length();
+        assert_eq!(length, fixture.source_length, "{}", fixture.name);
+        let whole = read(&mut info, 0, length);
+        assert_eq!(whole, read(&mut trimmed, 0, length), "{}", fixture.name);
+        let channels = usize::from(fixture.channels);
+        assert!(
+            whole[..64 * channels].iter().any(|&sample| sample != 0.0),
+            "{} starts with silence",
+            fixture.name
+        );
+        // Range reads of the Info-frame track match its whole decode.
+        for (start, len) in [(0, 100), (length / 3, 2048), (length - 77, 77)] {
+            let (mut fresh, _) = open_bytes(fixture.info);
+            assert_eq!(
+                read(&mut fresh, start, len),
+                &whole[start as usize * channels..(start + len) as usize * channels],
+                "{} fresh read of {start}+{len}",
+                fixture.name
+            );
+        }
+    }
+}
