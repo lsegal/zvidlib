@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.818 - 2026-12-05
+
 ## 0.5.817 - 2026-12-05
 - MP3 audio now opens and decodes: MP4 `mp4a` tracks whose `esds` names MPEG-1 or MPEG-2 audio (object type `0x6B` or `0x69`), `.mp3` sample entries, and Matroska `A_MPEG/L3` tracks read as the new `Codec::Mp3`, and `NativeMp3Decoder` (the new `mp3-decoder` feature, part of `all`) decodes them sample-exactly through `AudioSampleReader` and on-demand playback, through WebCodecs in the browser where it can. An `mp4a` track with any other unknown object type now reports an unsupported codec naming the type instead of a malformed AAC configuration (issue #771).
 - Matroska MPEG audio Layer II and Layer I tracks (`A_MPEG/L2`, `A_MPEG/L1`) also open as `Codec::Mp3` and decode through `NativeMp3Decoder`. The new `Track::mpeg_audio_layer` records a Matroska MPEG audio track's layer, so its packets get the right decoded lengths from the index: 1152 samples per Layer II frame at every sample rate, where a Layer III frame below 32 kHz is 576 (issue #788).
