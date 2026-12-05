@@ -25,8 +25,9 @@ use std::task::{Context, Poll, Waker};
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AudioPacketProvider, AudioSampleReader, CancellationToken, Codec, Limits, NativeMp3Decoder,
-    SampleRange, TrackAudioPacketProvider,
+    AudioPacketProvider, AudioSampleReader, CancellationToken, Codec, ErrorKind, Limits,
+    NativeMp3Decoder, OnDemandAudioSource, PlaybackAudioSource, PrefetchAudioSource, SampleRange,
+    TrackAudioPacketProvider, TrackSampleLoader,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -195,7 +196,10 @@ fn mp3_tracks_decode_like_ffmpeg() {
         let length = fixture.presentation_length;
         let channels = usize::from(fixture.channels);
         let whole = read(&mut reader, 0, length);
-        for (start, expected) in window_starts(length).into_iter().zip(reference_windows(index)) {
+        for (start, expected) in window_starts(length)
+            .into_iter()
+            .zip(reference_windows(index))
+        {
             let at = |offset: u64| {
                 let first = offset as usize * channels;
                 &whole[first..first + WINDOW as usize * channels]
@@ -230,11 +234,17 @@ fn mp3_range_reads_match_a_whole_decode() {
         let length = fixture.presentation_length;
         let channels = usize::from(fixture.channels);
         let whole = read(&mut open_reader(fixture), 0, length);
-        let slice =
-            |start: u64, len: u64| &whole[start as usize * channels..(start + len) as usize * channels];
+        let slice = |start: u64, len: u64| {
+            &whole[start as usize * channels..(start + len) as usize * channels]
+        };
         // Fresh readers, which decode from a reset with preroll, at windows
         // on and off frame boundaries.
-        for (start, len) in [(0, 100), (1152 * 7 + 5, 999), (length / 3, 2048), (length - 77, 77)] {
+        for (start, len) in [
+            (0, 100),
+            (1152 * 7 + 5, 999),
+            (length / 3, 2048),
+            (length - 77, 77),
+        ] {
             assert_eq!(
                 read(&mut open_reader(fixture), start, len),
                 slice(start, len),
@@ -244,13 +254,77 @@ fn mp3_range_reads_match_a_whole_decode() {
         }
         // One reader seeking backwards and forwards.
         let mut reader = open_reader(fixture);
-        for (start, len) in [(length - 3000, 3000), (10, 4000), (length / 2, 1), (length / 2 - 600, 1200)] {
+        for (start, len) in [
+            (length - 3000, 3000),
+            (10, 4000),
+            (length / 2, 1),
+            (length / 2 - 600, 1200),
+        ] {
             assert_eq!(
                 read(&mut reader, start, len),
                 slice(start, len),
                 "{} seek to {start}+{len}",
                 fixture.name
             );
+        }
+    }
+}
+
+/// On-demand playback's audio: a [`TrackSampleLoader`]'s MP3 provider indexes
+/// the packets without reading any, and an [`OnDemandAudioSource`] over it
+/// returns the eager reader's samples as prefetches load what reads reach,
+/// within a budget a few frames over the preroll.
+#[test]
+fn mp3_tracks_play_on_demand() {
+    let limits = Limits::default();
+    for fixture in &FIXTURES {
+        let source = MemorySource::new(fixture.bytes.to_vec());
+        let (track, timing) =
+            block_on(zvidlib::container::open_audio_track(&source, 0, &limits)).unwrap();
+        let preroll = track.mp3_preroll_packets();
+        let largest = track
+            .samples
+            .iter()
+            .map(|sample| u64::from(sample.size))
+            .max()
+            .unwrap();
+        let budget = largest * (preroll as u64 + 16);
+        let loader = TrackSampleLoader::new(track.clone(), source, budget).unwrap();
+        let provider = loader.mp3_packet_provider().unwrap();
+        loader.check_audio_budget(&provider, preroll).unwrap();
+        let reader = AudioSampleReader::from_provider(
+            NativeMp3Decoder::for_track(&track, limits).unwrap(),
+            Box::new(provider),
+            fixture.sample_rate,
+            fixture.channels,
+            timing,
+            preroll,
+            limits,
+        )
+        .unwrap();
+        let mut audio = OnDemandAudioSource::new(reader, loader, 8);
+        let mut eager = open_reader(fixture);
+        let length = audio.presentation_length();
+        assert_eq!(length, fixture.presentation_length, "{}", fixture.name);
+        let cancellation = CancellationToken::new();
+        for (start, len) in [
+            (0, 4096),
+            (length - 5000, 5000),
+            (length / 2, 700),
+            (100, 1),
+        ] {
+            let range = SampleRange::new(start, start + len).unwrap();
+            let got = loop {
+                match audio.read(range, &cancellation) {
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        block_on(audio.prefetch(range)).unwrap();
+                    }
+                    result => break result.unwrap(),
+                }
+            };
+            let expected = eager.get_range(range, &cancellation).unwrap();
+            assert_eq!(got.samples, expected.samples, "{} {range:?}", fixture.name);
+            assert!(audio.loader().resident_bytes() <= budget);
         }
     }
 }

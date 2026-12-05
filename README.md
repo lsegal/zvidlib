@@ -11,12 +11,12 @@
 [![Maintainability](https://qlty.sh/gh/lsegal/projects/zvidlib/maintainability.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
 [![Code Coverage](https://qlty.sh/gh/lsegal/projects/zvidlib/coverage.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
 
-zvidlib decodes, encodes and muxes video and audio: H.264, HEVC, AV1, VP8 and VP9 video and AAC, Opus and Vorbis audio, in MP4 and WebM. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
+zvidlib decodes, encodes and muxes video and audio: H.264, HEVC, AV1, VP8 and VP9 video and AAC, Opus and Vorbis audio, in MP4 and WebM, and decodes MP3 audio as well. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
 
 It's built for apps that treat video as data: editors, compositors, recorders, timeline UIs, thumbnailers, and render pipelines that draw into a GL or WebGL canvas and need the file to match what was drawn.
 
 - **Frame-exact indexed `get` and `put`.** Every read returns the frame you asked for, never the nearest keyframe. zvidlib keeps decoded frames and decoder state between requests, so sequential access stays fast. A seek-preview tier answers scrubs instantly while the exact frame decodes behind it.
-- **Sample-exact audio.** AAC, Opus and Vorbis decode and encode alongside the video. Read any exact sample range (`AudioSampleReader` natively, `AudioStream.getRange()` in the browser), or exactly the samples covered by a video frame. Priming, padding and edit lists are handled, so gapless round trips come back sample for sample, and audio is muxed in sync with the video into MP4 and WebM.
+- **Sample-exact audio.** AAC, Opus and Vorbis decode and encode alongside the video, and MP3 decodes. Read any exact sample range (`AudioSampleReader` natively, `AudioStream.getRange()` in the browser), or exactly the samples covered by a video frame. Priming, padding and edit lists are handled, so gapless round trips come back sample for sample, and audio is muxed in sync with the video into MP4 and WebM.
 - **One API, native and WebAssembly.** The same concepts work in Rust on Windows, macOS and Linux, and in JavaScript through a `wasm-bindgen` package with BigInt-safe frame indices, `Blob` and stream I/O, and stable error codes.
 - **Hardware first, pure Rust always.** zvidlib uses NVDEC, Media Foundation (NVENC, Quick Sync, AMF), VideoToolbox and browser WebCodecs when they're available. When they aren't, it falls back to its own pure-Rust codecs, which are checked against libvpx, libdav1d and FFmpeg.
 - **No FFmpeg dependency.** No C toolchain, no system codec packages, no GPL. Codecs and containers are Rust crates you can trim down to what your app uses with [Cargo features](#choosing-codecs).
@@ -53,13 +53,14 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
+| **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
 
 ### Containers
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus; MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`) |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9 | Opus, Vorbis; MP3 read only (Matroska `A_MPEG/L3`) |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
@@ -222,7 +223,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC audio decodes through WebCodecs, and Opus and Vorbis audio through WebCodecs or zvidlib's software decoders. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
+Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC audio decodes through WebCodecs, and Opus, Vorbis and MP3 audio through WebCodecs or zvidlib's software decoders. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
 
 Record a canvas to WebM (or `"mp4"`) with synchronized Opus audio:
 
@@ -311,6 +312,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | HE-AAC v1 and v2 (`NativeAacDecoder`) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) | **Platform**: AudioToolbox (mono or stereo; v2's mono core decodes to stereo) | **Software**: `rusty_aac`'s AAC decoder (mono or stereo; v2's mono core decodes to stereo) |
 | Opus (`NativeOpusDecoder`) | **Software**: `opus-pure` | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
+| MP3 (`NativeMp3Decoder`) | **Software**: Symphonia's MPEG audio decoder (mono or stereo) | **Software**: Symphonia's MPEG audio decoder | **Software**: Symphonia's MPEG audio decoder |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
@@ -367,6 +369,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | Opus | `opus-decoder` | `opus-encoder` | `opus` |
 | Vorbis | `vorbis-decoder` | `vorbis-encoder` | `vorbis` |
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |
+| MP3 | `mp3-decoder` | None | `mp3` |
 
 - `all` enables every codec feature in the table. The default features are
   `all` and `hardware`.

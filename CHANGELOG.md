@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- MP3 audio now opens and decodes: MP4 `mp4a` tracks whose `esds` names MPEG-1 or MPEG-2 audio (object type `0x6B` or `0x69`), `.mp3` sample entries, and Matroska `A_MPEG/L3` tracks read as the new `Codec::Mp3`, and `NativeMp3Decoder` (the new `mp3-decoder` feature, part of `all`) decodes them sample-exactly through `AudioSampleReader` and on-demand playback, through WebCodecs in the browser where it can. An `mp4a` track with any other unknown object type now reports an unsupported codec naming the type instead of a malformed AAC configuration (issue #771).
 
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).

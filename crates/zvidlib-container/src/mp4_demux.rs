@@ -2829,7 +2829,10 @@ mod tests {
             let track = &demuxer.tracks[0];
             assert_eq!(track.codec, Codec::Mp3, "0x{object_type:02x}");
             assert_eq!(track.audio_sample_rate().unwrap(), 44_100);
-            assert_eq!(track.aac_config().unwrap_err().kind(), ErrorKind::Unsupported);
+            assert_eq!(
+                track.aac_config().unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
             let packets =
                 block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
             assert_eq!(packets.len(), 3);

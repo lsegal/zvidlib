@@ -10,7 +10,7 @@ The fixtures of the codecs zvidlib implements live with the crate that implement
 - `crates/zvidlib-vp8/tests/fixtures/`
 - `crates/zvidlib-vp9-decoder/tests/fixtures/`
 
-This directory keeps the AAC fixtures, which the root package's `NativeAacDecoder` tests and audio benchmarks read.
+This directory keeps the AAC and MP3 fixtures, which the root package's `NativeAacDecoder` and `NativeMp3Decoder` tests and audio benchmarks read.
 
 FFmpeg is only the offline fixture oracle. It is not a build, test, or runtime
 dependency, and zvidlib's native codec implementations may not call or link it.
@@ -84,3 +84,39 @@ docstring shows; it also describes the format.
 FFmpeg decodes every access unit in order with no trimming of its own, and the
 script applies each fixture's edit list. As above, FFmpeg is only the offline
 reference and is not a build, test, or runtime dependency.
+
+The MP3 fixtures are what `tests/native_mp3_decoder.rs` holds
+`NativeMp3Decoder` to (#771), each a second long and made by FFmpeg's own
+muxers, so each carries the trims FFmpeg writes: an edit list in MP4 and
+QuickTime, and `CodecDelay` and `DiscardPadding` in Matroska.
+
+- `mp3_stereo_44k.mp4`: libmp3lame at 128 kbit/s in an `mp4a` sample entry
+  whose `esds` names object type `0x6B`.
+- `mp3_mono_22k.mkv`: MPEG-2 Layer III at 32 kbit/s as `A_MPEG/L3`, whose
+  small frames reach back across several others for their main data.
+- `mp3_vbr_48k.mov`: variable bit rate in QuickTime's `.mp3` sample entry.
+- `mp2_stereo_48k.mp4`: FFmpeg's MPEG-1 Layer II encoder in `mp4a` with
+  object type `0x6B`.
+
+They were generated with
+
+```sh
+ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=1 \
+  -f lavfi -i sine=frequency=660:sample_rate=44100:duration=1 \
+  -filter_complex "[0][1]amerge=inputs=2,volume=0.5,tremolo=f=5:d=0.6" \
+  -c:a libmp3lame -b:a 128k mp3_stereo_44k.mp4
+ffmpeg -f lavfi -i "sine=frequency=330:sample_rate=22050:duration=1" \
+  -af "volume=0.6,tremolo=f=4:d=0.7" -c:a libmp3lame -b:a 32k mp3_mono_22k.mkv
+ffmpeg -f lavfi -i "sine=frequency=550:sample_rate=48000:duration=1" \
+  -f lavfi -i "anoisesrc=color=pink:sample_rate=48000:duration=1:amplitude=0.1:seed=3" \
+  -filter_complex "[0][1]amerge=inputs=2,volume=0.6" -c:a libmp3lame -q:a 4 mp3_vbr_48k.mov
+ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 \
+  -af "tremolo=f=3:d=0.5" -c:a mp2 -b:a 192k mp2_stereo_48k.mp4
+```
+
+`mp3_reference.bin` is FFmpeg's decode of three 512-frame windows of each
+one's trimmed presentation timeline - the first, one starting at half its
+length plus 333 frames, and the last - as interleaved little-endian `f32`,
+written by `tools/mp3_reference/make_reference.py`, whose docstring has the
+commands. MP3 decoders are not bit-exact with each other, so the test compares
+by signal-to-noise ratio.

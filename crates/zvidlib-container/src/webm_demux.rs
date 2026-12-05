@@ -1773,7 +1773,10 @@ mod tests {
                 .iter()
                 .map(|packet| (packet.decoded_range.start, packet.decoded_range.end))
                 .collect::<Vec<_>>();
-            assert_eq!(ranges, [(0, frame), (frame, 2 * frame), (2 * frame, 3 * frame)]);
+            assert_eq!(
+                ranges,
+                [(0, frame), (frame, 2 * frame), (2 * frame, 3 * frame)]
+            );
             assert_eq!(packets[2].data, [0xff, 0xfb, 3]);
         }
     }
