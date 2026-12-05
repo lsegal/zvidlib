@@ -641,6 +641,45 @@ pub(crate) fn deblock_reconstruction(recon: &mut ReconstructedPicture, qp: i32) 
     recon.cr = plane_to_u8(&pic, Plane::Cr);
 }
 
+/// §8.7.2 over a P picture's finished reconstruction, in place.
+///
+/// The counterpart of [`deblock_reconstruction`] for a picture whose coding
+/// units may be inter: `field` is the picture's motion field, built as the
+/// decoder builds its own (intra cells, each inter prediction unit's motion,
+/// and the luma transform blocks that carry levels), and `part_modes` is each
+/// CTB's coding-unit partitioning in raster order, so the §8.7.2.3
+/// prediction-block edges and the §8.7.2.4 boundary strengths are derived
+/// exactly as a decoder derives them. Every transform tree is still one
+/// unsplit block per coding unit.
+pub(crate) fn deblock_reconstruction_with_motion(
+    recon: &mut ReconstructedPicture,
+    qp: i32,
+    field: &MotionField,
+    part_modes: &[PartMode],
+) {
+    let (width, height) = (recon.width, recon.height);
+    let mut pic = Picture::new(width, height, CHROMA_ARRAY_TYPE, BIT_DEPTH, BIT_DEPTH);
+    for (plane, samples) in [
+        (Plane::Luma, &recon.y),
+        (Plane::Cb, &recon.cb),
+        (Plane::Cr, &recon.cr),
+    ] {
+        let (buf, _) = pic.plane_mut(plane);
+        for (dst, &src) in buf.iter_mut().zip(samples) {
+            *dst = i32::from(src);
+        }
+    }
+    let mut cus = deblock_descriptors(width, height, qp);
+    debug_assert_eq!(cus.len(), part_modes.len());
+    for (cu, &part_mode) in cus.iter_mut().zip(part_modes) {
+        cu.part_mode = part_mode;
+    }
+    crate::engine::deblock::deblock_picture(&mut pic, field, &cus);
+    recon.y = plane_to_u8(&pic, Plane::Luma);
+    recon.cb = plane_to_u8(&pic, Plane::Cb);
+    recon.cr = plane_to_u8(&pic, Plane::Cr);
+}
+
 /// The largest magnitude a `sao_offset_abs` can carry at 8-bit depth
 /// (§7.4.9.3: `(1 << (Min(bitDepth, 10) − 5)) − 1`), which is also the `cMax`
 /// of its Table 9-43 truncated-Rice binarization — `pub(crate)` so the writer

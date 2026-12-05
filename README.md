@@ -37,13 +37,13 @@ Building something with zvidlib? Open a pull request to add it here.
 
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
-| **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0, frame-coded | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
-| **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, intra-only | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0, frame-coded and interlaced (field pictures and MBAFF) | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
+| **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I and P pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
-Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every frame-coded 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
+Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite, frame-coded and interlaced. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
 
 ### Audio codecs
 
@@ -384,9 +384,11 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   `VorbisConfig`, `FlacConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
-- The pure-Rust H.264 decoder decodes frame-coded streams only: an interlaced
-  (field or MBAFF) stream, like a 4:2:2, 4:4:4 or high bit depth one, is
-  refused with `Unsupported` unless a hardware backend takes it.
+- The pure-Rust H.264 decoder decodes 8-bit 4:2:0 streams only: a 4:2:2,
+  4:4:4 or high bit depth one is refused with `Unsupported` unless a hardware
+  backend takes it. Interlaced streams decode to woven frames (both fields
+  interleaved), as the hardware backends return them; they are not
+  deinterlaced.
 - The AAC decoder runs AAC-LC on the operating system's decoder on macOS and
   Windows and on Symphonia's elsewhere, and HE-AAC on AudioToolbox on macOS
   and `rusty_aac`'s elsewhere. The AAC-LC encoder runs on the operating
@@ -501,7 +503,7 @@ python -m http.server 8000 --directory site
 zvidlib's core is complete: exact reads, synchronized writes, two containers, seven codecs, and hardware backends on every desktop platform. The remaining work is breadth and polish:
 
 1. **More AV1 encoding tools.** The native AV1 encoder codes 8-bit 4:2:0 color and monochrome key frames and inter frames predicted from the previous frame. More references, compound prediction, the loop filters and adaptive entropy coding come next. Browsers already encode AV1 with every tool through WebCodecs.
-2. **Inter-frame HEVC in pure Rust.** The software HEVC encoder writes every picture as an IDR. Hardware HEVC encoders already use inter prediction.
+2. **More HEVC encoding tools.** The software HEVC encoder codes IDR and P pictures from one reference with 16x16 coding units. B pictures, more references, coding-unit and transform splits and AMP come next. Hardware HEVC encoders already use them.
 3. **Playback backends.** A browser `Playback` backend over a `MediaInput` (`Playback.play()` and `present()` report `UNSUPPORTED` today; `OnDemandPlayback` plays a URL or `Blob` read on demand, and [`examples/web_canvas`](examples/web_canvas) shows the equivalent loop built from `get(n)` and Web Audio), and portable native audio devices beyond default-device PCM output.
 4. **More hardware.** Hardware encoders on Linux, hardware HEVC Main 10 decoding, and hardware AV1 decoding.
 5. **Fragmented MP4 writing** for streaming and crash-safe recording.

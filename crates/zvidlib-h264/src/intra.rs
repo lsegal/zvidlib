@@ -5,6 +5,9 @@
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Neighbors {
     pub(crate) left: bool,
+    /// The lower half of the left column, which only chroma DC prediction
+    /// reads separately (an MBAFF frame can have only one half).
+    pub(crate) left_lower: bool,
     pub(crate) top: bool,
     pub(crate) top_right: bool,
     pub(crate) top_left: bool,
@@ -331,7 +334,7 @@ pub(crate) fn predict_chroma(
         }
     });
     let left: [i32; 8] = std::array::from_fn(|k| {
-        if avail.left {
+        if (k < 4 && avail.left) || (k >= 4 && avail.left_lower) {
             i32::from(plane[(y + k) * stride + x - 1])
         } else {
             0
@@ -347,6 +350,15 @@ pub(crate) fn predict_chroma(
                     let both = (sum_top + sum_left + 4) >> 3;
                     let only_top = (sum_top + 2) >> 2;
                     let only_left = (sum_left + 2) >> 2;
+                    let left_avail = if by == 0 {
+                        avail.left
+                    } else {
+                        avail.left_lower
+                    };
+                    let avail = Neighbors {
+                        left: left_avail,
+                        ..avail
+                    };
                     let dc = match (bx, by) {
                         (0, 0) | (1, 1) => match (avail.top, avail.left) {
                             (true, true) => both,
