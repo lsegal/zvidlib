@@ -6,6 +6,12 @@ All notable changes to zvidlib will be documented in this file.
 - Browser builds decode FLAC audio through WebCodecs (`AudioDecoder` with `codec: "flac"`) when the browser supports it, falling back to the pure-Rust FLAC decoder otherwise, in `AudioStream` reads and on-demand playback (issue #777).
 - FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
 
+## 0.5.798 - 2026-12-05
+
+## 0.5.797 - 2026-12-05
+
+- `WebmDemuxer` now reads HEVC (`V_MPEGH/ISO/HEVC`) video tracks from Matroska files instead of rejecting them as an unsupported codec (issue #773), so `.mkv` files from cameras, OBS and downloads open and decode like the same stream in MP4, B-frames included. The track's `CodecPrivate` becomes the `hvcC` box an MP4 HEVC track carries, a missing or malformed `HEVCDecoderConfigurationRecord` is rejected with an error naming what is wrong, and each frame's decode timestamp is rebuilt from the presentation timestamps Matroska stores.
+
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).
 
