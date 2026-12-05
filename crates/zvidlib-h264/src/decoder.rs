@@ -870,7 +870,6 @@ impl H264Decoder {
             }
         }
         let mut field_poc = current.field_poc;
-        let mut poc = current.poc;
         if mmco5 {
             // The picture's POC becomes relative to itself (8.2.1), and the
             // pictures before it are output first.
@@ -881,7 +880,6 @@ impl H264Decoder {
                 }
                 field => field_poc[field.parity()] = 0,
             }
-            poc = 0;
             while self.bump() {}
             self.epoch += 1;
             self.prev_poc_msb = 0;
@@ -893,7 +891,6 @@ impl H264Decoder {
             self.prev_frame_num_offset = 0;
             self.prev_frame_num = 0;
         }
-        let _ = poc;
         if hdr.nal_ref_idc != 0 {
             self.prev_ref_frame_num = if mmco5 { 0 } else { hdr.frame_num };
         }
@@ -1122,13 +1119,16 @@ fn alternate_fields(frames: &[&StoredPic], structure: Structure) -> Vec<RefPic> 
     result
 }
 
+/// Implicit bi-prediction weights `(w0, w1)` per `[refIdxL0][refIdxL1]`.
+type ImplicitWeights = Vec<Vec<(i32, i32)>>;
+
 /// Implicit weights and temporal direct scale factors (8.4.1.2.3 and
 /// 8.4.2.3.1) of reference lists seen from `cur_poc`.
 fn list_tools(
     pps: &Pps,
     lists: [&[RefPic]; 2],
     cur_poc: i32,
-) -> (Vec<Vec<(i32, i32)>>, Vec<Option<i32>>) {
+) -> (ImplicitWeights, Vec<Option<i32>>) {
     let scale = |pic0: &RefPic, pic1: &RefPic| -> Option<i32> {
         let diff = pic1.poc - pic0.poc;
         if diff == 0 {
@@ -1193,7 +1193,6 @@ fn slice_tools(
         implicit_field: [Vec::new(), Vec::new()],
         dist_scale_field: [Vec::new(), Vec::new()],
         poc: cur_poc,
-        field_poc,
     };
     if hdr.slice_type != SliceType::B {
         return tools;

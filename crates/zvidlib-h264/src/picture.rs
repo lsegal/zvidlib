@@ -184,10 +184,6 @@ pub(crate) struct RefPic {
 }
 
 impl RefPic {
-    pub(crate) fn store(&self) -> i32 {
-        self.id >> 2
-    }
-
     /// The field of parity `parity` of this frame.
     pub(crate) fn field(&self, parity: usize) -> RefPic {
         let structure = Structure::field(parity);

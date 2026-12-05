@@ -223,10 +223,8 @@ pub(crate) struct SliceTools {
     /// over their field reference lists.
     pub(crate) implicit_field: [Vec<Vec<(i32, i32)>>; 2],
     pub(crate) dist_scale_field: [Vec<Option<i32>>; 2],
-    /// `PicOrderCnt` of the current frame or field, and of the current
-    /// frame's two fields.
+    /// `PicOrderCnt` of the current frame or field.
     pub(crate) poc: i32,
-    pub(crate) field_poc: [i32; 2],
 }
 
 /// Decodes the macroblocks of one slice into the current picture.

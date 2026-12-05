@@ -27,8 +27,9 @@ use crate::{
 /// D3D11-aware Media Foundation on Windows, or VideoToolbox on macOS, whichever is available
 /// first. `Prefer` falls back to the pure-Rust decoder when none is, `Require` reports
 /// [`CodecSupport::HardwareUnavailable`] there, and `Avoid` always decodes in pure Rust. The
-/// software decoder decodes frame-coded streams only, so an interlaced stream needs a hardware
-/// backend. Every backend returns the same pixels.
+/// software decoder decodes frame-coded and interlaced (field picture and MBAFF) streams alike,
+/// returning interlaced pictures as woven frames as the hardware backends do. Every backend
+/// returns the same pixels.
 pub fn native_h264_video_decoder_factory() -> impl VideoDecoderFactory {
     H264DecoderFactory
 }

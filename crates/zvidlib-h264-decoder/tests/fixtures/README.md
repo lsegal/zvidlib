@@ -34,3 +34,17 @@ hardware backends use (`decoded_frame` in
 bytes at a time with `FrameDigest::from_frame` over a limited-range `Rgba8`
 frame. FFmpeg's own `-pix_fmt rgba` scaler interpolates chroma, so it does not
 reproduce these digests.
+
+`interlaced_h264_high_176x144.mp4` is a 24-frame interlaced H.264 High-profile
+track: MBAFF frames, top field first, in two 12-frame groups of pictures with
+B-frames and spatial direct prediction, for the pure-Rust decoder's interlaced
+path. `interlaced_h264_high_176x144_rgba.sha256` lists the digest of each frame
+as FFmpeg decodes it, converted to RGBA with zvidlib's BT.601 conversion. It was
+generated with FFmpeg 9.1 and libx264:
+
+```sh
+ffmpeg -f lavfi -i "testsrc2=size=176x144:rate=25,format=yuv420p" -frames:v 24 \
+  -c:v libx264 -profile:v high -flags +ildct+ilme \
+  -x264-params "tff=1:keyint=12:min-keyint=12:scenecut=0:bframes=2:direct=spatial:ref=3:qp=24" \
+  -movflags +faststart interlaced_h264_high_176x144.mp4
+```

@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust H.264 decoder now decodes interlaced streams, field pictures (PAFF) and MBAFF frames alike, so broadcast captures, AVCHD camcorder files and TV recordings play with `HardwarePreference::Avoid`, on Linux without NVDEC, and in the WebAssembly fallback; interlaced pictures come out as woven frames matching FFmpeg's and the hardware backends' (issue #774).
 
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).
