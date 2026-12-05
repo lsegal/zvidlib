@@ -436,6 +436,154 @@ fn hardware_output_muxes_to_an_mp4_that_avfoundation_plays_and_decodes() {
     }
 }
 
+/// Issue #772: the software encoder's P pictures, muxed by `Mp4Muxer`, are a
+/// stream every decoder this crate is checked against plays: zvidlib's own
+/// (including from a sync sample into the middle of a keyframe interval),
+/// FFmpeg, and on macOS AVFoundation through VideoToolbox's decoder.
+#[test]
+fn software_p_pictures_mux_to_an_mp4_that_zvidlib_ffmpeg_and_avfoundation_decode() {
+    const FRAMES: u64 = 45;
+    let (width, height) = (320, 192);
+    let limits = Limits::default();
+    let mut configuration =
+        configuration(width, height, PixelFormat::Rgba8, HardwarePreference::Avoid);
+    // QP 28 with a 30-picture keyframe interval.
+    configuration.configuration = [&[28][..], &30_u32.to_be_bytes()].concat();
+    let mut encoder = native_hevc_video_encoder_factory()
+        .create(&configuration, &limits)
+        .unwrap();
+    assert_eq!(encoder.implementation(), CodecImplementation::Software);
+    let frames: Vec<_> = (0..FRAMES)
+        .map(|index| rgba_frame(width, height, index))
+        .collect();
+    let samples = encode_all(encoder.as_mut(), &frames);
+    assert_eq!(samples.len() as u64, FRAMES);
+    let sync: Vec<_> = (0..samples.len()).filter(|&i| samples[i].is_sync).collect();
+    assert_eq!(sync, [0, 30], "an IDR picture every 30 pictures");
+    let dimensions = configuration.coded_dimensions;
+    let bytes = mux(encoder.as_ref(), dimensions, samples);
+
+    let source = MemorySource::new(bytes.clone());
+    let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let track = &demuxer.tracks[0];
+    assert_eq!(track.samples.len() as u64, FRAMES);
+    let encoded = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+    let mut reader = ExactFrameReader::new(
+        &native_hevc_video_decoder_factory(),
+        VideoDecoderConfig {
+            codec: Codec::Hevc,
+            profile: CodecProfile::HevcMain,
+            coded_dimensions: dimensions,
+            output_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: track.decoder_config.clone(),
+        },
+        encoded,
+        limits,
+    )
+    .unwrap();
+    for index in [29, 0, 31, FRAMES - 1, 12] {
+        let decoded = reader
+            .get(FrameIndex(index), &CancellationToken::new())
+            .unwrap();
+        let reference = &frames[index as usize].planes[0].data;
+        let decoded = &decoded.planes[0].data;
+        let squared: f64 = reference
+            .iter()
+            .zip(decoded)
+            .enumerate()
+            .filter(|(byte, _)| byte % 4 != 3)
+            .map(|(_, (&a, &b))| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        let mse = squared / (reference.len() as f64 * 0.75);
+        let psnr = 10.0 * (255.0_f64.powi(2) / mse.max(1e-9)).log10();
+        assert!(psnr > 30.0, "frame {index}: PSNR {psnr:.1} dB");
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "zvidlib-hevc-software-p-{}-{:?}.mp4",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let _cleanup = RemoveOnDrop(path.clone());
+
+    if tool_available("ffmpeg") && tool_available("ffprobe") {
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_name,profile,width,height,pix_fmt,nb_read_frames",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&probe.stdout);
+        assert!(probe.status.success(), "ffprobe failed: {report}");
+        for expected in [
+            "codec_name=hevc",
+            "profile=Main",
+            "width=320",
+            "height=192",
+            "nb_read_frames=45",
+        ] {
+            assert!(
+                report.lines().any(|line| line == expected),
+                "{expected} not in:\n{report}"
+            );
+        }
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&decode.stderr);
+        assert!(
+            decode.status.success() && errors.trim().is_empty(),
+            "ffmpeg: {errors}"
+        );
+    } else {
+        eprintln!("skipping the FFmpeg decode because ffmpeg/ffprobe is unavailable");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/avfoundation_decode.swift");
+        let check = Command::new("xcrun")
+            .arg("swift")
+            .arg(&script)
+            .arg(&path)
+            .output()
+            .expect("xcrun swift runs the AVFoundation check");
+        let report = String::from_utf8_lossy(&check.stdout);
+        let errors = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            check.status.success(),
+            "AVFoundation could not read the file:\n{report}{errors}"
+        );
+        for expected in [
+            "asset_playable=true",
+            "track_decodable=true",
+            "codec=hvc1",
+            "decoded_frames=45",
+        ] {
+            assert!(
+                report.lines().any(|line| line == expected),
+                "{expected} not in:\n{report}"
+            );
+        }
+    }
+}
+
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {

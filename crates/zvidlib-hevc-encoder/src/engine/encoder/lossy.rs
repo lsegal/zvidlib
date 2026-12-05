@@ -1,4 +1,10 @@
-//! The residual-coding IDR writer — the encoder's lossy access-unit path.
+//! The residual-coding writer — the encoder's lossy access-unit path, for IDR
+//! pictures and, through [`encode_p_residual_au`], P pictures.
+//!
+//! What follows describes the I picture. A P picture keeps the same geometry
+//! and the same two passes and in-loop filters, and lets each coding unit be
+//! inter-predicted from the previous picture instead; the `inter` submodule
+//! describes that half.
 //!
 //! [`crate::engine::encoder::pcm`] writes every coding unit as a
 //! `pcm_flag == 1` PCM block, so its output is exactly the source picture and
