@@ -37,6 +37,7 @@ pub mod playback;
 pub mod previews;
 pub mod simd;
 pub mod vorbis;
+pub mod flac;
 
 // The AAC encoder, and the platform bindings the macOS and Windows AAC decoders
 // share with it.
@@ -261,6 +262,13 @@ pub use transfer::{
     ExecutionOwner, FrameDestination, FrameSource, GraphicsAdapter, GraphicsApi, GraphicsResource,
     Orientation, ResourceKind, ResourceOwnership, ScaleFilter, TransferCapability, TransferPolicy,
     TransferStage, execute_transfer, inspect_transfer,
+};
+#[cfg(feature = "flac-decoder")]
+#[doc(no_inline)]
+pub use flac::NativeFlacDecoder;
+#[doc(no_inline)]
+pub use flac::{
+    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
 };
 #[cfg(feature = "vorbis-decoder")]
 #[doc(no_inline)]

@@ -1,0 +1,13 @@
+[package]
+name = "zvidlib-flac-syntax"
+description = "FLAC metadata parsing and frame-header timing shared by zvidlib's containers and FLAC codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+zvidlib-core = { workspace = true }
