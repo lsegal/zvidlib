@@ -1,0 +1,16 @@
+[package]
+name = "zvidlib-flac-encoder"
+description = "Pure-Rust FLAC encoder for zvidlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Tests are not needed to build the crate.
+exclude = ["/tests"]
+
+[dependencies]
+zvidlib-core = { workspace = true }
+zvidlib-flac-syntax = { workspace = true }
