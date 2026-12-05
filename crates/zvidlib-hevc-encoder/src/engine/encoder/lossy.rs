@@ -1,10 +1,10 @@
 //! The residual-coding writer — the encoder's lossy access-unit path, for IDR
-//! pictures and, through [`encode_p_residual_au`], P pictures.
+//! pictures and, through [`encode_inter_residual_au`], P and B pictures.
 //!
-//! What follows describes the I picture. A P picture keeps the same geometry
-//! and the same two passes and in-loop filters, and lets each coding unit be
-//! inter-predicted from the previous picture instead; the `inter` submodule
-//! describes that half.
+//! What follows describes the I picture. A P or B picture keeps the same
+//! geometry and the same two passes and in-loop filters, and lets each coding
+//! unit be inter-predicted from its reference pictures instead; the `inter`
+//! submodule describes that half.
 //!
 //! [`crate::engine::encoder::pcm`] writes every coding unit as a
 //! `pcm_flag == 1` PCM block, so its output is exactly the source picture and
@@ -171,8 +171,8 @@
 
 mod inter;
 
-pub(crate) use inter::{InterReference, References};
 use inter::{InterCu, InterPicture, PuSyntax};
+pub(crate) use inter::{InterReference, References};
 
 use crate::engine::binarization::{PartMode, derive_intra_pred_mode_c, intra_luma_cand_mode_list};
 use crate::engine::cabac::init_type;
@@ -202,8 +202,8 @@ use crate::engine::intra_pred::{
     intra_predict, substitute_reference_samples,
 };
 use crate::engine::motion::MotionField;
-use crate::engine::pu_mv::PuMotion;
 use crate::engine::picture::clip1;
+use crate::engine::pu_mv::PuMotion;
 use crate::engine::sao::ResolvedSao;
 use crate::engine::scan::ScanIdx;
 use crate::engine::transform::{BlockParams, Component as TfComponent, PredMode, residual_block};
@@ -701,8 +701,8 @@ fn encode_residual_au_at(
                 reorder,
             ),
         ), // SPS_NUT
-        nal_unit(34, 0, 0, &write_pps(false, true, None)), // PPS_NUT
-        nal_unit(20, 0, 0, &rbsp),                 // IDR_N_LP
+        nal_unit(34, 0, 0, &write_pps(false, true, None)),                  // PPS_NUT
+        nal_unit(20, 0, 0, &rbsp),                                          // IDR_N_LP
     ];
     Ok((annexb(&units), recon))
 }
@@ -1729,7 +1729,8 @@ fn curve_point_with(
     }
     CurvePoint {
         sse: picture_sse(&recon, src.y, src.cb, src.cr),
-        bits: code_slice_data(&records, None, qp, src.width / CTB, SliceType::of(inter)).len() as u64
+        bits: code_slice_data(&records, None, qp, src.width / CTB, SliceType::of(inter)).len()
+            as u64
             * 8,
     }
 }
@@ -3958,5 +3959,64 @@ mod tests {
         assert!(encode_idr_residual_au(&y, &cb, &cr, 32, 32, -1).is_err());
         assert!(encode_idr_residual_au(&y, &cb, &cr, 32, 32, 52).is_err());
         assert!(encode_idr_residual_au(&y, &cb, &y, 32, 32, 26).is_err());
+    }
+
+    #[test]
+    fn rejects_references_out_of_output_order() {
+        let (y, cb, cr) = picture(32, 32);
+        let (_, recon) = encode_idr_residual_au(&y, &cb, &cr, 32, 32, 26).unwrap();
+        let at = |poc| ReferencePicture {
+            picture: &recon,
+            poc,
+        };
+        let inter = |poc, prediction| {
+            encode_inter_residual_au(&y, &cb, &cr, 32, 32, 26, false, poc, prediction)
+        };
+        // A P picture after its reference, and a B picture between its two.
+        assert!(inter(2, Prediction::P(at(0))).is_ok());
+        assert!(
+            inter(
+                1,
+                Prediction::B {
+                    past: at(0),
+                    future: at(2)
+                }
+            )
+            .is_ok()
+        );
+        // Anything else names a reference the slice cannot.
+        assert!(inter(2, Prediction::P(at(2))).is_err());
+        assert!(inter(1, Prediction::P(at(3))).is_err());
+        assert!(inter(0, Prediction::P(at(0))).is_err());
+        assert!(
+            inter(
+                3,
+                Prediction::B {
+                    past: at(0),
+                    future: at(2)
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            inter(
+                1,
+                Prediction::B {
+                    past: at(2),
+                    future: at(0)
+                }
+            )
+            .is_err()
+        );
+        assert!(inter(1, Prediction::P(at(-1))).is_err());
+        // A stream sized for more B pictures than the smallest DPB holds.
+        assert!(
+            encode_idr_residual_au_reordered(&y, &cb, &cr, 32, 32, 26, false, MAX_B_PICTURES)
+                .is_ok()
+        );
+        assert!(
+            encode_idr_residual_au_reordered(&y, &cb, &cr, 32, 32, 26, false, MAX_B_PICTURES + 1)
+                .is_err()
+        );
     }
 }

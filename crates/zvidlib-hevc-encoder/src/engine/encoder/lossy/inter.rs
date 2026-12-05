@@ -781,7 +781,12 @@ impl SearchBlock<'_> {
     /// to half and quarter samples against the other list's fixed
     /// prediction. Returns the pair and its SATD plus the bins of both
     /// differences.
-    fn refine_bi(&self, refs: &References<'_>, mvps: &[[Mv; 2]; 2], start: [Mv; 2]) -> ([Mv; 2], u64) {
+    fn refine_bi(
+        &self,
+        refs: &References<'_>,
+        mvps: &[[Mv; 2]; 2],
+        start: [Mv; 2],
+    ) -> ([Mv; 2], u64) {
         let Rect { x, y, w, h } = self.rect;
         let mut mv = start;
         let interp = |list: usize, v: Mv| refs.list(list).interp_luma(x, y, w, h, v);
@@ -868,7 +873,13 @@ pub(super) fn search_pu(
         .enumerate()
         .take(lists)
     {
-        let pred_flag = |m: &PuMotion| if x == 0 { m.pred_flag_l0 } else { m.pred_flag_l1 };
+        let pred_flag = |m: &PuMotion| {
+            if x == 0 {
+                m.pred_flag_l0
+            } else {
+                m.pred_flag_l1
+            }
+        };
         let starts: Vec<Mv> = mvps[x]
             .iter()
             .copied()
@@ -891,7 +902,11 @@ pub(super) fn search_pu(
     if is_b {
         let (pair, cost) = block.refine_bi(&refs, &mvps, best_mv);
         let (syntax, motion) = amvp(InterPredIdc::PredBi, pair);
-        consider(syntax, motion, cost + block.rate(side_bins(InterPredIdc::PredBi)));
+        consider(
+            syntax,
+            motion,
+            cost + block.rate(side_bins(InterPredIdc::PredBi)),
+        );
     }
 
     // ---- merge candidates ----
@@ -932,7 +947,9 @@ pub(super) fn write_prediction_unit(
                 // Table 9-41 / §9.3.4.2.2: nPbW + nPbH != 12, so bin 0 has
                 // ctxInc = CtDepth (0, one CU per CTB) and bin 1 ctxInc 4.
                 match idc {
-                    InterPredIdc::PredBi => cabac.encode_decision(w, &mut ctxs.inter_pred_idc[0], 1),
+                    InterPredIdc::PredBi => {
+                        cabac.encode_decision(w, &mut ctxs.inter_pred_idc[0], 1)
+                    }
                     InterPredIdc::PredL0 | InterPredIdc::PredL1 => {
                         cabac.encode_decision(w, &mut ctxs.inter_pred_idc[0], 0);
                         let l1 = u8::from(idc == InterPredIdc::PredL1);
@@ -1424,7 +1441,11 @@ mod tests {
             stream.extend_from_slice(&au);
             recons[index] = Some(recon);
         }
-        (stream, recons.into_iter().map(Option::unwrap).collect(), sizes)
+        (
+            stream,
+            recons.into_iter().map(Option::unwrap).collect(),
+            sizes,
+        )
     }
 
     #[test]
@@ -1432,11 +1453,25 @@ mod tests {
         use Coding::{B, Idr, P};
         assert_eq!(
             coding_order(6, 1),
-            [(0, Idr), (2, P(0)), (1, B(0, 2)), (4, P(2)), (3, B(2, 4)), (5, P(4))]
+            [
+                (0, Idr),
+                (2, P(0)),
+                (1, B(0, 2)),
+                (4, P(2)),
+                (3, B(2, 4)),
+                (5, P(4))
+            ]
         );
         assert_eq!(
             coding_order(6, 2),
-            [(0, Idr), (3, P(0)), (1, B(0, 3)), (2, B(0, 3)), (5, P(3)), (4, B(3, 5))]
+            [
+                (0, Idr),
+                (3, P(0)),
+                (1, B(0, 3)),
+                (2, B(0, 3)),
+                (5, P(3)),
+                (4, B(3, 5))
+            ]
         );
         assert_eq!(coding_order(3, 0), [(0, Idr), (1, P(0)), (2, P(1))]);
     }
@@ -1545,7 +1580,10 @@ mod tests {
         );
         let (y, cb, cr) = &frames[1];
         let mut seen = std::collections::HashSet::new();
-        for search in [super::super::ModeSearch::Rdo, super::super::ModeSearch::RateDistortion] {
+        for search in [
+            super::super::ModeSearch::Rdo,
+            super::super::ModeSearch::RateDistortion,
+        ] {
             for qp in [18, 26, 34] {
                 let (records, _, _) = super::super::run_decision_pass(
                     y,

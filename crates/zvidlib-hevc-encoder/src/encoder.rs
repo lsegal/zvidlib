@@ -27,8 +27,19 @@ use crate::{
 /// four big-endian bytes of target bitrate in bits a second. Either lossy form
 /// may be followed by four big-endian bytes of keyframe interval in frames
 /// (zero, or leaving them out, meaning one second). The software encoder
-/// codes an IDR picture at each keyframe and motion-compensated P pictures
-/// between them; an interval of one makes every picture an IDR picture.
+/// codes an IDR picture at each keyframe and motion-compensated P and B
+/// pictures between them; an interval of one makes every picture an IDR
+/// picture.
+///
+/// Lossy streams put two B pictures between consecutive anchor (I or P)
+/// pictures. Each anchor is coded before the B pictures shown ahead of it, so
+/// samples come out in decoding order: their decode times count up one frame
+/// duration a sample from zero and their presentation times are the input
+/// frames' own, so `Mp4Muxer` writes a `ctts` box of signed composition
+/// offsets and the track starts at time zero, alongside its audio. The
+/// encoder holds up to two frames back until the anchor after them arrives,
+/// a keyframe starts, or [`VideoEncoder::finish`]; only IDR pictures are sync
+/// samples.
 ///
 /// `Avoid` always selects the dependency-free software encoder, which takes
 /// every operating point. `Prefer` and `Require` ask for a platform encoder,
@@ -544,10 +555,7 @@ impl HevcEncoder {
         // `keyframe_frames` holds the interval below 2^31.
         let poc = (index % self.keyframe_interval) as i32;
         fn reference((picture, poc): &(ReconstructedPicture, i32)) -> ReferencePicture<'_> {
-            ReferencePicture {
-                picture,
-                poc: *poc,
-            }
+            ReferencePicture { picture, poc: *poc }
         }
         let picture = match (kind, &self.anchor, &self.previous_anchor) {
             (FrameKind::P, Some(anchor), _) => CodedPicture::Inter {
@@ -838,9 +846,10 @@ const OPERATING_POINT_HELP: &str = "the native HEVC encoder's configuration is e
 /// Eight bytes are the same bitrate followed by a big-endian keyframe
 /// interval in frames, and five bytes are the QP byte followed by one; zero
 /// means one second, which is also what the four- and one-byte forms use. The
-/// native writer codes an IDR picture at every keyframe and P pictures,
-/// predicted from the picture before each, in between, so an interval of one
-/// keeps every picture an IDR picture.
+/// native writer codes an IDR picture at every keyframe and P anchor
+/// pictures, each predicted from the anchor before it, in between, with two B
+/// pictures predicted from the anchors either side between consecutive
+/// anchors, so an interval of one keeps every picture an IDR picture.
 ///
 /// The lengths discriminate, so the whole surface is the configuration's
 /// length and anything else is rejected.
@@ -1827,7 +1836,8 @@ mod tests {
                 position as i64 * duration,
                 "decode times count samples"
             );
-            let b = sample.pts < sample.dts || (position > 0 && sample.pts < samples[position - 1].pts);
+            let b =
+                sample.pts < sample.dts || (position > 0 && sample.pts < samples[position - 1].pts);
             let expected = if sample.is_sync {
                 SampleDependency::INDEPENDENT
             } else if b {
@@ -1904,7 +1914,9 @@ mod tests {
             let samples: Vec<EncodedVideoSample> = coded
                 .into_iter()
                 .map(|sample| EncodedVideoSample {
-                    presentation_index: FrameIndex((sample.pts / i64::from(sample.duration)) as u64),
+                    presentation_index: FrameIndex(
+                        (sample.pts / i64::from(sample.duration)) as u64,
+                    ),
                     random_access: sample.is_sync,
                     data: sample.data,
                 })

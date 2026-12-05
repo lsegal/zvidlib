@@ -15,10 +15,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use zvidlib_aac_encoder::native_aac_audio_encoder_factory;
 use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions};
 use zvidlib_core::io::{MemorySink, MemorySource};
-use zvidlib_aac_encoder::native_aac_audio_encoder_factory;
 use zvidlib_core::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, CancellationToken, Codec,
     CodecImplementation, CodecProfile, CodecSupport, ColorRange, CpuFrameSource, EncodedSample,
@@ -166,7 +166,13 @@ fn mux(
 
 /// `seconds` of a 440 Hz stereo tone, AAC encoded by the native encoder,
 /// with the encoder's priming and padding.
-fn aac_track(seconds: u64) -> (Mp4TrackConfig, Vec<EncodedSample>, zvidlib_core::AudioGapless) {
+fn aac_track(
+    seconds: u64,
+) -> (
+    Mp4TrackConfig,
+    Vec<EncodedSample>,
+    zvidlib_core::AudioGapless,
+) {
     const RATE: u32 = 48_000;
     let limits = Limits::default();
     let mut encoder = native_aac_audio_encoder_factory()

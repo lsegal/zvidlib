@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust HEVC encoder now codes B pictures in its lossy modes: two between consecutive anchor pictures, each predicted from the anchor before it, the anchor after it, or both averaged (list-0, list-1 and bi-predicted prediction units, with bi-predictive merge candidates). Samples come out in decoding order, with decode times counting samples from zero and presentation times the input frames' own, so `Mp4Muxer` writes a `ctts` box and the track still starts at time zero beside its audio. The encoder holds up to two frames until the anchor after them arrives, a keyframe starts, or `finish()`. At the same QP a moving test sequence codes 2 to 19% smaller than with P pictures only, for 0.5 to 0.75 dB more PSNR. Target-bitrate rate control gives B pictures their own share of each keyframe interval (issue #786).
 
 ## 0.5.803 - 2026-12-05
 - The pure-Rust HEVC encoder now codes P pictures with motion-compensated inter prediction (skip, merge and AMVP prediction units over 2Nx2N, 2NxN and Nx2N partitions, quarter-sample motion), with an IDR picture every keyframe interval: one second by default, or set with four big-endian bytes after the QP byte or the bitrate. At the same QP, moving content codes two and a half to five times smaller, and target-bitrate rate control splits each interval's budget between I and P pictures. An interval of one keeps the previous all-IDR output, and lossless PCM output is unchanged (issue #772).
