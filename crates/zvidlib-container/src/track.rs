@@ -10,12 +10,12 @@
 
 use crate::audio::{AudioEdit, AudioPacketProvider, AudioTrackTiming, EncodedAudioSample};
 use crate::codec::{EncodedVideoSample, SampleDependency, SampleProvider, TrackKind};
+use crate::flac::FlacConfig;
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::mp4_demux::{AacTrackConfig, parse_aac_config};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
 use crate::timeline::FrameIndex;
-use crate::flac::FlacConfig;
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
 use std::borrow::Cow;

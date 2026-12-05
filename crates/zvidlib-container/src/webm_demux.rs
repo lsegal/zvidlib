@@ -15,11 +15,11 @@ use crate::codec::{SampleDependency, TrackKind};
 use crate::ebml::{
     self, children, read_float, read_id, read_int, read_known_vint, read_string, read_uint,
 };
+use crate::flac::FlacConfig;
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
 use crate::track::{Track, TrackSample};
-use crate::flac::FlacConfig;
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
 use std::collections::BTreeMap;
@@ -776,9 +776,10 @@ impl ParsedBlock {
             let shown = frame_shown(track.codec, self.invisible, head.first());
             if track.codec == Codec::Vorbis {
                 // A frame is never empty, so its first byte was read.
-                track
-                    .vorbis_packet_heads
-                    .push(head.first().ok_or_else(|| malformed("WebM block header is truncated"))?);
+                track.vorbis_packet_heads.push(
+                    head.first()
+                        .ok_or_else(|| malformed("WebM block header is truncated"))?,
+                );
             }
             if track.codec == Codec::Flac {
                 track

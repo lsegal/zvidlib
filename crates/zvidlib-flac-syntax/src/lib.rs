@@ -71,16 +71,21 @@ impl FlacConfig {
                 .get(cursor..cursor + 4)
                 .ok_or_else(|| malformed("FLAC metadata block header is truncated"))?;
             let kind = header[0] & !LAST_BLOCK;
-            let length = usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
+            let length =
+                usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
             let end = cursor + 4 + length;
             if end > blocks.len() {
                 return Err(malformed("FLAC metadata block is truncated"));
             }
             if cursor == 0 && (kind != STREAMINFO || length != STREAMINFO_LENGTH) {
-                return Err(malformed("FLAC metadata does not start with a STREAMINFO block"));
+                return Err(malformed(
+                    "FLAC metadata does not start with a STREAMINFO block",
+                ));
             }
             if cursor != 0 && kind == STREAMINFO {
-                return Err(malformed("FLAC metadata has more than one STREAMINFO block"));
+                return Err(malformed(
+                    "FLAC metadata has more than one STREAMINFO block",
+                ));
             }
             if kind == 127 {
                 return Err(malformed("FLAC metadata block type 127 is invalid"));
@@ -120,7 +125,9 @@ impl FlacConfig {
             return Err(malformed("FLAC STREAMINFO has invalid block sizes"));
         }
         if bits_per_sample < 4 {
-            return Err(malformed("FLAC STREAMINFO has fewer than 4 bits per sample"));
+            return Err(malformed(
+                "FLAC STREAMINFO has fewer than 4 bits per sample",
+            ));
         }
         if min_frame_size != 0 && max_frame_size != 0 && max_frame_size < min_frame_size {
             return Err(malformed("FLAC STREAMINFO has invalid frame sizes"));
@@ -234,7 +241,9 @@ pub fn flac_frame_block_size(frame: &[u8]) -> Result<u32> {
             .ok_or_else(|| malformed("FLAC frame header is truncated"))
     };
     if byte(0)? != 0xff || byte(1)? & 0xfe != 0xf8 {
-        return Err(malformed("FLAC frame does not start with a frame sync code"));
+        return Err(malformed(
+            "FLAC frame does not start with a frame sync code",
+        ));
     }
     let code = byte(2)? >> 4;
     // The coded frame or sample number is UTF-8-like: its first byte's
@@ -276,10 +285,8 @@ mod tests {
         block.extend_from_slice(&4096_u16.to_be_bytes());
         block.extend_from_slice(&4096_u16.to_be_bytes());
         block.extend_from_slice(&[0, 0, 14, 0, 0x30, 0]);
-        let packed = 44_100_u64 << 44
-            | u64::from(channels - 1) << 41
-            | u64::from(bits - 1) << 36
-            | total;
+        let packed =
+            44_100_u64 << 44 | u64::from(channels - 1) << 41 | u64::from(bits - 1) << 36 | total;
         block.extend_from_slice(&packed.to_be_bytes());
         block.extend_from_slice(&[0xab; 16]);
         block
@@ -341,20 +348,38 @@ mod tests {
         );
         let mut dfla = FlacConfig::from_metadata_blocks(&info).unwrap().to_dfla();
         dfla[8] = 1;
-        assert_eq!(FlacConfig::from_dfla(&dfla).unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            FlacConfig::from_dfla(&dfla).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
         dfla[3] += 1;
-        assert_eq!(FlacConfig::from_dfla(&dfla).unwrap_err().kind(), ErrorKind::MalformedMedia);
+        assert_eq!(
+            FlacConfig::from_dfla(&dfla).unwrap_err().kind(),
+            ErrorKind::MalformedMedia
+        );
     }
 
     #[test]
     fn frame_headers_give_their_block_size() {
         // Fixed blocking, 4096 samples (code 12), frame number 0.
-        assert_eq!(flac_frame_block_size(&[0xff, 0xf8, 0xc9, 0x18, 0x00]).unwrap(), 4096);
+        assert_eq!(
+            flac_frame_block_size(&[0xff, 0xf8, 0xc9, 0x18, 0x00]).unwrap(),
+            4096
+        );
         // Code 1 is 192 and codes 2 to 5 are 576 doubled.
-        assert_eq!(flac_frame_block_size(&[0xff, 0xf8, 0x19, 0x18, 0x00]).unwrap(), 192);
-        assert_eq!(flac_frame_block_size(&[0xff, 0xf8, 0x59, 0x18, 0x00]).unwrap(), 4608);
+        assert_eq!(
+            flac_frame_block_size(&[0xff, 0xf8, 0x19, 0x18, 0x00]).unwrap(),
+            192
+        );
+        assert_eq!(
+            flac_frame_block_size(&[0xff, 0xf8, 0x59, 0x18, 0x00]).unwrap(),
+            4608
+        );
         // An 8-bit size after a one-byte frame number.
-        assert_eq!(flac_frame_block_size(&[0xff, 0xf8, 0x69, 0x18, 0x05, 99]).unwrap(), 100);
+        assert_eq!(
+            flac_frame_block_size(&[0xff, 0xf8, 0x69, 0x18, 0x05, 99]).unwrap(),
+            100
+        );
         // A 16-bit size after a two-byte frame number, as a stream's last,
         // short frame has it.
         assert_eq!(
@@ -362,7 +387,9 @@ mod tests {
             259
         );
         // A variable-blocking frame with a seven-byte sample number.
-        let mut variable = vec![0xff, 0xf9, 0x79, 0x18, 0xfe, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+        let mut variable = vec![
+            0xff, 0xf9, 0x79, 0x18, 0xfe, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        ];
         variable.extend_from_slice(&[0x0f, 0xff]);
         assert_eq!(variable.len(), FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES);
         assert_eq!(flac_frame_block_size(&variable).unwrap(), 4096);

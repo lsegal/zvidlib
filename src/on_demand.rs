@@ -24,8 +24,8 @@ use crate::playback::{OnDemandVideoSource, PlaybackAudioSource, PrefetchAudioSou
 use crate::timeline::{FrameIndex, SampleRange};
 use crate::track::Track;
 use crate::{
-    Error, ErrorKind, FLAC_PREROLL_PACKETS, Limits, OPUS_PREROLL_SAMPLES, PrefetchedAudioPacketProvider, Result,
-    TrackSampleLoader, VORBIS_PREROLL_PACKETS,
+    Error, ErrorKind, FLAC_PREROLL_PACKETS, Limits, OPUS_PREROLL_SAMPLES,
+    PrefetchedAudioPacketProvider, Result, TrackSampleLoader, VORBIS_PREROLL_PACKETS,
 };
 
 /// The compressed video a playback may hold when the caller does not say:

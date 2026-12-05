@@ -32,12 +32,12 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod flac;
 pub mod output;
 pub mod playback;
 pub mod previews;
 pub mod simd;
 pub mod vorbis;
-pub mod flac;
 
 // The AAC encoder, and the platform bindings the macOS and Windows AAC decoders
 // share with it.
@@ -219,6 +219,13 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
+#[cfg(feature = "flac-decoder")]
+#[doc(no_inline)]
+pub use flac::NativeFlacDecoder;
+#[doc(no_inline)]
+pub use flac::{
+    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
+};
 #[doc(no_inline)]
 pub use media::{
     AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
@@ -262,13 +269,6 @@ pub use transfer::{
     ExecutionOwner, FrameDestination, FrameSource, GraphicsAdapter, GraphicsApi, GraphicsResource,
     Orientation, ResourceKind, ResourceOwnership, ScaleFilter, TransferCapability, TransferPolicy,
     TransferStage, execute_transfer, inspect_transfer,
-};
-#[cfg(feature = "flac-decoder")]
-#[doc(no_inline)]
-pub use flac::NativeFlacDecoder;
-#[doc(no_inline)]
-pub use flac::{
-    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
 };
 #[cfg(feature = "vorbis-decoder")]
 #[doc(no_inline)]
