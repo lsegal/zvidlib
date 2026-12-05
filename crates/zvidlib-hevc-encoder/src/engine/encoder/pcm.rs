@@ -239,12 +239,16 @@ pub(crate) fn write_vps_cfg(
 }
 
 /// §7.3.2.2 — the fixed-geometry SPS (4:2:0, 8-bit, CTB 16, PCM on).
+///
+/// `max_transform_hierarchy_depth_inter` is 0 for the PCM writer and 1 for
+/// the residual writer, whose P pictures code inter coding units.
 pub(crate) fn write_sps(
     width: usize,
     height: usize,
     level_idc: u8,
     sao_enabled: bool,
     pcm_loop_filter_disabled: bool,
+    max_transform_hierarchy_depth_inter: u32,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // sps_video_parameter_set_id
@@ -267,7 +271,10 @@ pub(crate) fn write_sps(
     w.ue(0); // log2_diff_max_min_luma_coding_block_size (CTB 16)
     w.ue(0); // log2_min_luma_transform_block_size_minus2 (4)
     w.ue(2); // log2_diff_max_min_luma_transform_block_size (16)
-    w.ue(0); // max_transform_hierarchy_depth_inter
+    // 1 lets an inter coding unit split PART_2NxN / PART_Nx2N keep one
+    // 16x16 transform block (split_transform_flag is then coded, not
+    // inferred 1 through interSplitFlag); the PCM writer codes no inter CUs.
+    w.ue(max_transform_hierarchy_depth_inter); // max_transform_hierarchy_depth_inter
     w.ue(0); // max_transform_hierarchy_depth_intra
     w.put_bit(0); // scaling_list_enabled_flag
     w.put_bit(0); // amp_enabled_flag
@@ -842,7 +849,14 @@ fn encode_au(
             33,
             0,
             0,
-            &write_sps(width, height, level_idc, sao, opts.pcm_loop_filter_disabled),
+            &write_sps(
+                width,
+                height,
+                level_idc,
+                sao,
+                opts.pcm_loop_filter_disabled,
+                0,
+            ),
         ), // SPS_NUT
         nal_unit(
             34,

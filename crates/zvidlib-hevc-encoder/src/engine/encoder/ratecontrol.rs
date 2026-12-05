@@ -2,10 +2,22 @@
 //!
 //! [`crate::engine::encoder::lossy`] codes a picture at whatever
 //! `SliceQpY` it is handed; deciding that QP against a bitrate is this
-//! module's job. The writer is intra-only and every access unit is an IDR, so
-//! there is no frame-type hierarchy to distribute a budget across and no
-//! propagation to model: each picture gets the same share of the target and is
-//! judged on its own.
+//! module's job.
+//!
+//! ## I and P pictures
+//!
+//! A stream with a keyframe interval of one is all IDR pictures, and each gets
+//! the same share of the target. Otherwise every keyframe interval is one IDR
+//! picture followed by P pictures, and an IDR picture costs several times what
+//! a P picture predicted from the picture before it does at the same QP. So
+//! the interval's budget is split by the two kinds' size ratio: with `N`
+//! pictures per interval and an I picture `R` times the size of a P one, the I
+//! picture is allowed `N * R / (R + N - 1)` pictures' worth of the per-picture
+//! budget and each P picture `N / (R + N - 1)`. `R` is measured as the stream
+//! goes — the last I picture against the mean of the P pictures after it — so
+//! the split follows the content rather than a constant. Each picture is then
+//! judged against its own kind's share, which is what keeps the shared QP
+//! from lurching coarser at every keyframe and finer at every P picture.
 //!
 //! The model is the standard one — a quantizer step doubles the rate every six
 //! QP, so `bits(qp) ~= K * 2^(-qp/6)` — used in the only way an encoder with
@@ -14,7 +26,8 @@
 //! budget. That is a one-step feedback loop, not a lookahead rate allocator;
 //! it converges within a picture or two of a scene change and tracks a
 //! stationary source closely, which is what a target-bitrate operating point
-//! on an intra-only writer needs.
+//! with no lookahead needs. For a P picture `K` is still the previous
+//! picture's, read against that picture's own share of the budget.
 //!
 //! Everything here is integer arithmetic, including the base-2 logarithm the
 //! model needs, because a QP that lands on a different value on a different
@@ -42,6 +55,13 @@ const MAX_QP_STEP: i32 = 6;
 /// an access unit of one bit per luma sample lands between QP 35 and 37.
 const QP_AT_UNIT_BPP: i32 = 36;
 
+/// The I/P size ratio a stream opens with, in Q8, before it has coded a P
+/// picture to measure one from.
+const INITIAL_KEY_RATIO_Q8: u64 = 5 * 256;
+/// The range the measured I/P size ratio is held to, in Q8: an I picture is
+/// never budgeted less than a P picture, nor more than 32 of them.
+const KEY_RATIO_RANGE_Q8: core::ops::RangeInclusive<u64> = 256..=32 * 256;
+
 /// A one-step per-picture QP feedback loop against a target bitrate.
 #[derive(Clone, Copy, Debug)]
 pub struct RateController {
@@ -50,6 +70,15 @@ pub struct RateController {
     picture_bits: u64,
     /// The QP the next picture is coded at.
     qp: i32,
+    /// Pictures from one IDR picture to the next; 1 for an all-intra stream.
+    keyframe_interval: u64,
+    /// The I/P size ratio the budget is split by, in Q8.
+    key_ratio_q8: u64,
+    /// What the last I picture cost.
+    key_bits: u64,
+    /// What the P pictures since it cost, and how many there were.
+    p_bits: u64,
+    p_count: u64,
 }
 
 impl RateController {
@@ -66,7 +95,36 @@ impl RateController {
         Self {
             picture_bits,
             qp: initial_qp(picture_bits, pixels.max(1)),
+            keyframe_interval: 1,
+            key_ratio_q8: INITIAL_KEY_RATIO_Q8,
+            key_bits: 0,
+            p_bits: 0,
+            p_count: 0,
         }
+    }
+
+    /// The same controller for a stream with an IDR picture every
+    /// `frames` pictures and P pictures between them. One (or zero) is an
+    /// all-intra stream.
+    #[must_use]
+    pub fn with_keyframe_interval(mut self, frames: u64) -> Self {
+        self.keyframe_interval = frames.max(1);
+        self
+    }
+
+    /// The bits the next picture is allowed: the per-picture budget for an
+    /// all-intra stream, and otherwise its kind's share of the keyframe
+    /// interval's budget (see the module documentation).
+    pub fn target_bits(&self, keyframe: bool) -> u64 {
+        let n = u128::from(self.keyframe_interval);
+        if n <= 1 {
+            return self.picture_bits;
+        }
+        let ratio = u128::from(self.key_ratio_q8);
+        let share_q8 = if keyframe { ratio } else { 256 };
+        let denominator = ratio + (n - 1) * 256;
+        let bits = u128::from(self.picture_bits) * n * share_q8 / denominator;
+        u64::try_from(bits).unwrap_or(u64::MAX).max(1)
     }
 
     /// The `SliceQpY` the next picture is to be coded at.
@@ -82,10 +140,34 @@ impl RateController {
     /// Fold in what a picture coded at [`Self::qp`] actually cost, moving the
     /// QP the next picture will use.
     pub fn observe(&mut self, coded_bits: u64) {
+        self.observe_picture(coded_bits, true);
+    }
+
+    /// [`Self::observe`] for a picture of either kind: `keyframe` is whether
+    /// it was the IDR picture of its keyframe interval. The picture is judged
+    /// against its kind's share of the budget, and its size updates the I/P
+    /// ratio the shares are drawn by.
+    pub fn observe_picture(&mut self, coded_bits: u64, keyframe: bool) {
         let coded = coded_bits.max(1);
+        let target = self.target_bits(keyframe);
+        if keyframe {
+            self.key_bits = coded;
+            self.p_bits = 0;
+            self.p_count = 0;
+        } else if self.key_bits > 0 {
+            self.p_bits = self.p_bits.saturating_add(coded);
+            self.p_count += 1;
+            // The last I picture against the mean P picture since, folded in
+            // a quarter at a time so one odd picture cannot swing the split.
+            let measured = (u128::from(self.key_bits) * 256 * u128::from(self.p_count)
+                / u128::from(self.p_bits.max(1)))
+            .min(u128::from(*KEY_RATIO_RANGE_Q8.end())) as u64;
+            self.key_ratio_q8 = ((self.key_ratio_q8 * 3 + measured) / 4)
+                .clamp(*KEY_RATIO_RANGE_Q8.start(), *KEY_RATIO_RANGE_Q8.end());
+        }
         // bits ~= K * 2^(-qp/6), so the QP that would have hit the budget is
         // `qp + 6 * log2(coded / budget)`.
-        let error_q8 = log2_q8(coded) - log2_q8(self.picture_bits);
+        let error_q8 = log2_q8(coded) - log2_q8(target);
         let step = round_shift(i64::from(error_q8) * 6, 8) as i32;
         self.qp = (self.qp + step.clamp(-MAX_QP_STEP, MAX_QP_STEP))
             .clamp(*QP_RANGE.start(), *QP_RANGE.end());
@@ -97,8 +179,7 @@ impl RateController {
 /// The same doubling-per-six-QP model, anchored at the QP this writer spends
 /// one bit per luma sample at. A budget the writer cannot reach at any codable
 /// QP opens at the closest end of the range and stays there, which is the
-/// honest answer for an intra-only writer asked for a rate only inter coding
-/// could hit. It only has to be close enough that the feedback loop is
+/// honest answer for a writer asked for a rate it cannot reach. It only has to be close enough that the feedback loop is
 /// correcting rather than searching.
 fn initial_qp(picture_bits: u64, pixels: u64) -> i32 {
     // log2(bits per pixel) in Q8, without leaving the integers.
@@ -140,6 +221,50 @@ fn log2_q8(x: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keyframe_interval_splits_its_budget_between_i_and_p_pictures() {
+        let c = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64)
+            .with_keyframe_interval(30);
+        let (key, p) = (c.target_bits(true), c.target_bits(false));
+        assert!(
+            key > 4 * p,
+            "an I picture gets several P pictures' share: {key} vs {p}"
+        );
+        let interval = key + 29 * p;
+        let budget = 30 * c.picture_bits();
+        assert!(
+            interval.abs_diff(budget) * 100 <= budget,
+            "the shares add up to the interval's budget: {interval} vs {budget}"
+        );
+        let intra = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64);
+        assert_eq!(intra.target_bits(true), intra.picture_bits());
+        assert_eq!(intra.target_bits(false), intra.picture_bits());
+    }
+
+    #[test]
+    fn the_i_p_split_follows_the_measured_size_ratio() {
+        let mut c = RateController::new(1_000_000, TIMESCALE, FRAME_DURATION, 64 * 64)
+            .with_keyframe_interval(10);
+        let opening = c.target_bits(true);
+        // I pictures twenty times the size of P pictures: the I share grows.
+        for _ in 0..3 {
+            c.observe_picture(200_000, true);
+            for _ in 0..9 {
+                c.observe_picture(10_000, false);
+            }
+        }
+        assert!(
+            c.target_bits(true) > opening,
+            "{} vs {opening}",
+            c.target_bits(true)
+        );
+        // A P picture that hits its own share leaves the QP alone.
+        let qp = c.qp();
+        let share = c.target_bits(false);
+        c.observe_picture(share, false);
+        assert!((c.qp() - qp).abs() <= 1);
+    }
 
     /// 30000/1001 pictures a second, the rate the encoder's own tests use.
     const TIMESCALE: u32 = 30_000;
