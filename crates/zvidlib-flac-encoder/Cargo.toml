@@ -14,3 +14,7 @@ exclude = ["/tests"]
 [dependencies]
 zvidlib-core = { workspace = true }
 zvidlib-flac-syntax = { workspace = true }
+
+[dev-dependencies]
+zvidlib-container = { path = "../zvidlib-container" }
+zvidlib-flac-decoder = { path = "../zvidlib-flac-decoder" }
