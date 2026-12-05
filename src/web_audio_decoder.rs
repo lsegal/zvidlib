@@ -1,13 +1,14 @@
 //! Browser audio decoding for the `web` target: exact sample reads over an
-//! input MP4's AAC or Opus track or an input WebM's Opus or Vorbis track.
+//! input MP4's AAC, Opus or FLAC track or an input WebM's Opus, Vorbis or FLAC
+//! track.
 //!
 //! Reads go through the same [`AudioSampleReader`] native callers use, so
 //! priming, padding, edits and preroll are handled identically. What decodes
 //! the packets it asks for is the browser's `WebCodecs` `AudioDecoder` when it
 //! supports the track, and the crate's own software decoder otherwise - the
-//! same arrangement [`crate::web_decoder`] has for video. Opus and Vorbis have
-//! software decoders on every target; AAC has none in the browser build, so an
-//! AAC track the browser cannot decode is unsupported.
+//! same arrangement [`crate::web_decoder`] has for video. Opus, Vorbis and FLAC
+//! have software decoders on every target; AAC has none in the browser build,
+//! so an AAC track the browser cannot decode is unsupported.
 //!
 //! A `WebCodecs` decoder may reset its state when it is flushed, so each read
 //! decodes from a freshly configured decoder, preroll included, rather than
@@ -49,7 +50,7 @@ pub struct WebAudioDecoderConfig {
 }
 
 impl WebAudioDecoderConfig {
-    /// The configuration for `track`, an AAC, Opus or Vorbis track.
+    /// The configuration for `track`, an AAC, Opus, Vorbis or FLAC track.
     pub fn for_track(track: &Track) -> Result<Self> {
         match track.codec {
             Codec::Aac => {
@@ -87,9 +88,21 @@ impl WebAudioDecoderConfig {
                     description: Some(config.to_codec_private()),
                 })
             }
+            // The WebCodecs FLAC registration takes the `fLaC` marker and the
+            // stream's metadata blocks, STREAMINFO first: a Matroska `A_FLAC`
+            // track's CodecPrivate, which an MP4 `dfLa` box's blocks become.
+            Codec::Flac => {
+                let config = track.flac_config()?;
+                Ok(Self {
+                    codec: "flac".to_owned(),
+                    sample_rate: config.sample_rate,
+                    channels: u16::from(config.channels),
+                    description: Some(config.to_codec_private()),
+                })
+            }
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
-                "browser audio decoding supports AAC, Opus and Vorbis tracks",
+                "browser audio decoding supports AAC, Opus, Vorbis and FLAC tracks",
             )),
         }
     }
@@ -163,6 +176,16 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "vorbis-decoder"))]
             Codec::Vorbis => (None, crate::VORBIS_PREROLL_PACKETS),
+            #[cfg(feature = "flac-decoder")]
+            Codec::Flac => (
+                Some(Box::new(crate::NativeFlacDecoder::new(
+                    &track.flac_config()?,
+                    *limits,
+                )?)),
+                crate::FLAC_PREROLL_PACKETS,
+            ),
+            #[cfg(not(feature = "flac-decoder"))]
+            Codec::Flac => (None, crate::FLAC_PREROLL_PACKETS),
             _ => (None, AAC_PREROLL_PACKETS),
         };
 
@@ -618,6 +641,102 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
             assert!(largest < 1e-3, "[{start}, {end}) differs by {largest}");
+        }
+    }
+
+    /// FFmpeg-made FLAC files from issue #775's fixtures, MP4 `fLaC` and
+    /// Matroska `A_FLAC`, with their bit depth.
+    const FLAC_FIXTURES: [(&str, &[u8], u32); 4] = [
+        (
+            "flac_s16_stereo_44k.mp4",
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s16_stereo_44k.mp4"),
+            16,
+        ),
+        (
+            "flac_s16_stereo_44k.mkv",
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s16_stereo_44k.mkv"),
+            16,
+        ),
+        (
+            "flac_s24_5_1_48k.mp4",
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s24_5_1_48k.mp4"),
+            24,
+        ),
+        (
+            "flac_s24_5_1_48k.mkv",
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s24_5_1_48k.mkv"),
+            24,
+        ),
+    ];
+
+    /// Whether this is a Chromium browser, whose `WebCodecs` decodes FLAC.
+    fn is_chromium() -> bool {
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator"))
+            .and_then(|navigator| js_sys::Reflect::get(&navigator, &JsValue::from_str("userAgent")))
+            .ok()
+            .and_then(|agent| agent.as_string())
+            .is_some_and(|agent| agent.contains("Chrome/"))
+    }
+
+    /// Issue #777: an MP4 `fLaC` track and a Matroska `A_FLAC` track decode
+    /// through `WebCodecs` in Chromium, configured with the stream's metadata
+    /// blocks as its description, and give the pure-Rust decoder's samples to
+    /// within the float conversion of one integer step. With `WebCodecs` out
+    /// of the picture the same files decode through the pure-Rust fallback.
+    #[wasm_bindgen_test]
+    async fn flac_tracks_decode_through_webcodecs_and_match_the_software_fallback() {
+        for (name, bytes, bits) in FLAC_FIXTURES {
+            let mut software = WebAudioDecodeSession::open_with(
+                bytes,
+                0,
+                &Limits::default(),
+                BackendChoice::SoftwareOnly,
+            )
+            .await
+            .unwrap();
+            assert!(software.is_software(), "{name}");
+            let length = software.presentation_length();
+            assert!(length > 0, "{name}");
+            let all = read(&mut software, 0, length).await;
+            let channels = all.len() / length as usize;
+            assert!(
+                all.iter().any(|sample| sample.abs() > 0.01),
+                "{name} decoded to silence"
+            );
+
+            let mut session = WebAudioDecodeSession::open(bytes, 0, &Limits::default())
+                .await
+                .unwrap();
+            assert_eq!(session.presentation_length(), length, "{name}");
+            if is_chromium() {
+                assert!(!session.is_software(), "Chromium cannot decode {name}");
+            }
+            let step = 1.0 / (1_u32 << (bits - 1)) as f32;
+            for (start, end) in [
+                (0, length),
+                (length / 3, length / 3 + 1_000),
+                (length - 777, length),
+                (length / 2, length / 2 + 1),
+            ] {
+                let got = read(&mut session, start, end).await;
+                let expected = &all[start as usize * channels..end as usize * channels];
+                assert_eq!(got.len(), expected.len(), "{name}");
+                let largest = got
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    largest <= step,
+                    "{name} [{start}, {end}) differs by {largest}"
+                );
+            }
+            if is_chromium() {
+                assert!(
+                    !session.is_software(),
+                    "{name} fell back to software in Chromium"
+                );
+            }
         }
     }
 
