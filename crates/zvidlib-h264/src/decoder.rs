@@ -326,7 +326,8 @@ impl H264Decoder {
                 pic.needed_for_output = false;
             }
         }
-        self.dpb.retain(|p| p.is_ref() || p.needed_for_output || p.open);
+        self.dpb
+            .retain(|p| p.is_ref() || p.needed_for_output || p.open);
         let pair = self.dpb.iter().position(|p| p.open);
         let width = sps.coded_width() as usize;
         let height = sps.coded_height() as usize;
@@ -604,7 +605,14 @@ impl H264Decoder {
             Default::default()
         };
         let current = self.current.as_mut().expect("a picture is being decoded");
-        let tools = slice_tools(&hdr, pps, &lists, &field_refs, current.poc, current.field_poc);
+        let tools = slice_tools(
+            &hdr,
+            pps,
+            &lists,
+            &field_refs,
+            current.poc,
+            current.field_poc,
+        );
         current.slices.push(SliceParams {
             disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
             alpha_offset: hdr.alpha_offset,
@@ -674,10 +682,16 @@ impl H264Decoder {
             });
             [short, Vec::new()]
         } else {
-            let mut before: Vec<&StoredPic> =
-                short.iter().copied().filter(|p| p.poc() <= cur_poc).collect();
-            let mut after: Vec<&StoredPic> =
-                short.iter().copied().filter(|p| p.poc() > cur_poc).collect();
+            let mut before: Vec<&StoredPic> = short
+                .iter()
+                .copied()
+                .filter(|p| p.poc() <= cur_poc)
+                .collect();
+            let mut after: Vec<&StoredPic> = short
+                .iter()
+                .copied()
+                .filter(|p| p.poc() > cur_poc)
+                .collect();
             before.sort_by_key(|p| std::cmp::Reverse(p.poc()));
             after.sort_by_key(|p| p.poc());
             [

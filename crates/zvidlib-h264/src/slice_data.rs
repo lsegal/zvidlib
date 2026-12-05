@@ -324,7 +324,12 @@ impl<'a> SliceDecoder<'a> {
     /// location is the physically adjacent sample: a field macroblock's rows
     /// are every other line of its pair, and the row above its first is the
     /// previous line of the same parity.
-    pub(crate) fn locate(&self, xn: isize, yn: isize, chroma: bool) -> Option<(usize, usize, usize)> {
+    pub(crate) fn locate(
+        &self,
+        xn: isize,
+        yn: isize,
+        chroma: bool,
+    ) -> Option<(usize, usize, usize)> {
         let size: isize = if chroma { 8 } else { 16 };
         let width = self.width_mbs as isize;
         let (dx, xw) = if xn < 0 {
@@ -402,6 +407,17 @@ impl<'a> SliceDecoder<'a> {
         let xn = if x < 0 { -1 } else { x * 4 };
         let yn = if y < 0 { -1 } else { y * 4 };
         self.locate(xn, yn, false)
+            .map(|(addr, xw, yw)| (addr, (yw / 4) * 4 + xw / 4))
+    }
+
+    /// The block above and left of the 4x4 block at (`x`, `y`): the one
+    /// containing the sample diagonally before its top-left sample, which
+    /// in an MBAFF frame need not be the block left of the one above.
+    pub(crate) fn nb4_d(&self, x: isize, y: isize) -> Option<(usize, usize)> {
+        if x >= 1 && y >= 1 {
+            return Some((self.mb_addr, ((y - 1) * 4 + x - 1) as usize));
+        }
+        self.locate(x * 4 - 1, y * 4 - 1, false)
             .map(|(addr, xw, yw)| (addr, (yw / 4) * 4 + xw / 4))
     }
 
@@ -635,7 +651,8 @@ impl<'a> SliceDecoder<'a> {
     fn field_flag_ctx_inc(&self) -> usize {
         let width = self.width_mbs;
         let top = self.mb_addr - (self.mb_y & 1) * width;
-        let cond = |nb: Option<usize>| nb.is_some_and(|nb| self.available(nb) && self.mbs[nb].field);
+        let cond =
+            |nb: Option<usize>| nb.is_some_and(|nb| self.available(nb) && self.mbs[nb].field);
         let left = (self.mb_x > 0).then(|| top - 1);
         let above = (self.mb_y >= 2).then(|| top - 2 * width);
         usize::from(cond(left)) + usize::from(cond(above))
@@ -879,6 +896,7 @@ impl<'a> SliceDecoder<'a> {
             let qp = self.qp as u8;
             self.cur().qp = qp;
         }
+
         match mb_type {
             MbType::I4x4 | MbType::I16x16 { .. } => self.reconstruct_intra(&mb_type),
             _ => self.reconstruct_inter(&mb_type),
@@ -1422,7 +1440,11 @@ impl<'a> SliceDecoder<'a> {
                 let value = u32::from(self.mbs[addr].mvd[list][blk][comp]);
                 // Vertical differences scale between frame and field units.
                 if comp == 1 && self.field_mismatch(addr) {
-                    if self.mb_field { value >> 1 } else { value << 1 }
+                    if self.mb_field {
+                        value >> 1
+                    } else {
+                        value << 1
+                    }
                 } else {
                     value
                 }

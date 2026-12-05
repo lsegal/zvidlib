@@ -236,7 +236,14 @@ fn filter_edge(
                 } else {
                     (cview.at(line, edge * 2), cview.stride)
                 };
-                filter_line(&mut frame.planes[1 + comp], base, step, segment_bs, &e, true);
+                filter_line(
+                    &mut frame.planes[1 + comp],
+                    base,
+                    step,
+                    segment_bs,
+                    &e,
+                    true,
+                );
             }
         }
     }
@@ -363,7 +370,14 @@ pub(crate) fn deblock(
             };
             if mb_x > 0 && cross(addr - 1) {
                 filter_mb_edge(
-                    frame, view, true, &mbs[addr - 1], &motion[addr - 1], q, &motion[addr], params,
+                    frame,
+                    view,
+                    true,
+                    &mbs[addr - 1],
+                    &motion[addr - 1],
+                    q,
+                    &motion[addr],
+                    params,
                     mvy_limit,
                 );
             }
@@ -371,7 +385,14 @@ pub(crate) fn deblock(
             if row >= step && cross(addr - step * width_mbs) {
                 let top = addr - step * width_mbs;
                 filter_mb_edge(
-                    frame, view, false, &mbs[top], &motion[top], q, &motion[addr], params,
+                    frame,
+                    view,
+                    false,
+                    &mbs[top],
+                    &motion[top],
+                    q,
+                    &motion[addr],
+                    params,
                     mvy_limit,
                 );
             }
@@ -430,11 +451,20 @@ fn deblock_mbaff(
                     if mbs[left_top].field == q.field {
                         let p = addr - 1;
                         filter_mb_edge(
-                            frame, view, true, &mbs[p], &motion[p], q, &motion[addr], params,
+                            frame,
+                            view,
+                            true,
+                            &mbs[p],
+                            &motion[p],
+                            q,
+                            &motion[addr],
+                            params,
                             mvy_limit,
                         );
                     } else {
-                        filter_mixed_left(frame, view, mbs, left_top, width_mbs, addr, bottom, params);
+                        filter_mixed_left(
+                            frame, view, mbs, left_top, width_mbs, addr, bottom, params,
+                        );
                     }
                 }
                 filter_internal(frame, view, true, q, &motion[addr], params, mvy_limit);
@@ -459,18 +489,20 @@ fn deblock_mbaff(
                     } else {
                         let p = match (q.field, bottom) {
                             (false, _) => Some(addr - width_mbs),
-                            (true, 0) => above_top.map(|top| {
-                                if mbs[top].field {
-                                    top
-                                } else {
-                                    top + width_mbs
-                                }
-                            }),
+                            (true, 0) => above_top
+                                .map(|top| if mbs[top].field { top } else { top + width_mbs }),
                             (true, _) => above_top.map(|top| top + width_mbs),
                         };
                         if let Some(p) = p.filter(|&p| cross(p)) {
                             filter_mb_edge(
-                                frame, view, false, &mbs[p], &motion[p], q, &motion[addr], params,
+                                frame,
+                                view,
+                                false,
+                                &mbs[p],
+                                &motion[p],
+                                q,
+                                &motion[addr],
+                                params,
                                 mvy_limit,
                             );
                         }
@@ -532,8 +564,19 @@ fn filter_mixed_left(
         let offset = params.chroma_qp_offset[comp];
         for y in 0..8 {
             let (i, j) = chroma(y);
-            let e = edge_params(chroma_qp(left[j].qp, offset), chroma_qp(q.qp, offset), params);
-            filter_line(&mut frame.planes[1 + comp], cview.at(0, y), 1, bs[i], &e, true);
+            let e = edge_params(
+                chroma_qp(left[j].qp, offset),
+                chroma_qp(q.qp, offset),
+                params,
+            );
+            filter_line(
+                &mut frame.planes[1 + comp],
+                cview.at(0, y),
+                1,
+                bs[i],
+                &e,
+                true,
+            );
         }
     }
 }
@@ -564,7 +607,14 @@ fn filter_frame_under_field(
     let e = edge_params(i32::from(p.qp), i32::from(q.qp), params);
     for line in 0..16 {
         let base = field_view.at(line, 0);
-        filter_line(&mut frame.planes[0], base, field_view.stride, bs[line / 4], &e, false);
+        filter_line(
+            &mut frame.planes[0],
+            base,
+            field_view.stride,
+            bs[line / 4],
+            &e,
+            false,
+        );
     }
     let cview = field_view.chroma();
     for comp in 0..2 {
@@ -572,7 +622,14 @@ fn filter_frame_under_field(
         let e = edge_params(chroma_qp(p.qp, offset), chroma_qp(q.qp, offset), params);
         for line in 0..8 {
             let base = cview.at(line, 0);
-            filter_line(&mut frame.planes[1 + comp], base, cview.stride, bs[line / 2], &e, true);
+            filter_line(
+                &mut frame.planes[1 + comp],
+                base,
+                cview.stride,
+                bs[line / 2],
+                &e,
+                true,
+            );
         }
     }
 }

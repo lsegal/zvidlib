@@ -51,7 +51,11 @@ fn min_positive(x: i32, y: i32) -> i32 {
 
 impl SliceDecoder<'_> {
     fn nb_motion(&self, list: usize, x: isize, y: isize) -> NbMotion {
-        let Some((addr, blk)) = self.nb4(x, y) else {
+        self.nb_motion_at(list, self.nb4(x, y))
+    }
+
+    fn nb_motion_at(&self, list: usize, nb: Option<(usize, usize)>) -> NbMotion {
+        let Some((addr, blk)) = nb else {
             return UNAVAILABLE;
         };
         let motion = &self.motion[addr];
@@ -100,7 +104,7 @@ impl SliceDecoder<'_> {
             self.nb_motion(list, cx as isize, y as isize - 1)
         };
         if c.ref_idx == -2 {
-            self.nb_motion(list, x as isize - 1, y as isize - 1)
+            self.nb_motion_at(list, self.nb4_d(x as isize, y as isize))
         } else {
             c
         }
@@ -180,14 +184,13 @@ impl SliceDecoder<'_> {
     /// The co-located motion of 8x8 block `b8` (8.4.1.2.1), for the
     /// 4x4 block `blk` (raster) of the current macroblock.
     fn colocated(&self, b8: usize, blk: usize) -> Res<Colocated> {
-        let col_pic = self
-            .refs[1]
+        let col_pic = self.refs[1]
             .first()
             .ok_or_else(|| malformed("direct prediction without a list 1 reference"))?;
         let width = self.width_mbs;
         let (x8, y8) = (b8 % 2, b8 / 2);
-        let col_field = col_pic.field_picture
-            || col_pic.motion.get(self.mb_addr).is_some_and(|m| m.field);
+        let col_field =
+            col_pic.field_picture || col_pic.motion.get(self.mb_addr).is_some_and(|m| m.field);
         let corner = |row: usize| row * 4 + x8 * 3;
         let (addr, col_b8, col_blk, scale) = if col_field && !self.mb_field {
             // A frame macroblock from a field: the field whose POC is
@@ -195,7 +198,8 @@ impl SliceDecoder<'_> {
             let poc = self.tools.poc;
             let [top, bottom] = col_pic.field_poc;
             let parity = usize::from(
-                (i64::from(top) - i64::from(poc)).abs() >= (i64::from(bottom) - i64::from(poc)).abs(),
+                (i64::from(top) - i64::from(poc)).abs()
+                    >= (i64::from(bottom) - i64::from(poc)).abs(),
             );
             let half = self.mb_y & 1;
             (
@@ -521,7 +525,15 @@ impl SliceDecoder<'_> {
                     }
                 }
             };
-            inter::luma(plane(0), px as isize, py as isize, mv, w, h, &mut luma[list]);
+            inter::luma(
+                plane(0),
+                px as isize,
+                py as isize,
+                mv,
+                w,
+                h,
+                &mut luma[list],
+            );
             // A field predicting from the field of the other parity shifts
             // its chroma vector by a quarter chroma line (Table 8-9).
             let chroma_mv = if field {
@@ -797,7 +809,11 @@ impl SliceDecoder<'_> {
                     intra::predict4x4(plane, stride, x, y, mode, avail);
                     if self.coeffs.luma_nz & (1 << raster) != 0 {
                         scale4(&mut self.coeffs.luma[raster], scale, qp, false);
-                        idct4_add(&self.coeffs.luma[raster], &mut plane[y * stride + x..], stride);
+                        idct4_add(
+                            &self.coeffs.luma[raster],
+                            &mut plane[y * stride + x..],
+                            stride,
+                        );
                     }
                 }
             }

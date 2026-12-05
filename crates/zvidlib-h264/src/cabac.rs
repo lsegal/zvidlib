@@ -427,7 +427,11 @@ impl<'a> CabacDecoder<'a> {
         const ABS_OFFSET: [usize; 6] = [227, 237, 247, 257, 266, 426];
         let sig_offset = SIG_OFFSET[usize::from(field)][cat];
         let last_offset = LAST_OFFSET[usize::from(field)][cat];
-        let sig_8x8 = if field { &SIG_8X8_FIELD } else { &SIG_8X8_FRAME };
+        let sig_8x8 = if field {
+            &SIG_8X8_FIELD
+        } else {
+            &SIG_8X8_FRAME
+        };
         let mut significant = [0usize; 64];
         let mut count = 0usize;
         let last_index = max_coeff - 1;
