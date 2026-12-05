@@ -1721,7 +1721,8 @@ mod tests {
 
     /// A lossy stream must declare the parameter sets its own writer emits,
     /// because `create` probes with the selected writer rather than the PCM
-    /// one.
+    /// one — including the decoded picture buffer and output reordering its
+    /// B pictures need.
     #[test]
     fn a_lossy_stream_declares_the_parameter_sets_its_own_writer_emits() {
         let (frame, dimensions, limits) = test_frame(16);
@@ -1730,7 +1731,9 @@ mod tests {
             .unwrap();
         let declared = parse_hvcc(&lossy.config().decoder_config[8..]).unwrap();
         let (y, cb, cr) = rgba_to_yuv420(&frame, crate::Orientation::TopLeft).unwrap();
-        let (au, _) = encode_idr_residual_au(&y, &cb, &cr, 16, 16, 26).unwrap();
+        let (au, _) =
+            encode_idr_residual_au_reordered(&y, &cb, &cr, 16, 16, 26, false, B_PICTURES as u32)
+                .unwrap();
         let written = collect_nal_units(&au).unwrap();
         for kind in [32_u8, 33, 34] {
             let declared = declared
@@ -1780,7 +1783,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Encode `frames` through the public factory at `configuration`.
+    /// Encode `frames` through the public factory at `configuration`, frames
+    /// still waiting for an anchor included.
     fn encode_frames(frames: &[VideoFrame], configuration: Vec<u8>) -> Vec<EncodedSample> {
         let dimensions = frames[0].dimensions;
         let mut encoder = native_hevc_video_encoder_factory()
@@ -1802,41 +1806,65 @@ mod tests {
                 .unwrap(),
             );
         }
+        samples.extend(block_on(encoder.finish()).unwrap());
         samples
     }
 
     #[test]
-    fn a_keyframe_interval_codes_p_pictures_between_idr_pictures() {
+    fn a_keyframe_interval_codes_p_and_b_pictures_between_idr_pictures() {
         let frames: Vec<VideoFrame> = (0..10).map(|i| moving_frame(64, i)).collect();
         let samples = encode_frames(&frames, vec![26, 0, 0, 0, 4]);
         let sync: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].is_sync).collect();
         assert_eq!(sync, [0, 4, 8], "an IDR picture every four pictures");
-        for (index, sample) in samples.iter().enumerate() {
-            let expected = if index % 4 == 0 {
+        // Each anchor is coded before the two B pictures shown ahead of it;
+        // the last picture, with no anchor after it, is coded as one.
+        let duration = i64::from(samples[0].duration);
+        let shown: Vec<i64> = samples.iter().map(|s| s.pts / duration).collect();
+        assert_eq!(shown, [0, 3, 1, 2, 4, 7, 5, 6, 8, 9]);
+        for (position, sample) in samples.iter().enumerate() {
+            assert_eq!(
+                sample.dts,
+                position as i64 * duration,
+                "decode times count samples"
+            );
+            let b = sample.pts < sample.dts || (position > 0 && sample.pts < samples[position - 1].pts);
+            let expected = if sample.is_sync {
                 SampleDependency::INDEPENDENT
+            } else if b {
+                SampleDependency {
+                    is_depended_on: 2,
+                    ..SampleDependency::DEPENDENT
+                }
             } else {
                 SampleDependency::DEPENDENT
             };
-            assert_eq!(sample.dependency, expected, "picture {index}");
-            assert_eq!(sample.pts, sample.dts, "P pictures are not reordered");
+            assert_eq!(sample.dependency, expected, "sample {position}");
         }
-        let (key, p): (Vec<_>, Vec<_>) = samples.iter().partition(|s| s.is_sync);
+        let (key, inter): (Vec<_>, Vec<_>) = samples.iter().partition(|s| s.is_sync);
         let mean = |s: &[&EncodedSample]| s.iter().map(|s| s.data.len()).sum::<usize>() / s.len();
         assert!(
-            mean(&p) * 2 < mean(&key),
-            "P pictures should cost well under an IDR picture: {} vs {} bytes",
-            mean(&p),
+            mean(&inter) * 2 < mean(&key),
+            "P and B pictures should cost well under an IDR picture: {} vs {} bytes",
+            mean(&inter),
             mean(&key)
         );
 
         // An interval of one keeps every picture an IDR picture.
         let intra = encode_frames(&frames[..3], vec![26, 0, 0, 0, 1]);
         assert!(intra.iter().all(|s| s.is_sync));
-        // The one-byte form defaults to one second, so P pictures follow.
+        // The one-byte form defaults to one second, so inter pictures follow.
         let default = encode_frames(&frames[..3], vec![26]);
         assert_eq!(
             default.iter().map(|s| s.is_sync).collect::<Vec<_>>(),
             [true, false, false]
+        );
+        assert_eq!(
+            default
+                .iter()
+                .map(|s| s.pts / i64::from(s.duration))
+                .collect::<Vec<_>>(),
+            [0, 2, 1],
+            "a waiting frame is coded on finish"
         );
         // Lossless PCM stays all IDR.
         let pcm = encode_frames(&frames[..3], Vec::new());
@@ -1844,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_with_p_pictures_decodes_through_the_crates_own_decoder() {
+    fn a_stream_with_p_and_b_pictures_decodes_through_the_crates_own_decoder() {
         let frames: Vec<VideoFrame> = (0..9).map(|i| moving_frame(64, i)).collect();
         for configuration in [
             vec![30, 0, 0, 0, 4],
@@ -1856,23 +1884,31 @@ mod tests {
                     &Limits::default(),
                 )
                 .unwrap();
-            let mut samples = Vec::new();
+            let mut coded = Vec::new();
             for (index, frame) in frames.iter().enumerate() {
-                let sample = block_on(encoder.encode(
-                    FrameIndex(index as u64),
-                    FrameSource::Cpu(crate::CpuFrameSource {
-                        frame,
-                        orientation: crate::Orientation::TopLeft,
-                    }),
-                ))
-                .unwrap()
-                .remove(0);
-                samples.push(EncodedVideoSample {
-                    presentation_index: FrameIndex(index as u64),
+                coded.extend(
+                    block_on(encoder.encode(
+                        FrameIndex(index as u64),
+                        FrameSource::Cpu(crate::CpuFrameSource {
+                            frame,
+                            orientation: crate::Orientation::TopLeft,
+                        }),
+                    ))
+                    .unwrap(),
+                );
+            }
+            coded.extend(block_on(encoder.finish()).unwrap());
+            assert!(block_on(encoder.finish()).unwrap().is_empty());
+            // The samples in decoding order, each with its presentation
+            // position.
+            let samples: Vec<EncodedVideoSample> = coded
+                .into_iter()
+                .map(|sample| EncodedVideoSample {
+                    presentation_index: FrameIndex((sample.pts / i64::from(sample.duration)) as u64),
                     random_access: sample.is_sync,
                     data: sample.data,
-                });
-            }
+                })
+                .collect();
             let mut reader = ExactFrameReader::new(
                 &native_hevc_video_decoder_factory(),
                 VideoDecoderConfig {

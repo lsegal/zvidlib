@@ -23,6 +23,7 @@ zvidlib-hardware = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+zvidlib-aac-encoder = { path = "../zvidlib-aac-encoder" }
 zvidlib-bench-support = { path = "../zvidlib-bench-support" }
 zvidlib-container = { path = "../zvidlib-container" }
 zvidlib-hevc-decoder = { path = "../zvidlib-hevc-decoder" }
