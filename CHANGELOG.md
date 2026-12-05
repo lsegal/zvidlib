@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.839 - 2026-12-05
 - `WebmCuedIndex`, the Cues-based WebM/Matroska index, now trims an MP3 track whose first block is the encoder's Xing/Info frame by its LAME tag, as `WebmDemuxer` does: `WebmCuedIndex::audio_timing` gives the same priming and padding, and each span's tracks carry `Track::mp3_info_frame`. Tracks that declare `CodecDelay` or `DiscardPadding` keep that timing (issue #792).
 
 ## 0.5.838 - 2026-12-05
