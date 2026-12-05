@@ -14,11 +14,22 @@ dependency. Decode each fixture with FFmpeg into a scratch directory, then run
 this from the repository root with that directory:
 
     mkdir -p /tmp/mp3_reference
-    for fixture in tests/fixtures/codec/mp3_*.* tests/fixtures/codec/mp2_*.*; do
+    for fixture in tests/fixtures/codec/mp3_*.[!b]*; do
       ffmpeg -v error -i "$fixture" -f f32le \\
         "/tmp/mp3_reference/$(basename "${fixture%.*}").f32"
     done
+    for fixture in tests/fixtures/codec/mp2_*.*; do
+      ffmpeg -v error -c:a mp2float -i "$fixture" -f f32le \\
+        "/tmp/mp3_reference/$(basename "${fixture%.*}").f32"
+    done
+
     python3 tools/mp3_reference/make_reference.py /tmp/mp3_reference
+
+The Layer II fixtures are decoded with FFmpeg's floating-point `mp2float`
+decoder. FFmpeg reads a Matroska `A_MPEG/L2` track with its fixed-point `mp2`
+decoder by default, which differs from a floating-point decode by about
+70 dB; an MP4 `mp4a` track with object type 0x6B already takes the floating
+point path, and decodes identically either way.
 """
 
 import os
@@ -31,6 +42,8 @@ FIXTURES = [
     ("tests/fixtures/codec/mp3_mono_22k.mkv", 1),
     ("tests/fixtures/codec/mp3_vbr_48k.mov", 2),
     ("tests/fixtures/codec/mp2_stereo_48k.mp4", 2),
+    ("tests/fixtures/codec/mp2_stereo_44k.mkv", 2),
+    ("tests/fixtures/codec/mp2_mono_24k.mkv", 1),
 ]
 OUTPUT = "tests/fixtures/codec/mp3_reference.bin"
 WINDOW = 512

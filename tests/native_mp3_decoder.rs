@@ -1,6 +1,6 @@
 //! `NativeMp3Decoder` on MPEG audio in MP4 (`mp4a` with `esds` object type
-//! `0x6B`, and a QuickTime `.mp3` sample entry) and Matroska (`A_MPEG/L3`)
-//! against FFmpeg's decode (#771).
+//! `0x6B`, and a QuickTime `.mp3` sample entry) and Matroska (`A_MPEG/L3`
+//! and `A_MPEG/L2`) against FFmpeg's decode (#771, #788).
 //!
 //! Each fixture is read through the exact-range reader and held to FFmpeg's
 //! decode of three windows of its presentation timeline, recorded in
@@ -64,7 +64,7 @@ struct Fixture {
     presentation_length: u64,
 }
 
-const FIXTURES: [Fixture; 4] = [
+const FIXTURES: [Fixture; 6] = [
     // libmp3lame through FFmpeg's MP4 muxer: `mp4a` with esds object type
     // 0x6B, and an edit list trimming 1105 samples of encoder and decoder
     // delay.
@@ -102,6 +102,24 @@ const FIXTURES: [Fixture; 4] = [
         sample_rate: 48_000,
         channels: 2,
         presentation_length: 47_903,
+    },
+    // MPEG-1 Layer II as Matroska `A_MPEG/L2` (#788), with CodecDelay and
+    // DiscardPadding.
+    Fixture {
+        name: "mp2_stereo_44k.mkv",
+        bytes: include_bytes!("fixtures/codec/mp2_stereo_44k.mkv"),
+        sample_rate: 44_100,
+        channels: 2,
+        presentation_length: 44_100,
+    },
+    // MPEG-2 Layer II at 24 kHz as `A_MPEG/L2`: its frames are 1152 samples,
+    // where a Layer III frame below 32 kHz is 576.
+    Fixture {
+        name: "mp2_mono_24k.mkv",
+        bytes: include_bytes!("fixtures/codec/mp2_mono_24k.mkv"),
+        sample_rate: 24_000,
+        channels: 1,
+        presentation_length: 23_711,
     },
 ];
 

@@ -82,6 +82,14 @@ pub struct Track {
     /// decoded interval comes from; empty for every other track, an MP4 FLAC
     /// track's sample durations being exact already.
     pub flac_block_sizes: Vec<u32>,
+    /// The MPEG audio layer, 1 to 3, of a WebM `A_MPEG/L1`, `A_MPEG/L2` or
+    /// `A_MPEG/L3` track, which its `CodecID` names. A Matroska block's
+    /// timestamp is too coarse to give a frame's decoded length, and the
+    /// length depends on the layer, so this is where every packet's decoded
+    /// interval comes from; `None` for every other track, an MP4 `.mp3`
+    /// entry being Layer III and an `mp4a` one's sample durations being
+    /// exact already.
+    pub mpeg_audio_layer: Option<u8>,
 }
 
 impl Track {
@@ -283,18 +291,23 @@ impl Track {
 
     /// The decoded PCM interval of every MP3 packet. Reads no sample data.
     ///
-    /// A track with no configuration box - a `.mp3` sample entry, or a
-    /// Matroska `A_MPEG/L3` track, whose timestamps are too coarse to time a
-    /// frame by - is Layer III, and each packet is one frame of
-    /// [`crate::mp3_frame_samples`] samples. An `mp4a` track's `esds` may
-    /// name Layer I, II or III, so its packets take the sample table's
-    /// durations, as an AAC track's do.
+    /// A Matroska track, whose timestamps are too coarse to time a frame by,
+    /// records its layer as [`Self::mpeg_audio_layer`], and each packet is
+    /// one frame of [`crate::mp3_frame_samples`] samples for that layer. A
+    /// `.mp3` sample entry, with no configuration box, is Layer III. An
+    /// `mp4a` track's `esds` may name Layer I, II or III, so its packets
+    /// take the sample table's durations, as an AAC track's do.
     pub(crate) fn mp3_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
         let sample_rate = self.mp3_sample_rate()?;
-        if !self.decoder_config.is_empty() {
-            return self.table_decoded_ranges(&self.samples, sample_rate);
-        }
-        let frame = u64::from(crate::mp3::mp3_frame_samples(3, sample_rate));
+        let layer = match self.mpeg_audio_layer {
+            Some(layer @ 1..=3) => layer,
+            Some(_) => return Err(malformed("MPEG audio layer must be 1, 2 or 3")),
+            None if !self.decoder_config.is_empty() => {
+                return self.table_decoded_ranges(&self.samples, sample_rate);
+            }
+            None => 3,
+        };
+        let frame = u64::from(crate::mp3::mp3_frame_samples(layer, sample_rate));
         (0..self.samples.len() as u64)
             .map(|index| {
                 let start = index
