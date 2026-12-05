@@ -4,6 +4,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - Browser builds decode FLAC audio through WebCodecs (`AudioDecoder` with `codec: "flac"`) when the browser supports it, falling back to the pure-Rust FLAC decoder otherwise, in `AudioStream` reads and on-demand playback (issue #777).
+- FLAC audio decodes: MP4 `fLaC` tracks and Matroska and WebM `A_FLAC` tracks demux, decode sample for sample through `AudioSampleReader` with the pure-Rust `NativeFlacDecoder`, and play on demand. The decoder is built with the new `flac-decoder` feature, part of `all` (issue #775).
 
 ## 0.5.796 - 2026-12-02
 - The Vorbis decoder now rejects a floor 1 setup whose X list repeats the implicit 0 entry, which the Vorbis I specification makes undecodable (issue #768).

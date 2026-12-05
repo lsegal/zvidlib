@@ -67,8 +67,8 @@ impl Source {
                 let step = self.step + self.step_per_channel * channel as i64;
                 let phase = (n * step) % (4 * self.amplitude);
                 let triangle = (phase - 2 * self.amplitude).abs() - self.amplitude;
-                let noise = i64::from(*state >> (32 - self.noise_bits))
-                    - (1 << (self.noise_bits - 1));
+                let noise =
+                    i64::from(*state >> (32 - self.noise_bits)) - (1 << (self.noise_bits - 1));
                 samples.push((triangle + noise) as i32);
             }
         }
@@ -167,7 +167,10 @@ impl Fixture {
         .unwrap()
     }
 
-    fn reader(&self, packets: Box<dyn AudioPacketProvider>) -> AudioSampleReader<NativeFlacDecoder> {
+    fn reader(
+        &self,
+        packets: Box<dyn AudioPacketProvider>,
+    ) -> AudioSampleReader<NativeFlacDecoder> {
         let config = self.config();
         AudioSampleReader::from_provider(
             NativeFlacDecoder::new(&config, Limits::default()).unwrap(),
@@ -188,7 +191,12 @@ impl Fixture {
             .iter()
             .map(|&sample| {
                 let value = f64::from(sample) * scale;
-                assert_eq!(value.fract(), 0.0, "{}: a sample is not an integer", self.name);
+                assert_eq!(
+                    value.fract(),
+                    0.0,
+                    "{}: a sample is not an integer",
+                    self.name
+                );
                 value as i32
             })
             .collect()
@@ -221,7 +229,11 @@ fn ffmpeg_tracks_demux_with_their_streaminfo_and_frame_intervals() {
         let source = fixture.source;
         assert_eq!(fixture.track.codec, Codec::Flac, "{name}");
         assert_eq!(fixture.track.channels, Some(source.channels), "{name}");
-        assert_eq!(fixture.track.audio_sample_rate().unwrap(), source.sample_rate, "{name}");
+        assert_eq!(
+            fixture.track.audio_sample_rate().unwrap(),
+            source.sample_rate,
+            "{name}"
+        );
         let config = fixture.config();
         assert_eq!(config.bits_per_sample, source.bits, "{name}");
         assert_eq!(u16::from(config.channels), source.channels, "{name}");
@@ -235,7 +247,10 @@ fn ffmpeg_tracks_demux_with_their_streaminfo_and_frame_intervals() {
         // A Matroska block's millisecond timestamps cannot time a frame, so
         // the demuxer records every frame's block size from its header.
         if name.ends_with(".mkv") {
-            assert_eq!(fixture.track.flac_block_sizes.len(), fixture.track.samples.len());
+            assert_eq!(
+                fixture.track.flac_block_sizes.len(),
+                fixture.track.samples.len()
+            );
         } else {
             assert!(fixture.track.flac_block_sizes.is_empty(), "{name}");
         }
@@ -255,7 +270,11 @@ fn ffmpeg_tracks_demux_with_their_streaminfo_and_frame_intervals() {
             start = packet.decoded_range.end;
         }
         assert_eq!(start, source.frames, "{name}");
-        assert_ne!(source.frames % 4096, 0, "{name}: the last frame should be short");
+        assert_ne!(
+            source.frames % 4096,
+            0,
+            "{name}: the last frame should be short"
+        );
     }
 }
 
@@ -268,9 +287,7 @@ fn ffmpeg_tracks_decode_sample_for_sample() {
         let length = reader.presentation_length();
         assert_eq!(length, fixture.source.frames, "{name}");
         let whole = SampleRange::new(0, length).unwrap();
-        let decoded = reader
-            .get_range(whole, &CancellationToken::new())
-            .unwrap();
+        let decoded = reader.get_range(whole, &CancellationToken::new()).unwrap();
         assert_eq!(decoded.channels, fixture.source.channels, "{name}");
         assert_eq!(decoded.sample_rate, fixture.source.sample_rate, "{name}");
         assert!(
@@ -309,8 +326,16 @@ fn on_demand_providers_index_without_reading_and_decode_the_same_samples() {
         assert_eq!(provider.len(), eager.len(), "{name}");
         assert_eq!(prefetched.len(), eager.len(), "{name}");
         for (index, packet) in eager.iter().enumerate() {
-            assert_eq!(provider.decoded_range(index), packet.decoded_range, "{name}");
-            assert_eq!(prefetched.decoded_range(index), packet.decoded_range, "{name}");
+            assert_eq!(
+                provider.decoded_range(index),
+                packet.decoded_range,
+                "{name}"
+            );
+            assert_eq!(
+                prefetched.decoded_range(index),
+                packet.decoded_range,
+                "{name}"
+            );
         }
 
         let mut reader = fixture.reader(Box::new(provider));
@@ -332,7 +357,10 @@ fn a_damaged_frame_is_a_decode_error() {
     packets[1].data[0] = 0;
     let mut reader = fixture.reader(Box::new(packets));
     let error = reader
-        .get_range(SampleRange::new(4096, 4200).unwrap(), &CancellationToken::new())
+        .get_range(
+            SampleRange::new(4096, 4200).unwrap(),
+            &CancellationToken::new(),
+        )
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     // A frame whose subframes are cut short.
@@ -398,16 +426,15 @@ mod player {
 
     #[test]
     fn plays_flac_audio_on_demand() {
-        for (name, bytes) in [
-            fixture!("flac_vp9_16k.mp4"),
-            fixture!("flac_vp9_16k.mkv"),
-        ] {
+        for (name, bytes) in [fixture!("flac_vp9_16k.mp4"), fixture!("flac_vp9_16k.mkv")] {
             let (track, timing) = open(name, bytes).unwrap();
             let config = track.flac_config().unwrap();
-            let packets = block_on(
-                track.to_encoded_audio_samples(&MemorySource::new(bytes.to_vec()), &Limits::default()),
-            )
-            .unwrap();
+            let packets =
+                block_on(track.to_encoded_audio_samples(
+                    &MemorySource::new(bytes.to_vec()),
+                    &Limits::default(),
+                ))
+                .unwrap();
             let mut eager = AudioSampleReader::new(
                 NativeFlacDecoder::new(&config, Limits::default()).unwrap(),
                 packets,
@@ -422,8 +449,10 @@ mod player {
             let recorded = Recorded::default();
             let opener_recorded = recorded.clone();
             let opener: AudioOutputOpener = Box::new(move |_, _| {
-                Ok(Box::new(NativeAudioOutput(Backend(opener_recorded.clone())))
-                    as Box<dyn PlaybackAudioOutput>)
+                Ok(
+                    Box::new(NativeAudioOutput(Backend(opener_recorded.clone())))
+                        as Box<dyn PlaybackAudioOutput>,
+                )
             });
             let mut player = OnDemandPlayer::with_output(
                 MemorySource::new(bytes.to_vec()),
