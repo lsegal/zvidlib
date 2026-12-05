@@ -499,14 +499,15 @@ pub fn audio_encode_capability(
     match (codec, profile) {
         (Codec::Aac, CodecProfile::AacLowComplexity)
         | (Codec::Opus, CodecProfile::Opus)
-        | (Codec::Vorbis, CodecProfile::Vorbis) => {}
+        | (Codec::Vorbis, CodecProfile::Vorbis)
+        | (Codec::Flac, CodecProfile::Flac) => {}
         _ => return CodecSupport::UnsupportedProfile,
     }
     if hardware == HardwarePreference::Require {
         return CodecSupport::HardwareUnavailable;
     }
     // zvidlib's own encoders cover Opus where the browser has no
-    // `AudioEncoder`, and Vorbis, which no browser encodes.
+    // `AudioEncoder`, and Vorbis and FLAC, which browsers do not encode.
     if codec != Codec::Aac {
         return CodecSupport::Supported {
             implementation: CodecImplementation::Software,

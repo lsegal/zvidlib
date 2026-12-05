@@ -262,6 +262,9 @@ pub use transfer::{
     Orientation, ResourceKind, ResourceOwnership, ScaleFilter, TransferCapability, TransferPolicy,
     TransferStage, execute_transfer, inspect_transfer,
 };
+#[cfg(feature = "flac-encoder")]
+#[doc(inline)]
+pub use zvidlib_flac_encoder::native_flac_audio_encoder_factory;
 #[cfg(feature = "vorbis-decoder")]
 #[doc(no_inline)]
 pub use vorbis::NativeVorbisDecoder;
