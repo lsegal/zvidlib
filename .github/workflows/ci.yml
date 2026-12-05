@@ -196,6 +196,8 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-decoder/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-h264-decoder/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
@@ -222,6 +224,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-av1-decoder:
@@ -245,6 +248,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-av1-syntax:
@@ -288,6 +292,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-h264-encoder/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
@@ -333,6 +338,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc/**'
               - 'crates/zvidlib-hevc-decoder/**'
@@ -342,12 +348,20 @@ jobs:
               - 'crates/zvidlib-vorbis-syntax/**'
               - 'crates/zvidlib-vp9-syntax/**'
               - 'examples/media/**'
+            zvidlib-flac-decoder:
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-decoder/**'
+              - 'crates/zvidlib-flac-syntax/**'
+            zvidlib-flac-syntax:
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
             zvidlib-hevc-syntax:
               - 'crates/zvidlib-hevc-syntax/**'
             zvidlib-opus:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-opus/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
@@ -356,6 +370,7 @@ jobs:
               - 'crates/zvidlib-opus-syntax/**'
             zvidlib-vorbis-decoder:
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-vorbis-decoder/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-vorbis-encoder:
@@ -369,6 +384,7 @@ jobs:
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-vorbis-syntax:
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-vp8:
               - 'crates/zvidlib-av1-syntax/**'
@@ -390,6 +406,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-hardware/**'
               - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
@@ -435,6 +452,8 @@ jobs:
             zvidlib-color
             zvidlib-container
             zvidlib-core
+            zvidlib-flac-decoder
+            zvidlib-flac-syntax
             zvidlib-h264-decoder
             zvidlib-h264-encoder
             zvidlib-hardware
@@ -508,8 +527,8 @@ jobs:
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
           for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder \
+            h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
               cargo clippy -p zvidlib --all-targets --no-default-features \
@@ -585,8 +604,8 @@ jobs:
           set -euo pipefail
           for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder \
-            h264 av1 vp8 vp9 hevc opus vorbis aac all; do
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder \
+            h264 av1 vp8 vp9 hevc opus vorbis aac flac all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
               --no-default-features --features "web $feature"
@@ -1234,6 +1253,8 @@ jobs:
           targets zvidlib-color
           targets zvidlib-container
           targets zvidlib-core
+          targets zvidlib-flac-decoder
+          targets zvidlib-flac-syntax
           targets zvidlib-h264-decoder
           targets zvidlib-hardware
           targets zvidlib-hevc

@@ -10,6 +10,7 @@
 
 use crate::audio::{AudioEdit, AudioPacketProvider, AudioTrackTiming, EncodedAudioSample};
 use crate::codec::{EncodedVideoSample, SampleDependency, SampleProvider, TrackKind};
+use crate::flac::FlacConfig;
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::mp4_demux::{AacTrackConfig, parse_aac_config};
@@ -74,6 +75,13 @@ pub struct Track {
     /// decoded interval is known without reading the packets again; empty for
     /// every other track.
     pub vorbis_packet_heads: Vec<u8>,
+    /// The block size of every sample, in decode order, of a WebM FLAC track,
+    /// which [`crate::WebmDemuxer`] reads from each frame's header while
+    /// scanning block headers. A Matroska block's timestamp is too coarse to
+    /// give a frame's decoded length exactly, so this is where every packet's
+    /// decoded interval comes from; empty for every other track, an MP4 FLAC
+    /// track's sample durations being exact already.
+    pub flac_block_sizes: Vec<u32>,
 }
 
 impl Track {
@@ -215,9 +223,27 @@ impl Track {
         VorbisConfig::from_codec_private(&self.decoder_config)
     }
 
+    /// Parses the FLAC metadata blocks carried by this track's `dfLa` box,
+    /// which a WebM `A_FLAC` track's `CodecPrivate` is rewritten as.
+    pub fn flac_config(&self) -> Result<FlacConfig> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Flac {
+            return Err(unsupported(
+                "FLAC configuration requires a FLAC audio track",
+            ));
+        }
+        let config = FlacConfig::from_dfla(&self.decoder_config)?;
+        if self.channels != Some(u16::from(config.channels)) {
+            return Err(malformed(
+                "FLAC STREAMINFO channel count disagrees with the sample entry",
+            ));
+        }
+        Ok(config)
+    }
+
     /// The sample rate this audio track decodes at: the AAC
-    /// `AudioSpecificConfig`'s or the Vorbis identification header's, or 48
-    /// kHz for Opus, which always decodes at that rate whatever its input was.
+    /// `AudioSpecificConfig`'s, the Vorbis identification header's or the
+    /// FLAC `STREAMINFO`'s, or 48 kHz for Opus, which always decodes at that
+    /// rate whatever its input was.
     pub fn audio_sample_rate(&self) -> Result<u32> {
         match self.codec {
             Codec::Aac => Ok(self.aac_config()?.sample_rate),
@@ -226,14 +252,15 @@ impl Track {
                 Ok(OPUS_SAMPLE_RATE)
             }
             Codec::Vorbis => Ok(self.vorbis_config()?.sample_rate),
+            Codec::Flac => Ok(self.flac_config()?.sample_rate),
             _ => Err(unsupported(
-                "audio packets require an AAC, Opus or Vorbis track",
+                "audio packets require an AAC, Opus, Vorbis or FLAC track",
             )),
         }
     }
 
     /// Reads every indexed audio packet - AAC access units, Opus or Vorbis
-    /// packets - from its validated byte range.
+    /// packets, FLAC frames - from its validated byte range.
     ///
     /// Packet intervals use the decoded PCM sample clock and remain contiguous
     /// even when the track timescale differs from the decoded sample rate.
@@ -250,11 +277,13 @@ impl Track {
         } else {
             None
         };
-        // An AAC packet's interval comes from the sample table alone.
-        let aac_ranges = if self.codec == Codec::Aac {
-            Some(self.aac_decoded_ranges(sample_rate)?)
-        } else {
-            None
+        // An AAC packet's interval comes from the sample table alone, and a
+        // FLAC frame's from the sample table or the block sizes the WebM
+        // demuxer recorded.
+        let aac_ranges = match self.codec {
+            Codec::Aac => Some(self.aac_decoded_ranges(sample_rate)?),
+            Codec::Flac => Some(self.flac_decoded_ranges()?),
+            _ => None,
         };
         let mut total_bytes = 0_u64;
         let mut decoded_start = 0_u64;
@@ -364,6 +393,26 @@ impl Track {
             .map(|&head| config.packet_block_size(&[head]))
             .collect::<Result<Vec<_>>>()?;
         VorbisConfig::decoded_ranges(block_sizes)
+    }
+
+    /// The decoded PCM interval of every FLAC frame: from the block sizes
+    /// [`Self::flac_block_sizes`] records for a WebM track, and otherwise
+    /// from the sample table's durations, which an MP4 muxer writes in
+    /// samples. Reads no sample data.
+    pub(crate) fn flac_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
+        let config = self.flac_config()?;
+        if self.samples.is_empty() {
+            return Err(malformed("audio track contains no samples"));
+        }
+        if self.flac_block_sizes.is_empty() {
+            return self.table_decoded_ranges(&self.samples, config.sample_rate);
+        }
+        if self.flac_block_sizes.len() != self.samples.len() {
+            return Err(malformed(
+                "a FLAC track records a different number of block sizes than samples",
+            ));
+        }
+        FlacConfig::decoded_ranges(self.flac_block_sizes.iter().copied())
     }
 
     /// The decoded PCM interval of each of `samples`, the track's leading
@@ -545,7 +594,7 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
     }
 }
 
-/// An [`AudioPacketProvider`] that reads an AAC or Vorbis track's compressed
+/// An [`AudioPacketProvider`] that reads an AAC, Vorbis or FLAC track's compressed
 /// packets from a [`ByteSource`] on demand, holding only `track`'s index (and
 /// whatever `S` itself caches) rather than every packet's bytes.
 ///
@@ -557,7 +606,8 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
 /// [`Self::new`] builds the whole index without reading any packet. An AAC
 /// packet's decoded interval comes from the track's sample durations, and a
 /// Vorbis packet's from the block sizes of it and the packet before it, which
-/// [`Track::vorbis_packet_heads`] names. An Opus packet's interval is in its
+/// [`Track::vorbis_packet_heads`] names. A FLAC frame's is its block size,
+/// from the sample durations or [`Track::flac_block_sizes`]. An Opus packet's interval is in its
 /// own table-of-contents byte, which only the packet has, so Opus tracks use
 /// [`crate::TrackSampleLoader::opus_packet_provider`] or
 /// [`Track::to_encoded_audio_samples`]; [`Self::new`] rejects them.
@@ -568,21 +618,23 @@ pub struct TrackAudioPacketProvider<S> {
 }
 
 impl<S: ByteSource + Send> TrackAudioPacketProvider<S> {
-    /// Fails if `track` is not an AAC or Vorbis audio track; reads no packet
-    /// data.
+    /// Fails if `track` is not an AAC, Vorbis or FLAC audio track; reads no
+    /// packet data.
     pub fn new(track: Track, source: S) -> Result<Self> {
-        if track.kind != TrackKind::Audio || !matches!(track.codec, Codec::Aac | Codec::Vorbis) {
+        if track.kind != TrackKind::Audio
+            || !matches!(track.codec, Codec::Aac | Codec::Vorbis | Codec::Flac)
+        {
             return Err(unsupported(
-                "an on-demand audio packet provider requires an AAC or Vorbis audio track",
+                "an on-demand audio packet provider requires an AAC, Vorbis or FLAC audio track",
             ));
         }
         if track.samples.is_empty() {
             return Err(malformed("audio track contains no samples"));
         }
-        let decoded_ranges = if track.codec == Codec::Vorbis {
-            track.vorbis_decoded_ranges()?
-        } else {
-            track.aac_decoded_ranges(track.audio_sample_rate()?)?
+        let decoded_ranges = match track.codec {
+            Codec::Vorbis => track.vorbis_decoded_ranges()?,
+            Codec::Flac => track.flac_decoded_ranges()?,
+            _ => track.aac_decoded_ranges(track.audio_sample_rate()?)?,
         };
         Ok(Self {
             track,

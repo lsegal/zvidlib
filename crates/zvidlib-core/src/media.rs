@@ -70,6 +70,11 @@ pub enum Codec {
     /// it has no MP4 sample entry; Matroska and WebM carry its three setup
     /// headers Xiph-laced as `CodecPrivate`. See `crate::VorbisConfig`.
     Vorbis,
+    /// FLAC audio (RFC 9639). MP4 carries it in an `fLaC` sample entry whose
+    /// decoder configuration is a `dfLa` box holding the stream's metadata
+    /// blocks; Matroska and WebM carry the `fLaC` marker and the same blocks
+    /// as an `A_FLAC` track's `CodecPrivate`. See `crate::FlacConfig`.
+    Flac,
 }
 
 /// CPU video pixel formats supported by the portable media layer.

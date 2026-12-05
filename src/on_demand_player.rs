@@ -232,7 +232,9 @@ pub struct OnDemandPlayer<S = FileSource> {
 enum Index<S> {
     /// Every track's samples, read when the input opened.
     Whole {
-        video: Track,
+        /// Boxed, since a [`Track`] is several times the size of the
+        /// other variant.
+        video: Box<Track>,
         /// Each audio track's timing on the decoded sample clock, as its
         /// container gives it, or why it has none; a track's failure is
         /// reported when it is selected, not when the input opens.
@@ -479,7 +481,7 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
         ))?;
         Ok((
             Index::Whole {
-                video,
+                video: Box::new(video),
                 audio_timings,
             },
             audio_tracks,
@@ -764,12 +766,21 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
                 u16::from(config.channels),
             ))
         }
+        #[cfg(feature = "flac-decoder")]
+        crate::Codec::Flac => {
+            let config = track.flac_config()?;
+            Ok((
+                Box::new(crate::NativeFlacDecoder::new(&config, limits)?),
+                u16::from(config.channels),
+            ))
+        }
         _ => {
             let _ = limits;
             Err(Error::new(
                 ErrorKind::Unsupported,
                 "on-demand playback decodes AAC audio with the aac-decoder feature, Opus audio \
-                 with the opus-decoder feature and Vorbis audio with the vorbis-decoder feature",
+                 with the opus-decoder feature, Vorbis audio with the vorbis-decoder feature \
+                 and FLAC audio with the flac-decoder feature",
             ))
         }
     }
