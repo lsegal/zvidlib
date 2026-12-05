@@ -686,6 +686,7 @@ fn parse_stsd(
         b"vp09" => (Codec::Vp9, 78, TrackKind::Video),
         b"mp4a" => (Codec::Aac, 28, TrackKind::Audio),
         b"Opus" => (Codec::Opus, 28, TrackKind::Audio),
+        b"fLaC" => (Codec::Flac, 28, TrackKind::Audio),
         _ => return Err(unsupported("unsupported MP4 sample entry")),
     };
     if let Some(handler) = track.kind
@@ -712,6 +713,7 @@ fn parse_stsd(
         Codec::Vp9 => b"vpcC",
         Codec::Aac => b"esds",
         Codec::Opus => b"dOps",
+        Codec::Flac => b"dfLa",
         Codec::UncompressedVideo | Codec::Vp8 => {
             return Err(unsupported(
                 "uncompressed MP4 sample entries are not supported",
@@ -735,6 +737,17 @@ fn parse_stsd(
         && let Ok(aac) = parse_aac_config(&track.decoder_config, 0, channels)
     {
         track.sample_rate = Some(aac.sample_rate);
+    }
+    // FLAC's `STREAMINFO` is authoritative for its format, and the only
+    // record of a rate above what the sample entry's 16.16 field holds.
+    if codec == Codec::Flac {
+        let flac = crate::FlacConfig::from_dfla(&track.decoder_config)?;
+        if track.channels != Some(u16::from(flac.channels)) {
+            return Err(malformed(
+                "FLAC sample entry channel count disagrees with its STREAMINFO",
+            ));
+        }
+        track.sample_rate = Some(flac.sample_rate);
     }
     Ok(())
 }
@@ -979,6 +992,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         samples: b.samples,
         presentation_order: Vec::new(),
         vorbis_packet_heads: Vec::new(),
+        flac_block_sizes: Vec::new(),
     })
 }
 
@@ -2179,6 +2193,7 @@ mod tests {
         let (track, bytes) = vorbis_webm_track_and_bytes();
         let unrecorded = Track {
             vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
             ..track
         };
         let error =
@@ -2305,6 +2320,7 @@ mod tests {
             presentation_order: (0..packets.len()).collect(),
             samples,
             vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
         };
         (track, bytes)
     }

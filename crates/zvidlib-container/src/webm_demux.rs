@@ -19,6 +19,7 @@ use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
 use crate::track::{Track, TrackSample};
+use crate::flac::FlacConfig;
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
 use std::collections::BTreeMap;
@@ -28,10 +29,13 @@ const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 /// The longest element header: a four-byte ID and an eight-byte size.
 const MAX_HEADER: usize = 12;
-/// Enough of an unlaced block for its track number, timestamp and flags, and
-/// the first byte of its frame, which holds a VP8 frame's `show_frame` bit and
-/// a Vorbis packet's mode number.
-const BLOCK_PREFIX: usize = 12;
+/// Enough of an unlaced block for its track number (up to eight bytes),
+/// timestamp and flags, and the head of its frame: the first byte holds a VP8
+/// frame's `show_frame` bit and a Vorbis packet's mode number, and a FLAC
+/// frame's header gives its block size within [`FRAME_HEAD`] bytes.
+const BLOCK_PREFIX: usize = 8 + 3 + FRAME_HEAD;
+/// How much of each frame's start a block scan keeps.
+const FRAME_HEAD: usize = crate::FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES;
 /// The Matroska invisible flag, in both SimpleBlock and Block flags.
 const INVISIBLE: u8 = 0x08;
 
@@ -401,6 +405,9 @@ pub(crate) struct IndexedTrack {
     /// A Vorbis track's frames' first bytes, in frame order; see
     /// [`Track::vorbis_packet_heads`].
     pub(crate) vorbis_packet_heads: Vec<u8>,
+    /// A FLAC track's frames' block sizes, in frame order; see
+    /// [`Track::flac_block_sizes`].
+    pub(crate) flac_block_sizes: Vec<u32>,
 }
 
 /// What an indexed track carries.
@@ -653,7 +660,7 @@ impl<S: ByteSource + ?Sized> Scan<'_, S> {
             vec![(
                 start + header_length as u64,
                 frame_size(size)?,
-                prefix.get(header_length).copied(),
+                FrameHead::new(&prefix[header_length..]),
             )]
         } else {
             if length > self.options.max_element_bytes {
@@ -667,8 +674,8 @@ impl<S: ByteSource + ?Sized> Scan<'_, S> {
             parse_lacing(&bytes, header_length, lacing)?
                 .into_iter()
                 .map(|(offset, size)| {
-                    let first_byte = (size > 0).then(|| bytes[offset]);
-                    Ok((start + offset as u64, frame_size(size as u64)?, first_byte))
+                    let head = FrameHead::new(&bytes[offset..offset + size]);
+                    Ok((start + offset as u64, frame_size(size as u64)?, head))
                 })
                 .collect::<Result<_>>()?
         };
@@ -694,8 +701,35 @@ pub(crate) struct ParsedBlock {
     invisible: bool,
     duration: Option<u64>,
     discard_padding_ns: i64,
-    /// Each frame's offset, size and first byte.
-    frames: Vec<(u64, u32, Option<u8>)>,
+    /// Each frame's offset, size and first bytes.
+    frames: Vec<(u64, u32, FrameHead)>,
+}
+
+/// The first bytes of a frame, up to [`FRAME_HEAD`] of them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameHead {
+    bytes: [u8; FRAME_HEAD],
+    length: u8,
+}
+
+impl FrameHead {
+    fn new(frame: &[u8]) -> Self {
+        let length = frame.len().min(FRAME_HEAD);
+        let mut bytes = [0; FRAME_HEAD];
+        bytes[..length].copy_from_slice(&frame[..length]);
+        Self {
+            bytes,
+            length: length as u8,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.length)]
+    }
+
+    fn first(&self) -> Option<u8> {
+        self.bytes().first().copied()
+    }
 }
 
 impl ParsedBlock {
@@ -704,7 +738,7 @@ impl ParsedBlock {
     pub(crate) fn is_shown(&self, codec: Codec) -> bool {
         self.frames
             .iter()
-            .any(|&(_, _, first_byte)| frame_shown(codec, self.invisible, first_byte))
+            .any(|(_, _, head)| frame_shown(codec, self.invisible, head.first()))
     }
 
     pub(crate) fn commit(
@@ -728,18 +762,28 @@ impl ParsedBlock {
             total,
             std::mem::size_of::<Frame>()
                 + std::mem::size_of::<TrackSample>()
-                + usize::from(track.codec == Codec::Vorbis),
+                + usize::from(track.codec == Codec::Vorbis)
+                + if track.codec == Codec::Flac {
+                    std::mem::size_of::<u32>()
+                } else {
+                    0
+                },
             options,
             "WebM sample index",
         )?;
         let first_frame = track.frames.len();
-        for (offset, size, first_byte) in self.frames {
-            let shown = frame_shown(track.codec, self.invisible, first_byte);
+        for (offset, size, head) in self.frames {
+            let shown = frame_shown(track.codec, self.invisible, head.first());
             if track.codec == Codec::Vorbis {
                 // A frame is never empty, so its first byte was read.
                 track
                     .vorbis_packet_heads
-                    .push(first_byte.ok_or_else(|| malformed("WebM block header is truncated"))?);
+                    .push(head.first().ok_or_else(|| malformed("WebM block header is truncated"))?);
+            }
+            if track.codec == Codec::Flac {
+                track
+                    .flac_block_sizes
+                    .push(crate::flac_frame_block_size(head.bytes())?);
             }
             track.frames.push(Frame {
                 offset,
@@ -1005,6 +1049,14 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 let head = OpusHead::from_identification_header(private)?;
                 (head.to_dops(), u16::from(head.channels), OPUS_SAMPLE_RATE)
             }
+            Codec::Flac => {
+                let config = FlacConfig::from_codec_private(private)?;
+                (
+                    config.to_dfla(),
+                    u16::from(config.channels),
+                    config.sample_rate,
+                )
+            }
             _ => {
                 let config = VorbisConfig::from_codec_private(private)?;
                 (
@@ -1019,12 +1071,12 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 "{codec_id} Channels disagrees with its CodecPrivate"
             )));
         }
-        if codec == Codec::Vorbis
+        if matches!(codec, Codec::Vorbis | Codec::Flac)
             && sampling_frequency.is_some_and(|rate| (rate - f64::from(sample_rate)).abs() > 0.5)
         {
-            return Err(malformed(
-                "A_VORBIS SamplingFrequency disagrees with its CodecPrivate",
-            ));
+            return Err(malformed(format!(
+                "{codec_id} SamplingFrequency disagrees with its CodecPrivate"
+            )));
         }
         if u32::from(header_channels) > u32::from(options.limits.max_audio_channels)
             || sample_rate > options.limits.max_sample_rate
@@ -1048,6 +1100,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 frames: Vec::new(),
                 blocks: Vec::new(),
                 vorbis_packet_heads: Vec::new(),
+                flac_block_sizes: Vec::new(),
             }),
         });
     }
@@ -1087,6 +1140,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             frames: Vec::new(),
             blocks: Vec::new(),
             vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
         }),
     })
 }
@@ -1106,12 +1160,15 @@ fn video_codec(codec_id: &str) -> Option<Codec> {
 /// The codec indexed for a Matroska audio `CodecID`, or `None` when zvidlib
 /// has no decoder for it. An Opus track's `decoder_config` is its `OpusHead`
 /// rewritten as the `dOps` box an MP4 Opus track carries, so
-/// [`Track::opus_config`] reads either; a Vorbis track's is its
-/// `CodecPrivate` as stored, which [`Track::vorbis_config`] reads.
+/// [`Track::opus_config`] reads either, and a FLAC track's is its metadata
+/// blocks rewritten as the `dfLa` box an MP4 FLAC track carries, which
+/// [`Track::flac_config`] reads; a Vorbis track's is its `CodecPrivate` as
+/// stored, which [`Track::vorbis_config`] reads.
 fn audio_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "A_OPUS" => Some(Codec::Opus),
         "A_VORBIS" => Some(Codec::Vorbis),
+        "A_FLAC" => Some(Codec::Flac),
         _ => None,
     }
 }
@@ -1500,6 +1557,7 @@ pub(crate) fn build_track(
         samples,
         presentation_order,
         vorbis_packet_heads: track.vorbis_packet_heads,
+        flac_block_sizes: track.flac_block_sizes,
     };
     Ok((track, trim))
 }
