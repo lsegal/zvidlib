@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - zvidlib can now encode FLAC: `native_flac_audio_encoder_factory` is a pure-Rust lossless encoder (16- or 24-bit, up to eight channels) behind the new `flac-encoder` feature, `Mp4Muxer` writes FLAC tracks as `fLaC` sample entries with a `dfLa` box, and a browser `mp4` output takes `audioCodec: "flac"` (issue #776).
+
+## 0.5.814 - 2026-12-05
 - Browser builds decode FLAC audio through WebCodecs (`AudioDecoder` with `codec: "flac"`) when the browser supports it, falling back to the pure-Rust FLAC decoder otherwise, in `AudioStream` reads and on-demand playback (issue #777).
 
 ## 0.5.813 - 2026-12-05
