@@ -34,11 +34,11 @@
 //! replication §8.5.3.3.3.1 applies.
 
 use crate::engine::binarization::PartMode;
+use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
 use crate::engine::encoder::rdcost::{sad, satd};
 use crate::engine::encoder::recon::ReconstructedPicture;
-use crate::engine::ctx_init::SliceContexts;
 use crate::engine::inter_pred::{
     InterPredGeometry, InterPrediction, ListPrediction, RefPlane, interp_luma_block,
     predict_inter_pu,
@@ -124,7 +124,14 @@ impl InterReference {
     }
 
     /// The decoder's §8.5.3.3 prediction of one block from motion `mv`.
-    pub(super) fn predict(&self, x: usize, y: usize, w: usize, h: usize, mv: Mv) -> InterPrediction {
+    pub(super) fn predict(
+        &self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        mv: Mv,
+    ) -> InterPrediction {
         let (luma, cb, cr) = self.planes();
         let l0 = ListPrediction {
             pred_flag: true,
@@ -287,7 +294,13 @@ impl<'a> InterPicture<'a> {
         nb < addr && !self.intra[nb]
     }
 
-    fn resolve(&self, addr: usize, part_mode: PartMode, part_idx: usize, pu: &PredictionUnit) -> Mv {
+    fn resolve(
+        &self,
+        addr: usize,
+        part_mode: PartMode,
+        part_idx: usize,
+        pu: &PredictionUnit,
+    ) -> Mv {
         let x0 = (addr % self.ctbs_x) * CTB;
         let y0 = (addr / self.ctbs_x) * CTB;
         let pm = pu_part_mode(part_mode);
@@ -338,7 +351,13 @@ impl<'a> InterPicture<'a> {
     }
 
     /// The motion `merge_idx` resolves to for one prediction unit.
-    pub fn merge_candidate(&self, addr: usize, part_mode: PartMode, part_idx: usize, idx: u8) -> Mv {
+    pub fn merge_candidate(
+        &self,
+        addr: usize,
+        part_mode: PartMode,
+        part_idx: usize,
+        idx: u8,
+    ) -> Mv {
         let pu = PredictionUnit {
             merge_flag: true,
             merge_idx: Some(idx),
@@ -562,7 +581,8 @@ pub(super) fn search_pu(
                 (0, 1),
                 (1, 1),
             ] {
-                let d = reference.clamp_integer(rect, [center[0] + sx * step, center[1] + sy * step]);
+                let d =
+                    reference.clamp_integer(rect, [center[0] + sx * step, center[1] + sy * step]);
                 let cost = int_cost(d);
                 if cost < best_cost {
                     best = d;
@@ -728,7 +748,312 @@ pub(super) fn write_inter_part_mode(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        ReconstructedPicture, encode_idr_residual_au, encode_idr_residual_au_rate_constrained,
+        encode_p_residual_au, encode_p_residual_au_rate_constrained,
+    };
     use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+    /// A textured frame whose content drifts by a fractional amount on each
+    /// axis every frame, with a bright square moving against it, so motion
+    /// lands on quarter-sample positions and some blocks need two motions.
+    fn moving_frame(width: usize, height: usize, index: usize) -> Planes {
+        let t = index as f64;
+        let texture = |x: f64, y: f64| {
+            let fx = x + t * 1.25;
+            let fy = y + t * 0.75;
+            128.0
+                + 55.0 * (fx * 0.23).sin() * (fy * 0.17).cos()
+                + 20.0 * (fx * 0.71 + fy * 0.4).sin()
+        };
+        let (sx, sy) = (8.0 + t * 2.5, 6.0 + t * 1.5);
+        let y = (0..width * height)
+            .map(|i| {
+                let (x, r) = ((i % width) as f64, (i / width) as f64);
+                let inside = x >= sx && x < sx + 13.0 && r >= sy && r < sy + 11.0;
+                let v = if inside { 235.0 } else { texture(x, r) };
+                v.round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        let chroma = |phase: f64| -> Vec<u8> {
+            (0..(width / 2) * (height / 2))
+                .map(|i| {
+                    let (x, r) = (
+                        (i % (width / 2)) as f64 * 2.0,
+                        (i / (width / 2)) as f64 * 2.0,
+                    );
+                    let v = 128.0 + 30.0 * ((x + t * 1.25) * 0.09 + phase).sin()
+                        - 20.0 * ((r + t * 0.75) * 0.11).cos();
+                    v.round().clamp(0.0, 255.0) as u8
+                })
+                .collect()
+        };
+        (y, chroma(0.0), chroma(1.7))
+    }
+
+    /// Encode `frames` as an IDR picture followed by P pictures, returning the
+    /// whole Annex B stream and each picture's reconstruction.
+    fn encode_sequence(
+        frames: &[Planes],
+        width: usize,
+        height: usize,
+        qp: i32,
+        rate_constrained: bool,
+    ) -> (Vec<u8>, Vec<ReconstructedPicture>, Vec<usize>) {
+        let mut stream = Vec::new();
+        let mut recons: Vec<ReconstructedPicture> = Vec::new();
+        let mut sizes = Vec::new();
+        for (index, (y, cb, cr)) in frames.iter().enumerate() {
+            let (au, recon) = match (index, rate_constrained) {
+                (0, false) => encode_idr_residual_au(y, cb, cr, width, height, qp),
+                (0, true) => encode_idr_residual_au_rate_constrained(y, cb, cr, width, height, qp),
+                (_, false) => {
+                    let reference = &recons[index - 1];
+                    encode_p_residual_au(y, cb, cr, width, height, qp, reference, index as i32)
+                }
+                (_, true) => {
+                    let reference = &recons[index - 1];
+                    encode_p_residual_au_rate_constrained(
+                        y,
+                        cb,
+                        cr,
+                        width,
+                        height,
+                        qp,
+                        reference,
+                        index as i32,
+                    )
+                }
+            }
+            .unwrap();
+            sizes.push(au.len());
+            stream.extend_from_slice(&au);
+            recons.push(recon);
+        }
+        (stream, recons, sizes)
+    }
+
+    fn planar(recon: &ReconstructedPicture) -> Vec<u8> {
+        [recon.y.as_slice(), &recon.cb, &recon.cr].concat()
+    }
+
+    fn psnr(frames: &[Planes], recons: &[ReconstructedPicture]) -> f64 {
+        let mut sse = 0f64;
+        let mut count = 0usize;
+        for ((y, cb, cr), recon) in frames.iter().zip(recons) {
+            for (a, b) in [(y, &recon.y), (cb, &recon.cb), (cr, &recon.cr)] {
+                for (&p, &q) in a.iter().zip(b.iter()) {
+                    let d = f64::from(p) - f64::from(q);
+                    sse += d * d;
+                }
+                count += a.len();
+            }
+        }
+        10.0 * (255.0f64 * 255.0 / (sse / count as f64).max(1e-9)).log10()
+    }
+
+    fn ffmpeg_available() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "hevc",
+                "-i",
+                "-",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg starts");
+        let mut stdin = child.stdin.take().expect("ffmpeg stdin");
+        let input = stream.to_vec();
+        let feeder = std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let output = child.wait_with_output().expect("ffmpeg finishes");
+        feeder.join().expect("feeder");
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "ffmpeg reported: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let frame = width * height * 3 / 2;
+        assert_eq!(
+            output.stdout.len() % frame,
+            0,
+            "ffmpeg returned a partial frame"
+        );
+        output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
+    }
+
+    #[test]
+    fn p_pictures_decode_to_the_encoders_reconstruction() {
+        // The encoder predicts every P picture from its own reconstruction of
+        // the previous one, so the crate's decoder has to rebuild exactly
+        // that, picture after picture, or the two drift apart.
+        let (width, height) = (64, 48);
+        let frames: Vec<Planes> = (0..6).map(|i| moving_frame(width, height, i)).collect();
+        for rate_constrained in [false, true] {
+            for qp in [0, 18, 30, 45, 51] {
+                let (stream, recons, _) =
+                    encode_sequence(&frames, width, height, qp, rate_constrained);
+                let decoded =
+                    crate::engine::sequence::decode_annexb_sequence(&stream).expect("decode");
+                assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
+                for (index, (frame, recon)) in decoded.iter().zip(&recons).enumerate() {
+                    let samples = frame.picture.to_planar_u8().expect("8-bit");
+                    assert!(
+                        samples == planar(recon),
+                        "qp {qp} rate_constrained {rate_constrained}: picture {index} diverged"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_reproduces_p_pictures_exactly() {
+        if !ffmpeg_available() {
+            eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+            return;
+        }
+        let (width, height) = (96, 64);
+        let frames: Vec<Planes> = (0..8).map(|i| moving_frame(width, height, i)).collect();
+        for qp in [4, 22, 34, 48] {
+            let (stream, recons, _) = encode_sequence(&frames, width, height, qp, qp > 30);
+            let decoded = ffmpeg_decode(&stream, width, height);
+            assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
+            for (index, (samples, recon)) in decoded.iter().zip(&recons).enumerate() {
+                assert!(
+                    *samples == planar(recon),
+                    "qp {qp}: FFmpeg diverged at picture {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p_pictures_are_smaller_than_intra_pictures_at_equal_or_better_quality() {
+        // The same moving sequence as an IDR picture followed by P pictures,
+        // and as all-intra pictures. At the same QP the P pictures have to
+        // cost well under half as much for nearly the same PSNR; and taking
+        // the P stream a step or two finer, until it matches or beats the
+        // intra stream's PSNR, it still has to cost well under the intra
+        // stream. Measured (bytes after the IDR picture, PSNR over all ten):
+        //
+        // | QP | P, same QP          | intra               | P, equal PSNR        |
+        // |----|---------------------|---------------------|----------------------|
+        // | 12 | 12830 B, 51.09 dB   | 31431 B, 51.94 dB   | QP 10: 16706 B, 52.25 dB |
+        // | 22 |  4680 B, 45.50 dB   | 15261 B, 45.76 dB   | QP 21:  5207 B, 46.16 dB |
+        // | 32 |  1918 B, 38.96 dB   |  8272 B, 38.93 dB   | QP 32                |
+        // | 42 |   879 B, 32.07 dB   |  4542 B, 32.12 dB   | QP 41:   965 B, 32.64 dB |
+        let (width, height) = (128, 96);
+        let frames: Vec<Planes> = (0..10).map(|i| moving_frame(width, height, i)).collect();
+        for qp in [12, 22, 32, 42] {
+            let mut i_recons = Vec::new();
+            let mut i_bytes = 0;
+            for (index, (y, cb, cr)) in frames.iter().enumerate() {
+                let (au, recon) = encode_idr_residual_au(y, cb, cr, width, height, qp).unwrap();
+                // The parameter sets travel with the IDR picture either way;
+                // compare what the pictures after it cost.
+                if index > 0 {
+                    i_bytes += au.len();
+                }
+                i_recons.push(recon);
+            }
+            let i_psnr = psnr(&frames, &i_recons);
+            let p_point = |qp: i32| {
+                let (_, recons, sizes) = encode_sequence(&frames, width, height, qp, false);
+                (sizes[1..].iter().sum::<usize>(), psnr(&frames, &recons))
+            };
+
+            let (p_bytes, p_psnr) = p_point(qp);
+            eprintln!("qp {qp}: P {p_bytes} B {p_psnr:.2} dB, intra {i_bytes} B {i_psnr:.2} dB");
+            assert!(
+                p_bytes * 2 < i_bytes,
+                "qp {qp}: P pictures cost {p_bytes} bytes against {i_bytes} intra"
+            );
+            assert!(
+                p_psnr + 1.0 >= i_psnr,
+                "qp {qp}: P pictures reach {p_psnr:.2} dB against {i_psnr:.2} dB intra"
+            );
+
+            let (equal_qp, (bytes, quality)) = (qp - 3..=qp)
+                .rev()
+                .map(|q| (q, p_point(q)))
+                .find(|&(_, (_, quality))| quality >= i_psnr)
+                .expect("a P stream at most three QPs finer matches the intra PSNR");
+            eprintln!("qp {qp}: P at qp {equal_qp}: {bytes} B {quality:.2} dB");
+            assert!(
+                bytes * 3 < i_bytes * 2,
+                "qp {qp}: at equal PSNR the P pictures cost {bytes} bytes against {i_bytes} intra"
+            );
+        }
+    }
+
+    #[test]
+    fn every_inter_tool_is_exercised() {
+        // Skip, merge and AMVP prediction units, and all three partitionings,
+        // are each chosen somewhere in a moving sequence; the decode tests
+        // above therefore cover each of them.
+        let (width, height) = (128, 96);
+        let frames: Vec<Planes> = (0..6).map(|i| moving_frame(width, height, i)).collect();
+        let reference_planes = encode_sequence(&frames[..1], width, height, 26, false).1;
+        let mut reference = reference_planes.into_iter().next().unwrap();
+        let (mut skip, mut merge, mut amvp) = (false, false, false);
+        let mut parts = std::collections::HashSet::new();
+        for (index, (y, cb, cr)) in frames.iter().enumerate().skip(1) {
+            let inter = InterReference::new(&reference, index as i32, index as i32 - 1);
+            let (records, recon, _) = super::super::run_decision_pass(
+                y,
+                cb,
+                cr,
+                width,
+                height,
+                26,
+                super::super::ModeSearch::Rdo,
+                Some(&inter),
+            );
+            for cu in records.iter().filter_map(|r| r.inter.as_ref()) {
+                skip |= cu.skip;
+                parts.insert(format!("{:?}", cu.part_mode));
+                for pu in &cu.pus {
+                    match pu {
+                        PuSyntax::Merge(_) if !cu.skip => merge = true,
+                        PuSyntax::Amvp { .. } => amvp = true,
+                        _ => {}
+                    }
+                }
+            }
+            reference = recon;
+        }
+        assert!(
+            skip && merge && amvp,
+            "skip {skip} merge {merge} amvp {amvp}"
+        );
+        assert_eq!(parts.len(), 3, "partitionings chosen: {parts:?}");
+    }
 
     #[test]
     fn eg1_bin_counts_match_the_binarization() {

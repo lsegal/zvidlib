@@ -163,7 +163,12 @@
 //! and once without, the decision compares their sizes, and the one it keeps
 //! is appended to the slice header verbatim.
 
-use crate::engine::binarization::{derive_intra_pred_mode_c, intra_luma_cand_mode_list};
+mod inter;
+
+pub(crate) use inter::InterReference;
+use inter::{InterCu, InterPicture, PuSyntax};
+
+use crate::engine::binarization::{PartMode, derive_intra_pred_mode_c, intra_luma_cand_mode_list};
 use crate::engine::cabac::init_type;
 use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
@@ -171,12 +176,12 @@ use crate::engine::encoder::cabac::CabacEncoder;
 use crate::engine::encoder::nal::{annexb, nal_unit};
 use crate::engine::encoder::pcm::{PcmEncodeError, level_idc_for, write_pps, write_sps, write_vps};
 use crate::engine::encoder::rdo::{
-    DistortionBackend, intra_mode_bit_cost, lambda_q8, residual_rate_bits,
+    DistortionBackend, intra_mode_bit_cost, lambda_q8, lambda_satd_q8, residual_rate_bits,
     shortlist_intra_luma_modes,
 };
 use crate::engine::encoder::recon::{
     ReconstructedPicture, SAO_LAMBDA_BAND, SAO_OFFSET_MAX, SourcePlanes, deblock_reconstruction,
-    grid_bins, sao_reconstruction,
+    deblock_reconstruction_with_motion, grid_bins, sao_reconstruction,
 };
 use crate::engine::encoder::residual::{
     EngineResidualBinSink, ResidualWriteParams, has_coded_levels, write_residual_coding,
@@ -188,6 +193,7 @@ use crate::engine::intra_pred::{
     Component as IpComponent, IntraPredParams, MarkedReferenceSamples, ReferenceSamples,
     intra_predict, substitute_reference_samples,
 };
+use crate::engine::motion::{MotionField, Mv};
 use crate::engine::picture::clip1;
 use crate::engine::sao::ResolvedSao;
 use crate::engine::scan::ScanIdx;
@@ -339,8 +345,81 @@ pub fn encode_idr_residual_au_rate_constrained(
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::RateDistortion)
 }
 
-/// The body both operating points share: validate the request, run the coding
-/// loop under `search`, and wrap the slice in the parameter sets.
+/// Encode one 4:2:0 8-bit frame as a P picture predicted from `reference`,
+/// and return the access unit (its one `TRAIL_R` slice NAL unit, since the
+/// parameter sets travel with the IDR picture that opened the sequence)
+/// together with the picture a conforming decoder reconstructs from it.
+///
+/// `reference` is the previous picture's reconstruction as a decoder holds it,
+/// in-loop filters applied: what [`encode_idr_residual_au`] or this function
+/// returned for it. `poc` is this picture's `PicOrderCntVal`, counted from the
+/// IDR picture at 0, and the reference is always the picture at `poc - 1`.
+/// Every coding unit chooses between skip, merge and AMVP inter prediction
+/// over `PART_2Nx2N`, `PART_2NxN` and `PART_Nx2N`, and intra prediction, by
+/// rate-distortion cost.
+///
+/// # Errors
+/// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when
+/// `reference` is not the same size as the frame or `poc` is not positive.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_p_residual_au(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    reference: &ReconstructedPicture,
+    poc: i32,
+) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    let prediction = Some(PPicture { reference, poc });
+    encode_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::Rdo, prediction)
+}
+
+/// [`encode_p_residual_au`] at the rate-constrained operating point, as
+/// [`encode_idr_residual_au_rate_constrained`] is to
+/// [`encode_idr_residual_au`].
+///
+/// # Errors
+/// As [`encode_p_residual_au`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_p_residual_au_rate_constrained(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    reference: &ReconstructedPicture,
+    poc: i32,
+) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    let prediction = Some(PPicture { reference, poc });
+    encode_residual_au_at(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        qp,
+        ModeSearch::RateDistortion,
+        prediction,
+    )
+}
+
+/// What a P picture is predicted from.
+#[derive(Clone, Copy)]
+struct PPicture<'a> {
+    /// The previous picture's reconstruction, in-loop filters applied.
+    reference: &'a ReconstructedPicture,
+    /// `PicOrderCntVal` of the picture being coded; the reference is at
+    /// `poc - 1`.
+    poc: i32,
+}
+
+/// The `PicOrderCntVal` modulus, `MaxPicOrderCntLsb`, of the SPS this writer
+/// emits (`log2_max_pic_order_cnt_lsb_minus4 == 4`).
+const MAX_POC_LSB: i32 = 256;
+
 fn encode_idr_residual_au_at(
     y: &[u8],
     cb: &[u8],
@@ -349,6 +428,22 @@ fn encode_idr_residual_au_at(
     height: usize,
     qp: i32,
     search: ModeSearch,
+) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    encode_residual_au_at(y, cb, cr, width, height, qp, search, None)
+}
+
+/// The body every operating point shares: validate the request, run the coding
+/// loop under `search`, and wrap an IDR slice in the parameter sets.
+#[allow(clippy::too_many_arguments)]
+fn encode_residual_au_at(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    search: ModeSearch,
+    prediction: Option<PPicture<'_>>,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
     if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
         return Err(PcmEncodeError::BadDimensions { width, height });
@@ -372,6 +467,24 @@ fn encode_idr_residual_au_at(
     check("cr", cr, width * height / 4)?;
 
     let filter = LoopFilter::DeblockSao;
+    if let Some(p) = prediction {
+        if p.reference.width != width || p.reference.height != height || p.poc <= 0 {
+            return Err(PcmEncodeError::BadDimensions { width, height });
+        }
+        let reference = InterReference::new(p.reference, p.poc, p.poc - 1);
+        let (rbsp, recon, _modes) = write_residual_slice(
+            y,
+            cb,
+            cr,
+            width,
+            height,
+            qp,
+            search,
+            filter,
+            Some((&reference, p.poc.rem_euclid(MAX_POC_LSB))),
+        );
+        return Ok((annexb(&[nal_unit(1, 0, 0, &rbsp)]), recon)); // TRAIL_R
+    }
     let (rbsp, recon, _modes) =
         write_idr_residual_slice(y, cb, cr, width, height, qp, search, filter);
     let level_idc = level_idc_for(width * height);
@@ -381,7 +494,7 @@ fn encode_idr_residual_au_at(
             33,
             0,
             0,
-            &write_sps(width, height, level_idc, filter.sao(), true),
+            &write_sps(width, height, level_idc, filter.sao(), true, 1),
         ), // SPS_NUT
         nal_unit(34, 0, 0, &write_pps(false, true, None)), // PPS_NUT
         nal_unit(20, 0, 0, &rbsp),                 // IDR_N_LP
@@ -408,6 +521,9 @@ struct CtbRecord {
     chroma_mode: u8,
     /// The three transform blocks' quantized levels: luma, then Cb, then Cr.
     levels: [Vec<i32>; 3],
+    /// `Some` when the coding unit is inter-predicted, in which case the
+    /// intra fields above are unused.
+    inter: Option<InterCu>,
 }
 
 /// The decision pass: search every coding unit, reconstruct it, and return
@@ -417,6 +533,7 @@ struct CtbRecord {
 /// point costs: [`curve_point`] runs it at a neighboring QP to measure the
 /// slope the SAO decision is taken against, and the bitstream pass and the
 /// in-loop filters are no part of that measurement.
+#[allow(clippy::too_many_arguments)]
 fn run_decision_pass(
     y: &[u8],
     cb: &[u8],
@@ -425,7 +542,8 @@ fn run_decision_pass(
     height: usize,
     qp: i32,
     search: ModeSearch,
-) -> (Vec<CtbRecord>, ReconstructedPicture) {
+    inter: Option<&InterReference>,
+) -> (Vec<CtbRecord>, ReconstructedPicture, Option<MotionField>) {
     let (cw, ch) = (width / 2, height / 2);
     let mut recon = ReconstructedPicture {
         y: vec![0u8; width * height],
@@ -443,10 +561,20 @@ fn run_decision_pass(
     let ctbs_x = width / CTB;
     let ctbs_y = height / CTB;
     let total = ctbs_x * ctbs_y;
+    let src = SourcePlanes {
+        y,
+        cb,
+        cr,
+        width,
+        height,
+    };
+    // A P picture's motion state; `None` for an I picture.
+    let mut motion = inter.map(InterPicture::new);
 
     // ---- the decision pass: search every coding unit and reconstruct it ----
     // `IntraPredModeY` of the coding unit coded immediately before this one,
-    // which is the left neighbor whenever there is one.
+    // which is the left neighbor whenever there is one — `INTRA_DC` when that
+    // coding unit is inter, as §8.4.2 step 2 substitutes for a non-intra one.
     let mut left_mode = INTRA_DC;
     let mut records: Vec<CtbRecord> = Vec::with_capacity(total);
     for addr in 0..total {
@@ -471,7 +599,6 @@ fn run_decision_pass(
         let (mode, luma_coded) = decide_luma_mode(
             luma_plane, &recon.y, x0, y0, qp, qp_luma, candidates, search,
         );
-        left_mode = mode;
 
         let (cx, cy) = (x0 / 2, y0 / 2);
         let chroma_planes = [
@@ -502,20 +629,311 @@ fn run_decision_pass(
             mode,
             search,
         );
-
-        write_back(&mut recon.y, width, x0, y0, CTB, &luma_coded.samples);
         let [coded_cb, coded_cr] = chroma_coded;
+        let mut blocks = [luma_coded, coded_cb, coded_cr];
+        let mut inter_cu = None;
+
+        if let Some(pic) = motion.as_mut() {
+            // A P picture weighs the intra coding unit against the best inter
+            // one under the full `D + lambda * R`, residual bins included at
+            // both operating points: the residual is most of what separates
+            // an intra block from a well-predicted inter one, so a comparison
+            // without it would pick intra wherever its signaling is cheaper.
+            let bins = 3 // cu_skip_flag, pred_mode_flag, part_mode
+                + u64::from(intra_mode_bit_cost(mode, candidates))
+                + u64::from(chroma_mode_bit_cost(chroma_mode))
+                + 3 // cbf_cb, cbf_cr, cbf_luma
+                + coded_rate(&blocks);
+            let intra_cost = blocks_sse(src, x0, y0, &blocks)
+                .saturating_add(bins * u64::from(lambda_q8(qp)) / 256);
+            let (inter_cost, cu, inter_blocks) =
+                decide_inter_cu(pic, src, addr, x0, y0, qp, qp_luma, qp_chroma, search);
+            if inter_cost < intra_cost {
+                pic.commit_inter(addr, &cu, has_coded_levels(&inter_blocks[0].levels));
+                blocks = inter_blocks;
+                inter_cu = Some(cu);
+            } else {
+                pic.commit_intra(addr, has_coded_levels(&blocks[0].levels));
+            }
+        }
+        left_mode = if inter_cu.is_some() { INTRA_DC } else { mode };
+
+        let [coded_y, coded_cb, coded_cr] = blocks;
+        write_back(&mut recon.y, width, x0, y0, CTB, &coded_y.samples);
         write_back(&mut recon.cb, cw, cx, cy, CTB / 2, &coded_cb.samples);
         write_back(&mut recon.cr, cw, cx, cy, CTB / 2, &coded_cr.samples);
         records.push(CtbRecord {
             mode,
             candidates,
             chroma_mode,
-            levels: [luma_coded.levels, coded_cb.levels, coded_cr.levels],
+            levels: [coded_y.levels, coded_cb.levels, coded_cr.levels],
+            inter: inter_cu,
         });
     }
 
-    (records, recon)
+    (records, recon, motion.map(|pic| pic.field))
+}
+
+/// The bins the three blocks' residual codes.
+fn coded_rate(blocks: &[CodedBlock; 3]) -> u64 {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(i, block)| {
+            let (log2, is_chroma) = if i == 0 {
+                (CTB_LOG2, false)
+            } else {
+                (CTB_LOG2 - 1, true)
+            };
+            residual_rate(ModeSearch::RateDistortion, &block.levels, log2, is_chroma)
+        })
+        .sum()
+}
+
+/// Squared error of one coding unit's three reconstructed blocks.
+fn blocks_sse(src: SourcePlanes<'_>, x0: usize, y0: usize, blocks: &[CodedBlock; 3]) -> u64 {
+    let (cw, ch) = (src.width / 2, src.height / 2);
+    let planes = [
+        (src.y, src.width, src.height, x0, y0, CTB),
+        (src.cb, cw, ch, x0 / 2, y0 / 2, CTB / 2),
+        (src.cr, cw, ch, x0 / 2, y0 / 2, CTB / 2),
+    ];
+    planes
+        .iter()
+        .zip(blocks)
+        .map(|(&(source, width, height, x, y, n), block)| {
+            sum_squared_error(
+                Plane {
+                    source,
+                    width,
+                    height,
+                },
+                x,
+                y,
+                n,
+                &block.samples,
+            )
+        })
+        .sum()
+}
+
+/// Search one P-picture coding unit's inter codings and return the cheapest
+/// under `D + lambda * R`, with the blocks it codes to.
+///
+/// The candidates are every distinct skip candidate, and for each of
+/// `PART_2Nx2N`, `PART_2NxN` and `PART_Nx2N` the prediction units
+/// [`inter::search_pu`] picks, coded both with their quantized residual and,
+/// where §7.3.8.5 lets `rqt_root_cbf` say so, without any. The prediction
+/// units of a partition are searched in order and each is stored in the
+/// motion field before the next, so the second one's candidates are derived
+/// from the first one's motion exactly as the decoder derives them.
+///
+/// Every candidate is priced with its residual's bins. What `search` decides
+/// is whether a candidate may *drop* its residual — a skip CU, or
+/// `rqt_root_cbf == 0` — when the quantizer would have kept some. At the
+/// rate-constrained operating point it may, wherever the bits saved are worth
+/// the distortion. At the fixed-QP one it may not, as the intra decision
+/// never trades residual away there either: a caller naming a QP is asking
+/// for the picture that QP gives, so inter prediction is allowed to make that
+/// picture cheaper but not worse.
+#[allow(clippy::too_many_arguments)]
+fn decide_inter_cu(
+    pic: &mut InterPicture<'_>,
+    src: SourcePlanes<'_>,
+    addr: usize,
+    x0: usize,
+    y0: usize,
+    qp: i32,
+    qp_luma: u32,
+    qp_chroma: u32,
+    search: ModeSearch,
+) -> (u64, InterCu, [CodedBlock; 3]) {
+    let lambda = u64::from(lambda_q8(qp));
+    let lambda_satd = lambda_satd_q8(qp);
+    let rd = |sse: u64, bins: u64| sse.saturating_add(bins * lambda / 256);
+    let (cw, ch) = (src.width / 2, src.height / 2);
+    let (cx, cy) = (x0 / 2, y0 / 2);
+    let mut best: Option<(u64, InterCu, [CodedBlock; 3])> = None;
+    let mut consider = |cost: u64, cu: InterCu, blocks: [CodedBlock; 3]| {
+        if best.as_ref().is_none_or(|(c, ..)| cost < *c) {
+            best = Some((cost, cu, blocks));
+        }
+    };
+    let uncoded = |samples: Vec<u8>| CodedBlock {
+        levels: vec![0; samples.len()],
+        samples,
+    };
+    let narrow = |v: &[i32]| v.iter().map(|&s| s as u8).collect::<Vec<u8>>();
+
+    let plane_y = Plane {
+        source: src.y,
+        width: src.width,
+        height: src.height,
+    };
+    let plane_c = |source| Plane {
+        source,
+        width: cw,
+        height: ch,
+    };
+    // The quantizer's rounding offset follows the operating point rather than
+    // the prediction: the inter deadzone (`transform::INTER_ROUND`, half the
+    // intra one) is a rate-for-distortion trade, which the rate-constrained
+    // point makes and the fixed-QP point, asking for the closest picture at
+    // its QP, does not. The offset is the encoder's alone, and no block size
+    // here takes the §8.6.4.2 DST, so the reconstruction is the decoder's
+    // either way.
+    let inter_mode = if search.charges_residual_rate() {
+        PredMode::Inter
+    } else {
+        PredMode::Intra
+    };
+    let code = |pred_y: &[i32], pred_cb: &[i32], pred_cr: &[i32]| {
+        [
+            code_block(
+                plane_y,
+                x0,
+                y0,
+                CTB,
+                qp_luma,
+                TfComponent::Luma,
+                pred_y,
+                inter_mode,
+            ),
+            code_block(
+                plane_c(src.cb),
+                cx,
+                cy,
+                CTB / 2,
+                qp_chroma,
+                TfComponent::Cb,
+                pred_cb,
+                inter_mode,
+            ),
+            code_block(
+                plane_c(src.cr),
+                cx,
+                cy,
+                CTB / 2,
+                qp_chroma,
+                TfComponent::Cr,
+                pred_cr,
+                inter_mode,
+            ),
+        ]
+    };
+    let drops_residual = search.charges_residual_rate();
+
+    // ---- 2Nx2N merge: skip when there is no residual, merge otherwise ----
+    let mut seen: Vec<Mv> = Vec::new();
+    for idx in 0..inter::MAX_NUM_MERGE_CAND as u8 {
+        let mv = pic.merge_candidate(addr, PartMode::Part2Nx2N, 0, idx);
+        if seen.contains(&mv) {
+            continue;
+        }
+        seen.push(mv);
+        let pred = pic.reference.predict(x0, y0, CTB, CTB, mv);
+        let coded = code(&pred.luma, &pred.cb, &pred.cr);
+        let has_residual = coded.iter().any(|b| has_coded_levels(&b.levels));
+        if has_residual {
+            let cu = InterCu {
+                skip: false,
+                part_mode: PartMode::Part2Nx2N,
+                pus: vec![PuSyntax::Merge(idx)],
+                motion: vec![mv],
+            };
+            let cbf = coded.each_ref().map(|b| has_coded_levels(&b.levels));
+            let bins = 3 // cu_skip_flag, pred_mode_flag, part_mode
+                + u64::from(inter::pu_bins(PuSyntax::Merge(idx)))
+                + 3 // split_transform_flag, cbf_cb, cbf_cr
+                + u64::from(cbf[1] || cbf[2])
+                + coded_rate(&coded);
+            let cost = rd(blocks_sse(src, x0, y0, &coded), bins);
+            consider(cost, cu, coded);
+        }
+        if has_residual && !drops_residual {
+            continue;
+        }
+        let blocks = [
+            uncoded(narrow(&pred.luma)),
+            uncoded(narrow(&pred.cb)),
+            uncoded(narrow(&pred.cr)),
+        ];
+        let bins = 1 + u64::from(inter::merge_idx_bins(idx));
+        let cost = rd(blocks_sse(src, x0, y0, &blocks), bins);
+        let cu = InterCu {
+            skip: true,
+            part_mode: PartMode::Part2Nx2N,
+            pus: vec![PuSyntax::Merge(idx)],
+            motion: vec![mv],
+        };
+        consider(cost, cu, blocks);
+    }
+
+    // ---- the searched partitions ----
+    for part_mode in [PartMode::Part2Nx2N, PartMode::Part2NxN, PartMode::PartNx2N] {
+        let rects = inter::partitions(x0, y0, part_mode);
+        let mut pus = Vec::with_capacity(rects.len());
+        let mut motion = Vec::with_capacity(rects.len());
+        let mut pred_y = vec![0i32; CTB * CTB];
+        let mut pred_cb = vec![0i32; CTB * CTB / 4];
+        let mut pred_cr = vec![0i32; CTB * CTB / 4];
+        for (part_idx, &rect) in rects.iter().enumerate() {
+            let (syntax, mv) =
+                inter::search_pu(pic, src.y, addr, part_mode, part_idx, rect, lambda_satd);
+            pic.store_pu(rect, mv);
+            pus.push(syntax);
+            motion.push(mv);
+            let pred = pic.reference.predict(rect.x, rect.y, rect.w, rect.h, mv);
+            let (ox, oy) = (rect.x - x0, rect.y - y0);
+            for row in 0..rect.h {
+                let dst = (oy + row) * CTB + ox;
+                pred_y[dst..dst + rect.w].copy_from_slice(&pred.luma[row * rect.w..][..rect.w]);
+            }
+            let (cwb, chb) = (rect.w / 2, rect.h / 2);
+            for row in 0..chb {
+                let dst = (oy / 2 + row) * (CTB / 2) + ox / 2;
+                pred_cb[dst..dst + cwb].copy_from_slice(&pred.cb[row * cwb..][..cwb]);
+                pred_cr[dst..dst + cwb].copy_from_slice(&pred.cr[row * cwb..][..cwb]);
+            }
+        }
+        let cu = InterCu {
+            skip: false,
+            part_mode,
+            pus,
+            motion,
+        };
+        let header = 2 // cu_skip_flag, pred_mode_flag
+            + u64::from(inter::part_mode_bins(part_mode))
+            + cu.pus.iter().map(|&pu| u64::from(inter::pu_bins(pu))).sum::<u64>();
+
+        // With the quantized residual.
+        let blocks = code(&pred_y, &pred_cb, &pred_cr);
+        let cbf = blocks.each_ref().map(|b| has_coded_levels(&b.levels));
+        let has_residual = cbf.iter().any(|&c| c);
+        if has_residual {
+            let tree = u64::from(cu.codes_rqt_root_cbf())
+                + 1 // split_transform_flag
+                + 2 // cbf_cb, cbf_cr
+                + u64::from(cbf[1] || cbf[2]); // cbf_luma, inferred 1 otherwise
+            let cost = rd(
+                blocks_sse(src, x0, y0, &blocks),
+                header + tree + coded_rate(&blocks),
+            );
+            consider(cost, cu.clone(), blocks);
+        }
+        // Without any residual, which `rqt_root_cbf == 0` signals — except for
+        // a 2Nx2N merge, which infers it 1 and is the skip CU above instead.
+        if cu.codes_rqt_root_cbf() && (drops_residual || !has_residual) {
+            let blocks = [
+                uncoded(narrow(&pred_y)),
+                uncoded(narrow(&pred_cb)),
+                uncoded(narrow(&pred_cr)),
+            ];
+            let cost = rd(blocks_sse(src, x0, y0, &blocks), header + 1);
+            consider(cost, cu, blocks);
+        }
+    }
+    best.expect("the skip candidates are never empty")
 }
 
 /// §7.3.6.1 + §7.3.8.1 — the picture's single I slice segment, every CTB one
@@ -533,14 +951,35 @@ fn write_idr_residual_slice(
     search: ModeSearch,
     filter: LoopFilter,
 ) -> (Vec<u8>, ReconstructedPicture, Vec<u8>) {
+    write_residual_slice(y, cb, cr, width, height, qp, search, filter, None)
+}
+
+/// [`write_idr_residual_slice`] for either slice type: an I slice when
+/// `inter` is `None`, and otherwise a P slice predicted from the reference it
+/// carries, with the picture's `slice_pic_order_cnt_lsb` beside it.
+#[allow(clippy::too_many_arguments)]
+fn write_residual_slice(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    search: ModeSearch,
+    filter: LoopFilter,
+    inter: Option<(&InterReference, i32)>,
+) -> (Vec<u8>, ReconstructedPicture, Vec<u8>) {
     let ctbs_x = width / CTB;
-    let (records, mut recon) = run_decision_pass(y, cb, cr, width, height, qp, search);
+    let reference = inter.map(|(reference, _)| reference);
+    let p_slice = reference.is_some();
+    let (records, mut recon, field) =
+        run_decision_pass(y, cb, cr, width, height, qp, search, reference);
 
     // §8.7.1 — the in-loop filter stage, after the whole picture is coded.
     // Nothing above may read the filtered samples: every block predicted from
     // the unfiltered reconstruction, which is what §8.4.4.2.2 specifies.
     if filter.deblocking() {
-        deblock_reconstruction(&mut recon, qp);
+        deblock_coded(&mut recon, qp, &records, field.as_ref());
     }
     // §8.7.3 runs behind §8.7.2 and returns the per-CTB parameters the slice
     // data below codes, so the decoder resolves the same grid this
@@ -560,7 +999,7 @@ fn write_idr_residual_slice(
     // The slice data as it stands without SAO. If the decision keeps the
     // pass, the coded grid's own replaces it — either way what the decision
     // measured is what the access unit carries, byte for byte.
-    let mut slice_data = code_slice_data(&records, None, qp, ctbs_x);
+    let mut slice_data = code_slice_data(&records, None, qp, ctbs_x, p_slice);
     let mut sao_kept = false;
     if filter.sao() {
         let deblocked = recon.clone();
@@ -575,10 +1014,19 @@ fn write_idr_residual_slice(
             sse: picture_sse(&deblocked, y, cb, cr),
             bits: slice_data.len() as u64 * 8,
         };
-        let (fine, coarse) = sao_curve_probe(planes, qp, search, filter.deblocking(), base);
+        let (fine, coarse) =
+            sao_curve_probe_with(planes, qp, search, filter.deblocking(), base, reference);
         // Further rungs of this picture's own curve, walked only where a
         // grid costs more than the one step the probe measured.
-        let finer = |probe_qp| Some(curve_point(planes, probe_qp, search, filter.deblocking()));
+        let finer = |probe_qp| {
+            Some(curve_point_with(
+                planes,
+                probe_qp,
+                search,
+                filter.deblocking(),
+                reference,
+            ))
+        };
         // The price the search prices its candidates at, and then the same
         // price re-read at the rate the grid it produced actually spends.
         //
@@ -605,7 +1053,7 @@ fn write_idr_residual_slice(
             // counted beside it: the same slice data with the `sao( )`
             // structures in front of each CTB, against the same slice data
             // without them.
-            coded = code_slice_data(&records, Some(&grid), qp, ctbs_x);
+            coded = code_slice_data(&records, Some(&grid), qp, ctbs_x, p_slice);
             sao_bits = (coded.len() as u64 * 8).saturating_sub(base.bits);
             let spent = sao_spent_lambda_q8(fine, coarse, qp, sao_bits, finer);
             if spent <= search_lambda {
@@ -625,9 +1073,26 @@ fn write_idr_residual_slice(
     let mut w = BitWriter::new();
     // ---- slice_segment_header() ----
     w.put_bit(1); // first_slice_segment_in_pic_flag
-    w.put_bit(0); // no_output_of_prior_pics_flag (IRAP NAL)
-    w.ue(0); // slice_pic_parameter_set_id
-    w.ue(2); // slice_type = I
+    if let Some((_, poc_lsb)) = inter {
+        // A TRAIL_R picture: not IRAP, so no no_output_of_prior_pics_flag.
+        w.ue(0); // slice_pic_parameter_set_id
+        w.ue(1); // slice_type = P
+        w.put_bits(poc_lsb as u32, 8); // slice_pic_order_cnt_lsb
+        // The SPS carries no reference picture sets, so the slice codes its
+        // own st_ref_pic_set( num_short_term_ref_pic_sets == 0 ): the
+        // previous picture, one POC back, used by this one.
+        w.put_bit(0); // short_term_ref_pic_set_sps_flag
+        w.ue(1); // num_negative_pics
+        w.ue(0); // num_positive_pics
+        w.ue(0); // delta_poc_s0_minus1
+        w.put_bit(1); // used_by_curr_pic_s0_flag
+    // long_term_ref_pics_present_flag and sps_temporal_mvp_enabled_flag
+    // are both 0, so nothing follows until the SAO flags.
+    } else {
+        w.put_bit(0); // no_output_of_prior_pics_flag (IRAP NAL)
+        w.ue(0); // slice_pic_parameter_set_id
+        w.ue(2); // slice_type = I
+    }
     if filter.sao() {
         // §7.3.6.1, present because the SPS carries
         // sample_adaptive_offset_enabled_flag == 1. Both passes are decided
@@ -636,6 +1101,13 @@ fn write_idr_residual_slice(
         let on = u8::from(sao_kept);
         w.put_bit(on); // slice_sao_luma_flag
         w.put_bit(on); // slice_sao_chroma_flag (ChromaArrayType != 0)
+    }
+    if p_slice {
+        // One active reference, the PPS default; no list modification,
+        // cabac_init_flag, collocated or weighted-prediction syntax is
+        // enabled by the parameter sets.
+        w.put_bit(0); // num_ref_idx_active_override_flag
+        w.ue(5 - inter::MAX_NUM_MERGE_CAND as u32); // five_minus_max_num_merge_cand
     }
     w.se(qp - 26); // slice_qp_delta over init_qp_minus26 == 0
     if filter.deblocking() || sao_kept {
@@ -849,6 +1321,89 @@ fn code_coding_unit(
     }
 }
 
+/// §7.3.8.5 — an inter coding unit's syntax after its `cu_skip_flag`: the
+/// `merge_idx` of a skip CU, or `pred_mode_flag`, `part_mode`, the prediction
+/// units and the transform tree.
+fn code_inter_coding_unit(
+    w: &mut BitWriter,
+    cabac: &mut CabacEncoder,
+    ctxs: &mut SliceContexts,
+    record: &CtbRecord,
+    cu: &InterCu,
+) {
+    if cu.skip {
+        inter::write_prediction_unit(w, cabac, ctxs, cu.pus[0], true);
+        return;
+    }
+    cabac.encode_decision(w, &mut ctxs.pred_mode_flag[0], 0); // MODE_INTER
+    inter::write_inter_part_mode(w, cabac, ctxs, cu.part_mode);
+    for &pu in &cu.pus {
+        inter::write_prediction_unit(w, cabac, ctxs, pu, false);
+    }
+    let [luma, chroma_cb, chroma_cr] = &record.levels;
+    let cbf_cb = has_coded_levels(chroma_cb);
+    let cbf_cr = has_coded_levels(chroma_cr);
+    let cbf_luma = has_coded_levels(luma);
+    let rqt_root_cbf = cbf_luma || cbf_cb || cbf_cr;
+    if cu.codes_rqt_root_cbf() {
+        cabac.encode_decision(w, &mut ctxs.rqt_root_cbf[0], u8::from(rqt_root_cbf));
+    } else {
+        debug_assert!(rqt_root_cbf, "a 2Nx2N merge without residual is a skip CU");
+    }
+    if !rqt_root_cbf {
+        return;
+    }
+    // ---- transform_tree(): max_transform_hierarchy_depth_inter == 1, so
+    // split_transform_flag is coded at depth 0 (ctxInc 5 - log2TrafoSize)
+    // and is 0: one 16x16 luma block and two 8x8 chroma ones.
+    cabac.encode_decision(w, &mut ctxs.split_transform_flag[5 - CTB_LOG2 as usize], 0);
+    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], u8::from(cbf_cb));
+    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], u8::from(cbf_cr));
+    // §7.3.8.8: an inter CU's depth-0 cbf_luma is coded only when a chroma
+    // cbf is set, and otherwise inferred 1 — rqt_root_cbf already said so.
+    if cbf_cb || cbf_cr {
+        cabac.encode_decision(w, &mut ctxs.cbf_luma[1], u8::from(cbf_luma));
+    } else {
+        debug_assert!(cbf_luma);
+    }
+    write_transform_unit(w, cabac, ctxs, &record.levels);
+}
+
+/// §7.3.8.11 — one transform unit's coded blocks, luma then Cb then Cr.
+fn write_transform_unit(
+    w: &mut BitWriter,
+    cabac: &mut CabacEncoder,
+    ctxs: &mut SliceContexts,
+    levels: &[Vec<i32>; 3],
+) {
+    let [luma, chroma_cb, chroma_cr] = levels;
+    for (levels, log2, is_chroma) in [
+        (luma, CTB_LOG2, false),
+        (chroma_cb, CTB_LOG2 - 1, true),
+        (chroma_cr, CTB_LOG2 - 1, true),
+    ] {
+        if !has_coded_levels(levels) {
+            continue;
+        }
+        write_residual_coding(
+            &mut EngineResidualBinSink {
+                writer: w,
+                cabac,
+                contexts: &mut ctxs.residual,
+            },
+            &ResidualWriteParams {
+                log2_trafo_size: log2,
+                is_chroma,
+                // §7.4.9.11: the mode-dependent scans need
+                // log2TrafoSize == 2 (or 3 for luma / 4:4:4), so both
+                // block sizes here take the up-right diagonal scan.
+                scan_idx: ScanIdx::Diagonal,
+            },
+            levels,
+        );
+    }
+}
+
 /// §7.3.8.1 `slice_segment_data( )`: every recorded coding unit, each
 /// optionally behind the §7.3.8.3 `sao( )` structure of its CTB.
 ///
@@ -868,9 +1423,11 @@ fn code_slice_data(
     sao: Option<&[ResolvedSao]>,
     qp: i32,
     ctbs_x: usize,
+    p_slice: bool,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
-    let mut ctxs = SliceContexts::init(init_type(2, false), qp);
+    let slice_type = if p_slice { 1 } else { 2 };
+    let mut ctxs = SliceContexts::init(init_type(slice_type, false), qp);
     let mut cabac = CabacEncoder::new();
     for (addr, record) in records.iter().enumerate() {
         if let Some(grid) = sao {
@@ -885,7 +1442,25 @@ fn code_slice_data(
                 ctbs_x,
             );
         }
-        code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
+        if p_slice {
+            // §9.3.4.2.2: cu_skip_flag's ctxInc counts the available left and
+            // above coding units that are skipped. One slice and no tiles, so
+            // a neighbor is available whenever it is inside the picture.
+            let skipped = |a: usize| records[a].inter.as_ref().is_some_and(|cu| cu.skip);
+            let left = addr % ctbs_x > 0 && skipped(addr - 1);
+            let above = addr >= ctbs_x && skipped(addr - ctbs_x);
+            let inc = usize::from(left) + usize::from(above);
+            let skip = record.inter.as_ref().is_some_and(|cu| cu.skip);
+            cabac.encode_decision(&mut w, &mut ctxs.cu_skip_flag[inc], u8::from(skip));
+            if let Some(cu) = &record.inter {
+                code_inter_coding_unit(&mut w, &mut cabac, &mut ctxs, record, cu);
+            } else {
+                cabac.encode_decision(&mut w, &mut ctxs.pred_mode_flag[0], 1); // MODE_INTRA
+                code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
+            }
+        } else {
+            code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
+        }
         cabac.encode_terminate(&mut w, u8::from(addr == records.len() - 1));
     }
     w.align_zero();
@@ -914,14 +1489,54 @@ struct CurvePoint {
 /// and no §8.7.3 — so it is not a second encode of the picture, and the
 /// recursion a probe of a probe would be cannot arise.
 fn curve_point(src: SourcePlanes<'_>, qp: i32, search: ModeSearch, deblocking: bool) -> CurvePoint {
-    let (records, mut recon) =
-        run_decision_pass(src.y, src.cb, src.cr, src.width, src.height, qp, search);
+    curve_point_with(src, qp, search, deblocking, None)
+}
+
+/// [`curve_point`] for either slice type, as [`write_residual_slice`] takes
+/// it: a P picture's curve is measured on P pictures.
+fn curve_point_with(
+    src: SourcePlanes<'_>,
+    qp: i32,
+    search: ModeSearch,
+    deblocking: bool,
+    inter: Option<&InterReference>,
+) -> CurvePoint {
+    let (records, mut recon, field) = run_decision_pass(
+        src.y, src.cb, src.cr, src.width, src.height, qp, search, inter,
+    );
     if deblocking {
-        deblock_reconstruction(&mut recon, qp);
+        deblock_coded(&mut recon, qp, &records, field.as_ref());
     }
     CurvePoint {
         sse: picture_sse(&recon, src.y, src.cb, src.cr),
-        bits: code_slice_data(&records, None, qp, src.width / CTB).len() as u64 * 8,
+        bits: code_slice_data(&records, None, qp, src.width / CTB, inter.is_some()).len() as u64
+            * 8,
+    }
+}
+
+/// §8.7.2 over a finished reconstruction: the intra-only filter for an I
+/// picture, and for a P picture the same driver over the picture's motion
+/// field and each coding unit's partitioning, so prediction-block edges and
+/// the §8.7.2.4 motion boundary strengths are what the decoder derives.
+fn deblock_coded(
+    recon: &mut ReconstructedPicture,
+    qp: i32,
+    records: &[CtbRecord],
+    field: Option<&MotionField>,
+) {
+    match field {
+        None => deblock_reconstruction(recon, qp),
+        Some(field) => {
+            let part_modes: Vec<PartMode> = records
+                .iter()
+                .map(|r| {
+                    r.inter
+                        .as_ref()
+                        .map_or(PartMode::Part2Nx2N, |cu| cu.part_mode)
+                })
+                .collect();
+            deblock_reconstruction_with_motion(recon, qp, field, &part_modes);
+        }
     }
 }
 
@@ -1121,7 +1736,19 @@ fn sao_curve_probe(
     deblocking: bool,
     base: CurvePoint,
 ) -> (CurvePoint, CurvePoint) {
-    let point = |probe_qp| curve_point(planes, probe_qp, search, deblocking);
+    sao_curve_probe_with(planes, qp, search, deblocking, base, None)
+}
+
+/// [`sao_curve_probe`] for either slice type.
+fn sao_curve_probe_with(
+    planes: SourcePlanes<'_>,
+    qp: i32,
+    search: ModeSearch,
+    deblocking: bool,
+    base: CurvePoint,
+    inter: Option<&InterReference>,
+) -> (CurvePoint, CurvePoint) {
+    let point = |probe_qp| curve_point_with(planes, probe_qp, search, deblocking, inter);
     if qp > 0 {
         (point(qp - 1), base)
     } else {
@@ -1408,6 +2035,7 @@ fn decide_luma_mode(
             qp_luma,
             TfComponent::Luma,
             &predict(&refs, mode, TfComponent::Luma),
+            PredMode::Intra,
         )
     };
     #[cfg(test)]
@@ -1485,6 +2113,7 @@ fn decide_chroma_mode(
                     qp_chroma,
                     component,
                     &predict(refs, mode, component),
+                    PredMode::Intra,
                 )
             })
             .collect();
@@ -1579,6 +2208,7 @@ fn code_block(
     q_p: u32,
     component: TfComponent,
     prediction: &[i32],
+    pred_mode: PredMode,
 ) -> CodedBlock {
     let mut residual = vec![0i32; n_tbs * n_tbs];
     for row in 0..n_tbs {
@@ -1594,7 +2224,7 @@ fn code_block(
             n_tbs,
             q_p,
             component,
-            pred_mode: PredMode::Intra,
+            pred_mode,
             bit_depth: BIT_DEPTH,
             extended_precision: false,
         },
@@ -1612,7 +2242,7 @@ fn code_block(
                 n_tbs,
                 q_p,
                 component,
-                pred_mode: PredMode::Intra,
+                pred_mode,
                 bit_depth: BIT_DEPTH,
                 extended_precision: false,
                 transquant_bypass: false,
