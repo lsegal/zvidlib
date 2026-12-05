@@ -847,7 +847,7 @@ pub(super) fn search_pu(
             chosen = Some((syntax, motion, cost));
         }
     };
-    let mut amvp = |idc: InterPredIdc, mv: [Mv; 2]| {
+    let amvp = |idc: InterPredIdc, mv: [Mv; 2]| {
         let mut mvp = [0u8; 2];
         let mut mvd = [[0, 0]; 2];
         for x in (0..2).filter(|&x| uses_list(idc, x)) {
@@ -863,7 +863,6 @@ pub(super) fn search_pu(
     let side_bins = |idc: InterPredIdc| {
         1 + inter_pred_idc_bins(idc, is_b) + (0..2).filter(|&x| uses_list(idc, x)).count() as u32
     };
-    let mut uni_cost = [0u64; 2];
     for (x, idc) in [InterPredIdc::PredL0, InterPredIdc::PredL1]
         .into_iter()
         .enumerate()
@@ -882,7 +881,6 @@ pub(super) fn search_pu(
             .collect();
         let (mv, cost) = block.search_list(refs.list(x), &mvps[x], &starts);
         best_mv[x] = mv;
-        uni_cost[x] = cost;
         let mut pair = [[0, 0]; 2];
         pair[x] = mv;
         let (syntax, motion) = amvp(idc, pair);
@@ -1030,8 +1028,9 @@ pub(super) fn write_inter_part_mode(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        ReconstructedPicture, encode_idr_residual_au, encode_idr_residual_au_rate_constrained,
-        encode_p_residual_au, encode_p_residual_au_rate_constrained,
+        Prediction, ReconstructedPicture, ReferencePicture, encode_idr_residual_au,
+        encode_idr_residual_au_rate_constrained, encode_idr_residual_au_reordered,
+        encode_inter_residual_au, encode_p_residual_au, encode_p_residual_au_rate_constrained,
     };
     use super::*;
     use std::io::Write;
@@ -1305,7 +1304,7 @@ mod tests {
         let (mut skip, mut merge, mut amvp) = (false, false, false);
         let mut parts = std::collections::HashSet::new();
         for (index, (y, cb, cr)) in frames.iter().enumerate().skip(1) {
-            let inter = InterReference::new(&reference, index as i32, index as i32 - 1);
+            let l0 = InterReference::new(&reference, index as i32 - 1);
             let (records, recon, _) = super::super::run_decision_pass(
                 y,
                 cb,
@@ -1314,7 +1313,7 @@ mod tests {
                 height,
                 26,
                 super::super::ModeSearch::Rdo,
-                Some(&inter),
+                Some(References::p(index as i32, &l0)),
             );
             for cu in records.iter().filter_map(|r| r.inter.as_ref()) {
                 skip |= cu.skip;
@@ -1334,6 +1333,176 @@ mod tests {
             "skip {skip} merge {merge} amvp {amvp}"
         );
         assert_eq!(parts.len(), 3, "partitionings chosen: {parts:?}");
+    }
+
+    /// How one picture of an IDR-anchored sequence with B pictures is coded.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Coding {
+        Idr,
+        /// Predicted from the picture at this index.
+        P(usize),
+        /// Predicted from the anchors at these two indexes.
+        B(usize, usize),
+    }
+
+    /// The coding order of `count` pictures with up to `b_pictures` B
+    /// pictures between anchors, as the public encoder codes them: every
+    /// `b_pictures + 1`-th picture is a P anchor predicted from the anchor
+    /// before it and coded before the B pictures shown ahead of it, and a
+    /// short final run codes its last picture as the anchor.
+    fn coding_order(count: usize, b_pictures: usize) -> Vec<(usize, Coding)> {
+        let mut order = vec![(0, Coding::Idr)];
+        let mut anchor = 0;
+        while anchor + 1 < count {
+            let next = (anchor + b_pictures + 1).min(count - 1);
+            order.push((next, Coding::P(anchor)));
+            order.extend((anchor + 1..next).map(|i| (i, Coding::B(anchor, next))));
+            anchor = next;
+        }
+        order
+    }
+
+    /// Encode `frames` in [`coding_order`], returning the Annex B stream in
+    /// decoding order, each picture's reconstruction in presentation order,
+    /// and each picture's access-unit size in presentation order.
+    fn encode_reordered(
+        frames: &[Planes],
+        width: usize,
+        height: usize,
+        qp: i32,
+        rate_constrained: bool,
+        b_pictures: usize,
+    ) -> (Vec<u8>, Vec<ReconstructedPicture>, Vec<usize>) {
+        let mut stream = Vec::new();
+        let mut recons: Vec<Option<ReconstructedPicture>> = vec![None; frames.len()];
+        let mut sizes = vec![0; frames.len()];
+        for (index, coding) in coding_order(frames.len(), b_pictures) {
+            let (y, cb, cr) = &frames[index];
+            let reference = |i: usize| ReferencePicture {
+                picture: recons[i].as_ref().expect("anchors are coded first"),
+                poc: i as i32,
+            };
+            let (au, recon) = match coding {
+                Coding::Idr => encode_idr_residual_au_reordered(
+                    y,
+                    cb,
+                    cr,
+                    width,
+                    height,
+                    qp,
+                    rate_constrained,
+                    b_pictures as u32,
+                ),
+                Coding::P(past) => encode_inter_residual_au(
+                    y,
+                    cb,
+                    cr,
+                    width,
+                    height,
+                    qp,
+                    rate_constrained,
+                    index as i32,
+                    Prediction::P(reference(past)),
+                ),
+                Coding::B(past, future) => encode_inter_residual_au(
+                    y,
+                    cb,
+                    cr,
+                    width,
+                    height,
+                    qp,
+                    rate_constrained,
+                    index as i32,
+                    Prediction::B {
+                        past: reference(past),
+                        future: reference(future),
+                    },
+                ),
+            }
+            .unwrap();
+            sizes[index] = au.len();
+            stream.extend_from_slice(&au);
+            recons[index] = Some(recon);
+        }
+        (stream, recons.into_iter().map(Option::unwrap).collect(), sizes)
+    }
+
+    #[test]
+    fn the_coding_order_puts_each_anchor_before_its_b_pictures() {
+        use Coding::{B, Idr, P};
+        assert_eq!(
+            coding_order(6, 1),
+            [(0, Idr), (2, P(0)), (1, B(0, 2)), (4, P(2)), (3, B(2, 4)), (5, P(4))]
+        );
+        assert_eq!(
+            coding_order(6, 2),
+            [(0, Idr), (3, P(0)), (1, B(0, 3)), (2, B(0, 3)), (5, P(3)), (4, B(3, 5))]
+        );
+        assert_eq!(coding_order(3, 0), [(0, Idr), (1, P(0)), (2, P(1))]);
+    }
+
+    #[test]
+    fn b_pictures_decode_to_the_encoders_reconstruction() {
+        // The B pictures predict from both anchors around them, which the
+        // decoder has to have kept and has to output around them, so every
+        // picture of the output-order sequence has to be the encoder's own
+        // reconstruction of the picture at that position.
+        let (width, height) = (64, 48);
+        let frames: Vec<Planes> = (0..8).map(|i| moving_frame(width, height, i)).collect();
+        for b_pictures in [1, 2, 3] {
+            for rate_constrained in [false, true] {
+                for qp in [0, 18, 30, 45, 51] {
+                    let (stream, recons, _) =
+                        encode_reordered(&frames, width, height, qp, rate_constrained, b_pictures);
+                    let decoded =
+                        crate::engine::sequence::decode_annexb_sequence(&stream).expect("decode");
+                    assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
+                    for (index, (frame, recon)) in decoded.iter().zip(&recons).enumerate() {
+                        let samples = frame.picture.to_planar_u8().expect("8-bit");
+                        assert!(
+                            samples == planar(recon),
+                            "{b_pictures} B, qp {qp}, rate_constrained {rate_constrained}: \
+                             picture {index} diverged"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_reproduces_b_pictures_exactly() {
+        if !ffmpeg_available() {
+            eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+            return;
+        }
+        let (width, height) = (96, 64);
+        let frames: Vec<Planes> = (0..9).map(|i| moving_frame(width, height, i)).collect();
+        for (b_pictures, qp) in [(1, 4), (1, 22), (2, 34), (1, 48), (3, 27)] {
+            let (stream, recons, _) =
+                encode_reordered(&frames, width, height, qp, qp > 30, b_pictures);
+            let decoded = ffmpeg_decode(&stream, width, height);
+            assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
+            for (index, (samples, recon)) in decoded.iter().zip(&recons).enumerate() {
+                assert!(
+                    *samples == planar(recon),
+                    "{b_pictures} B, qp {qp}: FFmpeg diverged at picture {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measure_b_pictures_against_ippp() {
+        let (width, height) = (128, 96);
+        let frames: Vec<Planes> = (0..17).map(|i| moving_frame(width, height, i)).collect();
+        for qp in [12, 22, 32, 42] {
+            for b in [0, 1, 2, 3] {
+                let (_, recons, sizes) = encode_reordered(&frames, width, height, qp, false, b);
+                let bytes: usize = sizes[1..].iter().sum();
+                eprintln!("qp {qp} b {b}: {bytes} B {:.3} dB", psnr(&frames, &recons));
+            }
+        }
     }
 
     #[test]

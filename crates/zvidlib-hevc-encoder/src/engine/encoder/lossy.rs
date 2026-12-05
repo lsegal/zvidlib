@@ -171,7 +171,7 @@
 
 mod inter;
 
-pub(crate) use inter::InterReference;
+pub(crate) use inter::{InterReference, References};
 use inter::{InterCu, InterPicture, PuSyntax};
 
 use crate::engine::binarization::{PartMode, derive_intra_pred_mode_c, intra_luma_cand_mode_list};
@@ -180,7 +180,9 @@ use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
 use crate::engine::encoder::nal::{annexb, nal_unit};
-use crate::engine::encoder::pcm::{PcmEncodeError, level_idc_for, write_pps, write_sps, write_vps};
+use crate::engine::encoder::pcm::{
+    PcmEncodeError, level_idc_for, write_pps, write_sps_with_dpb, write_vps_cfg,
+};
 use crate::engine::encoder::rdo::{
     DistortionBackend, intra_mode_bit_cost, lambda_q8, lambda_satd_q8, residual_rate_bits,
     shortlist_intra_luma_modes,
@@ -199,7 +201,8 @@ use crate::engine::intra_pred::{
     Component as IpComponent, IntraPredParams, MarkedReferenceSamples, ReferenceSamples,
     intra_predict, substitute_reference_samples,
 };
-use crate::engine::motion::{MotionField, Mv};
+use crate::engine::motion::MotionField;
+use crate::engine::pu_mv::PuMotion;
 use crate::engine::picture::clip1;
 use crate::engine::sao::ResolvedSao;
 use crate::engine::scan::ScanIdx;
@@ -362,7 +365,8 @@ pub fn encode_idr_residual_au_rate_constrained(
 /// IDR picture at 0, and the reference is always the picture at `poc - 1`.
 /// Every coding unit chooses between skip, merge and AMVP inter prediction
 /// over `PART_2Nx2N`, `PART_2NxN` and `PART_Nx2N`, and intra prediction, by
-/// rate-distortion cost.
+/// rate-distortion cost. [`encode_inter_residual_au`] codes P pictures with a
+/// reference further back, and B pictures.
 ///
 /// # Errors
 /// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when
@@ -378,8 +382,11 @@ pub fn encode_p_residual_au(
     reference: &ReconstructedPicture,
     poc: i32,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
-    let prediction = Some(PPicture { reference, poc });
-    encode_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::Rdo, prediction)
+    let prediction = Prediction::P(ReferencePicture {
+        picture: reference,
+        poc: poc - 1,
+    });
+    encode_inter_residual_au(y, cb, cr, width, height, qp, false, poc, prediction)
 }
 
 /// [`encode_p_residual_au`] at the rate-constrained operating point, as
@@ -399,7 +406,80 @@ pub fn encode_p_residual_au_rate_constrained(
     reference: &ReconstructedPicture,
     poc: i32,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
-    let prediction = Some(PPicture { reference, poc });
+    let prediction = Prediction::P(ReferencePicture {
+        picture: reference,
+        poc: poc - 1,
+    });
+    encode_inter_residual_au(y, cb, cr, width, height, qp, true, poc, prediction)
+}
+
+/// A picture an inter picture predicts from: its reconstruction as a decoder
+/// holds it, in-loop filters applied, and its `PicOrderCntVal`.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferencePicture<'a> {
+    /// What [`encode_idr_residual_au`], [`encode_inter_residual_au`] or one of
+    /// their siblings returned for the picture.
+    pub picture: &'a ReconstructedPicture,
+    /// `PicOrderCntVal` of the picture, counted from its IDR picture at 0.
+    pub poc: i32,
+}
+
+/// What an inter picture is predicted from.
+#[derive(Clone, Copy, Debug)]
+pub enum Prediction<'a> {
+    /// A P picture: list 0 holds one picture before it in output order.
+    P(ReferencePicture<'a>),
+    /// A B picture: list 0 holds `past`, before it in output order, and
+    /// list 1 holds `future`, after it. The picture is coded as a sub-layer
+    /// non-reference `TRAIL_N` picture: nothing may predict from it.
+    B {
+        /// `RefPicList0[ 0 ]`.
+        past: ReferencePicture<'a>,
+        /// `RefPicList1[ 0 ]`.
+        future: ReferencePicture<'a>,
+    },
+}
+
+/// Encode one 4:2:0 8-bit frame as an inter picture at `PicOrderCntVal`
+/// `poc`, predicted as `prediction` says, and return its access unit (one
+/// slice NAL unit: `TRAIL_R` for a P picture, `TRAIL_N` for a B picture)
+/// with the picture a conforming decoder reconstructs from it.
+///
+/// The slice's short-term reference picture set names exactly the
+/// references, so every picture a later picture predicts from has to be one
+/// of them. That holds for the IDR-anchored structure this writer is used
+/// in: each anchor (I or P) picture predicts from the anchor before it, and
+/// the B pictures between two anchors, coded after the second, predict from
+/// both. The IDR picture that opens such a stream has to be written by
+/// [`encode_idr_residual_au_reordered`] with the most B pictures that sit
+/// between two anchors, so its parameter sets size the decoded picture buffer
+/// and the output reordering for them.
+///
+/// `rate_constrained` selects the operating point, as
+/// [`encode_idr_residual_au_rate_constrained`] does.
+///
+/// # Errors
+/// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when a
+/// reference is not the same size as the frame, `poc` is not positive, a P
+/// picture's reference does not precede it, or a B picture is not between
+/// its references in output order.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inter_residual_au(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    rate_constrained: bool,
+    poc: i32,
+    prediction: Prediction<'_>,
+) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    let search = if rate_constrained {
+        ModeSearch::RateDistortion
+    } else {
+        ModeSearch::Rdo
+    };
     encode_residual_au_at(
         y,
         cb,
@@ -407,19 +487,86 @@ pub fn encode_p_residual_au_rate_constrained(
         width,
         height,
         qp,
-        ModeSearch::RateDistortion,
-        prediction,
+        search,
+        PictureKind::Inter { poc, prediction },
     )
 }
 
-/// What a P picture is predicted from.
+/// [`encode_idr_residual_au`] (or, when `rate_constrained`, its
+/// rate-constrained sibling) for a stream with up to `b_pictures` B pictures
+/// between consecutive anchor pictures: the parameter sets declare the
+/// output reordering (`sps_max_num_reorder_pics == b_pictures`) and decoded
+/// picture buffer (`sps_max_dec_pic_buffering_minus1 == b_pictures + 1`)
+/// those B pictures need. Zero is the stream of I and P pictures
+/// [`encode_idr_residual_au`] opens.
+///
+/// # Errors
+/// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when
+/// `b_pictures` exceeds [`MAX_B_PICTURES`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_idr_residual_au_reordered(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    qp: i32,
+    rate_constrained: bool,
+    b_pictures: u32,
+) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    let search = if rate_constrained {
+        ModeSearch::RateDistortion
+    } else {
+        ModeSearch::Rdo
+    };
+    encode_residual_au_at(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        qp,
+        search,
+        PictureKind::Idr { b_pictures },
+    )
+}
+
+/// The most B pictures [`encode_idr_residual_au_reordered`] sizes a stream
+/// for: two references and the current picture plus the B pictures waiting
+/// for output stay within the smallest `MaxDpbSize` (6) of §A.4.2.
+pub const MAX_B_PICTURES: u32 = 3;
+
+/// Which picture [`encode_residual_au_at`] codes.
 #[derive(Clone, Copy)]
-struct PPicture<'a> {
-    /// The previous picture's reconstruction, in-loop filters applied.
-    reference: &'a ReconstructedPicture,
-    /// `PicOrderCntVal` of the picture being coded; the reference is at
-    /// `poc - 1`.
-    poc: i32,
+enum PictureKind<'a> {
+    /// An IDR picture opening a stream with up to `b_pictures` B pictures
+    /// between anchors.
+    Idr { b_pictures: u32 },
+    /// An inter picture at `PicOrderCntVal` `poc`.
+    Inter {
+        poc: i32,
+        prediction: Prediction<'a>,
+    },
+}
+
+/// The `slice_type` of a slice the writer codes, by its §7.4.7.1 value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliceType {
+    B = 0,
+    P = 1,
+    I = 2,
+}
+
+impl SliceType {
+    /// The slice type an inter picture with `refs` (or an I picture, with
+    /// none) is coded as.
+    fn of(refs: Option<References<'_>>) -> Self {
+        match refs {
+            None => Self::I,
+            Some(refs) if refs.is_b() => Self::B,
+            Some(_) => Self::P,
+        }
+    }
 }
 
 /// The `PicOrderCntVal` modulus, `MaxPicOrderCntLsb`, of the SPS this writer
@@ -435,7 +582,16 @@ fn encode_idr_residual_au_at(
     qp: i32,
     search: ModeSearch,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
-    encode_residual_au_at(y, cb, cr, width, height, qp, search, None)
+    encode_residual_au_at(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        qp,
+        search,
+        PictureKind::Idr { b_pictures: 0 },
+    )
 }
 
 /// The body every operating point shares: validate the request, run the coding
@@ -449,13 +605,14 @@ fn encode_residual_au_at(
     height: usize,
     qp: i32,
     search: ModeSearch,
-    prediction: Option<PPicture<'_>>,
+    picture: PictureKind<'_>,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    let bad = PcmEncodeError::BadDimensions { width, height };
     if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
-        return Err(PcmEncodeError::BadDimensions { width, height });
+        return Err(bad);
     }
     if !QP_RANGE.contains(&qp) {
-        return Err(PcmEncodeError::BadDimensions { width, height });
+        return Err(bad);
     }
     let check = |plane: &'static str, buf: &[u8], expected: usize| {
         if buf.len() == expected {
@@ -473,34 +630,76 @@ fn encode_residual_au_at(
     check("cr", cr, width * height / 4)?;
 
     let filter = LoopFilter::DeblockSao;
-    if let Some(p) = prediction {
-        if p.reference.width != width || p.reference.height != height || p.poc <= 0 {
-            return Err(PcmEncodeError::BadDimensions { width, height });
+    let b_pictures = match picture {
+        PictureKind::Idr { b_pictures } => b_pictures,
+        PictureKind::Inter { poc, prediction } => {
+            let fits = |r: &ReferencePicture<'_>| {
+                r.picture.width == width && r.picture.height == height && r.poc >= 0
+            };
+            let valid = poc > 0
+                && match prediction {
+                    Prediction::P(r) => fits(&r) && r.poc < poc,
+                    Prediction::B { past, future } => {
+                        fits(&past) && fits(&future) && past.poc < poc && poc < future.poc
+                    }
+                };
+            if !valid {
+                return Err(bad);
+            }
+            let (l0, l1, nal_type) = match prediction {
+                Prediction::P(r) => (InterReference::new(r.picture, r.poc), None, 1), // TRAIL_R
+                Prediction::B { past, future } => (
+                    InterReference::new(past.picture, past.poc),
+                    Some(InterReference::new(future.picture, future.poc)),
+                    0, // TRAIL_N
+                ),
+            };
+            let refs = match &l1 {
+                None => References::p(poc, &l0),
+                Some(l1) => References::b(poc, &l0, l1),
+            };
+            let (rbsp, recon, _modes) = write_residual_slice(
+                y,
+                cb,
+                cr,
+                width,
+                height,
+                qp,
+                search,
+                filter,
+                Some((refs, poc.rem_euclid(MAX_POC_LSB))),
+            );
+            return Ok((annexb(&[nal_unit(nal_type, 0, 0, &rbsp)]), recon));
         }
-        let reference = InterReference::new(p.reference, p.poc, p.poc - 1);
-        let (rbsp, recon, _modes) = write_residual_slice(
-            y,
-            cb,
-            cr,
-            width,
-            height,
-            qp,
-            search,
-            filter,
-            Some((&reference, p.poc.rem_euclid(MAX_POC_LSB))),
-        );
-        return Ok((annexb(&[nal_unit(1, 0, 0, &rbsp)]), recon)); // TRAIL_R
+    };
+    if b_pictures > MAX_B_PICTURES {
+        return Err(bad);
     }
     let (rbsp, recon, _modes) =
         write_idr_residual_slice(y, cb, cr, width, height, qp, search, filter);
     let level_idc = level_idc_for(width * height);
+    // §C.5.2.2: the B pictures between two anchors are output before the
+    // second, which is decoded first, so that many pictures can precede a
+    // picture in decoding order and follow it in output order; and while the
+    // last of them is decoded, both anchors and the B pictures still waiting
+    // for output are held beside it.
+    let (dpb_minus1, reorder) = (b_pictures + 1, b_pictures);
     let units = vec![
-        nal_unit(32, 0, 0, &write_vps(level_idc)), // VPS_NUT
+        nal_unit(32, 0, 0, &write_vps_cfg(level_idc, dpb_minus1, reorder)), // VPS_NUT
         nal_unit(
             33,
             0,
             0,
-            &write_sps(width, height, level_idc, filter.sao(), true, 1),
+            &write_sps_with_dpb(
+                width,
+                height,
+                level_idc,
+                filter.sao(),
+                true,
+                1,
+                dpb_minus1,
+                reorder,
+            ),
         ), // SPS_NUT
         nal_unit(34, 0, 0, &write_pps(false, true, None)), // PPS_NUT
         nal_unit(20, 0, 0, &rbsp),                 // IDR_N_LP
@@ -548,7 +747,7 @@ fn run_decision_pass(
     height: usize,
     qp: i32,
     search: ModeSearch,
-    inter: Option<&InterReference>,
+    inter: Option<References<'_>>,
 ) -> (Vec<CtbRecord>, ReconstructedPicture, Option<MotionField>) {
     let (cw, ch) = (width / 2, height / 2);
     let mut recon = ReconstructedPicture {
@@ -574,7 +773,7 @@ fn run_decision_pass(
         width,
         height,
     };
-    // A P picture's motion state; `None` for an I picture.
+    // An inter picture's motion state; `None` for an I picture.
     let mut motion = inter.map(InterPicture::new);
 
     // ---- the decision pass: search every coding unit and reconstruct it ----
@@ -830,14 +1029,15 @@ fn decide_inter_cu(
     let drops_residual = search.charges_residual_rate();
 
     // ---- 2Nx2N merge: skip when there is no residual, merge otherwise ----
-    let mut seen: Vec<Mv> = Vec::new();
+    let is_b = pic.refs.is_b();
+    let mut seen: Vec<PuMotion> = Vec::new();
     for idx in 0..inter::MAX_NUM_MERGE_CAND as u8 {
         let mv = pic.merge_candidate(addr, PartMode::Part2Nx2N, 0, idx);
         if seen.contains(&mv) {
             continue;
         }
         seen.push(mv);
-        let pred = pic.reference.predict(x0, y0, CTB, CTB, mv);
+        let pred = pic.refs.predict(x0, y0, CTB, CTB, mv);
         let coded = code(&pred.luma, &pred.cb, &pred.cr);
         let has_residual = coded.iter().any(|b| has_coded_levels(&b.levels));
         if has_residual {
@@ -849,7 +1049,7 @@ fn decide_inter_cu(
             };
             let cbf = coded.each_ref().map(|b| has_coded_levels(&b.levels));
             let bins = 3 // cu_skip_flag, pred_mode_flag, part_mode
-                + u64::from(inter::pu_bins(PuSyntax::Merge(idx)))
+                + u64::from(inter::pu_bins(PuSyntax::Merge(idx), is_b))
                 + 3 // split_transform_flag, cbf_cb, cbf_cr
                 + u64::from(cbf[1] || cbf[2])
                 + coded_rate(&coded);
@@ -889,7 +1089,7 @@ fn decide_inter_cu(
             pic.store_pu(rect, mv);
             pus.push(syntax);
             motion.push(mv);
-            let pred = pic.reference.predict(rect.x, rect.y, rect.w, rect.h, mv);
+            let pred = pic.refs.predict(rect.x, rect.y, rect.w, rect.h, mv);
             let (ox, oy) = (rect.x - x0, rect.y - y0);
             for row in 0..rect.h {
                 let dst = (oy + row) * CTB + ox;
@@ -910,7 +1110,7 @@ fn decide_inter_cu(
         };
         let header = 2 // cu_skip_flag, pred_mode_flag
             + u64::from(inter::part_mode_bins(part_mode))
-            + cu.pus.iter().map(|&pu| u64::from(inter::pu_bins(pu))).sum::<u64>();
+            + cu.pus.iter().map(|&pu| u64::from(inter::pu_bins(pu, is_b))).sum::<u64>();
 
         // With the quantized residual.
         let blocks = code(&pred_y, &pred_cb, &pred_cr);
@@ -960,9 +1160,9 @@ fn write_idr_residual_slice(
     write_residual_slice(y, cb, cr, width, height, qp, search, filter, None)
 }
 
-/// [`write_idr_residual_slice`] for either slice type: an I slice when
-/// `inter` is `None`, and otherwise a P slice predicted from the reference it
-/// carries, with the picture's `slice_pic_order_cnt_lsb` beside it.
+/// [`write_idr_residual_slice`] for any slice type: an I slice when `inter`
+/// is `None`, and otherwise a P or B slice predicted from the references it
+/// carries, with the picture's `slice_pic_order_cnt_lsb` beside them.
 #[allow(clippy::too_many_arguments)]
 fn write_residual_slice(
     y: &[u8],
@@ -973,11 +1173,11 @@ fn write_residual_slice(
     qp: i32,
     search: ModeSearch,
     filter: LoopFilter,
-    inter: Option<(&InterReference, i32)>,
+    inter: Option<(References<'_>, i32)>,
 ) -> (Vec<u8>, ReconstructedPicture, Vec<u8>) {
     let ctbs_x = width / CTB;
-    let reference = inter.map(|(reference, _)| reference);
-    let p_slice = reference.is_some();
+    let reference = inter.map(|(refs, _)| refs);
+    let slice_type = SliceType::of(reference);
     let (records, mut recon, field) =
         run_decision_pass(y, cb, cr, width, height, qp, search, reference);
 
@@ -1005,7 +1205,7 @@ fn write_residual_slice(
     // The slice data as it stands without SAO. If the decision keeps the
     // pass, the coded grid's own replaces it — either way what the decision
     // measured is what the access unit carries, byte for byte.
-    let mut slice_data = code_slice_data(&records, None, qp, ctbs_x, p_slice);
+    let mut slice_data = code_slice_data(&records, None, qp, ctbs_x, slice_type);
     let mut sao_kept = false;
     if filter.sao() {
         let deblocked = recon.clone();
@@ -1059,7 +1259,7 @@ fn write_residual_slice(
             // counted beside it: the same slice data with the `sao( )`
             // structures in front of each CTB, against the same slice data
             // without them.
-            coded = code_slice_data(&records, Some(&grid), qp, ctbs_x, p_slice);
+            coded = code_slice_data(&records, Some(&grid), qp, ctbs_x, slice_type);
             sao_bits = (coded.len() as u64 * 8).saturating_sub(base.bits);
             let spent = sao_spent_lambda_q8(fine, coarse, qp, sao_bits, finer);
             if spent <= search_lambda {
@@ -1079,19 +1279,27 @@ fn write_residual_slice(
     let mut w = BitWriter::new();
     // ---- slice_segment_header() ----
     w.put_bit(1); // first_slice_segment_in_pic_flag
-    if let Some((_, poc_lsb)) = inter {
-        // A TRAIL_R picture: not IRAP, so no no_output_of_prior_pics_flag.
+    if let Some((refs, poc_lsb)) = inter {
+        // A TRAIL_R or TRAIL_N picture: not IRAP, so no
+        // no_output_of_prior_pics_flag.
         w.ue(0); // slice_pic_parameter_set_id
-        w.ue(1); // slice_type = P
+        w.ue(slice_type as u32); // slice_type
         w.put_bits(poc_lsb as u32, 8); // slice_pic_order_cnt_lsb
         // The SPS carries no reference picture sets, so the slice codes its
-        // own st_ref_pic_set( num_short_term_ref_pic_sets == 0 ): the
-        // previous picture, one POC back, used by this one.
+        // own st_ref_pic_set( num_short_term_ref_pic_sets == 0 ), and with
+        // stRpsIdx == 0 no inter_ref_pic_set_prediction_flag: the list-0
+        // reference before this picture and, for a B picture, the list-1
+        // reference after it, both used by this one. Nothing else is kept,
+        // so every other picture is marked unused for reference.
         w.put_bit(0); // short_term_ref_pic_set_sps_flag
         w.ue(1); // num_negative_pics
-        w.ue(0); // num_positive_pics
-        w.ue(0); // delta_poc_s0_minus1
+        w.ue(u32::from(refs.is_b())); // num_positive_pics
+        w.ue((refs.poc - refs.l0.poc() - 1) as u32); // delta_poc_s0_minus1
         w.put_bit(1); // used_by_curr_pic_s0_flag
+        if let Some(l1) = refs.l1 {
+            w.ue((l1.poc() - refs.poc - 1) as u32); // delta_poc_s1_minus1
+            w.put_bit(1); // used_by_curr_pic_s1_flag
+        }
     // long_term_ref_pics_present_flag and sps_temporal_mvp_enabled_flag
     // are both 0, so nothing follows until the SAO flags.
     } else {
@@ -1108,11 +1316,14 @@ fn write_residual_slice(
         w.put_bit(on); // slice_sao_luma_flag
         w.put_bit(on); // slice_sao_chroma_flag (ChromaArrayType != 0)
     }
-    if p_slice {
-        // One active reference, the PPS default; no list modification,
-        // cabac_init_flag, collocated or weighted-prediction syntax is
-        // enabled by the parameter sets.
+    if slice_type != SliceType::I {
+        // One active reference per list, the PPS default; no list
+        // modification, cabac_init_flag, collocated or weighted-prediction
+        // syntax is enabled by the parameter sets.
         w.put_bit(0); // num_ref_idx_active_override_flag
+        if slice_type == SliceType::B {
+            w.put_bit(0); // mvd_l1_zero_flag
+        }
         w.ue(5 - inter::MAX_NUM_MERGE_CAND as u32); // five_minus_max_num_merge_cand
     }
     w.se(qp - 26); // slice_qp_delta over init_qp_minus26 == 0
@@ -1336,15 +1547,16 @@ fn code_inter_coding_unit(
     ctxs: &mut SliceContexts,
     record: &CtbRecord,
     cu: &InterCu,
+    is_b: bool,
 ) {
     if cu.skip {
-        inter::write_prediction_unit(w, cabac, ctxs, cu.pus[0], true);
+        inter::write_prediction_unit(w, cabac, ctxs, cu.pus[0], true, is_b);
         return;
     }
     cabac.encode_decision(w, &mut ctxs.pred_mode_flag[0], 0); // MODE_INTER
     inter::write_inter_part_mode(w, cabac, ctxs, cu.part_mode);
     for &pu in &cu.pus {
-        inter::write_prediction_unit(w, cabac, ctxs, pu, false);
+        inter::write_prediction_unit(w, cabac, ctxs, pu, false, is_b);
     }
     let [luma, chroma_cb, chroma_cr] = &record.levels;
     let cbf_cb = has_coded_levels(chroma_cb);
@@ -1429,10 +1641,12 @@ fn code_slice_data(
     sao: Option<&[ResolvedSao]>,
     qp: i32,
     ctbs_x: usize,
-    p_slice: bool,
+    slice_type: SliceType,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
-    let slice_type = if p_slice { 1 } else { 2 };
+    let inter_slice = slice_type != SliceType::I;
+    let is_b = slice_type == SliceType::B;
+    let slice_type = slice_type as u8;
     let mut ctxs = SliceContexts::init(init_type(slice_type, false), qp);
     let mut cabac = CabacEncoder::new();
     for (addr, record) in records.iter().enumerate() {
@@ -1448,7 +1662,7 @@ fn code_slice_data(
                 ctbs_x,
             );
         }
-        if p_slice {
+        if inter_slice {
             // §9.3.4.2.2: cu_skip_flag's ctxInc counts the available left and
             // above coding units that are skipped. One slice and no tiles, so
             // a neighbor is available whenever it is inside the picture.
@@ -1459,7 +1673,7 @@ fn code_slice_data(
             let skip = record.inter.as_ref().is_some_and(|cu| cu.skip);
             cabac.encode_decision(&mut w, &mut ctxs.cu_skip_flag[inc], u8::from(skip));
             if let Some(cu) = &record.inter {
-                code_inter_coding_unit(&mut w, &mut cabac, &mut ctxs, record, cu);
+                code_inter_coding_unit(&mut w, &mut cabac, &mut ctxs, record, cu, is_b);
             } else {
                 cabac.encode_decision(&mut w, &mut ctxs.pred_mode_flag[0], 1); // MODE_INTRA
                 code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
@@ -1505,7 +1719,7 @@ fn curve_point_with(
     qp: i32,
     search: ModeSearch,
     deblocking: bool,
-    inter: Option<&InterReference>,
+    inter: Option<References<'_>>,
 ) -> CurvePoint {
     let (records, mut recon, field) = run_decision_pass(
         src.y, src.cb, src.cr, src.width, src.height, qp, search, inter,
@@ -1515,7 +1729,7 @@ fn curve_point_with(
     }
     CurvePoint {
         sse: picture_sse(&recon, src.y, src.cb, src.cr),
-        bits: code_slice_data(&records, None, qp, src.width / CTB, inter.is_some()).len() as u64
+        bits: code_slice_data(&records, None, qp, src.width / CTB, SliceType::of(inter)).len() as u64
             * 8,
     }
 }
@@ -1752,7 +1966,7 @@ fn sao_curve_probe_with(
     search: ModeSearch,
     deblocking: bool,
     base: CurvePoint,
-    inter: Option<&InterReference>,
+    inter: Option<References<'_>>,
 ) -> (CurvePoint, CurvePoint) {
     let point = |probe_qp| curve_point_with(planes, probe_qp, search, deblocking, inter);
     if qp > 0 {
