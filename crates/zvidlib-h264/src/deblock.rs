@@ -1,11 +1,13 @@
 //! The deblocking filter process (clause 8.7), run over a whole decoded
 //! frame in macroblock order.
 
-use crate::picture::{Frame, MbInfo, MbMotion, SliceParams};
+use crate::picture::{Frame, MbInfo, MbMotion, SliceParams, Structure};
 use crate::tables::{ALPHA, BETA, CHROMA_QP, TC0};
 
-/// Whether the motion of two blocks differs enough to filter (bS 1).
-fn motion_differs(p: &MbMotion, p_blk: usize, q: &MbMotion, q_blk: usize) -> bool {
+/// Whether the motion of two blocks differs enough to filter (bS 1). Field
+/// macroblocks compare vertical components in field units, where
+/// `mvy_limit` is 2 rather than 4.
+fn motion_differs(p: &MbMotion, p_blk: usize, q: &MbMotion, q_blk: usize, mvy_limit: i32) -> bool {
     let b8 = |blk: usize| (blk / 8) * 2 + (blk % 4) / 2;
     let refs = |m: &MbMotion, blk: usize| -> [Option<(i32, [i16; 2])>; 2] {
         std::array::from_fn(|list| {
@@ -14,7 +16,7 @@ fn motion_differs(p: &MbMotion, p_blk: usize, q: &MbMotion, q_blk: usize) -> boo
     };
     let far = |a: [i16; 2], b: [i16; 2]| {
         (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
-            || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+            || (i32::from(a[1]) - i32::from(b[1])).abs() >= mvy_limit
     };
     let pr = refs(p, p_blk);
     let qr = refs(q, q_blk);
@@ -142,7 +144,179 @@ fn chroma_qp(qp: u8, offset: i32) -> i32 {
     i32::from(CHROMA_QP[(i32::from(qp) + offset).clamp(0, 51) as usize])
 }
 
-/// Deblocks `frame` in place.
+/// Where a macroblock's samples are in a plane: offset, stride and the
+/// top-left sample (x, y) in that view.
+#[derive(Clone, Copy)]
+struct View {
+    offset: usize,
+    stride: usize,
+    x: usize,
+    y: usize,
+}
+
+impl View {
+    fn chroma(self) -> Self {
+        Self {
+            offset: self.offset / 2,
+            stride: self.stride / 2,
+            x: self.x / 2,
+            y: self.y / 2,
+        }
+    }
+
+    fn at(self, x: usize, y: usize) -> usize {
+        self.offset + (self.y + y) * self.stride + self.x + x
+    }
+}
+
+/// The boundary strength of a macroblock edge or internal edge between 4x4
+/// blocks `p_blk` of `p` and `q_blk` of `q` that are not intra coded.
+fn inter_bs(
+    p: &MbInfo,
+    p_motion: &MbMotion,
+    p_blk: usize,
+    q: &MbInfo,
+    q_motion: &MbMotion,
+    q_blk: usize,
+    mixed: bool,
+    mvy_limit: i32,
+) -> u8 {
+    if (p.nonzero >> p_blk) & 1 != 0 || (q.nonzero >> q_blk) & 1 != 0 {
+        2
+    } else if mixed || motion_differs(p_motion, p_blk, q_motion, q_blk, mvy_limit) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Filters the luma and chroma of one edge of macroblock `q` (at `view`):
+/// `vertical` edge `edge` (0 to 3, 0 the macroblock edge) with strengths
+/// `bs` per 4-sample segment and the neighbor's QP `qp_p` (its own for
+/// internal edges).
+fn filter_edge(
+    frame: &mut Frame,
+    view: View,
+    vertical: bool,
+    edge: usize,
+    bs: [u8; 4],
+    qp_p: u8,
+    q: &MbInfo,
+    params: &SliceParams,
+) {
+    let luma_edge = !(q.transform8x8 && edge % 2 == 1);
+    let chroma_edge = edge % 2 == 0;
+    if luma_edge {
+        let e = edge_params(i32::from(qp_p), i32::from(q.qp), params);
+        for line in 0..16 {
+            let segment_bs = bs[line / 4];
+            if segment_bs == 0 {
+                continue;
+            }
+            let (base, step) = if vertical {
+                (view.at(edge * 4, line), 1)
+            } else {
+                (view.at(line, edge * 4), view.stride)
+            };
+            filter_line(&mut frame.planes[0], base, step, segment_bs, &e, false);
+        }
+    }
+    if chroma_edge {
+        let cview = view.chroma();
+        for comp in 0..2 {
+            let offset = params.chroma_qp_offset[comp];
+            let e = edge_params(chroma_qp(qp_p, offset), chroma_qp(q.qp, offset), params);
+            for line in 0..8 {
+                let segment_bs = bs[line / 2];
+                if segment_bs == 0 {
+                    continue;
+                }
+                let (base, step) = if vertical {
+                    (cview.at(edge * 2, line), 1)
+                } else {
+                    (cview.at(line, edge * 2), cview.stride)
+                };
+                filter_line(&mut frame.planes[1 + comp], base, step, segment_bs, &e, true);
+            }
+        }
+    }
+}
+
+/// The internal edges of macroblock `addr`, in one direction.
+fn filter_internal(
+    frame: &mut Frame,
+    view: View,
+    vertical: bool,
+    q: &MbInfo,
+    q_motion: &MbMotion,
+    params: &SliceParams,
+    mvy_limit: i32,
+) {
+    for edge in 1..4 {
+        if q.transform8x8 && edge % 2 == 1 {
+            continue;
+        }
+        let mut bs = [0u8; 4];
+        for (k, value) in bs.iter_mut().enumerate() {
+            let (q_blk, p_blk) = if vertical {
+                (k * 4 + edge, k * 4 + edge - 1)
+            } else {
+                (edge * 4 + k, (edge - 1) * 4 + k)
+            };
+            *value = if q.kind.is_intra() {
+                3
+            } else {
+                inter_bs(q, q_motion, p_blk, q, q_motion, q_blk, false, mvy_limit)
+            };
+        }
+        if bs != [0; 4] {
+            filter_edge(frame, view, vertical, edge, bs, q.qp, q, params);
+        }
+    }
+}
+
+/// The macroblock edge between `q` and the macroblock `p` left of it
+/// (`vertical`) or above it, of the same frame/field kind.
+#[allow(clippy::too_many_arguments)]
+fn filter_mb_edge(
+    frame: &mut Frame,
+    view: View,
+    vertical: bool,
+    p: &MbInfo,
+    p_motion: &MbMotion,
+    q: &MbInfo,
+    q_motion: &MbMotion,
+    params: &SliceParams,
+    mvy_limit: i32,
+) {
+    let mixed = p.field != q.field;
+    let mut bs = [0u8; 4];
+    for (k, value) in bs.iter_mut().enumerate() {
+        let (q_blk, p_blk) = if vertical {
+            (k * 4, k * 4 + 3)
+        } else {
+            (k, 12 + k)
+        };
+        *value = if p.kind.is_intra() || q.kind.is_intra() {
+            // Horizontal edges with a field macroblock filter as internal
+            // ones (8.7.2.1).
+            if vertical || (!p.field && !q.field) {
+                4
+            } else {
+                3
+            }
+        } else {
+            inter_bs(p, p_motion, p_blk, q, q_motion, q_blk, mixed, mvy_limit)
+        };
+    }
+    if bs != [0; 4] {
+        filter_edge(frame, view, vertical, 0, bs, p.qp, q, params);
+    }
+}
+
+/// Deblocks the current picture in place (8.7): a frame, one field of
+/// `frame`, or an MBAFF frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn deblock(
     frame: &mut Frame,
     mbs: &[MbInfo],
@@ -150,12 +324,25 @@ pub(crate) fn deblock(
     slices: &[SliceParams],
     width_mbs: usize,
     height_mbs: usize,
+    structure: Structure,
+    mbaff: bool,
 ) {
-    let stride = frame.width;
-    let cstride = stride / 2;
-    for mb_y in 0..height_mbs {
+    if mbaff {
+        deblock_mbaff(frame, mbs, motion, slices, width_mbs, height_mbs);
+        return;
+    }
+    let width = frame.width;
+    // A field's macroblock rows are every other storage row, its samples
+    // every other line.
+    let (first_row, step) = if structure.is_field() {
+        (structure.parity(), 2)
+    } else {
+        (0, 1)
+    };
+    let mvy_limit = if structure.is_field() { 2 } else { 4 };
+    for row in (first_row..height_mbs).step_by(step) {
         for mb_x in 0..width_mbs {
-            let addr = mb_y * width_mbs + mb_x;
+            let addr = row * width_mbs + mb_x;
             let q = &mbs[addr];
             if q.slice == 0 {
                 continue;
@@ -168,96 +355,224 @@ pub(crate) fn deblock(
                 mbs[nb].slice != 0
                     && (params.disable_deblocking_filter_idc != 2 || mbs[nb].slice == q.slice)
             };
-            let filter_left = mb_x > 0 && cross(addr - 1);
-            let filter_top = mb_y > 0 && cross(addr - width_mbs);
-            for vertical in [true, false] {
-                for edge in 0..4 {
-                    if edge == 0 && !(if vertical { filter_left } else { filter_top }) {
-                        continue;
+            let view = View {
+                offset: first_row * width,
+                stride: width * step,
+                x: mb_x * 16,
+                y: (row / step) * 16,
+            };
+            if mb_x > 0 && cross(addr - 1) {
+                filter_mb_edge(
+                    frame, view, true, &mbs[addr - 1], &motion[addr - 1], q, &motion[addr], params,
+                    mvy_limit,
+                );
+            }
+            filter_internal(frame, view, true, q, &motion[addr], params, mvy_limit);
+            if row >= step && cross(addr - step * width_mbs) {
+                let top = addr - step * width_mbs;
+                filter_mb_edge(
+                    frame, view, false, &mbs[top], &motion[top], q, &motion[addr], params,
+                    mvy_limit,
+                );
+            }
+            filter_internal(frame, view, false, q, &motion[addr], params, mvy_limit);
+        }
+    }
+}
+
+/// Deblocks an MBAFF frame, pair by pair, where edges between frame and
+/// field macroblocks filter the lines each side has in common.
+fn deblock_mbaff(
+    frame: &mut Frame,
+    mbs: &[MbInfo],
+    motion: &[MbMotion],
+    slices: &[SliceParams],
+    width_mbs: usize,
+    height_mbs: usize,
+) {
+    let width = frame.width;
+    for pair in 0..height_mbs / 2 {
+        for mb_x in 0..width_mbs {
+            for bottom in 0..2 {
+                let addr = (2 * pair + bottom) * width_mbs + mb_x;
+                let q = &mbs[addr];
+                if q.slice == 0 {
+                    continue;
+                }
+                let params = &slices[(q.slice - 1) as usize];
+                if params.disable_deblocking_filter_idc == 1 {
+                    continue;
+                }
+                let cross = |nb: usize| {
+                    mbs[nb].slice != 0
+                        && (params.disable_deblocking_filter_idc != 2 || mbs[nb].slice == q.slice)
+                };
+                let view = if q.field {
+                    View {
+                        offset: bottom * width,
+                        stride: width * 2,
+                        x: mb_x * 16,
+                        y: pair * 16,
                     }
-                    let luma_edge = !(q.transform8x8 && edge % 2 == 1);
-                    let chroma_edge = edge % 2 == 0;
-                    if !luma_edge && !chroma_edge {
-                        continue;
+                } else {
+                    View {
+                        offset: 0,
+                        stride: width,
+                        x: mb_x * 16,
+                        y: pair * 32 + bottom * 16,
                     }
-                    let p_addr = if edge > 0 {
-                        addr
-                    } else if vertical {
-                        addr - 1
+                };
+                let mvy_limit = if q.field { 2 } else { 4 };
+                // Left edge.
+                let left_top = 2 * pair * width_mbs + mb_x;
+                if mb_x > 0 && cross(left_top - 1) {
+                    let left_top = left_top - 1;
+                    if mbs[left_top].field == q.field {
+                        let p = addr - 1;
+                        filter_mb_edge(
+                            frame, view, true, &mbs[p], &motion[p], q, &motion[addr], params,
+                            mvy_limit,
+                        );
                     } else {
-                        addr - width_mbs
+                        filter_mixed_left(frame, view, mbs, left_top, width_mbs, addr, bottom, params);
+                    }
+                }
+                filter_internal(frame, view, true, q, &motion[addr], params, mvy_limit);
+                // Top edge.
+                if pair > 0 || bottom == 1 {
+                    let above_top = if pair > 0 {
+                        Some((2 * pair - 2) * width_mbs + mb_x)
+                    } else {
+                        None
                     };
-                    let p = &mbs[p_addr];
-                    let mut bs = [0u8; 4];
-                    for (k, value) in bs.iter_mut().enumerate() {
-                        // q block and p block (raster) on either side of
-                        // segment k of the edge.
-                        let (q_blk, p_blk) = if vertical {
-                            (k * 4 + edge, k * 4 + (edge + 3) % 4)
-                        } else {
-                            (edge * 4 + k, ((edge + 3) % 4) * 4 + k)
-                        };
-                        *value = if p.kind.is_intra() || q.kind.is_intra() {
-                            if edge == 0 { 4 } else { 3 }
-                        } else if (p.nonzero >> p_blk) & 1 != 0 || (q.nonzero >> q_blk) & 1 != 0 {
-                            2
-                        } else if motion_differs(&motion[p_addr], p_blk, &motion[addr], q_blk) {
-                            1
-                        } else {
-                            0
-                        };
-                    }
-                    if bs == [0; 4] {
-                        continue;
-                    }
-                    let (x0, y0) = (mb_x * 16, mb_y * 16);
-                    if luma_edge {
-                        let e = edge_params(i32::from(p.qp), i32::from(q.qp), params);
-                        for line in 0..16 {
-                            let segment_bs = bs[line / 4];
-                            if segment_bs == 0 {
-                                continue;
-                            }
-                            let (base, step) = if vertical {
-                                ((y0 + line) * stride + x0 + edge * 4, 1)
-                            } else {
-                                ((y0 + edge * 4) * stride + x0 + line, stride)
-                            };
-                            filter_line(&mut frame.planes[0], base, step, segment_bs, &e, false);
+                    if !q.field
+                        && bottom == 0
+                        && above_top.is_some_and(|top| mbs[top].field && cross(top))
+                    {
+                        // A frame macroblock under a field pair filters each
+                        // field's lines against that field's macroblock.
+                        let above_top = above_top.unwrap();
+                        for parity in 0..2 {
+                            let p = above_top + parity * width_mbs;
+                            filter_frame_under_field(frame, view, &mbs[p], q, parity, params);
                         }
-                    }
-                    if chroma_edge {
-                        for comp in 0..2 {
-                            let offset = params.chroma_qp_offset[comp];
-                            let e = edge_params(
-                                chroma_qp(p.qp, offset),
-                                chroma_qp(q.qp, offset),
-                                params,
-                            );
-                            let (cx0, cy0) = (mb_x * 8, mb_y * 8);
-                            for line in 0..8 {
-                                let segment_bs = bs[line / 2];
-                                if segment_bs == 0 {
-                                    continue;
-                                }
-                                let (base, step) = if vertical {
-                                    ((cy0 + line) * cstride + cx0 + edge * 2, 1)
+                    } else {
+                        let p = match (q.field, bottom) {
+                            (false, _) => Some(addr - width_mbs),
+                            (true, 0) => above_top.map(|top| {
+                                if mbs[top].field {
+                                    top
                                 } else {
-                                    ((cy0 + edge * 2) * cstride + cx0 + line, cstride)
-                                };
-                                filter_line(
-                                    &mut frame.planes[1 + comp],
-                                    base,
-                                    step,
-                                    segment_bs,
-                                    &e,
-                                    true,
-                                );
-                            }
+                                    top + width_mbs
+                                }
+                            }),
+                            (true, _) => above_top.map(|top| top + width_mbs),
+                        };
+                        if let Some(p) = p.filter(|&p| cross(p)) {
+                            filter_mb_edge(
+                                frame, view, false, &mbs[p], &motion[p], q, &motion[addr], params,
+                                mvy_limit,
+                            );
                         }
                     }
                 }
+                filter_internal(frame, view, false, q, &motion[addr], params, mvy_limit);
             }
+        }
+    }
+}
+
+/// The left edge of macroblock `addr` when the pair left of it is of the
+/// other frame/field kind: each line meets one of the two left macroblocks.
+#[allow(clippy::too_many_arguments)]
+fn filter_mixed_left(
+    frame: &mut Frame,
+    view: View,
+    mbs: &[MbInfo],
+    left_top: usize,
+    width_mbs: usize,
+    addr: usize,
+    bottom: usize,
+    params: &SliceParams,
+) {
+    let q = &mbs[addr];
+    let left = [&mbs[left_top], &mbs[left_top + width_mbs]];
+    // Eight strengths, each for two luma lines and one chroma line.
+    let bs: [u8; 8] = std::array::from_fn(|i| {
+        let (j, row) = if q.field {
+            (i >> 2, i & 3)
+        } else {
+            (i & 1, bottom * 2 + (i >> 2))
+        };
+        if q.kind.is_intra() || left[j].kind.is_intra() {
+            4
+        } else {
+            let q_nz = (q.nonzero >> ((i >> 1) * 4)) & 1;
+            let p_nz = (left[j].nonzero >> (row * 4 + 3)) & 1;
+            1 + (q_nz | p_nz) as u8
+        }
+    });
+    // Which strength and left macroblock a line of the current macroblock
+    // uses.
+    let luma = |y: usize| -> (usize, usize) {
+        if q.field {
+            (y >> 1, y >> 3)
+        } else {
+            (((y >> 2) << 1) | (y & 1), y & 1)
+        }
+    };
+    let chroma = |y: usize| -> (usize, usize) { (y, if q.field { y >> 2 } else { y & 1 }) };
+    for y in 0..16 {
+        let (i, j) = luma(y);
+        let e = edge_params(i32::from(left[j].qp), i32::from(q.qp), params);
+        filter_line(&mut frame.planes[0], view.at(0, y), 1, bs[i], &e, false);
+    }
+    let cview = view.chroma();
+    for comp in 0..2 {
+        let offset = params.chroma_qp_offset[comp];
+        for y in 0..8 {
+            let (i, j) = chroma(y);
+            let e = edge_params(chroma_qp(left[j].qp, offset), chroma_qp(q.qp, offset), params);
+            filter_line(&mut frame.planes[1 + comp], cview.at(0, y), 1, bs[i], &e, true);
+        }
+    }
+}
+
+/// The top edge of a top frame macroblock under a field pair, for the lines
+/// of field `parity` against that field's macroblock `p`.
+fn filter_frame_under_field(
+    frame: &mut Frame,
+    view: View,
+    p: &MbInfo,
+    q: &MbInfo,
+    parity: usize,
+    params: &SliceParams,
+) {
+    let bs: [u8; 4] = std::array::from_fn(|k| {
+        if p.kind.is_intra() || q.kind.is_intra() {
+            3
+        } else {
+            1 + (((q.nonzero >> k) | (p.nonzero >> (12 + k))) & 1) as u8
+        }
+    });
+    let field_view = View {
+        offset: view.offset + parity * view.stride,
+        stride: view.stride * 2,
+        x: view.x,
+        y: view.y / 2,
+    };
+    let e = edge_params(i32::from(p.qp), i32::from(q.qp), params);
+    for line in 0..16 {
+        let base = field_view.at(line, 0);
+        filter_line(&mut frame.planes[0], base, field_view.stride, bs[line / 4], &e, false);
+    }
+    let cview = field_view.chroma();
+    for comp in 0..2 {
+        let offset = params.chroma_qp_offset[comp];
+        let e = edge_params(chroma_qp(p.qp, offset), chroma_qp(q.qp, offset), params);
+        for line in 0..8 {
+            let base = cview.at(line, 0);
+            filter_line(&mut frame.planes[1 + comp], base, cview.stride, bs[line / 2], &e, true);
         }
     }
 }
