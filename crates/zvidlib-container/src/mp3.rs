@@ -103,7 +103,7 @@ pub const fn mp3_frame_samples(layer: u8, sample_rate: u32) -> u32 {
 ///
 /// The packet before the first one needed has to decode exactly, since its
 /// second granule's overlap and synthesis history feed the first; so has that
-/// packet's main data, which can begin [`MAX_RESERVOIR_BYTES`] before it, in
+/// packet's main data, which can begin 511 bytes before it, in
 /// as many earlier packets as the track's smallest frames take to hold that
 /// many bytes of main data. Reads no packet data, and is at most
 /// [`MAX_MP3_PREROLL_PACKETS`].
