@@ -1008,6 +1008,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         presentation_order: Vec::new(),
         vorbis_packet_heads: Vec::new(),
         flac_block_sizes: Vec::new(),
+        mpeg_audio_layer: None,
     })
 }
 
@@ -2259,6 +2260,7 @@ mod tests {
         let unrecorded = Track {
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            mpeg_audio_layer: None,
             ..track
         };
         let error =
@@ -2386,6 +2388,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            mpeg_audio_layer: None,
         };
         (track, bytes)
     }
