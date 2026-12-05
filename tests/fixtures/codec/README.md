@@ -98,6 +98,9 @@ QuickTime, and `CodecDelay` and `DiscardPadding` in Matroska.
 - `mp3_vbr_48k.mov`: variable bit rate in QuickTime's `.mp3` sample entry.
 - `mp2_stereo_48k.mp4`: FFmpeg's MPEG-1 Layer II encoder in `mp4a` with
   object type `0x6B`.
+- `mp2_stereo_44k.mkv`: MPEG-1 Layer II as `A_MPEG/L2` (#788).
+- `mp2_mono_24k.mkv`: MPEG-2 Layer II at 24 kHz as `A_MPEG/L2`, whose frames
+  are still 1152 samples where Layer III's are 576 below 32 kHz.
 
 They were generated with
 
@@ -113,6 +116,10 @@ ffmpeg -f lavfi -i "sine=frequency=550:sample_rate=48000:duration=1" \
   -filter_complex "[0][1]amerge=inputs=2,volume=0.6" -c:a libmp3lame -q:a 4 mp3_vbr_48k.mov
 ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 \
   -af "tremolo=f=3:d=0.5" -c:a mp2 -b:a 192k mp2_stereo_48k.mp4
+ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=1" -ac 2 \
+  -af "tremolo=f=3:d=0.5" -c:a mp2 -b:a 192k mp2_stereo_44k.mkv
+ffmpeg -f lavfi -i "sine=frequency=330:sample_rate=24000:duration=1" \
+  -af "volume=0.6,tremolo=f=4:d=0.7" -c:a mp2 -b:a 64k mp2_mono_24k.mkv
 ```
 
 `mp3_lame_info_44k.mp4` (MPEG-1 Layer III, stereo) and `mp3_lame_info_22k.mkv`
@@ -128,5 +135,7 @@ writes all four.
 one's trimmed presentation timeline - the first, one starting at half its
 length plus 333 frames, and the last - as interleaved little-endian `f32`,
 written by `tools/mp3_reference/make_reference.py`, whose docstring has the
-commands. MP3 decoders are not bit-exact with each other, so the test compares
+commands. The Layer II fixtures are decoded with FFmpeg's floating-point `mp2float`
+decoder, since FFmpeg reads `A_MPEG/L2` with its fixed-point `mp2` one by
+default. MP3 decoders are not bit-exact with each other, so the test compares
 by signal-to-noise ratio.

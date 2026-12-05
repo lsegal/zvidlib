@@ -21,7 +21,7 @@ on PATH:
 """
 
 import os
-import subprocess
+import subprocess  # nosec B404 - runs the offline ffmpeg and lame fixture tools
 import tempfile
 
 OUTPUT = "tests/fixtures/codec"
@@ -37,7 +37,7 @@ RENAMED = b"Infx"
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True)  # nosec B603 - fixed tool arguments, no shell
 
 
 def make(work, name, rate, channels, frames, bitrate, info_ext, trimmed_ext):
