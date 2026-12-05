@@ -2773,6 +2773,81 @@ mod tests {
         }
     }
 
+    /// Issue #777: an MP4 `fLaC` track and a Matroska `A_FLAC` track play on
+    /// demand, through `WebCodecs` where the browser decodes FLAC and through
+    /// the pure-Rust decoder either way, and their reads are the samples an
+    /// eager decode of the whole track gives.
+    #[wasm_bindgen_test(async)]
+    async fn flac_audio_plays_on_demand_through_webcodecs_or_software() {
+        for bytes in [
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s16_stereo_44k.mp4")
+                .as_slice(),
+            include_bytes!("../crates/zvidlib-flac-decoder/tests/fixtures/flac_s24_5_1_48k.mkv")
+                .as_slice(),
+        ] {
+            let limits = Limits::default();
+            let source = MemorySource::new(bytes.to_vec());
+            let (track, timing) = crate::container::open_audio_track(&source, 0, &limits)
+                .await
+                .unwrap();
+            assert_eq!(track.codec, Codec::Flac);
+            let config = WebAudioDecoderConfig::for_track(&track).unwrap();
+            assert_eq!(config.codec, "flac");
+            let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
+                JsAudioDecoder::is_config_supported(&config.to_js()),
+            ))
+            .await
+            .unwrap()
+            .unchecked_into();
+            let browser_decodes = support.get_supported().unwrap_or(false);
+            let mut eager = WebAudioDecodeSession::open(bytes, 0, &limits)
+                .await
+                .unwrap();
+            let length = eager.presentation_length();
+            let cancellation = CancellationToken::new();
+
+            for software in [false, true] {
+                let reader = make_suspending_reader(bytes);
+                let mut audio = BrowserAudioSource::open(
+                    track.clone(),
+                    AudioIndex::Whole(timing.clone()),
+                    RangeSource::open(reader).await.unwrap(),
+                    64 * 1024,
+                    limits,
+                )
+                .await
+                .unwrap();
+                if software {
+                    audio.use_software();
+                }
+                assert_eq!(audio.presentation_length(), length);
+                assert_eq!(audio.sample_rate(), config.sample_rate);
+                for wanted in [
+                    SampleRange::new(0, 4_096).unwrap(),
+                    SampleRange::new(length - 2_000, length).unwrap(),
+                    SampleRange::new(length / 2, length / 2 + 1).unwrap(),
+                ] {
+                    audio.reset().unwrap();
+                    audio.prefetch(wanted).await.unwrap();
+                    let got = audio.read(wanted, &cancellation).unwrap().samples;
+                    let expected = eager
+                        .get_range(wanted, &cancellation)
+                        .await
+                        .unwrap()
+                        .samples;
+                    let largest = largest_difference(&got, &expected);
+                    assert!(
+                        largest < 1e-4,
+                        "[{}, {}) differs by {largest} (software: {software})",
+                        wanted.start,
+                        wanted.end
+                    );
+                }
+                assert_eq!(audio.is_software(), software || !browser_decodes);
+            }
+        }
+    }
+
     /// Whether this browser decodes stereo 48 kHz Vorbis through `WebCodecs`.
     async fn browser_decodes_vorbis() -> bool {
         let bytes = vorbis_webm().await;

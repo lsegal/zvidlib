@@ -716,7 +716,7 @@ pub(crate) mod tests {
                 (0, length),
                 (length / 3, length / 3 + 1_000),
                 (length - 777, length),
-                (12_345, 12_346),
+                (length / 2, length / 2 + 1),
             ] {
                 let got = read(&mut session, start, end).await;
                 let expected = &all[start as usize * channels..end as usize * channels];
