@@ -274,7 +274,14 @@ mod tests {
     /// A 128 kbit/s MPEG-1 Layer III frame at 44.1 kHz holding an Info
     /// header with `flags` and a LAME tag naming `encoder`, `delay` and
     /// `padding`, after `side_info` bytes of side information.
-    fn info_frame(mode: u8, side_info: usize, encoder: &[u8; 4], flags: u32, delay: u32, padding: u32) -> Vec<u8> {
+    fn info_frame(
+        mode: u8,
+        side_info: usize,
+        encoder: &[u8; 4],
+        flags: u32,
+        delay: u32,
+        padding: u32,
+    ) -> Vec<u8> {
         let mut frame = vec![0xff, 0xfb, 0x90, mode];
         frame.resize(4 + side_info, 0);
         frame.extend_from_slice(b"Info");

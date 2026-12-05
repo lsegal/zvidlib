@@ -115,6 +115,15 @@ ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 \
   -af "tremolo=f=3:d=0.5" -c:a mp2 -b:a 192k mp2_stereo_48k.mp4
 ```
 
+`mp3_lame_info_44k.mp4` (MPEG-1 Layer III, stereo) and `mp3_lame_info_22k.mkv`
+(MPEG-2 Layer III, mono) are LAME `.mp3` files remuxed with the encoder's
+Xing/Info frame kept as the track's first packet and no edit list or
+`CodecDelay`, so only that frame's LAME tag times them (#789). Each
+`*_trimmed.mp4` is FFmpeg's ordinary remux of the same `.mp3`, which drops the
+Info frame and writes an edit list, and is what the Info-frame track must
+present sample for sample. `tools/mp3_reference/make_info_frame_fixtures.py`
+writes all four.
+
 `mp3_reference.bin` is FFmpeg's decode of three 512-frame windows of each
 one's trimmed presentation timeline - the first, one starting at half its
 length plus 333 frames, and the last - as interleaved little-endian `f32`,

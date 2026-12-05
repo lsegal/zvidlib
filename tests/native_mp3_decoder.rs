@@ -368,7 +368,12 @@ const INFO_FRAME_FIXTURES: [InfoFrameFixture; 2] = [
     },
 ];
 
-fn open_bytes(bytes: &[u8]) -> (AudioSampleReader<NativeMp3Decoder>, zvidlib::AudioTrackTiming) {
+fn open_bytes(
+    bytes: &[u8],
+) -> (
+    AudioSampleReader<NativeMp3Decoder>,
+    zvidlib::AudioTrackTiming,
+) {
     let limits = Limits::default();
     let source = MemorySource::new(bytes.to_vec());
     let (track, timing) =

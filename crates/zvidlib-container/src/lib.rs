@@ -50,8 +50,8 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 pub use mp3::{
-    MAX_MP3_INFO_FRAME_BYTES, MAX_MP3_PREROLL_PACKETS, MP3_DECODER_DELAY, Mp3FrameHeader, Mp3InfoFrame,
-    mp3_frame_samples, mp3_preroll_packets,
+    MAX_MP3_INFO_FRAME_BYTES, MAX_MP3_PREROLL_PACKETS, MP3_DECODER_DELAY, Mp3FrameHeader,
+    Mp3InfoFrame, mp3_frame_samples, mp3_preroll_packets,
 };
 pub use mp4::{CoverArt, CoverArtFormat};
 pub use mp4_demux::{AacTrackConfig, Mp4Demuxer, Mp4DemuxerOptions, probe_mp4};
