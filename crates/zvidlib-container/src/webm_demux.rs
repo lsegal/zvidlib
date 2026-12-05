@@ -244,7 +244,20 @@ impl WebmDemuxer {
 
         let info = info.ok_or_else(|| malformed("WebM does not contain an Info element"))?;
         let entries = tracks.ok_or_else(|| malformed("WebM does not contain a Tracks element"))?;
-        finish(doc_type, info, entries, cues, &options)
+        let mut demuxer = finish(doc_type, info, entries, cues, &options)?;
+        // An MP3 track whose Matroska header gives no delay may keep the
+        // encoder's Info frame as its first block, whose LAME tag times it
+        // instead.
+        for track in &mut demuxer.tracks {
+            let declares_trim = demuxer.audio_trims.iter().any(|trim| {
+                trim.track == track.id
+                    && (trim.codec_delay_ns.is_some() || trim.discard_padding_ns != 0)
+            });
+            if !declares_trim {
+                track.mp3_info_frame = track.read_mp3_info_frame(source).await?;
+            }
+        }
+        Ok(demuxer)
     }
 
     pub fn track(&self, id: u32) -> Option<&Track> {
@@ -308,7 +321,9 @@ impl WebmDemuxer {
 /// An audio track's timing from the trims it declares: `CodecDelay` is the
 /// priming and the last block's `DiscardPadding` the end padding, each
 /// converted to samples. An Opus track that declares no `CodecDelay` is primed
-/// by its `OpusHead` pre-skip instead.
+/// by its `OpusHead` pre-skip instead, and an MP3 track that declares neither
+/// is trimmed by the LAME tag of its Info frame ([`Track::mp3_info_frame`])
+/// when it has one.
 pub(crate) fn audio_timing(track: &Track, trim: &WebmAudioTrim) -> Result<AudioTrackTiming> {
     let sample_rate = track.audio_sample_rate()?;
     let to_samples = |nanoseconds: u64| -> Result<u32> {
@@ -317,6 +332,17 @@ pub(crate) fn audio_timing(track: &Track, trim: &WebmAudioTrim) -> Result<AudioT
             / u128::from(NANOSECONDS_PER_SECOND);
         u32::try_from(samples).map_err(|_| limit("WebM audio trim is out of range"))
     };
+    if trim.codec_delay_ns.is_none()
+        && trim.discard_padding_ns == 0
+        && let Some(info) = track.mp3_info_frame
+    {
+        // Block timestamps are too coarse to give the length; the frames do.
+        let decoded_length = track
+            .mp3_decoded_ranges()?
+            .last()
+            .map_or(0, |range| range.end);
+        return crate::track::mp3_info_frame_timing(info, decoded_length);
+    }
     let priming = match (trim.codec_delay_ns, track.codec) {
         (Some(delay), _) => to_samples(delay)?,
         (None, Codec::Opus) => u32::from(track.opus_config()?.pre_skip),
@@ -1627,6 +1653,7 @@ pub(crate) fn build_track(
         presentation_order,
         vorbis_packet_heads: track.vorbis_packet_heads,
         flac_block_sizes: track.flac_block_sizes,
+        mp3_info_frame: None,
         mpeg_audio_layer: track.mpeg_audio_layer,
     };
     Ok((track, trim))

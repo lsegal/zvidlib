@@ -82,6 +82,13 @@ pub struct Track {
     /// decoded interval comes from; empty for every other track, an MP4 FLAC
     /// track's sample durations being exact already.
     pub flac_block_sizes: Vec<u32>,
+    /// The LAME tag of the Xing/Info frame an MP3 track carries as its first
+    /// packet, which the demuxers read while indexing a track whose
+    /// container declares no delay of its own: an MP4 track with no edit
+    /// list, or a Matroska track with no `CodecDelay` or `DiscardPadding`.
+    /// [`Track::audio_timing`] and [`crate::WebmDemuxer::audio_timing`] trim
+    /// such a track by it. `None` for every other track.
+    pub mp3_info_frame: Option<crate::Mp3InfoFrame>,
     /// The MPEG audio layer, 1 to 3, of a WebM `A_MPEG/L1`, `A_MPEG/L2` or
     /// `A_MPEG/L3` track, which its `CodecID` names. A Matroska block's
     /// timestamp is too coarse to give a frame's decoded length, and the
@@ -287,6 +294,28 @@ impl Track {
     /// Reads no packet data.
     pub fn mp3_preroll_packets(&self) -> usize {
         crate::mp3::mp3_preroll_packets(self.samples.iter().map(|sample| sample.size as usize))
+    }
+
+    /// Reads this track's first packet and, when it is a Xing/Info frame with
+    /// a LAME tag, returns that tag. `None` for a track that is not MP3,
+    /// has no packets, or starts with an audio frame.
+    pub(crate) async fn read_mp3_info_frame<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<Option<crate::Mp3InfoFrame>> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Mp3 {
+            return Ok(None);
+        }
+        let Some(first) = self.samples.first() else {
+            return Ok(None);
+        };
+        let size = first.size as usize;
+        if size == 0 || size > crate::MAX_MP3_INFO_FRAME_BYTES {
+            return Ok(None);
+        }
+        let mut frame = vec![0_u8; size];
+        self.read_sample_into(source, 0, &mut frame).await?;
+        Ok(crate::Mp3InfoFrame::parse(&frame))
     }
 
     /// The decoded PCM interval of every MP3 packet. Reads no sample data.
@@ -503,7 +532,9 @@ impl Track {
     /// clock used by [`crate::AudioSampleReader`], including decoder priming
     /// and end padding.
     ///
-    /// An Opus track without an edit list still has its `dOps` pre-skip
+    /// An MP3 track without an edit list whose first packet is a Xing/Info
+    /// frame with a LAME tag ([`Track::mp3_info_frame`]) is trimmed by that
+    /// tag. An Opus track without an edit list still has its `dOps` pre-skip
     /// trimmed as priming, and ends where its sample table does: the packets
     /// themselves can decode past that end, which is how a muxer that writes
     /// no edit list trims the stream.
@@ -511,6 +542,11 @@ impl Track {
         let sample_rate = self.audio_sample_rate()?;
         let decoded_length = scale_time(self.duration, self.timescale, sample_rate)?;
         if self.edits.is_empty() {
+            if self.codec == Codec::Mp3
+                && let Some(info) = self.mp3_info_frame
+            {
+                return mp3_info_frame_timing(info, decoded_length);
+            }
             if self.codec != Codec::Opus {
                 return Ok(AudioTrackTiming::default());
             }
@@ -577,6 +613,27 @@ impl Track {
             edits,
         })
     }
+}
+
+/// The timing a LAME tag gives an MP3 track of `decoded_length` samples
+/// whose container declares none: [`crate::Mp3InfoFrame::priming`] and
+/// [`crate::Mp3InfoFrame::padding`], which must leave some audio between
+/// them.
+pub(crate) fn mp3_info_frame_timing(
+    info: crate::Mp3InfoFrame,
+    decoded_length: u64,
+) -> Result<AudioTrackTiming> {
+    let (priming, padding) = (info.priming(), info.padding());
+    if u64::from(priming) + u64::from(padding) >= decoded_length {
+        return Err(malformed(
+            "MP3 LAME tag delay and padding cover the whole track",
+        ));
+    }
+    Ok(AudioTrackTiming {
+        priming,
+        padding,
+        ..AudioTrackTiming::default()
+    })
 }
 
 /// A [`SampleProvider`] that reads a video track's compressed bytes from a
