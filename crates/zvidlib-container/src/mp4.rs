@@ -243,6 +243,7 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
         Codec::Av1 => b"av1C",
         Codec::Aac => b"esds",
         Codec::Opus => b"dOps",
+        Codec::Flac => b"dfLa",
         Codec::Vp9 => b"vpcC",
         // VP8-in-MP4 is not a standard mapping; VP8 is carried in WebM.
         Codec::Vp8 => return Err(invalid("VP8 is not an MP4 output codec")),
@@ -292,6 +293,23 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
             if u16::from(head.channels) != channels {
                 return Err(invalid(
                     "the Opus dOps channel count disagrees with the track format",
+                ));
+            }
+            Ok(())
+        }
+        (Codec::Flac, Mp4TrackFormat::Audio { channels }) => {
+            // "Encapsulation of FLAC in ISO Base Media File Format" section
+            // 3.1: the media timescale is the stream's sample rate, so each
+            // frame's duration is its block size.
+            let flac = crate::FlacConfig::from_dfla(&config.encoder.decoder_config)?;
+            if config.encoder.timescale != flac.sample_rate {
+                return Err(invalid(
+                    "a FLAC track's timescale must equal its STREAMINFO sample rate",
+                ));
+            }
+            if u16::from(flac.channels) != channels {
+                return Err(invalid(
+                    "the FLAC STREAMINFO channel count disagrees with the track format",
                 ));
             }
             Ok(())
@@ -640,7 +658,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
     body.extend_from_slice(&1_u16.to_be_bytes());
     body.extend_from_slice(&[0; 8]);
     body.extend_from_slice(&channels.to_be_bytes());
-    body.extend_from_slice(&16_u16.to_be_bytes());
+    body.extend_from_slice(&sample_entry_size(track)?.to_be_bytes());
     body.extend_from_slice(&0_u16.to_be_bytes());
     body.extend_from_slice(&0_u16.to_be_bytes());
     body.extend_from_slice(&sample_entry_rate(track)?.to_be_bytes());
@@ -649,6 +667,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
         match track.config.encoder.codec {
             Codec::Aac => *b"mp4a",
             Codec::Opus => *b"Opus",
+            Codec::Flac => *b"fLaC",
             _ => {
                 return Err(internal(
                     "non-MP4 audio codec used for an audio sample entry",
@@ -659,15 +678,26 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
     )
 }
 
+/// The audio sample entry's `samplesize` field: 16 for every codec but FLAC,
+/// whose sample entry records the stream's bit depth.
+fn sample_entry_size(track: &TrackState) -> Result<u16> {
+    if track.config.encoder.codec == Codec::Flac {
+        let flac = crate::FlacConfig::from_dfla(&track.config.encoder.decoder_config)?;
+        return Ok(u16::from(flac.bits_per_sample));
+    }
+    Ok(16)
+}
+
 /// The audio sample entry's 16.16 fixed-point `samplerate` field. It holds
-/// at most 65,535 Hz, so a higher AAC rate (88.2 or 96 kHz) is written as 0,
-/// as FFmpeg does, and the real rate is carried by the AudioSpecificConfig.
-/// Shifting it into the field would wrap it to an unrelated rate.
+/// at most 65,535 Hz, so a higher AAC or FLAC rate (88.2 or 96 kHz) is
+/// written as 0, as FFmpeg does, and the real rate is carried by the
+/// AudioSpecificConfig or the FLAC STREAMINFO. Shifting it into the field
+/// would wrap it to an unrelated rate.
 fn sample_entry_rate(track: &TrackState) -> Result<u32> {
     let rate = track.config.encoder.timescale;
     match u16::try_from(rate) {
         Ok(rate) => Ok(u32::from(rate) << 16),
-        Err(_) if track.config.encoder.codec == Codec::Aac => Ok(0),
+        Err(_) if matches!(track.config.encoder.codec, Codec::Aac | Codec::Flac) => Ok(0),
         Err(_) => Err(limit(format!(
             "MP4 audio sample rate {rate} does not fit the sample entry"
         ))),

@@ -53,14 +53,14 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
-| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | None | WebCodecs, falling back to pure Rust | None |
+| **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
 | **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
 
 ### Containers
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus; FLAC (`fLaC`) read only; MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`) |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`) |
 | **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; FLAC (`A_FLAC`, Matroska and WebM) read only; MP3 read only (Matroska `A_MPEG/L3`) |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
@@ -306,6 +306,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | AAC-LC (`native_aac_audio_encoder_factory`, `aac_audio_encoder_factory`) | **Platform**: Media Foundation AAC encoder MFT (44.1 or 48 kHz, mono or stereo). **Software**: zvidlib's pure-Rust AAC-LC encoder for `Avoid`, other rates, and three to six channels | **Platform**: AudioToolbox (mono or stereo). **Software**: the pure-Rust encoder for `Avoid` and three to six channels | **Software**: the pure-Rust encoder (every MPEG-4 rate, mono through 5.1); `Require` reports `HardwareUnavailable` |
 | Opus (`native_opus_audio_encoder_factory`) | **Software**: `opus-pure`, a pure-Rust port of libopus (48 kHz, mono or stereo) | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`native_vorbis_audio_encoder_factory`) | **Software**: zvidlib's port of the libvorbis 1.3.7 encoder (mono or stereo, every rate libvorbis supports) | **Software**: the libvorbis port | **Software**: the libvorbis port |
+| FLAC (`native_flac_audio_encoder_factory`) | **Software**: zvidlib's pure-Rust FLAC encoder (16- or 24-bit, one to eight channels, any FLAC rate) | **Software**: the pure-Rust FLAC encoder | **Software**: the pure-Rust FLAC encoder |
 
 | Audio decoder | Windows | macOS | Linux |
 | --- | --- | --- | --- |
@@ -371,7 +372,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | Opus | `opus-decoder` | `opus-encoder` | `opus` |
 | Vorbis | `vorbis-decoder` | `vorbis-encoder` | `vorbis` |
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |
-| FLAC | `flac-decoder` | None | `flac` (the decoder) |
+| FLAC | `flac-decoder` | `flac-encoder` | `flac` |
 | MP3 | `mp3-decoder` | None | `mp3` |
 
 - `all` enables every codec feature in the table. The default features are
