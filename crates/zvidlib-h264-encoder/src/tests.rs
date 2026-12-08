@@ -4,17 +4,7 @@
 
 use crate::frame::{FrameEncoder, Picture, PictureType, ShapeCounts};
 use crate::params::StreamParameters;
-use std::io::Write;
-use std::process::{Command, Stdio};
-
-pub(crate) fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
+use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode};
 
 /// A textured picture with a bright square and a gradient that move by a
 /// different amount on each axis every frame, so motion vectors land on
@@ -146,49 +136,6 @@ fn split_motion_with(
         }
     }
     picture
-}
-
-/// Decodes an Annex B stream with FFmpeg to cropped 4:2:0 frames.
-pub(crate) fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "h264",
-            "-i",
-            "-",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ffmpeg starts");
-    let mut stdin = child.stdin.take().expect("ffmpeg stdin");
-    let input = stream.to_vec();
-    let feeder = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let output = child.wait_with_output().expect("ffmpeg finishes");
-    feeder.join().expect("feeder");
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "ffmpeg reported: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let frame = width * height * 3 / 2;
-    assert_eq!(
-        output.stdout.len() % frame,
-        0,
-        "ffmpeg returned a partial frame"
-    );
-    output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
 }
 
 /// The cropped 4:2:0 samples of `picture`, as FFmpeg's raw output lays them.
@@ -358,7 +305,7 @@ fn encode_and_compare(
         cabac,
         counts,
     );
-    let decoded = ffmpeg_decode(&annex_b(&units), width, height);
+    let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
         frames,
@@ -783,7 +730,7 @@ fn compare_split_motion_with(
             height,
         );
     }
-    let decoded = ffmpeg_decode(&annex_b(&units), width, height);
+    let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert!(
         decoded == expected,
         "{width}x{height} qp {qp} level {level_idc} (CABAC {cabac}, {b_pictures} B pictures): \

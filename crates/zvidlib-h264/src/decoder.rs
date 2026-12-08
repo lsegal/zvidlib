@@ -259,10 +259,11 @@ impl H264Decoder {
         if let Some(current) = &self.current {
             let prev = &current.hdr;
             // Clause 7.4.1.2.4: first VCL NAL unit of a new primary coded picture.
+            let structure_changed =
+                hdr.field_pic != prev.field_pic || hdr.bottom_field != prev.bottom_field;
             let header_changed = hdr.frame_num != prev.frame_num
                 || hdr.pps_id != prev.pps_id
-                || hdr.field_pic != prev.field_pic
-                || hdr.bottom_field != prev.bottom_field
+                || structure_changed
                 || (hdr.nal_ref_idc == 0) != (prev.nal_ref_idc == 0);
             let idr_changed = hdr.is_idr() != prev.is_idr()
                 || (hdr.is_idr() && hdr.idr_pic_id != prev.idr_pic_id);
@@ -312,12 +313,10 @@ impl H264Decoder {
         // A field of the other parity with the same frame_num, and the same
         // reference use, completes the first field before it.
         let pair = self.dpb.iter().position(|p| {
-            p.open
-                && structure.is_field()
-                && p.fields == (structure as u8 ^ 3)
-                && p.frame_num == hdr.frame_num
-                && p.sps_id == sps.id
-                && (p.reference != 0) == (hdr.nal_ref_idc != 0)
+            let other_parity = structure.is_field() && p.fields == (structure as u8 ^ 3);
+            let same_frame = p.frame_num == hdr.frame_num && p.sps_id == sps.id;
+            let same_reference_use = (p.reference != 0) == (hdr.nal_ref_idc != 0);
+            p.open && other_parity && same_frame && same_reference_use
         });
         // An unpaired first field stays for reference but is not output.
         for pic in &mut self.dpb {

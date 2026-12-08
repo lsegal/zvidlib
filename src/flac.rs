@@ -12,13 +12,14 @@
 //! builds for, `wasm32` included. They are built with the `flac-decoder` and
 //! `flac-encoder` features.
 
+#[doc(inline)]
+pub use zvidlib_flac_syntax::{
+    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
+};
+
 #[cfg(feature = "flac-decoder")]
 #[doc(inline)]
 pub use zvidlib_flac_decoder::NativeFlacDecoder;
 #[cfg(feature = "flac-encoder")]
 #[doc(inline)]
 pub use zvidlib_flac_encoder::native_flac_audio_encoder_factory;
-#[doc(inline)]
-pub use zvidlib_flac_syntax::{
-    FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES, FLAC_PREROLL_PACKETS, FlacConfig, flac_frame_block_size,
-};

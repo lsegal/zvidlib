@@ -1,0 +1,63 @@
+//! FFmpeg as a reference decoder, for the encoder tests that compare its output
+//! with the encoder's own reconstruction.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Whether an `ffmpeg` binary can be run, so tests that need it can skip.
+pub fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Decodes an Annex B stream with FFmpeg to cropped 8-bit 4:2:0 frames.
+///
+/// `format` is the FFmpeg demuxer that reads the stream: `h264` or `hevc`.
+///
+/// # Panics
+/// When FFmpeg cannot be run, reports anything, or returns a partial frame.
+pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            format,
+            "-i",
+            "-",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ffmpeg starts");
+    let mut stdin = child.stdin.take().expect("ffmpeg stdin");
+    let input = stream.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = child.wait_with_output().expect("ffmpeg finishes");
+    feeder.join().expect("feeder");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "ffmpeg reported: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frame = width * height * 3 / 2;
+    assert_eq!(
+        output.stdout.len() % frame,
+        0,
+        "ffmpeg returned a partial frame"
+    );
+    output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
+}
