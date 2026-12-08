@@ -1,7 +1,8 @@
 //! Shared helpers for zvidlib's criterion benchmarks: throughput reporting,
 //! synthetic inputs, a minimal executor, and the scalar-vs-SIMD harness in
 //! [`isa`]; plus [`digest`], the MD5 the codec crates' bit-exactness unit tests
-//! compare decoded frames with.
+//! compare decoded frames with, and [`ffmpeg`], the reference decoder the H.264
+//! and HEVC encoder unit tests check their streams against.
 //!
 //! Each package's bench targets reach this through a local `support` module
 //! that [`bench_support!`] declares. The fixtures a package's benchmarks decode,
@@ -20,6 +21,7 @@ use criterion::Throughput;
 use zvidlib_core::{ColorRange, Limits, PixelFormat, Plane, VideoDimensions, VideoFrame};
 
 pub mod digest;
+pub mod ffmpeg;
 pub mod isa;
 
 /// The dispatch sites a package's benchmarks exercise, each with the

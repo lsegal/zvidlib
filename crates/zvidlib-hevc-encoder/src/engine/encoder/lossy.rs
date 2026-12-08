@@ -382,10 +382,7 @@ pub fn encode_p_residual_au(
     reference: &ReconstructedPicture,
     poc: i32,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
-    let prediction = Prediction::P(ReferencePicture {
-        picture: reference,
-        poc: poc - 1,
-    });
+    let prediction = Prediction::previous(reference, poc);
     encode_inter_residual_au(y, cb, cr, width, height, qp, false, poc, prediction)
 }
 
@@ -406,10 +403,7 @@ pub fn encode_p_residual_au_rate_constrained(
     reference: &ReconstructedPicture,
     poc: i32,
 ) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
-    let prediction = Prediction::P(ReferencePicture {
-        picture: reference,
-        poc: poc - 1,
-    });
+    let prediction = Prediction::previous(reference, poc);
     encode_inter_residual_au(y, cb, cr, width, height, qp, true, poc, prediction)
 }
 
@@ -438,6 +432,16 @@ pub enum Prediction<'a> {
         /// `RefPicList1[ 0 ]`.
         future: ReferencePicture<'a>,
     },
+}
+
+impl<'a> Prediction<'a> {
+    /// The P picture at `poc` predicted from the picture right before it.
+    fn previous(reference: &'a ReconstructedPicture, poc: i32) -> Self {
+        Self::P(ReferencePicture {
+            picture: reference,
+            poc: poc - 1,
+        })
+    }
 }
 
 /// Encode one 4:2:0 8-bit frame as an inter picture at `PicOrderCntVal`
@@ -640,7 +644,8 @@ fn encode_residual_au_at(
                 && match prediction {
                     Prediction::P(r) => fits(&r) && r.poc < poc,
                     Prediction::B { past, future } => {
-                        fits(&past) && fits(&future) && past.poc < poc && poc < future.poc
+                        let between = past.poc < poc && poc < future.poc;
+                        between && fits(&past) && fits(&future)
                     }
                 };
             if !valid {
@@ -1510,32 +1515,7 @@ fn code_coding_unit(
     cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], cbf_cr);
     cabac.encode_decision(w, &mut ctxs.cbf_luma[1], cbf_luma);
 
-    // ---- transform_unit(): the coded blocks, luma then Cb then Cr.
-    for (levels, log2, is_chroma) in [
-        (luma, CTB_LOG2, false),
-        (chroma_cb, CTB_LOG2 - 1, true),
-        (chroma_cr, CTB_LOG2 - 1, true),
-    ] {
-        if !has_coded_levels(levels) {
-            continue;
-        }
-        write_residual_coding(
-            &mut EngineResidualBinSink {
-                writer: w,
-                cabac,
-                contexts: &mut ctxs.residual,
-            },
-            &ResidualWriteParams {
-                log2_trafo_size: log2,
-                is_chroma,
-                // §7.4.9.11: the mode-dependent scans need
-                // log2TrafoSize == 2 (or 3 for luma / 4:4:4), so both
-                // block sizes here take the up-right diagonal scan.
-                scan_idx: ScanIdx::Diagonal,
-            },
-            levels,
-        );
-    }
+    write_transform_unit(w, cabac, ctxs, &record.levels);
 }
 
 /// §7.3.8.5 — an inter coding unit's syntax after its `cu_skip_flag`: the

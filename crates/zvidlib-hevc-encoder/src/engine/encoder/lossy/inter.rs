@@ -1050,8 +1050,7 @@ mod tests {
         encode_inter_residual_au, encode_p_residual_au, encode_p_residual_au_rate_constrained,
     };
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode};
 
     type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
 
@@ -1153,57 +1152,6 @@ mod tests {
         10.0 * (255.0f64 * 255.0 / (sse / count as f64).max(1e-9)).log10()
     }
 
-    fn ffmpeg_available() -> bool {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
-    fn ffmpeg_decode(stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "hevc",
-                "-i",
-                "-",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "yuv420p",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ffmpeg starts");
-        let mut stdin = child.stdin.take().expect("ffmpeg stdin");
-        let input = stream.to_vec();
-        let feeder = std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-        let output = child.wait_with_output().expect("ffmpeg finishes");
-        feeder.join().expect("feeder");
-        assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "ffmpeg reported: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let frame = width * height * 3 / 2;
-        assert_eq!(
-            output.stdout.len() % frame,
-            0,
-            "ffmpeg returned a partial frame"
-        );
-        output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
-    }
-
     #[test]
     fn p_pictures_decode_to_the_encoders_reconstruction() {
         // The encoder predicts every P picture from its own reconstruction of
@@ -1239,7 +1187,7 @@ mod tests {
         let frames: Vec<Planes> = (0..8).map(|i| moving_frame(width, height, i)).collect();
         for qp in [4, 22, 34, 48] {
             let (stream, recons, _) = encode_sequence(&frames, width, height, qp, qp > 30);
-            let decoded = ffmpeg_decode(&stream, width, height);
+            let decoded = ffmpeg_decode("hevc", &stream, width, height);
             assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
             for (index, (samples, recon)) in decoded.iter().zip(&recons).enumerate() {
                 assert!(
@@ -1516,7 +1464,7 @@ mod tests {
         for (b_pictures, qp) in [(1, 4), (1, 22), (2, 34), (1, 48), (3, 27)] {
             let (stream, recons, _) =
                 encode_reordered(&frames, width, height, qp, qp > 30, b_pictures);
-            let decoded = ffmpeg_decode(&stream, width, height);
+            let decoded = ffmpeg_decode("hevc", &stream, width, height);
             assert_eq!(decoded.len(), frames.len(), "qp {qp}: frame count");
             for (index, (samples, recon)) in decoded.iter().zip(&recons).enumerate() {
                 assert!(

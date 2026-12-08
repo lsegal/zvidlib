@@ -16,4 +16,5 @@ zvidlib-core = { workspace = true }
 zvidlib-color = { workspace = true }
 
 [dev-dependencies]
+zvidlib-bench-support = { path = "../zvidlib-bench-support" }
 zvidlib-container = { path = "../zvidlib-container" }

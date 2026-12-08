@@ -299,6 +299,7 @@ jobs:
             zvidlib-h264-encoder:
               - 'crates/zvidlib-av1-decoder/**'
               - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-bench-support/**'
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
