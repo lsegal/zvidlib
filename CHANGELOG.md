@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.854 - 2026-12-08
+
 ## 0.5.853 - 2026-12-08
 
 ## 0.5.852 - 2026-12-08
