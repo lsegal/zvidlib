@@ -374,8 +374,8 @@ impl DecoderCore {
         require_hardware(&device, format, configuration.coded_dimensions)?;
         let transform = create_transform(format)?;
         if !matches!(format, Format::H264 | Format::Hevc) {
-            // VP8 and VP9 never reorder, so a decoder that held frames back would return a shown frame
-            // from a later sample than the one that coded it. A decoder that does not know the
+            // VP8, VP9 and AV1 samples show their frame at once, so a decoder that held frames
+            // back would return a shown frame from a later sample than the one that coded it. A decoder that does not know the
             // attribute ignores it.
             if let Ok(attributes) = unsafe { transform.GetAttributes() } {
                 let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };

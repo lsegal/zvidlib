@@ -757,9 +757,7 @@ mod tests {
     }
 
     const TILES: &[u8] = include_bytes!("../tests/fixtures/av1_tiles.mp4");
-    const SUPERRES: &[u8] = include_bytes!("../tests/fixtures/av1_superres.mp4");
     const MAIN10_TOOLS: &[u8] = include_bytes!("../tests/fixtures/av1_main10_tools.mp4");
-    const MAIN10_SUPERRES: &[u8] = include_bytes!("../tests/fixtures/av1_main10_superres.mp4");
 
     #[test]
     fn color_tracks_select_hardware_only_where_a_backend_decodes_them() {
@@ -918,7 +916,13 @@ mod tests {
         ];
         let streams = [
             ("AV1 8-bit tiles", fixture(TILES, PixelFormat::Rgba8)),
-            ("AV1 8-bit superres", fixture(SUPERRES, PixelFormat::Rgba8)),
+            (
+                "AV1 8-bit superres",
+                fixture(
+                    include_bytes!("../tests/fixtures/av1_superres.mp4"),
+                    PixelFormat::Rgba8,
+                ),
+            ),
             (
                 "AV1 10-bit tools",
                 fixture(MAIN10_TOOLS, PixelFormat::Rgba8),
@@ -929,7 +933,10 @@ mod tests {
             ),
             (
                 "AV1 10-bit superres as Yuv420p10",
-                fixture(MAIN10_SUPERRES, PixelFormat::Yuv420p10),
+                fixture(
+                    include_bytes!("../tests/fixtures/av1_main10_superres.mp4"),
+                    PixelFormat::Yuv420p10,
+                ),
             ),
         ];
 
