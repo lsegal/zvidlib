@@ -21,6 +21,8 @@ pub const AC3_PREROLL_PACKETS: usize = 1;
 
 #[cfg(all(feature = "ac3-decoder", target_os = "macos"))]
 mod audiotoolbox;
+#[cfg(all(feature = "ac3-decoder", any(target_os = "macos", test)))]
+mod channel_layout;
 #[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
 mod native;
 

@@ -20,6 +20,9 @@
 use std::ffi::c_void;
 use std::ptr;
 
+use super::channel_layout::{
+    CHANNEL_DESCRIPTION, CHANNEL_LAYOUT_HEADER, layout_labels, wave_order,
+};
 use crate::aac_encoder::audiotoolbox::{
     AudioBufferList, AudioBufferStruct, AudioConverterDispose, AudioConverterFillComplexBuffer,
     AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterNew, AudioConverterRef,
@@ -343,57 +346,6 @@ impl Decoder {
     }
 }
 
-/// The bytes of an `AudioChannelLayout` before its descriptions: the tag, the
-/// bitmap and the description count.
-const CHANNEL_LAYOUT_HEADER: usize = 12;
-/// The bytes of one `AudioChannelDescription`: label, flags and three
-/// coordinates.
-const CHANNEL_DESCRIPTION: usize = 20;
-
-/// The labels of an `AudioChannelLayout` read as 32-bit words.
-fn layout_labels(layout: &[u32]) -> Vec<u32> {
-    let count = layout.get(2).copied().unwrap_or(0) as usize;
-    (0..count)
-        .map_while(|index| layout.get(3 + index * CHANNEL_DESCRIPTION / 4).copied())
-        .collect()
-}
-
-/// For each channel in WAVE order, which of the channels labeled `labels`
-/// (AudioToolbox `AudioChannelLabel`s) it is; `None` unless every label is
-/// one AC-3 or E-AC-3 can carry and appears once.
-fn wave_order(labels: &[u32]) -> Option<Vec<usize>> {
-    let mut ranked = labels
-        .iter()
-        .enumerate()
-        .map(|(index, &label)| wave_rank(label).map(|rank| (rank, index)))
-        .collect::<Option<Vec<_>>>()?;
-    ranked.sort_unstable();
-    if ranked.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return None;
-    }
-    Some(ranked.into_iter().map(|(_, index)| index).collect())
-}
-
-/// Where a channel goes in WAVE (`WAVEFORMATEXTENSIBLE`) channel order, which
-/// FFmpeg's decoders follow: front left, right and center, LFE, back left and
-/// right, front left and right of center, back center, side left and right.
-fn wave_rank(label: u32) -> Option<u8> {
-    Some(match label {
-        1 => 0,       // Left
-        2 => 1,       // Right
-        3 => 2,       // Center
-        4 => 3,       // LFEScreen
-        33 => 4,      // RearSurroundLeft
-        34 => 5,      // RearSurroundRight
-        7 => 6,       // LeftCenter
-        8 => 7,       // RightCenter
-        9 => 8,       // CenterSurround
-        5 | 10 => 9,  // LeftSurround, LeftSurroundDirect
-        6 | 11 => 10, // RightSurround, RightSurroundDirect
-        _ => return None,
-    })
-}
-
 /// The single access unit offered to [`input_proc`] for one
 /// `AudioConverterFillComplexBuffer` call. The description lives here so the
 /// pointer handed back to the converter stays valid for the whole call.
@@ -440,38 +392,4 @@ extern "C" fn input_proc(
         }
     }
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wave_order_moves_the_center_and_lfe_ahead_of_the_surrounds() {
-        // AudioToolbox's AC-3 5.1 layout, MPEG_5_1_C: L C R Ls Rs LFE.
-        assert_eq!(
-            wave_order(&[1, 3, 2, 5, 6, 4]),
-            Some(vec![0, 2, 1, 5, 3, 4])
-        );
-        // E-AC-3 7.1: L C R Ls Rs Lrs Rrs LFE.
-        assert_eq!(
-            wave_order(&[1, 3, 2, 5, 6, 33, 34, 4]),
-            Some(vec![0, 2, 1, 7, 5, 6, 3, 4])
-        );
-        assert_eq!(wave_order(&[1, 2]), Some(vec![0, 1]));
-    }
-
-    #[test]
-    fn wave_order_refuses_unknown_and_repeated_labels() {
-        assert_eq!(wave_order(&[1, 2, 42]), None);
-        assert_eq!(wave_order(&[1, 1]), None);
-    }
-
-    #[test]
-    fn layout_labels_reads_each_description_label() {
-        let mut layout = vec![0u32, 0, 2];
-        layout.extend([3, 0, 0, 0, 0]);
-        layout.extend([4, 0, 0, 0, 0]);
-        assert_eq!(layout_labels(&layout), [3, 4]);
-    }
 }
