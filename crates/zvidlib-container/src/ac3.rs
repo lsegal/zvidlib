@@ -349,9 +349,9 @@ pub fn ac3_packet_samples(packet: &[u8]) -> Result<u32> {
     Ok(samples)
 }
 
-/// The most bytes [`derive_config`] reads of a track's first packet: eight
-/// independent substreams, each with eight dependent ones, at E-AC-3's
-/// largest 4096-byte frame.
+/// The most bytes the demuxers read of an AC-3 or E-AC-3 track's first packet
+/// to derive its configuration: eight independent substreams, each with eight
+/// dependent ones, at E-AC-3's largest 4096-byte frame.
 pub const MAX_AC3_CONFIG_PACKET_BYTES: usize = MAX_SYNC_FRAMES * 4_096;
 
 /// The channels and sample rate an AC-3 track's `dac3` or an E-AC-3 track's
