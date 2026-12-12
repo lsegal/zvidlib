@@ -319,3 +319,109 @@ fn ac3_tracks_play_on_demand() {
         }
     }
 }
+
+/// `OnDemandPlayer` plays a VP9 video's AC-3 audio from an MP4 and from a
+/// Matroska file, choosing the AC-3 decoder and packet provider itself, and
+/// schedules exactly the samples the eager reader decodes.
+#[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
+mod player {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use zvidlib::{
+        AudioBuffer, AudioOutputBackend, AudioOutputOpener, NativeAudioOutput, OnDemandOptions,
+        OnDemandPlayer, PlaybackAudioOutput,
+    };
+
+    #[derive(Clone, Default)]
+    struct Recorded {
+        clock: Arc<Mutex<u64>>,
+        buffers: Arc<Mutex<Vec<AudioBuffer>>>,
+    }
+
+    struct Backend(Recorded);
+
+    impl AudioOutputBackend for Backend {
+        fn clock_samples(&self) -> u64 {
+            *self.0.clock.lock().unwrap()
+        }
+        fn start(&mut self, _: u64) -> zvidlib::Result<()> {
+            Ok(())
+        }
+        fn schedule(&mut self, buffer: AudioBuffer, _: u64) -> zvidlib::Result<()> {
+            self.0.buffers.lock().unwrap().push(buffer);
+            Ok(())
+        }
+        fn cancel_queued(&mut self, _: u64) -> zvidlib::Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> zvidlib::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn plays_ac3_audio_on_demand() {
+        let fixtures: [(&str, &[u8]); 2] = [
+            (
+                "ac3_vp9_48k.mp4",
+                include_bytes!("../crates/zvidlib-ac3-decoder/tests/fixtures/ac3_vp9_48k.mp4"),
+            ),
+            (
+                "ac3_vp9_48k.mkv",
+                include_bytes!("../crates/zvidlib-ac3-decoder/tests/fixtures/ac3_vp9_48k.mkv"),
+            ),
+        ];
+        for (name, bytes) in fixtures {
+            let fixture = Fixture {
+                name,
+                bytes,
+                sample_rate: 48_000,
+                channels: 2,
+                presentation_length: 0,
+            };
+            let mut eager = open_reader(&fixture);
+
+            let recorded = Recorded::default();
+            let opener_recorded = recorded.clone();
+            let opener: AudioOutputOpener = Box::new(move |_, _| {
+                Ok(
+                    Box::new(NativeAudioOutput(Backend(opener_recorded.clone())))
+                        as Box<dyn PlaybackAudioOutput>,
+                )
+            });
+            let mut player = OnDemandPlayer::with_output(
+                MemorySource::new(bytes.to_vec()),
+                OnDemandOptions::default(),
+                opener,
+            )
+            .unwrap();
+            assert_eq!(player.sample_rate(), Some(48_000), "{name}");
+            assert_eq!(player.audio_tracks()[0].codec, Codec::Ac3, "{name}");
+            player.play().unwrap();
+            for _ in 0..4 {
+                *recorded.clock.lock().unwrap() += 4_800;
+                player.present().unwrap();
+            }
+            player.seek(std::time::Duration::from_millis(200)).unwrap();
+            player.present().unwrap();
+
+            let buffers = recorded.buffers.lock().unwrap();
+            assert!(!buffers.is_empty(), "{name}: no audio was scheduled");
+            assert!(
+                buffers.iter().any(|buffer| buffer.range.start == 9_600),
+                "{name}: nothing was scheduled from the seek"
+            );
+            for buffer in buffers.iter() {
+                let expected = eager
+                    .get_range(buffer.range, &CancellationToken::new())
+                    .unwrap();
+                assert_eq!(buffer.channels, 2, "{name}");
+                assert!(
+                    buffer.samples == expected.samples,
+                    "{name}: {:?} differs from the eager decode",
+                    buffer.range
+                );
+            }
+        }
+    }
+}
