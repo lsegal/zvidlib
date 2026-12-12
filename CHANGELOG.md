@@ -5,6 +5,8 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Apple Lossless (ALAC) audio now opens and decodes: MP4 and QuickTime `alac` sample entries and Matroska `A_ALAC` tracks read as the new `Codec::Alac`, and the new `NativeAlacDecoder` (the `alac-decoder` feature, part of `all`) decodes 16-, 20-, 24- and 32-bit streams of up to eight channels in pure Rust on every platform, bit-exactly against FFmpeg, through `AudioSampleReader` and on-demand playback. In the browser it decodes through WebCodecs where the browser supports ALAC and falls back to the pure-Rust decoder (issue #800).
 
+## 0.5.963 - 2026-12-12
+
 ## 0.5.962 - 2026-12-12
 
 - Matroska `A_AAC` audio tracks, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` IDs with or without `/SBR`, are read as AAC-LC or HE-AAC instead of being skipped, natively, in on-demand playback and in the `web` build. Their `CodecDelay` and `DiscardPadding` trim them as an MP4 edit list does, and `Track::aac_frame_length` gives each block's decoded length (#797).
@@ -12,6 +14,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## 0.5.961 - 2026-12-12
 - Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
+- `OnDemandPlayback` plays videos with AC-3 and E-AC-3 audio in browsers whose WebCodecs decodes them, reading only the first audio packet to index the track; elsewhere opening such a video still reports `UNSUPPORTED` (issue #818).
 
 ## 0.5.960 - 2026-12-12
 

@@ -63,6 +63,11 @@ pub(crate) const INDEX_CACHE_BYTES: u64 = 64 * 1024;
 /// second covers the decoder's own start-up.
 pub(crate) const AAC_PREROLL_PACKETS: usize = 2;
 
+/// How many AC-3 or E-AC-3 packets a read decodes ahead of the first it
+/// needs. Each audio block's transform overlaps the one before it, across
+/// sync frames too, so the packet before the read's first completes it.
+pub(crate) const AC3_PREROLL_PACKETS: usize = 1;
+
 /// `video` decoded on the crate's own decoder from samples a fresh
 /// [`TrackSampleLoader`] of `budget_bytes` loads on demand from `source`.
 ///
@@ -153,11 +158,12 @@ impl VideoDecoding {
     }
 }
 
-/// The packets of the loader's AAC, Opus, Vorbis, FLAC, ALAC or MP3 track, indexed without
-/// reading them, and how many of them a read decodes ahead of the first it
-/// needs. Reads no packet but an Opus track's last, whose first bytes give its
-/// length; a Vorbis track's intervals come from the first bytes the WebM
-/// demuxer recorded. Fails with [`ErrorKind::ResourceLimit`] if the loader's
+/// The packets of the loader's AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 or
+/// E-AC-3 track, indexed without reading them, and how many of them a read decodes
+/// ahead of the first it needs. Reads no packet but an Opus track's last,
+/// whose first bytes give its length, and an AC-3 or E-AC-3 track's first,
+/// whose sync frames give every packet's; a Vorbis track's intervals come from
+/// the first bytes the WebM demuxer recorded. Fails with [`ErrorKind::ResourceLimit`] if the loader's
 /// budget cannot hold a packet together with its preroll packets.
 pub(crate) async fn audio_packets<S: ByteSource>(
     loader: &TrackSampleLoader<S>,
@@ -176,10 +182,12 @@ pub(crate) async fn audio_packets<S: ByteSource>(
             loader.mp3_packet_provider()?,
             loader.track().mp3_preroll_packets(),
         ),
+        Codec::Ac3 | Codec::Eac3 => (loader.ac3_packet_provider().await?, AC3_PREROLL_PACKETS),
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC and MP3 audio tracks",
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 and E-AC-3 \
+                 audio tracks",
             ));
         }
     };
