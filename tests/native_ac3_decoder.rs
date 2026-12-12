@@ -9,12 +9,19 @@
 //! or late, which pins the decoder delay, the channel order and the edit-list
 //! trim to the frame.
 //!
-//! AudioToolbox decodes AC-3 only on macOS; elsewhere creating the decoder
-//! reports `Unsupported`.
+//! AudioToolbox decodes AC-3 on macOS and Media Foundation's Dolby decoder on
+//! Windows (#807); elsewhere creating the decoder reports `Unsupported`. A
+//! Windows host whose Dolby MFT does not decode - Windows Server, which
+//! GitHub's runners use, ships one that only passes the stream through as
+//! S/PDIF, and the N editions none - must report `Unsupported` too, and skips
+//! the PCM comparisons.
 
 #![cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
-// Most of the harness compares PCM, which only macOS decodes.
-#![cfg_attr(not(target_os = "macos"), allow(unused_imports, dead_code))]
+// Most of the harness compares PCM, which only macOS and Windows decode.
+#![cfg_attr(
+    not(any(target_os = "macos", windows)),
+    allow(unused_imports, dead_code)
+)]
 
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -37,16 +44,16 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// Frames in each reference window.
 const WINDOW: u64 = 256;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// The signal-to-noise ratio, in dB, a window must reach against FFmpeg's.
 /// AudioToolbox agrees with FFmpeg to about 80 dB on every fixture.
 const MIN_SNR_DB: f32 = 60.0;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// How much better, in dB, a window must match FFmpeg's than it does one frame
 /// early or late.
 const MIN_ALIGNMENT_MARGIN_DB: f32 = 20.0;
@@ -92,12 +99,12 @@ fn fixtures() -> [Fixture; 6] {
     ]
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn window_starts(length: u64) -> [u64; 3] {
     [512, length / 2 + 333, length - WINDOW]
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// FFmpeg's windows for every fixture, in [`fixtures`] order and each
 /// fixture's windows in [`window_starts`] order.
 fn reference_windows() -> Vec<Vec<f32>> {
@@ -142,7 +149,7 @@ fn open(fixture: &Fixture) -> (Track, AudioTrackTiming) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
     let limits = Limits::default();
     let (track, _) = open(fixture);
@@ -151,7 +158,7 @@ fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
     reader_from(fixture, Box::new(packets))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn reader_from(
     fixture: &Fixture,
     packets: Box<dyn AudioPacketProvider>,
@@ -178,7 +185,7 @@ fn reader_from(
     .unwrap()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn snr_db(decoded: &[f32], reference: &[f32]) -> f32 {
     let signal: f32 = reference.iter().map(|sample| sample * sample).sum();
     let noise: f32 = decoded
@@ -189,7 +196,7 @@ fn snr_db(decoded: &[f32], reference: &[f32]) -> f32 {
     10.0 * (signal / noise.max(f32::MIN_POSITIVE)).log10()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 /// Holds `decoded` to [`MIN_SNR_DB`] against `reference`, and to agreeing with
 /// it [`MIN_ALIGNMENT_MARGIN_DB`] better than either neighboring alignment.
 fn assert_matches_reference(
@@ -216,12 +223,35 @@ fn assert_matches_reference(
     );
 }
 
+/// Whether this host decodes AC-3: always on macOS, and on Windows when its
+/// Media Foundation has a Dolby MFT that decodes rather than only passing the
+/// stream through. Where it does not, creating a decoder must report
+/// `Unsupported` and nothing else.
+#[cfg(any(target_os = "macos", windows))]
+fn host_decodes() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let (track, _) = open(&fixtures()[0]);
+    match NativeAc3Decoder::for_track(&track, Limits::default()) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{error}");
+            eprintln!("skipping the PCM comparison: {error}");
+            false
+        }
+    }
+}
+
 /// The issue's acceptance check: every fixture decodes, read in order, at its
 /// own rate and channel count, in WAVE channel order, matching FFmpeg's
 /// decode of the same presentation.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn ac3_read_in_order_matches_ffmpeg() {
+    if !host_decodes() {
+        return;
+    }
     let reference = reference_windows();
     for (index, fixture) in fixtures().iter().enumerate() {
         let mut reader = open_reader(fixture);
@@ -253,9 +283,12 @@ fn ac3_read_in_order_matches_ffmpeg() {
 /// matches an in-order decode as closely: an AC-3 frame depends only on the
 /// one before it. The windows are read out of order, each from wherever the
 /// last read left the decoder.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn ac3_random_access_matches_ffmpeg() {
+    if !host_decodes() {
+        return;
+    }
     let reference = reference_windows();
     for (index, fixture) in fixtures().iter().enumerate() {
         let mut reader = open_reader(fixture);
@@ -279,15 +312,18 @@ fn ac3_random_access_matches_ffmpeg() {
     }
 }
 
-/// Without AudioToolbox, creating the decoder reports `Unsupported` rather
+/// Without a platform decoder, creating the decoder reports `Unsupported` rather
 /// than decoding wrongly.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
-fn ac3_decoder_is_unsupported_without_audiotoolbox() {
+fn ac3_decoder_is_unsupported_without_a_platform_decoder() {
     for fixture in fixtures() {
         let (track, _) = open(&fixture);
         let Err(error) = NativeAc3Decoder::for_track(&track, Limits::default()) else {
-            panic!("{}: an AC-3 decoder without AudioToolbox", fixture.name);
+            panic!(
+                "{}: an AC-3 decoder without a platform decoder",
+                fixture.name
+            );
         };
         assert_eq!(
             error.kind(),
@@ -303,8 +339,8 @@ fn ac3_decoder_is_unsupported_without_audiotoolbox() {
 /// it decodes the same PCM as FFmpeg.
 #[test]
 fn ac3_on_demand_provider_matches_the_eager_packets() {
-    #[cfg(target_os = "macos")]
-    let reference = reference_windows();
+    #[cfg(any(target_os = "macos", windows))]
+    let reference = host_decodes().then(reference_windows);
     for (index, fixture) in fixtures().iter().enumerate() {
         let (track, _) = open(fixture);
         let source = MemorySource::new(fixture.bytes.to_vec());
@@ -320,8 +356,8 @@ fn ac3_on_demand_provider_matches_the_eager_packets() {
                 fixture.name
             );
         }
-        #[cfg(target_os = "macos")]
-        {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(reference) = &reference {
             block_on(loader.load(0..prefetched.len(), 0)).unwrap();
             let mut reader = reader_from(fixture, Box::new(prefetched));
             let start = window_starts(fixture.presentation_length)[1];
@@ -339,16 +375,19 @@ fn ac3_on_demand_provider_matches_the_eager_packets() {
                 &reference[index * 3 + 1],
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = index;
     }
 }
 
 /// A packet whose sync frames decode to a different length than its indexed
 /// interval is refused, not played out of time.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
+    if !host_decodes() {
+        return;
+    }
     let fixture = &fixtures()[0];
     let (track, _) = open(fixture);
     let source = MemorySource::new(fixture.bytes.to_vec());

@@ -55,7 +55,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
 | **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
-| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | AudioToolbox (macOS, up to 5.1 for AC-3 and 7.1 for E-AC-3); other targets list the tracks with their channels and sample rate and report `Unsupported` on decode | None | WebCodecs (`ac-3`, `ec-3`) where the browser's WebCodecs supports them; `Unsupported` otherwise (the file still opens) | None |
+| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | AudioToolbox (macOS) and Media Foundation (Windows), up to 5.1 for AC-3 and 7.1 for E-AC-3; other targets, and Windows editions without a decoding Dolby MFT (Windows Server, N editions), list the tracks with their channels and sample rate and report `Unsupported` on decode | None | WebCodecs (`ac-3`, `ec-3`) where the browser's WebCodecs supports them; `Unsupported` otherwise (the file still opens) | None |
 | **ALAC** (Apple Lossless) | Pure Rust (derived from Symphonia's ALAC decoder; 16, 20, 24 and 32 bits, up to 8 channels, lossless to 24 bits) | None | WebCodecs (`alac`) where the browser decodes it, falling back to pure Rust | None |
 
 ### Containers
@@ -318,6 +318,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
 | FLAC (`NativeFlacDecoder`) | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder |
 | MP3 (`NativeMp3Decoder`) | **Software**: Symphonia's MPEG audio decoder (mono or stereo) | **Software**: Symphonia's MPEG audio decoder | **Software**: Symphonia's MPEG audio decoder |
+| AC-3 and E-AC-3 (`NativeAc3Decoder`) | **Platform**: Media Foundation's Dolby decoder MFT (up to 5.1, 7.1 for E-AC-3); `Unsupported` on Windows Server and N editions, whose MFT does not decode | **Platform**: AudioToolbox (up to 5.1, 7.1 for E-AC-3) | `Unsupported` |
 | ALAC (`NativeAlacDecoder`) | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.

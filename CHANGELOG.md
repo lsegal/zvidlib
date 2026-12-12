@@ -5,6 +5,8 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Apple Lossless (ALAC) audio now opens and decodes: MP4 and QuickTime `alac` sample entries and Matroska `A_ALAC` tracks read as the new `Codec::Alac`, and the new `NativeAlacDecoder` (the `alac-decoder` feature, part of `all`) decodes 16-, 20-, 24- and 32-bit streams of up to eight channels in pure Rust on every platform, bit-exactly against FFmpeg, through `AudioSampleReader` and on-demand playback. In the browser it decodes through WebCodecs where the browser supports ALAC and falls back to the pure-Rust decoder (issue #800).
 
+## 0.5.966 - 2026-12-12
+
 ## 0.5.965 - 2026-12-12
 
 - AC-3 and E-AC-3 tracks decode on macOS through AudioToolbox with the new `ac3-decoder` feature (in `ac3` and the default `all`): `NativeAc3Decoder` decodes at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order, sample-aligned with FFmpeg's decode, and `OnDemandPlayer` plays these tracks. Other targets still report `Unsupported` when decoding (issue #808).
@@ -26,6 +28,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.960 - 2026-12-12
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
+- AC-3 and E-AC-3 tracks now decode on Windows too, through Media Foundation's Dolby Digital decoder: `NativeAc3Decoder` and `OnDemandPlayer` decode them there at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order. Windows editions without a decoding Dolby MFT (the N editions, and Windows Server, whose decoder only passes the stream through as S/PDIF) report `Unsupported` (issue #807).
 
 ## 0.5.959 - 2026-12-11
 

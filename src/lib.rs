@@ -42,13 +42,13 @@ pub mod previews;
 pub mod simd;
 pub mod vorbis;
 
-// The AAC encoder, and the platform bindings the macOS and Windows AAC decoders
-// and the macOS AC-3 decoder share with it.
+// The AAC encoder, and the platform bindings the macOS and Windows AAC and
+// AC-3 decoders share with it.
 #[cfg(all(
     any(
         feature = "aac-encoder",
         all(feature = "aac-decoder", any(target_os = "macos", windows)),
-        all(feature = "ac3-decoder", target_os = "macos")
+        all(feature = "ac3-decoder", any(target_os = "macos", windows))
     ),
     not(target_arch = "wasm32")
 ))]
