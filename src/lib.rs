@@ -332,6 +332,8 @@ pub use webm_demux::{
 #[cfg(all(feature = "aac-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
 pub use aac_encoder::{aac_audio_encoder_factory, native_aac_audio_encoder_factory};
+#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+pub use ac3_decoder::{Ac3Format, NativeAc3Decoder};
 #[cfg(feature = "av1-decoder")]
 #[doc(inline)]
 pub use av1_decoder::native_av1_video_decoder_factory;
@@ -341,8 +343,6 @@ pub use h264_encoder::native_h264_video_encoder_factory;
 pub use native_audio::DefaultAudioOutput;
 #[cfg(all(feature = "aac-decoder", not(target_arch = "wasm32")))]
 pub use native_audio::NativeAacDecoder;
-#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
-pub use ac3_decoder::{Ac3Format, NativeAc3Decoder};
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[doc(no_inline)]
 pub use on_demand_player::{

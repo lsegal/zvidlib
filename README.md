@@ -55,7 +55,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
 | **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
-| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | None: tracks demux and are listed with their channels and sample rate, and decoding reports `Unsupported` | None | None | None |
+| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | Media Foundation (Windows, up to 5.1 for AC-3 and 7.1 for E-AC-3). Elsewhere, and on Windows editions without the Dolby decoder, tracks demux and are listed with their channels and sample rate, and decoding reports `Unsupported` | None | None | None |
 
 ### Containers
 
@@ -317,6 +317,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
 | FLAC (`NativeFlacDecoder`) | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder |
 | MP3 (`NativeMp3Decoder`) | **Software**: Symphonia's MPEG audio decoder (mono or stereo) | **Software**: Symphonia's MPEG audio decoder | **Software**: Symphonia's MPEG audio decoder |
+| AC-3 and E-AC-3 (`NativeAc3Decoder`) | **Platform**: Media Foundation Dolby Digital decoder MFT (native layout up to 5.1, 7.1 for E-AC-3, or mixed down by the decoder); `Unsupported` where it is not installed | `Unsupported` | `Unsupported` |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
@@ -375,6 +376,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |
 | FLAC | `flac-decoder` | `flac-encoder` | `flac` |
 | MP3 | `mp3-decoder` | None | `mp3` |
+| AC-3 / E-AC-3 | `ac3-decoder` | None | `ac3` |
 
 - `all` enables every codec feature in the table. The default features are
   `all` and `hardware`.

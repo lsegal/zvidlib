@@ -149,7 +149,11 @@ fn ac3_decoder_refuses_other_tracks_and_impossible_layouts() {
         let error = NativeAc3Decoder::new(format, 48_000, channels, output, limits)
             .err()
             .unwrap();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{channels} -> {output}");
+        assert_eq!(
+            error.kind(),
+            ErrorKind::Unsupported,
+            "{channels} -> {output}"
+        );
     }
 }
 

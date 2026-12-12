@@ -84,7 +84,10 @@ impl Decoder {
                 )
             })?;
             let info = transform.GetOutputStreamInfo(0).map_err(|error| {
-                windows_error(&format!("the {name} decoder MFT has no output stream"), error)
+                windows_error(
+                    &format!("the {name} decoder MFT has no output stream"),
+                    error,
+                )
             })?;
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -104,8 +107,9 @@ impl Decoder {
     /// whatever interleaved PCM the MFT emits for it to `out`.
     pub(super) fn decode(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
         let sample = self.access_unit(data, position)?;
-        unsafe { self.transform.ProcessInput(0, &sample, 0) }
-            .map_err(|error| windows_error("the Dolby decoder MFT refused an access unit", error))?;
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(|error| {
+            windows_error("the Dolby decoder MFT refused an access unit", error)
+        })?;
         self.drain_output(out)
     }
 
@@ -233,7 +237,9 @@ fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
             &mut list,
             &mut count,
         )
-        .map_err(|error| windows_error(&format!("could not enumerate {name} decoder MFTs"), error))?;
+        .map_err(|error| {
+            windows_error(&format!("could not enumerate {name} decoder MFTs"), error)
+        })?;
         // Take ownership of every activation object before freeing the array,
         // so each is released whether or not it is the one activated.
         let found = (0..count as usize)
