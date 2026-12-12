@@ -1,21 +1,24 @@
 //! The [`NativeAc3Decoder`] front end, over the platform backend.
 
 #[cfg(target_os = "macos")]
-use super::audiotoolbox;
+use super::audiotoolbox as backend;
+#[cfg(windows)]
+use super::windows_mf as backend;
 use super::{Ac3Config, Eac3Config, ac3_packet_samples};
 use crate::{
     AudioBuffer, AudioDecoder, CancellationToken, Codec, EncodedAudioSample, Error, ErrorKind,
     Limits, Result, Track,
 };
 
-/// AC-3 and E-AC-3 decoder: AudioToolbox on macOS.
+/// AC-3 and E-AC-3 decoder: AudioToolbox on macOS, Media Foundation's Dolby
+/// decoder on Windows.
 ///
 /// Decodes a track's main program, its dependent substreams' extra channels
 /// included, at the stream's own sample rate and channel count, up to 5.1 for
 /// AC-3 and 7.1 for E-AC-3.
 pub struct NativeAc3Decoder {
-    #[cfg(target_os = "macos")]
-    backend: audiotoolbox::Decoder,
+    #[cfg(any(target_os = "macos", windows))]
+    backend: backend::Decoder,
     sample_rate: u32,
     channels: u16,
     limits: Limits,
@@ -55,30 +58,30 @@ impl NativeAc3Decoder {
         self.sample_rate
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn create(enhanced: bool, sample_rate: u32, channels: u16, limits: Limits) -> Result<Self> {
         check_limits(sample_rate, channels, &limits)?;
         Ok(Self {
-            backend: audiotoolbox::Decoder::new(enhanced, sample_rate, channels)?,
+            backend: backend::Decoder::new(enhanced, sample_rate, channels)?,
             sample_rate,
             channels,
             limits,
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn create(enhanced: bool, sample_rate: u32, channels: u16, limits: Limits) -> Result<Self> {
         check_limits(sample_rate, channels, &limits)?;
         let _ = enhanced;
         Err(Error::new(
             ErrorKind::Unsupported,
-            "AC-3 and E-AC-3 decode only on macOS, through AudioToolbox",
+            "AC-3 and E-AC-3 decode only on macOS, through AudioToolbox, and on Windows, through Media Foundation",
         ))
     }
 }
 
 impl NativeAc3Decoder {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn decode_pcm(&mut self, data: &[u8], frames: usize) -> Result<Vec<f32>> {
         let mut samples = Vec::with_capacity(frames * usize::from(self.channels));
         self.backend.decode(data, frames, &mut samples)?;
@@ -86,11 +89,11 @@ impl NativeAc3Decoder {
     }
 
     /// Never reached: without a backend no decoder is ever created.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn decode_pcm(&mut self, _data: &[u8], _frames: usize) -> Result<Vec<f32>> {
         Err(Error::new(
             ErrorKind::Unsupported,
-            "AC-3 and E-AC-3 decode only on macOS, through AudioToolbox",
+            "AC-3 and E-AC-3 decode only on macOS, through AudioToolbox, and on Windows, through Media Foundation",
         ))
     }
 }
@@ -136,7 +139,7 @@ impl AudioDecoder for NativeAc3Decoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         self.backend.reset()?;
         Ok(())
     }

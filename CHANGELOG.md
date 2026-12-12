@@ -5,6 +5,8 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Uncompressed PCM audio now opens, decodes and encodes as the new `Codec::Pcm`: MP4 `ipcm`/`fpcm` sample entries (with `pcmC`), the QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` sound descriptions, and Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE` tracks read into a `PcmConfig`, with QuickTime's one-sample-per-frame tables regrouped into packets of at most 4,096 frames. `NativePcmDecoder` decodes 8-, 16-, 24- and 32-bit integer and 32- and 64-bit float PCM of one to eight channels sample-exactly, natively and in the browser, and `native_pcm_audio_encoder_factory` encodes little-endian integer or float PCM that `Mp4Muxer` writes as `ipcm`/`fpcm` and `WebmMuxer` as Matroska `A_PCM/*`; the browser export takes `audioCodec = "pcm"` for MP4 outputs. They are behind the new `pcm-decoder` and `pcm-encoder` features (`pcm`, part of `all`) (issue #799).
 
+## 0.5.966 - 2026-12-12
+
 ## 0.5.965 - 2026-12-12
 
 - AC-3 and E-AC-3 tracks decode on macOS through AudioToolbox with the new `ac3-decoder` feature (in `ac3` and the default `all`): `NativeAc3Decoder` decodes at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order, sample-aligned with FFmpeg's decode, and `OnDemandPlayer` plays these tracks. Other targets still report `Unsupported` when decoding (issue #808).
@@ -26,6 +28,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.960 - 2026-12-12
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
+- AC-3 and E-AC-3 tracks now decode on Windows too, through Media Foundation's Dolby Digital decoder: `NativeAc3Decoder` and `OnDemandPlayer` decode them there at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order. Windows editions without a decoding Dolby MFT (the N editions, and Windows Server, whose decoder only passes the stream through as S/PDIF) report `Unsupported` (issue #807).
 
 ## 0.5.959 - 2026-12-11
 
