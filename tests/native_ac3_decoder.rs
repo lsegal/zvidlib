@@ -40,6 +40,7 @@ struct Fixture {
     sample_rate: u32,
     channels: u16,
     /// FFmpeg's decoded length after trimming.
+    #[cfg_attr(not(windows), allow(dead_code))]
     presentation_length: u64,
 }
 
