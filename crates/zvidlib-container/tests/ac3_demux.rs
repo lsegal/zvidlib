@@ -7,8 +7,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use zvidlib_container::{
-    Mp4Demuxer, Mp4DemuxerOptions, Track, WebmCuedIndex, WebmDemuxer, WebmDemuxerOptions,
+    Mp4Demuxer, Mp4DemuxerOptions, Track, TrackSampleLoader, WebmCuedIndex, WebmDemuxer,
+    WebmDemuxerOptions,
 };
+use zvidlib_core::audio::AudioPacketProvider;
 use zvidlib_core::io::MemorySource;
 use zvidlib_core::{Codec, ErrorKind, Limits, TrackKind};
 
@@ -203,4 +205,67 @@ fn cued_matroska_dolby_tracks_carry_their_first_frames_configuration() {
         assert_eq!(track.channels, Some(6));
         assert_eq!(track.audio_sample_rate().unwrap(), 48_000);
     }
+}
+
+/// Issue #818: an on-demand provider for an AC-3 or E-AC-3 track reads only
+/// the first packet to index the track, gives every packet the interval an
+/// eager read does, and serves each packet's bytes once it is loaded.
+#[test]
+fn prefetched_dolby_packets_match_the_eager_intervals() {
+    for fixture in fixtures() {
+        let (source, track) = open(&fixture);
+        let eager =
+            block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+        let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
+        let packets = block_on(loader.ac3_packet_provider()).unwrap();
+        assert_eq!(packets.len(), eager.len(), "{}", fixture.name);
+        block_on(loader.load(0..eager.len(), 0)).unwrap();
+        for (index, packet) in eager.iter().enumerate() {
+            assert_eq!(
+                packets.decoded_range(index),
+                packet.decoded_range,
+                "{} packet {index}",
+                fixture.name
+            );
+            assert_eq!(
+                packets.read(index).unwrap().as_ref(),
+                packet.data.as_slice(),
+                "{} packet {index}",
+                fixture.name
+            );
+        }
+    }
+}
+
+/// Issue #818: a packet whose sync frames decode to a different number of
+/// samples than the first packet's is refused as it is read, rather than
+/// played out of time.
+#[test]
+fn a_prefetched_dolby_packet_of_another_length_is_malformed() {
+    let fixture = &fixtures()[4];
+    assert_eq!(fixture.codec, Codec::Eac3);
+    let (source, mut track) = open(fixture);
+    // The second sample read as the first and second together, two sync
+    // frames, 3072 samples rather than 1536.
+    track.samples[1].offset = track.samples[0].offset;
+    track.samples[1].size += track.samples[0].size;
+    let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
+    let packets = block_on(loader.ac3_packet_provider()).unwrap();
+    block_on(loader.load(0..2, 0)).unwrap();
+    assert!(packets.read(0).is_ok());
+    assert_eq!(
+        packets.read(1).unwrap_err().kind(),
+        ErrorKind::MalformedMedia
+    );
+}
+
+#[test]
+fn an_ac3_provider_requires_a_dolby_track() {
+    let (source, mut track) = open(&fixtures()[0]);
+    track.codec = Codec::Aac;
+    let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
+    assert_eq!(
+        block_on(loader.ac3_packet_provider()).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
 }
