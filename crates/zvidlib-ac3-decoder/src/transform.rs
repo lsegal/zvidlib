@@ -49,40 +49,97 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// Cosine kernel of the half IMDCT of `n` coefficients: `n` rows of `n`.
-struct Kernel {
+/// The half IMDCT of `n` coefficients through an `n / 2`-point complex FFT.
+///
+/// Its output is the middle `n` samples of the `2n`-sample IMDCT
+/// `y[m] = -sum(X[k] * cos(pi / n * (m + 1/2 + n/2) * (k + 1/2)))`, the
+/// sign that makes the windowed overlap come out with the encoder's
+/// polarity. Those samples are the DCT-IV of the coefficients in reverse
+/// order, and the DCT-IV is computed from an FFT of half its length with
+/// pre- and post-twiddles.
+struct HalfImdct {
     n: usize,
-    cosines: Vec<f32>,
+    /// `exp(-i * pi * (j + 1/4) / n)`, applied before the FFT.
+    pre: Vec<(f32, f32)>,
+    /// `exp(-i * pi * j / n)`, applied after it.
+    post: Vec<(f32, f32)>,
+    /// FFT twiddles `exp(-i * 2pi * j / (n / 2))` for half the FFT length.
+    roots: Vec<(f32, f32)>,
+    bit_reverse: Vec<usize>,
 }
 
-impl Kernel {
+impl HalfImdct {
     fn new(n: usize) -> Self {
-        let mut cosines = Vec::with_capacity(n * n);
-        for output in 0..n {
-            let t = (output + n / 2) as f64 + 0.5 + n as f64 / 2.0;
-            for k in 0..n {
-                cosines.push((PI / n as f64 * t * (k as f64 + 0.5)).cos() as f32);
+        let fft_len = n / 2;
+        let unit = |angle: f64| (angle.cos() as f32, angle.sin() as f32);
+        let bits = fft_len.trailing_zeros();
+        Self {
+            n,
+            pre: (0..fft_len)
+                .map(|j| unit(-PI * (j as f64 + 0.25) / n as f64))
+                .collect(),
+            post: (0..fft_len).map(|j| unit(-PI * j as f64 / n as f64)).collect(),
+            roots: (0..fft_len / 2)
+                .map(|j| unit(-2.0 * PI * j as f64 / fft_len as f64))
+                .collect(),
+            bit_reverse: (0..fft_len)
+                .map(|i| i.reverse_bits() >> (usize::BITS - bits))
+                .collect(),
+        }
+    }
+
+    /// Writes the half IMDCT of `input` (`n` coefficients) to `output` (`n`
+    /// samples).
+    fn transform(&self, input: &[f32], output: &mut [f32]) {
+        let n = self.n;
+        let fft_len = n / 2;
+        let mut z = [(0.0_f32, 0.0_f32); 128];
+        let z = &mut z[..fft_len];
+
+        // Pair even coefficients with mirrored odd ones, twiddle, and store
+        // in bit-reversed order.
+        for j in 0..fft_len {
+            let (re, im) = (input[2 * j], input[n - 1 - 2 * j]);
+            let (c, s) = self.pre[j];
+            z[self.bit_reverse[j]] = (re * c - im * s, re * s + im * c);
+        }
+
+        let mut size = 2;
+        while size <= fft_len {
+            let half = size / 2;
+            let stride = fft_len / size;
+            for block in (0..fft_len).step_by(size) {
+                for j in 0..half {
+                    let (wr, wi) = self.roots[j * stride];
+                    let (br, bi) = z[block + j + half];
+                    let t = (br * wr - bi * wi, br * wi + bi * wr);
+                    let a = z[block + j];
+                    z[block + j] = (a.0 + t.0, a.1 + t.1);
+                    z[block + j + half] = (a.0 - t.0, a.1 - t.1);
+                }
             }
+            size *= 2;
         }
-        Self { n, cosines }
-    }
 
-    /// The middle `n` samples of the `2n`-sample IMDCT of `input`.
-    fn half_imdct(&self, input: &[f32], output: &mut [f32]) {
-        for (row, sample) in self.cosines.chunks_exact(self.n).zip(output.iter_mut()) {
-            *sample = row.iter().zip(input).map(|(c, x)| c * x).sum();
+        // The DCT-IV's even outputs are the real parts and its odd outputs,
+        // from the top, the negated imaginary parts; the half IMDCT is the
+        // DCT-IV reversed.
+        for (k, &(re, im)) in z.iter().enumerate() {
+            let (c, s) = self.post[k];
+            output[n - 1 - 2 * k] = re * c - im * s;
+            output[2 * k] = -(re * s + im * c);
         }
     }
 }
 
-fn long_kernel() -> &'static Kernel {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    KERNEL.get_or_init(|| Kernel::new(256))
+fn long_transform() -> &'static HalfImdct {
+    static TRANSFORM: OnceLock<HalfImdct> = OnceLock::new();
+    TRANSFORM.get_or_init(|| HalfImdct::new(256))
 }
 
-fn short_kernel() -> &'static Kernel {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    KERNEL.get_or_init(|| Kernel::new(128))
+fn short_transform() -> &'static HalfImdct {
+    static TRANSFORM: OnceLock<HalfImdct> = OnceLock::new();
+    TRANSFORM.get_or_init(|| HalfImdct::new(128))
 }
 
 /// One channel's inverse transform state: the windowed tail of the previous
@@ -111,11 +168,11 @@ impl ChannelTransform {
                 even[i] = coefficients[2 * i];
                 odd[i] = coefficients[2 * i + 1];
             }
-            short_kernel().half_imdct(&even, &mut half[..128]);
+            short_transform().transform(&even, &mut half[..128]);
             self.overlap(&half[..128], output);
-            short_kernel().half_imdct(&odd, &mut self.delay);
+            short_transform().transform(&odd, &mut self.delay);
         } else {
-            long_kernel().half_imdct(coefficients, &mut half);
+            long_transform().transform(coefficients, &mut half);
             self.overlap(&half[..128], output);
             self.delay.copy_from_slice(&half[128..]);
         }
@@ -132,6 +189,46 @@ impl ChannelTransform {
             let falling = window[255 - i];
             output[i] = previous * falling - current * rising;
             output[255 - i] = previous * rising + current * falling;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The middle `n` samples of the `2n`-sample IMDCT, summed directly.
+    fn direct_half_imdct(input: &[f32]) -> Vec<f32> {
+        let n = input.len();
+        (0..n)
+            .map(|output| {
+                let t = (output + n / 2) as f64 + 0.5 + n as f64 / 2.0;
+                -input
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &x)| f64::from(x) * (PI / n as f64 * t * (k as f64 + 0.5)).cos())
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fast_half_imdct_matches_the_direct_sum() {
+        for n in [128, 256] {
+            let transform = HalfImdct::new(n);
+            let mut seed = 0x1234_5678_u32;
+            let input: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+                })
+                .collect();
+            let mut fast = vec![0.0; n];
+            transform.transform(&input, &mut fast);
+            let direct = direct_half_imdct(&input);
+            for (index, (a, b)) in fast.iter().zip(&direct).enumerate() {
+                assert!((a - b).abs() < 1e-3, "n={n} sample {index}: fast {a} direct {b}");
+            }
         }
     }
 }
