@@ -16,8 +16,8 @@ use std::task::{Context, Poll, Waker};
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AudioSampleReader, CancellationToken, Codec, Limits, NativeAacDecoder, SampleRange,
-    TrackKind, WebmDemuxer, WebmDemuxerOptions,
+    AudioSampleReader, CancellationToken, Codec, Limits, NativeAacDecoder, SampleRange, TrackKind,
+    WebmDemuxer, WebmDemuxerOptions,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -71,7 +71,11 @@ const FIXTURES: [Fixture; 4] = [
 ];
 
 /// An exact-range reader over `bytes`' first audio track, MP4 or Matroska.
-fn open_reader(name: &str, bytes: &[u8], format: (u8, u32, u16)) -> AudioSampleReader<NativeAacDecoder> {
+fn open_reader(
+    name: &str,
+    bytes: &[u8],
+    format: (u8, u32, u16),
+) -> AudioSampleReader<NativeAacDecoder> {
     let limits = Limits::default();
     let source = MemorySource::new(bytes.to_vec());
     let (track, timing) =
@@ -79,7 +83,11 @@ fn open_reader(name: &str, bytes: &[u8], format: (u8, u32, u16)) -> AudioSampleR
     assert_eq!(track.codec, Codec::Aac, "{name}");
     let config = track.aac_config().unwrap();
     assert_eq!(
-        (config.audio_object_type, config.sample_rate, config.channels),
+        (
+            config.audio_object_type,
+            config.sample_rate,
+            config.channels
+        ),
         format,
         "{name}"
     );

@@ -1342,7 +1342,9 @@ impl AacTrackFormat<'_> {
             _ => return Err(malformed(format!("{codec_id} track has no CodecPrivate"))),
         };
         let esds = crate::esds::esds_box(&asc);
-        let entry_rate = output_sampling_frequency.or(sampling_frequency).unwrap_or(0);
+        let entry_rate = output_sampling_frequency
+            .or(sampling_frequency)
+            .unwrap_or(0);
         // Without Channels, the configuration's own count stands.
         let channels = match channels {
             Some(channels) => channels,
@@ -2161,7 +2163,11 @@ mod tests {
             assert_eq!(&track.decoder_config[4..8], b"esds");
             let config = track.aac_config().unwrap();
             assert_eq!(
-                (config.audio_object_type, config.sample_rate, config.channels),
+                (
+                    config.audio_object_type,
+                    config.sample_rate,
+                    config.channels
+                ),
                 (object_type, rate, channels),
                 "{codec_id}"
             );
