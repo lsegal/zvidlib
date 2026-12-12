@@ -1397,6 +1397,7 @@ mod tests {
                 samples,
                 vorbis_packet_heads: Vec::new(),
                 flac_block_sizes: Vec::new(),
+                alac_frame_lengths: Vec::new(),
                 mp3_info_frame: None,
                 mpeg_audio_layer: None,
             }

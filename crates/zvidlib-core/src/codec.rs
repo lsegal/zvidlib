@@ -199,6 +199,8 @@ pub enum CodecProfile {
     Vorbis,
     /// FLAC has a single profile.
     Flac,
+    /// ALAC has a single profile.
+    Alac,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.

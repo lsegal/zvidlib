@@ -7,6 +7,7 @@
 //! on `zvidlib` rather than on this crate directly.
 
 mod aac_config;
+pub mod alac;
 pub mod codec_config;
 pub mod conformance;
 pub mod container;
@@ -41,6 +42,10 @@ use zvidlib_vorbis_syntax as vorbis;
 #[allow(unused_imports)]
 use zvidlib_vorbis_syntax::*;
 
+pub use alac::{
+    ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,
+    alac_frame_length,
+};
 pub use codec_config::{DerivedCodecString, derive_codec_string};
 pub use conformance::{
     ExpectedVideoFrame, FrameDigest, VideoDecoderConformanceReport, VideoDecoderConformanceVector,
