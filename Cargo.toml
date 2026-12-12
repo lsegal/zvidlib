@@ -256,7 +256,7 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac", "mp3", "alac"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac", "mp3", "ac3", "alac"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
 h264 = ["h264-decoder", "h264-encoder"]
@@ -271,6 +271,8 @@ aac = ["aac-decoder", "aac-encoder"]
 flac = ["flac-decoder", "flac-encoder"]
 # MP3 is decode-only, so its shorthand is its decoder.
 mp3 = ["mp3-decoder"]
+# AC-3 and E-AC-3 are decode-only, so their shorthand is the decoder.
+ac3 = ["ac3-decoder"]
 # ALAC is decode-only, so its shorthand is its decoder.
 alac = ["alac-decoder"]
 # The native codecs, one feature per codec and direction. Each is additive and
@@ -312,6 +314,9 @@ aac-encoder = ["dep:zvidlib-aac-encoder"]
 # MPEG audio (MP3, and Layers I and II) decodes through Symphonia's pure-Rust
 # decoder on every target, the browser's WebCodecs decoder aside (#771).
 mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
+# AC-3 and E-AC-3 decode through AudioToolbox on macOS, with the bindings the
+# AAC encoder and decoder share; other targets report them unsupported.
+ac3-decoder = ["dep:zvidlib-aac-encoder"]
 # Apple Lossless decodes through a pure-Rust decoder derived from Symphonia's
 # on every target, the browser's WebCodecs decoder aside (#800).
 alac-decoder = ["dep:symphonia-core"]

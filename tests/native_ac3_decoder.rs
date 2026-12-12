@@ -1,0 +1,366 @@
+//! `NativeAc3Decoder` on AC-3 and E-AC-3 against FFmpeg's decode (#808).
+//!
+//! Each fixture from #806, MP4 and Matroska, is read through the exact-range
+//! reader and held to FFmpeg's decode of three windows of its presentation,
+//! recorded in `tests/fixtures/codec/ac3_reference.bin` by
+//! `tools/ac3_reference/make_reference.py`. The decoders are not bit-exact
+//! with each other, so the PCM is compared by signal-to-noise ratio, and each
+//! window must match the reference clearly better than it does one frame early
+//! or late, which pins the decoder delay, the channel order and the edit-list
+//! trim to the frame.
+//!
+//! AudioToolbox decodes AC-3 only on macOS; elsewhere creating the decoder
+//! reports `Unsupported`.
+
+#![cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+// Most of the harness compares PCM, which only macOS decodes.
+#![cfg_attr(not(target_os = "macos"), allow(unused_imports, dead_code))]
+
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+use zvidlib::io::MemorySource;
+use zvidlib::{
+    AC3_PREROLL_PACKETS, AudioPacketProvider, AudioSampleReader, AudioTrackTiming,
+    CancellationToken, Codec, Limits, Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder,
+    PlaybackAudioSource, SampleRange, Track, TrackKind, TrackSampleLoader, WebmDemuxer,
+    WebmDemuxerOptions,
+};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// Frames in each reference window.
+const WINDOW: u64 = 256;
+
+#[cfg(target_os = "macos")]
+/// The signal-to-noise ratio, in dB, a window must reach against FFmpeg's.
+/// AudioToolbox agrees with FFmpeg to about 80 dB on every fixture.
+const MIN_SNR_DB: f32 = 60.0;
+
+#[cfg(target_os = "macos")]
+/// How much better, in dB, a window must match FFmpeg's than it does one frame
+/// early or late.
+const MIN_ALIGNMENT_MARGIN_DB: f32 = 20.0;
+
+struct Fixture {
+    name: &'static str,
+    bytes: &'static [u8],
+    codec: Codec,
+    sample_rate: u32,
+    channels: u16,
+    presentation_length: u64,
+}
+
+macro_rules! fixture {
+    ($name:literal, $codec:expr, $sample_rate:literal, $channels:literal) => {
+        Fixture {
+            name: $name,
+            bytes: include_bytes!(concat!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/",
+                $name
+            )),
+            codec: $codec,
+            sample_rate: $sample_rate,
+            channels: $channels,
+            presentation_length: if $sample_rate == 44_100 {
+                22_050
+            } else {
+                24_000
+            },
+        }
+    };
+}
+
+/// In the order `tools/ac3_reference/make_reference.py` lists them.
+fn fixtures() -> [Fixture; 6] {
+    [
+        fixture!("ac3_stereo_48k.mp4", Codec::Ac3, 48_000, 2),
+        fixture!("ac3_stereo_48k.mkv", Codec::Ac3, 48_000, 2),
+        fixture!("ac3_5.1_44k.mp4", Codec::Ac3, 44_100, 6),
+        fixture!("ac3_5.1_44k.mkv", Codec::Ac3, 44_100, 6),
+        fixture!("eac3_5.1_48k.mp4", Codec::Eac3, 48_000, 6),
+        fixture!("eac3_5.1_48k.mkv", Codec::Eac3, 48_000, 6),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn window_starts(length: u64) -> [u64; 3] {
+    [512, length / 2 + 333, length - WINDOW]
+}
+
+#[cfg(target_os = "macos")]
+/// FFmpeg's windows for every fixture, in [`fixtures`] order and each
+/// fixture's windows in [`window_starts`] order.
+fn reference_windows() -> Vec<Vec<f32>> {
+    let bytes = include_bytes!("fixtures/codec/ac3_reference.bin");
+    let mut samples = bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()));
+    let mut windows = Vec::new();
+    for fixture in fixtures() {
+        for _ in 0..3 {
+            let length = WINDOW as usize * usize::from(fixture.channels);
+            windows.push(samples.by_ref().take(length).collect());
+        }
+    }
+    assert_eq!(samples.next(), None, "the reference holds only the windows");
+    windows
+}
+
+/// Opens the audio track of an MP4 or, by its `.mkv` name, a Matroska file.
+fn open(fixture: &Fixture) -> (Track, AudioTrackTiming) {
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    if fixture.name.ends_with(".mkv") {
+        let demuxer = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
+        let track = demuxer
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .cloned()
+            .expect("an audio track");
+        let timing = demuxer.audio_timing(track.id).unwrap();
+        (track, timing)
+    } else {
+        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let track = movie
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .cloned()
+            .expect("an audio track");
+        let timing = track.audio_timing(movie.movie_timescale).unwrap();
+        (track, timing)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
+    let limits = Limits::default();
+    let (track, _) = open(fixture);
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
+    reader_from(fixture, Box::new(packets))
+}
+
+#[cfg(target_os = "macos")]
+fn reader_from(
+    fixture: &Fixture,
+    packets: Box<dyn AudioPacketProvider>,
+) -> AudioSampleReader<NativeAc3Decoder> {
+    let limits = Limits::default();
+    let (track, timing) = open(fixture);
+    assert_eq!(track.codec, fixture.codec, "{}", fixture.name);
+    let decoder = NativeAc3Decoder::for_track(&track, limits).unwrap();
+    assert_eq!(
+        (decoder.sample_rate(), decoder.channels()),
+        (fixture.sample_rate, fixture.channels),
+        "{}",
+        fixture.name
+    );
+    AudioSampleReader::from_provider(
+        decoder,
+        packets,
+        fixture.sample_rate,
+        fixture.channels,
+        timing,
+        AC3_PREROLL_PACKETS,
+        limits,
+    )
+    .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn snr_db(decoded: &[f32], reference: &[f32]) -> f32 {
+    let signal: f32 = reference.iter().map(|sample| sample * sample).sum();
+    let noise: f32 = decoded
+        .iter()
+        .zip(reference)
+        .map(|(decoded, reference)| (decoded - reference) * (decoded - reference))
+        .sum();
+    10.0 * (signal / noise.max(f32::MIN_POSITIVE)).log10()
+}
+
+#[cfg(target_os = "macos")]
+/// Holds `decoded` to [`MIN_SNR_DB`] against `reference`, and to agreeing with
+/// it [`MIN_ALIGNMENT_MARGIN_DB`] better than either neighboring alignment.
+fn assert_matches_reference(
+    fixture: &Fixture,
+    what: &str,
+    start: u64,
+    decoded: &[f32],
+    reference: &[f32],
+) {
+    let name = fixture.name;
+    assert_eq!(decoded.len(), reference.len(), "{name} {what} at {start}");
+    let step = usize::from(fixture.channels);
+    let aligned = snr_db(decoded, reference);
+    let early = snr_db(&decoded[step..], &reference[..reference.len() - step]);
+    let late = snr_db(&decoded[..decoded.len() - step], &reference[step..]);
+    println!(
+        "{name} {what} at {start}: {aligned:.1} dB aligned, {early:.1} dB a frame early, \
+         {late:.1} dB a frame late"
+    );
+    assert!(
+        aligned >= MIN_SNR_DB && aligned - early.max(late) >= MIN_ALIGNMENT_MARGIN_DB,
+        "{name} {what} at {start} is {aligned:.1} dB from FFmpeg's decode ({early:.1} dB a \
+         frame early, {late:.1} dB a frame late)"
+    );
+}
+
+/// The issue's acceptance check: every fixture decodes, read in order, at its
+/// own rate and channel count, in WAVE channel order, matching FFmpeg's
+/// decode of the same presentation.
+#[cfg(target_os = "macos")]
+#[test]
+fn ac3_read_in_order_matches_ffmpeg() {
+    let reference = reference_windows();
+    for (index, fixture) in fixtures().iter().enumerate() {
+        let mut reader = open_reader(fixture);
+        let length = fixture.presentation_length;
+        assert_eq!(reader.presentation_length(), length, "{}", fixture.name);
+        let whole = reader
+            .read(
+                SampleRange::new(0, length).unwrap(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(whole.channels, fixture.channels, "{}", fixture.name);
+        let channels = usize::from(fixture.channels);
+        for (window, start) in window_starts(length).into_iter().enumerate() {
+            let first = start as usize * channels;
+            let decoded = &whole.samples[first..first + WINDOW as usize * channels];
+            assert_matches_reference(
+                fixture,
+                "in order",
+                start,
+                decoded,
+                &reference[index * 3 + window],
+            );
+        }
+    }
+}
+
+/// A read that starts mid-stream decodes its preroll packet first, and so
+/// matches an in-order decode as closely: an AC-3 frame depends only on the
+/// one before it. The windows are read out of order, each from wherever the
+/// last read left the decoder.
+#[cfg(target_os = "macos")]
+#[test]
+fn ac3_random_access_matches_ffmpeg() {
+    let reference = reference_windows();
+    for (index, fixture) in fixtures().iter().enumerate() {
+        let mut reader = open_reader(fixture);
+        let starts = window_starts(fixture.presentation_length);
+        for window in [1, 2, 0, 1] {
+            let start = starts[window];
+            let decoded = reader
+                .read(
+                    SampleRange::new(start, start + WINDOW).unwrap(),
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert_matches_reference(
+                fixture,
+                "random access",
+                start,
+                &decoded.samples,
+                &reference[index * 3 + window],
+            );
+        }
+    }
+}
+
+/// Without AudioToolbox, creating the decoder reports `Unsupported` rather
+/// than decoding wrongly.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ac3_decoder_is_unsupported_without_audiotoolbox() {
+    for fixture in fixtures() {
+        let (track, _) = open(&fixture);
+        let Err(error) = NativeAc3Decoder::for_track(&track, Limits::default()) else {
+            panic!("{}: an AC-3 decoder without AudioToolbox", fixture.name);
+        };
+        assert_eq!(
+            error.kind(),
+            zvidlib::ErrorKind::Unsupported,
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+/// The on-demand packet provider indexes every packet at the first packet's
+/// length, the intervals the eager read gives, and a reader over
+/// it decodes the same PCM as FFmpeg.
+#[test]
+fn ac3_on_demand_provider_matches_the_eager_packets() {
+    #[cfg(target_os = "macos")]
+    let reference = reference_windows();
+    for (index, fixture) in fixtures().iter().enumerate() {
+        let (track, _) = open(fixture);
+        let source = MemorySource::new(fixture.bytes.to_vec());
+        let eager = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+        let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
+        let prefetched = block_on(loader.ac3_packet_provider()).unwrap();
+        assert_eq!(prefetched.len(), eager.len(), "{}", fixture.name);
+        for (packet_index, packet) in eager.iter().enumerate() {
+            assert_eq!(
+                prefetched.decoded_range(packet_index),
+                packet.decoded_range,
+                "{}",
+                fixture.name
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            block_on(loader.load(0..prefetched.len(), 0)).unwrap();
+            let mut reader = reader_from(fixture, Box::new(prefetched));
+            let start = window_starts(fixture.presentation_length)[1];
+            let decoded = reader
+                .read(
+                    SampleRange::new(start, start + WINDOW).unwrap(),
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert_matches_reference(
+                fixture,
+                "on demand",
+                start,
+                &decoded.samples,
+                &reference[index * 3 + 1],
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = index;
+    }
+}
+
+/// A packet whose sync frames decode to a different length than its indexed
+/// interval is refused, not played out of time.
+#[cfg(target_os = "macos")]
+#[test]
+fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
+    let fixture = &fixtures()[0];
+    let (track, _) = open(fixture);
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let mut packets =
+        block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+    let mut decoder = NativeAc3Decoder::for_track(&track, Limits::default()).unwrap();
+    let packet = &mut packets[3];
+    packet.decoded_range =
+        SampleRange::new(packet.decoded_range.start, packet.decoded_range.end - 256).unwrap();
+    let Err(error) = zvidlib::AudioDecoder::decode(&mut decoder, packet, &CancellationToken::new())
+    else {
+        panic!("a mismatched interval decoded");
+    };
+    assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
+}

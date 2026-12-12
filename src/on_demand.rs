@@ -63,10 +63,8 @@ pub(crate) const INDEX_CACHE_BYTES: u64 = 64 * 1024;
 /// second covers the decoder's own start-up.
 pub(crate) const AAC_PREROLL_PACKETS: usize = 2;
 
-/// How many AC-3 or E-AC-3 packets a read decodes ahead of the first it
-/// needs. Each audio block's transform overlaps the one before it, across
-/// sync frames too, so the packet before the read's first completes it.
-pub(crate) const AC3_PREROLL_PACKETS: usize = 1;
+// How many AC-3 or E-AC-3 packets a read decodes ahead of the first it needs.
+pub(crate) use crate::ac3::AC3_PREROLL_PACKETS;
 
 /// `video` decoded on the crate's own decoder from samples a fresh
 /// [`TrackSampleLoader`] of `budget_bytes` loads on demand from `source`.
