@@ -6,6 +6,9 @@ All notable changes to zvidlib will be documented in this file.
 
 - AV1 now decodes in hardware: `native_av1_video_decoder_factory` selects NVDEC on 64-bit Windows and Linux (Ampere and later), Media Foundation on Windows adapters with the D3D11 AV1 decoder and the AV1 Video Extension, and VideoToolbox on Macs whose media engine decodes AV1 (M3 and later), for 8- and 10-bit 4:2:0 Main-profile tracks. Frames match the pure-Rust decoder's, `Yuv420p10` output included. `Prefer` falls back to the pure-Rust decoder on hosts without one, and `Require` now reports `HardwareUnavailable` only there; monochrome tracks stay in software (issue #798).
 
+## 0.5.961 - 2026-12-12
+- Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
+
 ## 0.5.960 - 2026-12-12
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
