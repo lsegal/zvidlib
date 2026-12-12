@@ -298,8 +298,8 @@ fn ac3_decoder_is_unsupported_without_audiotoolbox() {
     }
 }
 
-/// The on-demand packet provider indexes every packet at one AC-3 frame
-/// without reading it, the intervals the eager read gives, and a reader over
+/// The on-demand packet provider indexes every packet at the first packet's
+/// length, the intervals the eager read gives, and a reader over
 /// it decodes the same PCM as FFmpeg.
 #[test]
 fn ac3_on_demand_provider_matches_the_eager_packets() {
@@ -310,7 +310,7 @@ fn ac3_on_demand_provider_matches_the_eager_packets() {
         let source = MemorySource::new(fixture.bytes.to_vec());
         let eager = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
         let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
-        let prefetched = loader.ac3_packet_provider().unwrap();
+        let prefetched = block_on(loader.ac3_packet_provider()).unwrap();
         assert_eq!(prefetched.len(), eager.len(), "{}", fixture.name);
         for (packet_index, packet) in eager.iter().enumerate() {
             assert_eq!(
