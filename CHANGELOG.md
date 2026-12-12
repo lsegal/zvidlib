@@ -4,7 +4,10 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
-- AC-3 (Dolby Digital) tracks now decode on every target, Linux included, with zvidlib's own pure-Rust A/52 decoder behind the new `ac3-decoder` feature (in `all`, and its `ac3` shorthand): mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in the L, R, C, LFE, surround channel order other decoders use. `AudioSampleReader`, on-demand playback and browser playback (when WebCodecs lacks an AC-3 decoder) use `NativeAc3Decoder`, and its output matches FFmpeg's to within float rounding wherever a decode starts. E-AC-3 tracks still report `Unsupported` (issue #809).
+- AC-3 (Dolby Digital) tracks now decode on every target, Linux included, with zvidlib's own pure-Rust A/52 decoder behind the new `ac3-decoder` feature (in `all`, and its `ac3` shorthand): mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in the L, R, C, LFE, surround channel order other decoders use. `AudioSampleReader`, on-demand playback and browser playback (when WebCodecs lacks an AC-3 decoder) use `NativeAc3Decoder`, and its output matches FFmpeg's to within float rounding wherever a decode starts. E-AC-3 has no software decoder yet, so it still decodes only through WebCodecs in the browser (issue #809).
+
+## 0.5.961 - 2026-12-12
+- Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
 
 ## 0.5.960 - 2026-12-12
 
