@@ -94,7 +94,8 @@ def legacy_track_entry(data, start, end):
             continue
         payload = data[payload_start:payload_end]
         if element == CODEC_ID:
-            assert payload == b"A_AAC", payload
+            if payload != b"A_AAC":
+                raise ValueError(f"expected an A_AAC track, found {payload!r}")
             payload = b"A_AAC/MPEG4/LC"
         output += element_bytes(element, payload)
     return output

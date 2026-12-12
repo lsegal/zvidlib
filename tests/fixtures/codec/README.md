@@ -95,7 +95,10 @@ four with FFmpeg, whose docstring has the details:
   `CodecDelay` and `DiscardPadding`, under a 64x48 H.264 Constrained Baseline
   video track, with `Cues`.
 - `aac_he_v1_stereo_44k.mkv` and `aac_he_v2_44k.mkv`: the HE-AAC v1 and v2
-  fixtures as `A_AAC`.
+  fixtures as `A_AAC`. `aac_he_v2_44k.m4a` has no edit list, so zvidlib
+  presents its whole decode, but FFmpeg reads AudioToolbox's own gapless
+  metadata and writes its 4224 frames of priming and 1714 of padding as
+  `CodecDelay` and `DiscardPadding`; the test offsets the MP4 by them.
 - `aac_lc_legacy_48k.mkv`: `aac_lc_mono_48k.m4a`'s track as a legacy
   `A_AAC/MPEG4/LC` track with no `CodecPrivate`, rewritten from FFmpeg's
   `A_AAC` remux, which FFmpeg cannot write itself.
