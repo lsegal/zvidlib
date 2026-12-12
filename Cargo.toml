@@ -218,6 +218,11 @@ path = "tests/on_demand_cued_webm.rs"
 required-features = ["vp8-decoder", "vp8-encoder", "opus-decoder", "opus-encoder"]
 
 [[test]]
+name = "pcm"
+path = "tests/pcm.rs"
+required-features = ["pcm-decoder", "pcm-encoder"]
+
+[[test]]
 name = "native_mp3_decoder"
 path = "tests/native_mp3_decoder.rs"
 required-features = ["mp3-decoder"]
