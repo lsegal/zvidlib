@@ -207,11 +207,7 @@ pub(crate) fn decode_frame(
             for (scaled, &value) in coefficients.iter_mut().zip(&block.coefficients[channel]) {
                 *scaled = value * gain;
             }
-            state.transforms[decoded].block(
-                &coefficients,
-                block.short_block[channel],
-                &mut pcm,
-            );
+            state.transforms[decoded].block(&coefficients, block.short_block[channel], &mut pcm);
             let base = index * BLOCK_SAMPLES * channels + out_channel;
             for (i, &sample) in pcm.iter().enumerate() {
                 output[base + i * channels] = sample;
@@ -230,18 +226,18 @@ fn decode_block(
     let full_bandwidth = block.full_bandwidth;
     let first = index == 0;
 
-    for channel in 1..=full_bandwidth {
-        block.short_block[channel] = bits.flag()?;
+    for short in &mut block.short_block[1..=full_bandwidth] {
+        *short = bits.flag()?;
     }
-    for channel in 1..=full_bandwidth {
-        block.dither[channel] = bits.flag()?;
+    for dither in &mut block.dither[1..=full_bandwidth] {
+        *dither = bits.flag()?;
     }
     let programs = if block.acmod == 0 { 2 } else { 1 };
-    for program in 0..programs {
+    for gain in &mut block.dynamic_range[..programs] {
         if bits.flag()? {
-            block.dynamic_range[program] = dynamic_range(bits.read(8)? as u8);
+            *gain = dynamic_range(bits.read(8)? as u8);
         } else if first {
-            block.dynamic_range[program] = 1.0;
+            *gain = 1.0;
         }
     }
 
@@ -270,7 +266,11 @@ fn decode_block(
 
     let first_channel = usize::from(!block.coupling);
     for channel in first_channel..=block.last_channel {
-        let width = if Some(channel) == block.lfe_channel { 1 } else { 2 };
+        let width = if Some(channel) == block.lfe_channel {
+            1
+        } else {
+            2
+        };
         block.exponent_strategy[channel] = bits.read(width)? as u8;
         if first && block.exponent_strategy[channel] == REUSE {
             return Err(codec("AC-3 block 0 reuses exponents"));
@@ -307,7 +307,13 @@ fn decode_block(
         let absolute = bits.read(4)? as i32;
         let exponents = &mut block.exponents[channel];
         if channel == COUPLING {
-            decode_exponents(bits, strategy, groups, absolute << 1, &mut exponents[start..])?;
+            decode_exponents(
+                bits,
+                strategy,
+                groups,
+                absolute << 1,
+                &mut exponents[start..],
+            )?;
         } else {
             exponents[0] = absolute as i8;
             decode_exponents(bits, strategy, groups, absolute, &mut exponents[1..])?;
@@ -348,14 +354,15 @@ fn decode_block(
     }
 
     if bits.flag()? {
-        for channel in first_channel..=full_bandwidth {
-            block.delta[channel].mode = bits.read(2)? as u8;
-            if block.delta[channel].mode == 3 {
-                return Err(codec("AC-3 block uses the reserved delta bit allocation mode"));
+        for delta in &mut block.delta[first_channel..=full_bandwidth] {
+            delta.mode = bits.read(2)? as u8;
+            if delta.mode == 3 {
+                return Err(codec(
+                    "AC-3 block uses the reserved delta bit allocation mode",
+                ));
             }
         }
-        for channel in first_channel..=full_bandwidth {
-            let delta = &mut block.delta[channel];
+        for delta in &mut block.delta[first_channel..=full_bandwidth] {
             if delta.mode == 1 {
                 delta.segments = bits.read(3)? as usize + 1;
                 for segment in 0..delta.segments {
@@ -444,7 +451,11 @@ fn coupling_strategy(block: &mut BlockState, bits: &mut BitReader<'_>) -> Result
     Ok(())
 }
 
-fn coupling_coordinates(block: &mut BlockState, bits: &mut BitReader<'_>, first: bool) -> Result<()> {
+fn coupling_coordinates(
+    block: &mut BlockState,
+    bits: &mut BitReader<'_>,
+    first: bool,
+) -> Result<()> {
     let mut any = false;
     for channel in 1..=block.full_bandwidth {
         if !block.in_coupling[channel] {
@@ -619,8 +630,7 @@ fn uncouple(block: &mut BlockState) {
             if !block.in_coupling[channel] {
                 continue;
             }
-            let coordinate =
-                block.coupling_coordinates[channel][band] as f32 * (1.0 / 8_388_608.0);
+            let coordinate = block.coupling_coordinates[channel][band] as f32 * (1.0 / 8_388_608.0);
             let undither = !block.dither[channel];
             for i in bin..band_end {
                 let value = if undither && block.bap[COUPLING][i] == 0 {

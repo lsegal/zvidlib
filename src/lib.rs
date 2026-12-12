@@ -143,6 +143,12 @@ pub use wasm_api::*;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub use web_playback::WasmOnDemandPlayback;
 
+#[cfg(feature = "ac3-decoder")]
+#[doc(no_inline)]
+pub use ac3::{
+    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, Ac3FrameHeader, NativeAc3Decoder,
+    parse_ac3_frame_header,
+};
 #[doc(no_inline)]
 pub use api::{Capability, Error, ErrorKind, Limits, Result, Support, TransferMode};
 #[doc(no_inline)]
@@ -221,12 +227,6 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
-#[cfg(feature = "ac3-decoder")]
-#[doc(no_inline)]
-pub use ac3::{
-    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, Ac3FrameHeader, NativeAc3Decoder,
-    parse_ac3_frame_header,
-};
 #[cfg(feature = "flac-decoder")]
 #[doc(no_inline)]
 pub use flac::NativeFlacDecoder;

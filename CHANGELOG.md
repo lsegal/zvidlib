@@ -6,6 +6,8 @@ All notable changes to zvidlib will be documented in this file.
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
 
+- AC-3 (Dolby Digital) tracks now decode on every target, Linux included, with zvidlib's own pure-Rust A/52 decoder behind the new `ac3-decoder` feature (in `all`, and its `ac3` shorthand): mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in the L, R, C, LFE, surround channel order other decoders use. `AudioSampleReader`, on-demand playback and browser playback (when WebCodecs lacks an AC-3 decoder) use `NativeAc3Decoder`, and its output matches FFmpeg's to within float rounding wherever a decode starts. E-AC-3 tracks still report `Unsupported` (issue #809).
+
 ## 0.5.959 - 2026-12-11
 
 ## 0.5.958 - 2026-12-11

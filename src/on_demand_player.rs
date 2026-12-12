@@ -783,7 +783,10 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
         #[cfg(feature = "ac3-decoder")]
         crate::Codec::Ac3 => {
             let channels = track.ac3_config()?.channels();
-            Ok((Box::new(crate::ac3::track_decoder(track, limits)?), channels))
+            Ok((
+                Box::new(crate::ac3::track_decoder(track, limits)?),
+                channels,
+            ))
         }
         _ => {
             let _ = limits;

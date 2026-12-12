@@ -63,14 +63,18 @@ struct Fixture {
 const FIXTURES: [Fixture; 4] = [
     Fixture {
         name: "ac3_stereo_48k.mp4",
-        bytes: include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4"),
+        bytes: include_bytes!(
+            "../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4"
+        ),
         sample_rate: 48_000,
         channels: 2,
         presentation_length: 24_000,
     },
     Fixture {
         name: "ac3_stereo_48k.mkv",
-        bytes: include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mkv"),
+        bytes: include_bytes!(
+            "../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mkv"
+        ),
         sample_rate: 48_000,
         channels: 2,
         presentation_length: 24_000,

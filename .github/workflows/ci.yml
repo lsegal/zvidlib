@@ -186,6 +186,7 @@ jobs:
               - 'tests/**'
               - 'benches/**'
               - 'examples/**'
+              - 'crates/zvidlib-ac3-decoder/**'
               - 'crates/zvidlib-aac-encoder/**'
               - 'crates/zvidlib-av1/**'
               - 'crates/zvidlib-av1-decoder/**'
@@ -359,6 +360,9 @@ jobs:
               - 'crates/zvidlib-vorbis-syntax/**'
               - 'crates/zvidlib-vp9-syntax/**'
               - 'examples/media/**'
+            zvidlib-ac3-decoder:
+              - 'crates/zvidlib-ac3-decoder/**'
+              - 'crates/zvidlib-core/**'
             zvidlib-flac-decoder:
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-decoder/**'
@@ -454,6 +458,7 @@ jobs:
           WORKSPACE: |
             zvidlib
             zvidlib-aac-encoder
+            zvidlib-ac3-decoder
             zvidlib-av1
             zvidlib-av1-decoder
             zvidlib-av1-encoder
@@ -1256,6 +1261,7 @@ jobs:
           }
           targets zvidlib
           targets zvidlib-aac-encoder
+          targets zvidlib-ac3-decoder
           targets zvidlib-av1
           targets zvidlib-av1-decoder
           targets zvidlib-av1-encoder

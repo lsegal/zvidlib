@@ -236,8 +236,7 @@ fn ac3_frame_headers_describe_their_streams() {
         (44_100, 4, 4, true, 192_000),
         (48_000, 6, 7, true, 384_000),
     ];
-    for (fixture, (sample_rate, channels, acmod, lfe, bit_rate)) in FIXTURES.iter().zip(expected)
-    {
+    for (fixture, (sample_rate, channels, acmod, lfe, bit_rate)) in FIXTURES.iter().zip(expected) {
         let header = parse_ac3_frame_header(fixture.bytes).expect("header");
         assert_eq!(header.sample_rate, sample_rate, "{}", fixture.name);
         assert_eq!(header.channels, channels, "{}", fixture.name);

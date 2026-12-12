@@ -78,7 +78,9 @@ impl HalfImdct {
             pre: (0..fft_len)
                 .map(|j| unit(-PI * (j as f64 + 0.25) / n as f64))
                 .collect(),
-            post: (0..fft_len).map(|j| unit(-PI * j as f64 / n as f64)).collect(),
+            post: (0..fft_len)
+                .map(|j| unit(-PI * j as f64 / n as f64))
+                .collect(),
             roots: (0..fft_len / 2)
                 .map(|j| unit(-2.0 * PI * j as f64 / fft_len as f64))
                 .collect(),
@@ -227,7 +229,10 @@ mod tests {
             transform.transform(&input, &mut fast);
             let direct = direct_half_imdct(&input);
             for (index, (a, b)) in fast.iter().zip(&direct).enumerate() {
-                assert!((a - b).abs() < 1e-3, "n={n} sample {index}: fast {a} direct {b}");
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "n={n} sample {index}: fast {a} direct {b}"
+                );
             }
         }
     }
