@@ -5,6 +5,8 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Uncompressed PCM audio now opens, decodes and encodes as the new `Codec::Pcm`: MP4 `ipcm`/`fpcm` sample entries (with `pcmC`), the QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` sound descriptions, and Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE` tracks read into a `PcmConfig`, with QuickTime's one-sample-per-frame tables regrouped into packets of at most 4,096 frames. `NativePcmDecoder` decodes 8-, 16-, 24- and 32-bit integer and 32- and 64-bit float PCM of one to eight channels sample-exactly, natively and in the browser, and `native_pcm_audio_encoder_factory` encodes little-endian integer or float PCM that `Mp4Muxer` writes as `ipcm`/`fpcm` and `WebmMuxer` as Matroska `A_PCM/*`; the browser export takes `audioCodec = "pcm"` for MP4 outputs. They are behind the new `pcm-decoder` and `pcm-encoder` features (`pcm`, part of `all`) (issue #799).
 
+## 0.5.965 - 2026-12-12
+
 - AC-3 and E-AC-3 tracks decode on macOS through AudioToolbox with the new `ac3-decoder` feature (in `ac3` and the default `all`): `NativeAc3Decoder` decodes at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order, sample-aligned with FFmpeg's decode, and `OnDemandPlayer` plays these tracks. Other targets still report `Unsupported` when decoding (issue #808).
 
 ## 0.5.964 - 2026-12-12
@@ -14,6 +16,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.962 - 2026-12-12
 
 - Matroska `A_AAC` audio tracks, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` IDs with or without `/SBR`, are read as AAC-LC or HE-AAC instead of being skipped, natively, in on-demand playback and in the `web` build. Their `CodecDelay` and `DiscardPadding` trim them as an MP4 edit list does, and `Track::aac_frame_length` gives each block's decoded length (#797).
+- In the `web` build with the `aac-decoder` feature, AAC-LC and HE-AAC v1 and v2 tracks from MP4 and Matroska decode through zvidlib's pure-Rust AAC decoder when the browser's WebCodecs `AudioDecoder` rejects them, in `AudioStream` reads and on-demand playback, instead of failing with `UNSUPPORTED`. The software decode presents the same samples as the native decoder (issue #820).
 - AV1 now decodes in hardware: `native_av1_video_decoder_factory` selects NVDEC on 64-bit Windows and Linux (Ampere and later), Media Foundation on Windows adapters with the D3D11 AV1 decoder and the AV1 Video Extension, and VideoToolbox on Macs whose media engine decodes AV1 (M3 and later), for 8- and 10-bit 4:2:0 Main-profile tracks. Frames match the pure-Rust decoder's, `Yuv420p10` output included. `Prefer` falls back to the pure-Rust decoder on hosts without one, and `Require` now reports `HardwareUnavailable` only there; monochrome tracks stay in software (issue #798).
 
 ## 0.5.961 - 2026-12-12

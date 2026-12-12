@@ -9,7 +9,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.964"
+version = "0.5.965"
 license = "MIT"
 edition = "2024"
 rust-version = "1.85"
@@ -18,35 +18,35 @@ keywords = ["video", "audio", "webassembly", "webgl", "mp4"]
 categories = ["multimedia", "wasm"]
 
 [workspace.dependencies]
-zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.964" }
-zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.964" }
-zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.964" }
-zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.964" }
-zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.964" }
-zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.964", default-features = false }
-zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.964" }
-zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.964" }
-zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.964" }
-zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.964" }
-zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.964", default-features = false }
-zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.964", default-features = false }
-zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.964", default-features = false }
-zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.964" }
-zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.964", default-features = false }
-zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.964" }
-zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.964", default-features = false }
-zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.964", default-features = false }
-zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.964" }
-zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.964" }
-zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.964" }
-zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.964" }
-zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.964" }
-zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.964" }
-zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.964" }
-zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.964" }
-zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.964" }
-zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.964" }
-zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.964" }
+zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.965" }
+zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.965" }
+zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.965" }
+zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.965" }
+zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.965" }
+zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.965", default-features = false }
+zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.965" }
+zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.965" }
+zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.965" }
+zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.965" }
+zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.965", default-features = false }
+zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.965", default-features = false }
+zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.965", default-features = false }
+zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.965" }
+zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.965", default-features = false }
+zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.965" }
+zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.965", default-features = false }
+zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.965", default-features = false }
+zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.965" }
+zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.965" }
+zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.965" }
+zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.965" }
+zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.965" }
+zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.965" }
+zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.965" }
+zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.965" }
+zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.965" }
+zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.965" }
+zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.965" }
 
 criterion = { version = "0.7", features = ["html_reports"] }
 opus-pure = "0.2.2"
@@ -301,7 +301,8 @@ flac-decoder = ["dep:zvidlib-flac-decoder"]
 flac-encoder = ["dep:zvidlib-flac-encoder"]
 # AAC decodes through the platform's decoder (AudioToolbox on macOS, Media
 # Foundation on Windows), whose bindings it shares with the AAC encoder, and
-# through Symphonia's on Linux and the other native targets.
+# through Symphonia's and rusty_aac's on Linux, the other native targets and,
+# when WebCodecs cannot decode a track, the browser build.
 aac-decoder = [
     "dep:zvidlib-aac-encoder",
     "dep:symphonia-codec-aac",
@@ -456,17 +457,18 @@ winit = "0.30.13"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.15.3"
 
-# Native AAC decoding where the operating system has no AAC decoder of its own:
-# macOS decodes through AudioToolbox and Windows through Media Foundation, so
-# only Linux and the other native targets carry Symphonia's (issue #561).
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "macos", windows)))'.dependencies]
+# AAC decoding where the operating system has no AAC decoder of its own: macOS
+# decodes through AudioToolbox and Windows through Media Foundation, so only
+# Linux, the other native targets and the browser build, as the fallback for an
+# AAC track WebCodecs cannot decode, carry Symphonia's (issues #561 and #820).
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 symphonia-codec-aac = { version = "0.5.5", optional = true }
 symphonia-core = { workspace = true, optional = true }
 
 # HE-AAC decoding everywhere but macOS, whose AudioToolbox decodes it: Symphonia
 # has no SBR or parametric stereo, and Media Foundation's decoder cannot be
 # driven one access unit at a time (issue #702). Its SIMD kernels are left out.
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "macos")))'.dependencies]
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 rusty_aac = { version = "2.3.0", default-features = false, optional = true }
 
 # The AAC decoder's Media Foundation backend.

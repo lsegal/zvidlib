@@ -1,6 +1,6 @@
-//! Symphonia AAC-LC backend for [`super::he_aac::Decoder`], on the native
-//! targets whose operating system has no AAC decoder of its own: everything
-//! but macOS and Windows.
+//! Symphonia AAC-LC backend for [`super::he_aac::Decoder`], on the targets
+//! whose operating system has no AAC decoder of its own: everything but macOS
+//! and Windows, the browser build included.
 
 use symphonia_codec_aac::AacDecoder as SymphoniaAacDecoder;
 use symphonia_core::audio::{Channels, SampleBuffer};

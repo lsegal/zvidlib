@@ -49,8 +49,8 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 | Codec | Decode (native) | Encode (native) | Decode (browser) | Encode (browser) |
 | --- | --- | --- | --- | --- |
-| **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS), zvidlib's own pure-Rust encoder (Linux and other targets, mono through 5.1) | WebCodecs | WebCodecs |
-| **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) | None |
+| **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS), zvidlib's own pure-Rust encoder (Linux and other targets, mono through 5.1) | WebCodecs, falling back to Symphonia in pure Rust (mono or stereo) | WebCodecs |
+| **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`), falling back to `rusty_aac` in pure Rust (mono or stereo) | None |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
@@ -226,7 +226,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC audio decodes through WebCodecs, and Opus, Vorbis, FLAC and MP3 audio through WebCodecs or zvidlib's software decoders, and PCM audio through zvidlib's software decoder. AC-3 and E-AC-3 audio decode through WebCodecs (`ac-3`, `ec-3`) where the browser supports them; elsewhere opening a video with such audio reports `UNSUPPORTED`, since the browser build has no software decoder for them yet. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
+Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC, Opus, Vorbis, FLAC and MP3 audio decode through WebCodecs or zvidlib's software decoders, and PCM audio through zvidlib's software decoder. AC-3 and E-AC-3 audio decode through WebCodecs (`ac-3`, `ec-3`) where the browser supports them; elsewhere opening a video with such audio reports `UNSUPPORTED`, since the browser build has no software decoder for them yet. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
 
 Record a canvas to WebM (or `"mp4"`) with synchronized Opus audio:
 
@@ -399,8 +399,8 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   interleaved), as the hardware backends return them; they are not
   deinterlaced.
 - The AAC decoder runs AAC-LC on the operating system's decoder on macOS and
-  Windows and on Symphonia's elsewhere, and HE-AAC on AudioToolbox on macOS
-  and `rusty_aac`'s elsewhere. The AAC-LC encoder runs on the operating
+  Windows and on Symphonia's elsewhere, the browser build included, and
+  HE-AAC on AudioToolbox on macOS and `rusty_aac`'s elsewhere. The AAC-LC encoder runs on the operating
   system's encoder on macOS and Windows and on zvidlib's own pure-Rust
   encoder elsewhere.
 - In a `web` build, a codec whose feature is off has no software fallback
