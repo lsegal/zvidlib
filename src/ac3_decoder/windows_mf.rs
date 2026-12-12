@@ -14,7 +14,8 @@ use std::ptr;
 
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSDDPlusDecMFT, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFAudioFormat_PCM,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
@@ -130,11 +131,22 @@ impl Decoder {
                     error,
                 )
             })?;
-            let (output, output_format) =
-                pcm_output_type(&transform, name, sample_rate, output_channels)?;
-            transform.SetOutputType(0, &output, 0).map_err(|error| {
-                unsupported_error(&format!("the {name} decoder MFT cannot output PCM"), error)
-            })?;
+            let output_format =
+                match pcm_output_type(&transform, name, sample_rate, output_channels) {
+                    Ok((output, format)) => {
+                        transform.SetOutputType(0, &output, 0).map_err(|error| {
+                            unsupported_error(
+                                &format!("the {name} decoder MFT cannot output PCM"),
+                                error,
+                            )
+                        })?;
+                        format
+                    }
+                    // Some decoders take a complete PCM type they did not
+                    // list.
+                    Err(error) => set_built_output_type(&transform, sample_rate, output_channels)
+                        .ok_or(error)?,
+                };
             let info = transform.GetOutputStreamInfo(0).map_err(|error| {
                 windows_error(
                     &format!("the {name} decoder MFT has no output stream"),
@@ -343,14 +355,23 @@ fn pcm_output_type(
         let Ok(media_type) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
             break;
         };
-        let (subtype, rate, count, bits) = unsafe {
+        let (subtype, rate, count, bits, block) = unsafe {
             (
                 media_type.GetGUID(&MF_MT_SUBTYPE).ok(),
                 media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok(),
                 media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok(),
                 media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).ok(),
+                media_type.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT).ok(),
             )
         };
+        // A type that names no sample size still has a block alignment: one
+        // sample of every channel.
+        let bits = bits.or_else(|| {
+            let count = count.filter(|&count| count > 0)?;
+            block
+                .filter(|block| block % count == 0)
+                .map(|block| block / count * 8)
+        });
         let format = match (subtype, bits) {
             (Some(subtype), Some(32) | None) if subtype == MFAudioFormat_Float => {
                 Some(PcmFormat::Float)
@@ -364,7 +385,10 @@ fn pcm_output_type(
             "{} Hz x {} {}",
             rate.unwrap_or(0),
             count.unwrap_or(0),
-            format.map_or_else(|| "other".to_owned(), |format| format!("{format:?}")),
+            format.map_or_else(
+                || format!("{subtype:?} at {bits:?} bits"),
+                |format| format!("{format:?}")
+            ),
         ));
         let Some(format) = format else { continue };
         if rate == Some(sample_rate)
@@ -386,6 +410,41 @@ fn pcm_output_type(
             ),
         )
     })
+}
+
+/// Sets the first of 16-bit integer and float PCM at `sample_rate` and
+/// `channels`, built here rather than offered, that the MFT accepts.
+fn set_built_output_type(
+    transform: &IMFTransform,
+    sample_rate: u32,
+    channels: u16,
+) -> Option<PcmFormat> {
+    [
+        (MFAudioFormat_PCM, PcmFormat::Int16),
+        (MFAudioFormat_Float, PcmFormat::Float),
+    ]
+    .into_iter()
+    .find(|&(subtype, format)| unsafe {
+        let Ok(media_type) = MFCreateMediaType() else {
+            return false;
+        };
+        let bytes = format.bytes() as u32;
+        let block = u32::from(channels) * bytes;
+        media_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .and_then(|()| media_type.SetGUID(&MF_MT_SUBTYPE, &subtype))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels)))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bytes * 8))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block))
+            .and_then(|()| {
+                media_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, block * sample_rate)
+            })
+            .and_then(|()| media_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1))
+            .and_then(|()| transform.SetOutputType(0, &media_type, 0))
+            .is_ok()
+    })
+    .map(|(_, format)| format)
 }
 
 fn unsupported_error(context: &str, error: windows::core::Error) -> Error {
