@@ -2860,6 +2860,83 @@ mod tests {
         }
     }
 
+    /// Issue #818: #806's AC-3 and E-AC-3 MP4 and Matroska fixtures play on
+    /// demand. Where the browser's `WebCodecs` decodes them, reads over a
+    /// suspending source within a small budget are the samples an eager
+    /// `WebAudioDecodeSession` decode gives. Where it does not, opening
+    /// reports `Unsupported`, since the browser build has no software AC-3
+    /// decoder to fall back to.
+    #[wasm_bindgen_test(async)]
+    async fn ac3_audio_plays_on_demand_through_webcodecs_or_reports_unsupported() {
+        use crate::web_audio_decoder::tests::{AC3_FIXTURES, Ac3Fixture, browser_decodes};
+        for Ac3Fixture {
+            name,
+            bytes,
+            sample_rate,
+            length,
+            ..
+        } in AC3_FIXTURES
+        {
+            let limits = Limits::default();
+            let source = MemorySource::new(bytes.to_vec());
+            let (track, timing) = crate::container::open_audio_track(&source, 0, &limits)
+                .await
+                .unwrap();
+            assert!(matches!(track.codec, Codec::Ac3 | Codec::Eac3), "{name}");
+            let config = WebAudioDecoderConfig::for_track(&track).unwrap();
+            let budget = 16 * 1024;
+            let opened = BrowserAudioSource::open(
+                track,
+                AudioIndex::Whole(timing),
+                RangeSource::open(make_suspending_reader(bytes))
+                    .await
+                    .unwrap(),
+                budget,
+                limits,
+            )
+            .await;
+            if !browser_decodes(&config).await {
+                let error = opened.err().unwrap_or_else(|| panic!("{name} opened"));
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
+                continue;
+            }
+            let mut audio = opened.unwrap();
+            assert!(!audio.is_software(), "{name}");
+            assert_eq!(audio.presentation_length(), length, "{name}");
+            assert_eq!(audio.sample_rate(), sample_rate, "{name}");
+            let mut eager = WebAudioDecodeSession::open(bytes, 0, &limits)
+                .await
+                .unwrap();
+            assert_eq!(eager.presentation_length(), length, "{name}");
+            let cancellation = CancellationToken::new();
+            for wanted in [
+                SampleRange::new(0, 4_096).unwrap(),
+                SampleRange::new(length / 3, length / 3 + 1_000).unwrap(),
+                SampleRange::new(length - 777, length).unwrap(),
+                SampleRange::new(length / 2, length / 2 + 1).unwrap(),
+            ] {
+                audio.reset().unwrap();
+                audio.prefetch(wanted).await.unwrap();
+                let got = audio.read(wanted, &cancellation).unwrap().samples;
+                let expected = eager
+                    .get_range(wanted, &cancellation)
+                    .await
+                    .unwrap()
+                    .samples;
+                assert_eq!(got.len(), expected.len(), "{name}");
+                let largest = largest_difference(&got, &expected);
+                assert!(
+                    largest < 1e-3,
+                    "{name} [{}, {}) differs by {largest}",
+                    wanted.start,
+                    wanted.end
+                );
+                assert!(audio.packets.loader().resident_bytes() <= budget, "{name}");
+            }
+            assert!(!audio.is_software(), "{name}");
+        }
+    }
+
     /// Whether this browser decodes stereo 48 kHz Vorbis through `WebCodecs`.
     async fn browser_decodes_vorbis() -> bool {
         let bytes = vorbis_webm().await;

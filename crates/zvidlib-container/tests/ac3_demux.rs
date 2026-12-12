@@ -214,8 +214,7 @@ fn cued_matroska_dolby_tracks_carry_their_first_frames_configuration() {
 fn prefetched_dolby_packets_match_the_eager_intervals() {
     for fixture in fixtures() {
         let (source, track) = open(&fixture);
-        let eager =
-            block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+        let eager = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
         let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
         let packets = block_on(loader.ac3_packet_provider()).unwrap();
         assert_eq!(packets.len(), eager.len(), "{}", fixture.name);
