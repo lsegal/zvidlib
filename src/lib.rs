@@ -107,6 +107,9 @@ mod h264_encoder;
 #[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
 mod avc_level;
 
+#[cfg(feature = "aac-decoder")]
+mod aac_decoder;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
@@ -345,6 +348,8 @@ pub use webm_demux::{
     probe_webm,
 };
 
+#[cfg(feature = "aac-decoder")]
+pub use aac_decoder::NativeAacDecoder;
 #[cfg(all(feature = "aac-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
 pub use aac_encoder::{aac_audio_encoder_factory, native_aac_audio_encoder_factory};
@@ -355,8 +360,6 @@ pub use av1_decoder::native_av1_video_decoder_factory;
 pub use h264_encoder::native_h264_video_encoder_factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_audio::DefaultAudioOutput;
-#[cfg(all(feature = "aac-decoder", not(target_arch = "wasm32")))]
-pub use native_audio::NativeAacDecoder;
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[doc(no_inline)]
 pub use on_demand_player::{
