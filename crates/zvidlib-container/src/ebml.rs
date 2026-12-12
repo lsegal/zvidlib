@@ -48,6 +48,7 @@ pub(crate) const TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
 pub(crate) const PRIMARIES: u32 = 0x55BB;
 pub(crate) const AUDIO: u32 = 0xE1;
 pub(crate) const SAMPLING_FREQUENCY: u32 = 0xB5;
+pub(crate) const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
 pub(crate) const CHANNELS: u32 = 0x9F;
 pub(crate) const CODEC_DELAY: u32 = 0x56AA;
 pub(crate) const SEEK_PRE_ROLL: u32 = 0x56BB;

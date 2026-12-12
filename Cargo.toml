@@ -168,6 +168,11 @@ path = "tests/native_he_aac_decoder.rs"
 required-features = ["aac-decoder"]
 
 [[test]]
+name = "matroska_aac"
+path = "tests/matroska_aac.rs"
+required-features = ["aac-decoder"]
+
+[[test]]
 name = "on_demand_audio_packet_provider"
 path = "tests/on_demand_audio_packet_provider.rs"
 required-features = ["aac-decoder"]
