@@ -260,6 +260,7 @@ impl WebmDemuxer {
             if !declares_trim {
                 track.mp3_info_frame = track.read_mp3_info_frame(source).await?;
             }
+            track.derive_ac3_config(source, &options.limits).await?;
         }
         Ok(demuxer)
     }
@@ -1089,6 +1090,10 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
         // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
             Codec::Mp3 => mp3_track_format(&codec_id, sampling_frequency, channels)?,
+            // A Dolby track's configuration is read from its first sync
+            // frames once its blocks are indexed; until then the Audio
+            // element describes it.
+            Codec::Ac3 | Codec::Eac3 => ac3_track_format(&codec_id, sampling_frequency, channels)?,
             Codec::Opus => {
                 let private = codec_private
                     .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
@@ -1239,7 +1244,9 @@ fn video_codec(codec_id: &str) -> Option<Codec> {
 /// wrapped in the `alac` box an MP4 ALAC track carries, which
 /// [`Track::alac_config`] reads; a Vorbis track's is its `CodecPrivate` as
 /// stored, which [`Track::vorbis_config`] reads. MPEG audio of every layer
-/// is [`Codec::Mp3`], which [`mpeg_audio_layer`] tells apart.
+/// is [`Codec::Mp3`], which [`mpeg_audio_layer`] tells apart. An AC-3 or
+/// E-AC-3 track's is the `dac3` or `dec3` box its first sync frames describe,
+/// which [`Track::ac3_config`] and [`Track::eac3_config`] read.
 fn audio_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "A_OPUS" => Some(Codec::Opus),
@@ -1247,6 +1254,8 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
         "A_FLAC" => Some(Codec::Flac),
         "A_ALAC" => Some(Codec::Alac),
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Some(Codec::Mp3),
+        "A_AC3" => Some(Codec::Ac3),
+        "A_EAC3" => Some(Codec::Eac3),
         _ => None,
     }
 }
@@ -1286,6 +1295,26 @@ fn mp3_track_format(
             )));
         }
     };
+    Ok((Vec::new(), channels, sample_rate))
+}
+
+/// The channels and sample rate of an `A_AC3` or `A_EAC3` track's `Audio`
+/// element, which stand until its first sync frames are read, and an empty
+/// decoder configuration for them to fill. `Channels` defaults to one, as
+/// Matroska specifies.
+fn ac3_track_format(
+    codec_id: &str,
+    sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+) -> Result<(Vec<u8>, u16, u32)> {
+    let sample_rate = sampling_frequency
+        .filter(|rate| rate.is_finite() && *rate >= 1.0 && rate.fract() == 0.0)
+        .and_then(|rate| u32::try_from(rate as u64).ok())
+        .ok_or_else(|| malformed(format!("{codec_id} track has no valid SamplingFrequency")))?;
+    let channels = u16::try_from(channels.unwrap_or(1))
+        .ok()
+        .filter(|&channels| channels > 0)
+        .ok_or_else(|| malformed(format!("{codec_id} track has no valid Channels")))?;
     Ok((Vec::new(), channels, sample_rate))
 }
 
