@@ -279,7 +279,7 @@ fn ac3_tracks_play_on_demand() {
             .unwrap();
         let budget = largest * (AC3_PREROLL_PACKETS as u64 + 8);
         let loader = TrackSampleLoader::new(track.clone(), source, budget).unwrap();
-        let provider = loader.ac3_packet_provider().unwrap();
+        let provider = block_on(loader.ac3_packet_provider()).unwrap();
         loader
             .check_audio_budget(&provider, AC3_PREROLL_PACKETS)
             .unwrap();
