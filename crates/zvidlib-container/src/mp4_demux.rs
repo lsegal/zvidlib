@@ -779,7 +779,8 @@ fn parse_stsd(
     // A `dac3` or `dec3` box describes the stream; the sample entry's
     // channel count is fixed at 2 whatever the stream carries.
     if matches!(codec, Codec::Ac3 | Codec::Eac3)
-        && let Some((channels, sample_rate)) = crate::ac3::config_format(codec, &track.decoder_config)?
+        && let Some((channels, sample_rate)) =
+            crate::ac3::config_format(codec, &track.decoder_config)?
     {
         track.channels = Some(channels);
         track.sample_rate = Some(sample_rate);
@@ -2928,8 +2929,11 @@ mod tests {
         ];
         for (fixture, object_type, codec) in cases {
             let fixture_source = MemorySource::new(fixture.to_vec());
-            let movie =
-                block_on(Mp4Demuxer::open(&fixture_source, Mp4DemuxerOptions::default())).unwrap();
+            let movie = block_on(Mp4Demuxer::open(
+                &fixture_source,
+                Mp4DemuxerOptions::default(),
+            ))
+            .unwrap();
             let original = &movie.tracks[0];
             let rate = original.sample_rate.unwrap();
             let packets =

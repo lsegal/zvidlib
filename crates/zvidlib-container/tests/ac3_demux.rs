@@ -84,7 +84,11 @@ fn dolby_tracks_list_their_codec_channels_rate_and_packets() {
         assert_eq!(track.codec, fixture.codec, "{name}");
         assert_eq!(track.channels, Some(fixture.channels), "{name}");
         assert_eq!(track.sample_rate, Some(fixture.sample_rate), "{name}");
-        assert_eq!(track.audio_sample_rate().unwrap(), fixture.sample_rate, "{name}");
+        assert_eq!(
+            track.audio_sample_rate().unwrap(),
+            fixture.sample_rate,
+            "{name}"
+        );
         assert_eq!(track.samples.len(), fixture.packets, "{name}");
 
         let (channels, rate) = match fixture.codec {
@@ -92,7 +96,11 @@ fn dolby_tracks_list_their_codec_channels_rate_and_packets() {
                 let config = track.ac3_config().unwrap();
                 assert_eq!(
                     config.bit_rate(),
-                    if fixture.channels == 2 { 96_000 } else { 192_000 },
+                    if fixture.channels == 2 {
+                        96_000
+                    } else {
+                        192_000
+                    },
                     "{name}"
                 );
                 (config.channels(), config.sample_rate())
@@ -104,7 +112,11 @@ fn dolby_tracks_list_their_codec_channels_rate_and_packets() {
                 (config.channels(), config.sample_rate())
             }
         };
-        assert_eq!((channels, rate), (fixture.channels, fixture.sample_rate), "{name}");
+        assert_eq!(
+            (channels, rate),
+            (fixture.channels, fixture.sample_rate),
+            "{name}"
+        );
 
         // Every packet decodes to one 1536-sample frame.
         let packets =
@@ -135,7 +147,10 @@ fn matroska_configuration_matches_the_mp4_sample_entry() {
             _ => {
                 let (mp4, mkv) = (mp4.eac3_config().unwrap(), mkv.eac3_config().unwrap());
                 assert_eq!(mkv.substreams, mp4.substreams);
-                assert!(mkv.data_rate.abs_diff(mp4.data_rate) <= 8, "{mkv:?} {mp4:?}");
+                assert!(
+                    mkv.data_rate.abs_diff(mp4.data_rate) <= 8,
+                    "{mkv:?} {mp4:?}"
+                );
             }
         }
     }

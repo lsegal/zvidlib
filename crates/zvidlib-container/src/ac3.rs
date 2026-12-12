@@ -115,7 +115,9 @@ impl Ac3Config {
 
     fn validated(self) -> Result<Self> {
         if fscod_sample_rate(self.fscod).is_none() {
-            return Err(malformed("AC-3 configuration has a reserved sample rate code"));
+            return Err(malformed(
+                "AC-3 configuration has a reserved sample rate code",
+            ));
         }
         if usize::from(self.bit_rate_code) >= AC3_BIT_RATES.len() {
             return Err(malformed("AC-3 configuration has a reserved bit rate code"));
@@ -375,7 +377,9 @@ pub(crate) fn derive_config(codec: Codec, first_packet: &[u8]) -> Result<Vec<u8>
     match codec {
         Codec::Ac3 => Ok(Ac3Config::from_sync_frame(first_packet)?.to_dac3()),
         Codec::Eac3 => Ok(Eac3Config::from_frames(first_packet)?.to_dec3()),
-        _ => Err(unsupported("AC-3 configuration requires an AC-3 or E-AC-3 track")),
+        _ => Err(unsupported(
+            "AC-3 configuration requires an AC-3 or E-AC-3 track",
+        )),
     }
 }
 
@@ -437,7 +441,9 @@ fn sync_frame(bytes: &[u8]) -> Result<(SyncFrame, usize)> {
         return Ok((frame, words * 2));
     }
     if bsid > 16 {
-        return Err(unsupported(format!("AC-3 bitstream ID {bsid} is unsupported")));
+        return Err(unsupported(format!(
+            "AC-3 bitstream ID {bsid} is unsupported"
+        )));
     }
     let mut bits = BitReader::new(&bytes[2..]);
     let truncated = |_| malformed("E-AC-3 frame header is truncated");
@@ -615,7 +621,9 @@ mod tests {
 
     #[test]
     fn dec3_round_trips_and_counts_dependent_substream_channels() {
-        let dec3 = [0, 0, 0, 13, b'd', b'e', b'c', b'3', 0x06, 0x00, 0x20, 0x0f, 0x00];
+        let dec3 = [
+            0, 0, 0, 13, b'd', b'e', b'c', b'3', 0x06, 0x00, 0x20, 0x0f, 0x00,
+        ];
         let config = Eac3Config::from_dec3(&dec3).unwrap();
         assert_eq!(config.data_rate, 192);
         assert_eq!((config.sample_rate(), config.channels()), (48_000, 6));
@@ -626,7 +634,10 @@ mod tests {
         seven_one.substreams[0].num_dep_sub = 1;
         seven_one.substreams[0].chan_loc = 0b0_1000_0000;
         assert_eq!(seven_one.channels(), 8);
-        assert_eq!(Eac3Config::from_dec3(&seven_one.to_dec3()).unwrap(), seven_one);
+        assert_eq!(
+            Eac3Config::from_dec3(&seven_one.to_dec3()).unwrap(),
+            seven_one
+        );
     }
 
     #[test]
