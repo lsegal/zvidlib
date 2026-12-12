@@ -5,6 +5,7 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 
 - AC-3 and E-AC-3 tracks decode on macOS through AudioToolbox with the new `ac3-decoder` feature (in `ac3` and the default `all`): `NativeAc3Decoder` decodes at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order, sample-aligned with FFmpeg's decode, and `OnDemandPlayer` plays these tracks. Other targets still report `Unsupported` when decoding (issue #808).
+## 0.5.964 - 2026-12-12
 
 ## 0.5.963 - 2026-12-12
 
