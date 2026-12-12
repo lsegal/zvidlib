@@ -40,12 +40,7 @@ use web_sys::{
     AudioSampleFormat, EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType,
 };
 
-pub(crate) use crate::on_demand::AAC_PREROLL_PACKETS;
-
-/// How many AC-3 or E-AC-3 packets a read decodes ahead of the first it
-/// needs. Each audio block's transform overlaps the one before it, across
-/// sync frames too, so the packet before the read's first completes it.
-pub(crate) const AC3_PREROLL_PACKETS: usize = 1;
+pub(crate) use crate::on_demand::{AAC_PREROLL_PACKETS, AC3_PREROLL_PACKETS};
 
 /// The `WebCodecs` decoder configuration for an input audio track: its codec
 /// string, sample rate and channel count, and the `description` the codec
