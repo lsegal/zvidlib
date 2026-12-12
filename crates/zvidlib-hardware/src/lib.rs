@@ -66,6 +66,9 @@ pub mod readback;
 pub mod videotoolbox;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
+pub mod videotoolbox_av1;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
 pub mod videotoolbox_encoder;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]

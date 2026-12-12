@@ -119,6 +119,12 @@ impl Av1Stream {
         self.bit_depth
     }
 
+    /// Whether the track's configured sequence header declares full-range samples.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn configured_full_range(&self) -> bool {
+        self.configured_color.is_some_and(|color| color.full_range)
+    }
+
     /// Reads a temporal unit before it reaches the platform decoder. Returns the data to hand
     /// over, with the configured sequence header in front when the decoder has not seen one yet,
     /// and the color its frame is shown with.
@@ -303,8 +309,8 @@ fn unsupported(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Codec, CodecProfile, ColorRange, HardwarePreference, PixelFormat};
     use crate::VideoDimensions;
+    use crate::{Codec, CodecProfile, ColorRange, HardwarePreference, PixelFormat};
 
     /// A Main-profile sequence header OBU for a 16x16 stream, with a size field, at `bit_depth`
     /// and with the BT.709 matrix and full range when `bt709_full` is set.
@@ -431,7 +437,10 @@ mod tests {
         assert!(matches!(stream.prepare(&unit).unwrap().0, Cow::Borrowed(_)));
 
         stream.reset();
-        assert_eq!(stream.prepare(&unit).unwrap().0.len(), sequence.len() + unit.len());
+        assert_eq!(
+            stream.prepare(&unit).unwrap().0.len(),
+            sequence.len() + unit.len()
+        );
     }
 
     #[test]
@@ -479,7 +488,10 @@ mod tests {
             ErrorKind::MalformedMedia
         );
         assert_eq!(
-            stream.prepare(&[OBU_FRAME << 3 | 0b10, 9, 0]).unwrap_err().kind(),
+            stream
+                .prepare(&[OBU_FRAME << 3 | 0b10, 9, 0])
+                .unwrap_err()
+                .kind(),
             ErrorKind::MalformedMedia
         );
     }

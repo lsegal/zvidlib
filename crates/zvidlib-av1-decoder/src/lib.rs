@@ -1,5 +1,6 @@
-//! Native, dependency-free AV1 software decoding, registered as a
-//! [`VideoDecoderFactory`].
+//! Native AV1 decoding, registered as a [`VideoDecoderFactory`]: a
+//! dependency-free software decoder, and the platform's hardware decoder
+//! where the host has one.
 //!
 //! This wraps the crate's AV1 Main-profile decoder (`crate::av1_dec`), which
 //! implements the complete decoding process of the AV1 specification for
@@ -18,6 +19,11 @@
 //! carry neutral chroma, for which the matrix choice is a no-op on the
 //! resulting R=G=B luma value for every supported matrix except `Identity`, so
 //! they are converted with `Bt601` whatever they signal.
+//!
+//! The hardware backends decode 8- and 10-bit 4:2:0 Main-profile streams.
+//! Their pictures are cropped to the configured dimensions and converted by
+//! the same conversion as a software picture, with the color the stream's
+//! sequence header names.
 
 mod av1_dec;
 
@@ -40,8 +46,19 @@ use zvidlib_core::*;
 #[allow(unused_imports)]
 use zvidlib_container::*;
 
-/// Returns the dependency-free native AV1 Main-profile (8- and 10-bit 4:2:0
-/// and monochrome) software decoder backend.
+/// Returns the native AV1 Main-profile (8- and 10-bit 4:2:0 and monochrome)
+/// decoder backend.
+///
+/// `Prefer` and `Require` select a hardware decoder where the host has one
+/// that decodes the track's 8- or 10-bit 4:2:0 stream, as its `av1C` record
+/// describes it, at the configured size: NVIDIA NVDEC on 64-bit Windows and
+/// Linux (Ampere and later), then Media Foundation on Windows adapters that
+/// expose the D3D11 AV1 decoder profile with the AV1 Video Extension
+/// installed, and VideoToolbox on Macs whose media engine decodes AV1 (M3 and
+/// later). Monochrome streams are decoded in software. `Prefer` falls back to
+/// the dependency-free software decoder when no backend is available, and
+/// `Require` reports [`CodecSupport::HardwareUnavailable`]. `Avoid` always
+/// selects software.
 pub fn native_av1_video_decoder_factory() -> impl VideoDecoderFactory {
     Av1DecoderFactory
 }
@@ -57,6 +74,15 @@ impl VideoDecoderFactory for Av1DecoderFactory {
         }
         if let Err(error) = ParsedConfiguration::parse(configuration, &Limits::default()) {
             return invalid_configuration(error.message());
+        }
+        if configuration.hardware != HardwarePreference::Avoid && hardware_available(configuration)
+        {
+            return CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware,
+            };
+        }
+        if configuration.hardware == HardwarePreference::Require {
+            return CodecSupport::HardwareUnavailable;
         }
         CodecSupport::Supported {
             implementation: CodecImplementation::Software,
@@ -74,6 +100,23 @@ impl VideoDecoderFactory for Av1DecoderFactory {
         if limits.max_av1_blocks_per_frame == 0 {
             return Err(limit("AV1 reconstruction block limit must be nonzero"));
         }
+        if configuration.hardware != HardwarePreference::Avoid {
+            let hardware_errors = match create_hardware(configuration, limits) {
+                Ok(decoder) => return Ok(decoder),
+                Err(errors) => errors,
+            };
+            if configuration.hardware == HardwarePreference::Require {
+                let detail = if hardware_errors.is_empty() {
+                    "no accelerated backend exists for this target".to_owned()
+                } else {
+                    hardware_errors.join("; ")
+                };
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("hardware AV1 decoding is unavailable ({detail})"),
+                ));
+            }
+        }
         Ok(Box::new(Av1Decoder {
             configuration: configuration.clone(),
             limits: *limits,
@@ -89,9 +132,6 @@ impl Av1DecoderFactory {
         }
         if configuration.profile != CodecProfile::Av1Main {
             return CodecSupport::UnsupportedProfile;
-        }
-        if configuration.hardware == HardwarePreference::Require {
-            return CodecSupport::HardwareUnavailable;
         }
         if !matches!(
             configuration.output_format,
@@ -110,8 +150,141 @@ impl Av1DecoderFactory {
 const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     unsupported_codec: "native AV1 decoder requires AV1",
     unsupported_profile: "native AV1 decoder supports the Main profile",
-    hardware_unavailable: "native AV1 decoder is software-only",
+    hardware_unavailable: "native AV1 decoder does not support this configuration",
 };
+
+/// Whether a hardware backend this target builds decodes the track: its
+/// `av1C` record must name an 8- or 10-bit 4:2:0 Main-profile stream.
+fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {
+    #[cfg(all(
+        feature = "hardware",
+        any(
+            windows,
+            all(target_os = "linux", target_pointer_width = "64"),
+            target_os = "macos"
+        )
+    ))]
+    {
+        let Some(bit_depth) =
+            zvidlib_hardware::av1::configured_bit_depth(_configuration, &Limits::default())
+        else {
+            return false;
+        };
+        // The probes for the backends this target builds, in preference order.
+        let backends: &[fn(crate::VideoDimensions, u8) -> bool] = &[
+            #[cfg(all(any(windows, target_os = "linux"), target_pointer_width = "64"))]
+            zvidlib_hardware::nvdec::is_av1_available,
+            #[cfg(windows)]
+            zvidlib_hardware::windows_mf::is_av1_available,
+            #[cfg(target_os = "macos")]
+            zvidlib_hardware::videotoolbox_av1::is_av1_available,
+        ];
+        backends
+            .iter()
+            .any(|is_available| is_available(_configuration.coded_dimensions, bit_depth))
+    }
+    #[cfg(not(all(
+        feature = "hardware",
+        any(
+            windows,
+            all(target_os = "linux", target_pointer_width = "64"),
+            target_os = "macos"
+        )
+    )))]
+    false
+}
+
+/// Creates the first hardware decoder that accepts the configuration, in the
+/// order [`hardware_available`] checks them, or says why each refused it.
+fn create_hardware(
+    _configuration: &VideoDecoderConfig,
+    _limits: &Limits,
+) -> std::result::Result<Box<dyn VideoDecoder>, Vec<String>> {
+    #[cfg_attr(
+        not(all(
+            feature = "hardware",
+            any(
+                windows,
+                all(target_os = "linux", target_pointer_width = "64"),
+                target_os = "macos"
+            )
+        )),
+        allow(unused_mut)
+    )]
+    let mut errors = Vec::new();
+    #[cfg(all(
+        feature = "hardware",
+        any(windows, target_os = "linux"),
+        target_pointer_width = "64"
+    ))]
+    match zvidlib_hardware::nvdec::create_av1(_configuration, _limits, convert_hardware_picture) {
+        Ok(decoder) => return Ok(decoder),
+        Err(error) => errors.push(format!("NVDEC: {}", error.message())),
+    }
+    #[cfg(all(feature = "hardware", windows))]
+    match zvidlib_hardware::windows_mf::create_av1(
+        _configuration,
+        _limits,
+        convert_hardware_picture,
+    ) {
+        Ok(decoder) => return Ok(decoder),
+        Err(error) => errors.push(format!("Media Foundation: {}", error.message())),
+    }
+    #[cfg(all(feature = "hardware", target_os = "macos"))]
+    match zvidlib_hardware::videotoolbox_av1::create_av1(
+        _configuration,
+        _limits,
+        convert_hardware_picture,
+    ) {
+        Ok(decoder) => return Ok(decoder),
+        Err(error) => errors.push(format!("VideoToolbox: {}", error.message())),
+    }
+    Err(errors)
+}
+
+/// Converts a hardware backend's 4:2:0 picture exactly as a software picture
+/// of the same samples and color is converted.
+#[cfg(all(
+    feature = "hardware",
+    any(
+        windows,
+        all(target_os = "linux", target_pointer_width = "64"),
+        target_os = "macos"
+    )
+))]
+fn convert_hardware_picture(
+    picture: zvidlib_hardware::av1::Av1Picture,
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    let color = picture.color;
+    let samples = |plane: Vec<u8>| -> Vec<u16> {
+        if color.bit_depth > 8 {
+            plane
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect()
+        } else {
+            plane.into_iter().map(u16::from).collect()
+        }
+    };
+    let [y, u, v] = picture.planes;
+    let decoded = DecodedPicture {
+        width: picture.width,
+        height: picture.height,
+        planes: vec![samples(y), samples(u), samples(v)],
+        bit_depth: color.bit_depth,
+        monochrome: false,
+        subsampling_x: true,
+        subsampling_y: true,
+        full_range: color.full_range,
+        matrix_coefficients: color.matrix_coefficients,
+    };
+    match configuration.output_format {
+        PixelFormat::Yuv420p10 => picture_to_yuv420p10(&decoded, configuration, limits),
+        _ => picture_to_rgba(&decoded, configuration, limits),
+    }
+}
 
 fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
     CodecSupport::InvalidConfiguration {
