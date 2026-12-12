@@ -86,6 +86,20 @@ FFmpeg decodes every access unit in order with no trimming of its own, and the
 script applies each fixture's edit list. As above, FFmpeg is only the offline
 reference and is not a build, test, or runtime dependency.
 
+The Matroska AAC fixtures are the AAC tracks above copied packet for packet
+into Matroska, which `tests/matroska_aac.rs` holds sample for sample to the MP4
+tracks they came from (#797). `tools/aac_matroska/make_fixtures.py` writes all
+four with FFmpeg, whose docstring has the details:
+
+- `aac_lc_h264_48k.mkv`: `aac_lc_mono_48k.m4a`'s track as `A_AAC`, with
+  `CodecDelay` and `DiscardPadding`, under a 64x48 H.264 Constrained Baseline
+  video track, with `Cues`.
+- `aac_he_v1_stereo_44k.mkv` and `aac_he_v2_44k.mkv`: the HE-AAC v1 and v2
+  fixtures as `A_AAC`.
+- `aac_lc_legacy_48k.mkv`: `aac_lc_mono_48k.m4a`'s track as a legacy
+  `A_AAC/MPEG4/LC` track with no `CodecPrivate`, rewritten from FFmpeg's
+  `A_AAC` remux, which FFmpeg cannot write itself.
+
 The MP3 fixtures are what `tests/native_mp3_decoder.rs` holds
 `NativeMp3Decoder` to (#771), each a second long and made by FFmpeg's own
 muxers, so each carries the trims FFmpeg writes: an edit list in MP4 and
