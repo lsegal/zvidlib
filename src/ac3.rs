@@ -1,28 +1,35 @@
-//! AC-3 (Dolby Digital) audio: native, pure-Rust decoding.
+//! AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus): decoder
+//! configuration, packet timing and, with the `ac3-decoder` feature, native
+//! decoding.
 //!
-//! An AC-3 track's sync frames each carry 1536 samples per channel and
-//! describe their own sample rate and channel layout. [`NativeAc3Decoder`],
-//! built with the `ac3-decoder` feature, decodes them with zvidlib's own
-//! A/52 decoder on every target, `wasm32` included, so AC-3 plays where the
-//! platform has no Dolby decoder. Its output is never downmixed, and comes in
-//! the WAVE channel order: L, R, C, LFE, then the surround channels.
+//! [`NativeAc3Decoder`] decodes through the operating system's decoder where
+//! it has one: AudioToolbox on macOS. AC-3 decodes everywhere else, and on
+//! macOS wherever AudioToolbox refuses a stream, through
+//! [`SoftwareAc3Decoder`], zvidlib's own pure-Rust A/52 decoder. E-AC-3 has no
+//! software decoder, so off macOS creating an E-AC-3 decoder reports
+//! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
 //!
-//! E-AC-3 (Dolby Digital Plus) frames report
-//! [`crate::ErrorKind::Unsupported`].
+//! Decoded PCM is interleaved in WAVE channel order, as FFmpeg's decoder
+//! gives it: front left, right and center, LFE, then the surround channels.
 
-#[cfg(feature = "ac3-decoder")]
 #[doc(inline)]
-pub use zvidlib_ac3_decoder::{
-    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, Ac3FrameHeader, NativeAc3Decoder,
-    parse_ac3_frame_header,
+pub use zvidlib_container::ac3::{
+    AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples,
 };
 
-/// The decoder for an AC-3 `track`, sized from its `dac3` configuration.
+/// How many packets an AC-3 or E-AC-3 read decodes ahead of the first one it
+/// needs: one, whose last audio block the next packet's first overlaps.
+pub const AC3_PREROLL_PACKETS: usize = 1;
+
+#[cfg(all(feature = "ac3-decoder", target_os = "macos"))]
+mod audiotoolbox;
+#[cfg(all(feature = "ac3-decoder", any(target_os = "macos", test)))]
+mod channel_layout;
 #[cfg(feature = "ac3-decoder")]
-pub(crate) fn track_decoder(
-    track: &crate::Track,
-    limits: crate::Limits,
-) -> crate::Result<NativeAc3Decoder> {
-    let config = track.ac3_config()?;
-    NativeAc3Decoder::new(config.channels(), config.sample_rate(), limits)
-}
+mod native;
+
+#[cfg(feature = "ac3-decoder")]
+pub use native::NativeAc3Decoder;
+#[cfg(feature = "ac3-decoder")]
+#[doc(inline)]
+pub use zvidlib_ac3_decoder::SoftwareAc3Decoder;

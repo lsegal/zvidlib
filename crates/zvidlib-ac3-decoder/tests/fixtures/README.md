@@ -1,7 +1,7 @@
 # AC-3 decoder fixtures
 
 The raw `.ac3` streams and `ac3_reference.bin` are made, and their FFmpeg
-reference windows recorded, by `tools/ac3_reference/make_reference.py`; its
+reference windows recorded, by `tools/ac3_reference/make_software_reference.py`; its
 docstring lists the commands.
 
 `ac3_vp9_48k.{mp4,mkv}` are half a second of 64x64 lossless VP9 at 10 fps

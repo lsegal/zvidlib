@@ -8,8 +8,9 @@
 //! the packets it asks for is the browser's `WebCodecs` `AudioDecoder` when it
 //! supports the track, and the crate's own software decoder otherwise - the
 //! same arrangement [`crate::web_decoder`] has for video. Opus, Vorbis, FLAC and
-//! MP3 have software decoders on every target; AAC, AC-3 and E-AC-3 have none in
-//! the browser build, so such a track the browser cannot decode is
+//! MP3 have software decoders on every target, and AAC does with the
+//! `aac-decoder` feature; AC-3 and E-AC-3 have none in the browser build, nor
+//! does AAC without that feature, so such a track the browser cannot decode is
 //! unsupported: the input still opens and lists it, and its reads report
 //! [`ErrorKind::Unsupported`].
 //!
@@ -119,8 +120,7 @@ impl WebAudioDecoderConfig {
             // description: every sync frame describes itself. Channels and
             // sample rate come from the track's `dac3` or `dec3`, which the
             // demuxers derive from the first sync frames when the container
-            // stores none. Browsers without a Dolby AC-3 decoder fall back to
-            // the crate's own.
+            // stores none.
             Codec::Ac3 => {
                 let config = track.ac3_config()?;
                 Ok(Self {
@@ -235,16 +235,24 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "mp3-decoder"))]
             Codec::Mp3 => (None, track.mp3_preroll_packets()),
+            // AC-3 falls back to the crate's pure-Rust decoder; E-AC-3 has no
+            // software decoder, so it decodes only through WebCodecs.
             #[cfg(feature = "ac3-decoder")]
             Codec::Ac3 => (
-                Some(Box::new(crate::ac3::track_decoder(&track, *limits)?)),
+                Some(Box::new(crate::NativeAc3Decoder::for_track(
+                    &track, *limits,
+                )?)),
                 AC3_PREROLL_PACKETS,
             ),
-            #[cfg(not(feature = "ac3-decoder"))]
-            Codec::Ac3 => (None, AC3_PREROLL_PACKETS),
-            // The browser build has no E-AC-3 software decoder, so it decodes
-            // only through WebCodecs.
-            Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
+            Codec::Ac3 | Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
+            #[cfg(feature = "aac-decoder")]
+            Codec::Aac => (
+                Some(Box::new(crate::NativeAacDecoder::new(
+                    &track.aac_config()?,
+                    *limits,
+                )?)),
+                AAC_PREROLL_PACKETS,
+            ),
             _ => (None, AAC_PREROLL_PACKETS),
         };
 
@@ -794,6 +802,225 @@ pub(crate) mod tests {
                 assert!(
                     !session.is_software(),
                     "{name} fell back to software in Chromium"
+                );
+            }
+        }
+    }
+
+    /// An AAC fixture for the software fallback (#820): its presentation
+    /// length, its output channels, the native tests' reference file and the
+    /// offset of its windows there, and the signal-to-noise ratio those tests
+    /// hold the native decoder to.
+    struct AacFixture {
+        name: &'static str,
+        bytes: &'static [u8],
+        length: u64,
+        channels: usize,
+        reference: &'static [u8],
+        /// Samples in `reference` before this fixture's windows.
+        reference_offset: usize,
+        /// Where the three reference windows start.
+        window_starts: [u64; 3],
+        min_snr_db: f32,
+        /// Whether the track is HE-AAC, whose spectral band replication a
+        /// mid-stream read does not reproduce sample for sample.
+        sbr: bool,
+    }
+
+    /// Frames in each native reference window.
+    const AAC_WINDOW: u64 = 1024;
+
+    const AAC_LC_REFERENCE: &[u8] = include_bytes!("../tests/fixtures/codec/aac_reference.bin");
+    const AAC_HE_REFERENCE: &[u8] = include_bytes!("../tests/fixtures/codec/aac_he_reference.bin");
+
+    /// The AAC-LC windows in `aac_reference.bin` follow the bundled stereo
+    /// track's three.
+    const AAC_LC_MONO_OFFSET: usize = 3 * AAC_WINDOW as usize * 2;
+
+    const AAC_LC_LENGTH: u64 = 98_304;
+    const AAC_HE_V1_LENGTH: u64 = 93_939;
+
+    const AAC_FIXTURES: [AacFixture; 4] = [
+        AacFixture {
+            name: "aac_lc_mono_48k.m4a",
+            bytes: include_bytes!("../tests/fixtures/codec/aac_lc_mono_48k.m4a"),
+            length: AAC_LC_LENGTH,
+            channels: 1,
+            reference: AAC_LC_REFERENCE,
+            reference_offset: AAC_LC_MONO_OFFSET,
+            window_starts: [0, AAC_LC_LENGTH / 2 + 333, AAC_LC_LENGTH - AAC_WINDOW],
+            min_snr_db: 12.0,
+            sbr: false,
+        },
+        // The same track copied into Matroska, which presents the same PCM.
+        AacFixture {
+            name: "aac_lc_h264_48k.mkv",
+            bytes: include_bytes!("../tests/fixtures/codec/aac_lc_h264_48k.mkv"),
+            length: AAC_LC_LENGTH,
+            channels: 1,
+            reference: AAC_LC_REFERENCE,
+            reference_offset: AAC_LC_MONO_OFFSET,
+            window_starts: [0, AAC_LC_LENGTH / 2 + 333, AAC_LC_LENGTH - AAC_WINDOW],
+            min_snr_db: 12.0,
+            sbr: false,
+        },
+        AacFixture {
+            name: "aac_he_v1_stereo_44k.m4a",
+            bytes: include_bytes!("../tests/fixtures/codec/aac_he_v1_stereo_44k.m4a"),
+            length: AAC_HE_V1_LENGTH,
+            channels: 2,
+            reference: AAC_HE_REFERENCE,
+            reference_offset: 0,
+            window_starts: [
+                2048,
+                AAC_HE_V1_LENGTH / 2 + 333,
+                AAC_HE_V1_LENGTH - AAC_WINDOW,
+            ],
+            min_snr_db: 20.0,
+            sbr: true,
+        },
+        AacFixture {
+            name: "aac_he_v1_stereo_44k.mkv",
+            bytes: include_bytes!("../tests/fixtures/codec/aac_he_v1_stereo_44k.mkv"),
+            length: AAC_HE_V1_LENGTH,
+            channels: 2,
+            reference: AAC_HE_REFERENCE,
+            reference_offset: 0,
+            window_starts: [
+                2048,
+                AAC_HE_V1_LENGTH / 2 + 333,
+                AAC_HE_V1_LENGTH - AAC_WINDOW,
+            ],
+            min_snr_db: 20.0,
+            sbr: true,
+        },
+    ];
+
+    /// `reference`'s energy over that of its difference from `decoded`, in dB.
+    fn snr_db(decoded: &[f32], reference: &[f32]) -> f32 {
+        let signal: f32 = reference.iter().map(|sample| sample * sample).sum();
+        let noise: f32 = decoded
+            .iter()
+            .zip(reference)
+            .map(|(decoded, reference)| (decoded - reference) * (decoded - reference))
+            .sum();
+        10.0 * (signal / noise.max(f32::MIN_POSITIVE)).log10()
+    }
+
+    /// The mono sum of a 44.1 kHz interleaved stereo window, low-passed at
+    /// 4 kHz, under the HE-AAC fixtures' SBR crossover, with a 127-tap
+    /// Hamming-windowed sinc. Only the samples the filter sees whole are kept.
+    fn core_band(stereo: &[f32]) -> Vec<f32> {
+        const TAPS: usize = 127;
+        let mono: Vec<f32> = stereo
+            .chunks_exact(2)
+            .map(|frame| frame[0] + frame[1])
+            .collect();
+        let cutoff = 4_000.0 / 44_100.0;
+        let taps: Vec<f32> = (0..TAPS)
+            .map(|index| {
+                let n = index as f32 - (TAPS - 1) as f32 / 2.0;
+                let sinc = if n == 0.0 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * std::f32::consts::PI * cutoff * n).sin() / (std::f32::consts::PI * n)
+                };
+                let phase = 2.0 * std::f32::consts::PI * index as f32 / (TAPS - 1) as f32;
+                sinc * (0.54 - 0.46 * phase.cos())
+            })
+            .collect();
+        mono.windows(TAPS)
+            .map(|window| {
+                window
+                    .iter()
+                    .zip(&taps)
+                    .map(|(sample, tap)| sample * tap)
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// One channel's energy in an interleaved stereo window, in dB.
+    fn energy_db(stereo: &[f32], channel: usize) -> f32 {
+        let energy: f32 = stereo
+            .iter()
+            .skip(channel)
+            .step_by(2)
+            .map(|sample| sample * sample)
+            .sum();
+        10.0 * energy.max(f32::MIN_POSITIVE).log10()
+    }
+
+    /// AAC-LC and HE-AAC v1 from MP4 and Matroska decode through the software
+    /// AAC decoder when `WebCodecs` is not used (#820), presenting the native
+    /// decoder's length and, read in order from the start, its PCM: each
+    /// reference window to the native tests' signal-to-noise ratio, and at
+    /// least 5 dB closer aligned than a sample early or late. The browser's
+    /// own decoder, where it decodes the track, reads within the same bounds.
+    #[wasm_bindgen_test]
+    async fn aac_tracks_decode_through_the_software_fallback_as_natively() {
+        for fixture in &AAC_FIXTURES {
+            let name = fixture.name;
+            let mut software = WebAudioDecodeSession::open_with(
+                fixture.bytes,
+                0,
+                &Limits::default(),
+                BackendChoice::SoftwareOnly,
+            )
+            .await
+            .unwrap();
+            assert!(software.is_software(), "{name}");
+            assert_eq!(software.presentation_length(), fixture.length, "{name}");
+            let all = read(&mut software, 0, fixture.length).await;
+            assert_eq!(all.len(), fixture.length as usize * fixture.channels);
+
+            let window = AAC_WINDOW as usize * fixture.channels;
+            let reference: Vec<f32> = fixture.reference
+                [fixture.reference_offset * 4..(fixture.reference_offset + 3 * window) * 4]
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            for (index, &start) in fixture.window_starts.iter().enumerate() {
+                let at = start as usize * fixture.channels;
+                let decoded = &all[at..at + window];
+                let expected = &reference[index * window..(index + 1) * window];
+                let step = fixture.channels;
+                let aligned = snr_db(decoded, expected);
+                let early = snr_db(&decoded[step..], &expected[..window - step]);
+                let late = snr_db(&decoded[..window - step], &expected[step..]);
+                assert!(
+                    aligned >= fixture.min_snr_db && aligned - early.max(late) >= 5.0,
+                    "{name} window at {start} is {aligned:.1} dB from the native reference \
+                     ({early:.1} dB a sample early, {late:.1} dB a sample late)"
+                );
+            }
+
+            // A read that starts mid-stream decodes its preroll and lines up
+            // with the in-order decode. SBR's noise and sinusoid generators run
+            // on from wherever decoding started, so HE-AAC is held, as the
+            // native tests hold it, to the waveform below the SBR band and to
+            // each channel's energy.
+            let start = fixture.length / 2 + 333;
+            let middle = read(&mut software, start, start + AAC_WINDOW).await;
+            let at = start as usize * fixture.channels;
+            let in_order = &all[at..at + window];
+            if fixture.sbr {
+                let core = snr_db(&core_band(&middle), &core_band(in_order));
+                assert!(
+                    core >= 20.0,
+                    "{name}: core band at {start} is {core:.1} dB off"
+                );
+                for channel in 0..2 {
+                    let difference = energy_db(&middle, channel) - energy_db(in_order, channel);
+                    assert!(
+                        difference.abs() <= 3.0,
+                        "{name}: channel {channel} energy at {start} is {difference:.2} dB off"
+                    );
+                }
+            } else {
+                assert!(
+                    snr_db(&middle, in_order) >= fixture.min_snr_db,
+                    "{name}: a read at {start} differs from the in-order decode"
                 );
             }
         }

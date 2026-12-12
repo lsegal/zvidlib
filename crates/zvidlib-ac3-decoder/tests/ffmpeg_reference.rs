@@ -1,17 +1,17 @@
-//! `NativeAc3Decoder` against FFmpeg's decode of the same AC-3 streams
+//! `SoftwareAc3Decoder` against FFmpeg's decode of the same AC-3 streams
 //! (#809).
 //!
 //! The fixtures are raw AC-3 elementary streams from FFmpeg's encoder, one
 //! per kind of stream the decoder has to handle: mono at 32 kHz, coupled
 //! stereo with rematrixing and dithered coupling bins at 48 kHz, 2/1 with the
 //! LFE channel at 44.1 kHz (whose frames alternate between two sizes), and
-//! 5.1 at 48 kHz. `tools/ac3_reference/make_reference.py` records three
+//! 5.1 at 48 kHz. `tools/ac3_reference/make_software_reference.py` records three
 //! windows of FFmpeg's decode of each, with the dither seeded from each
 //! frame as zvidlib's decoder seeds it, so the two agree to within float
 //! rounding.
 
 use zvidlib_ac3_decoder::{
-    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, NativeAc3Decoder, parse_ac3_frame_header,
+    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, SoftwareAc3Decoder, parse_ac3_frame_header,
 };
 use zvidlib_core::{
     AudioDecoder, CancellationToken, EncodedAudioSample, ErrorKind, Limits, SampleRange,
@@ -84,7 +84,7 @@ fn packet(frame: &[u8], index: usize) -> EncodedAudioSample {
 /// Decodes `frames[first..]`, returning interleaved PCM from `first`.
 fn decode_from(fixture: &Fixture, frames: &[&[u8]], first: usize) -> Vec<f32> {
     let mut decoder =
-        NativeAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
+        SoftwareAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
             .expect("decoder");
     let mut pcm = Vec::new();
     for (index, frame) in frames.iter().enumerate().skip(first) {
@@ -187,7 +187,7 @@ fn ac3_decode_after_preroll_matches_a_whole_decode() {
 fn ac3_decoder_reports_frames_that_disagree_with_the_track() {
     let fixture = &FIXTURES[3];
     let frames = frames(fixture.bytes);
-    let mut decoder = NativeAc3Decoder::new(2, 48_000, Limits::default()).expect("decoder");
+    let mut decoder = SoftwareAc3Decoder::new(2, 48_000, Limits::default()).expect("decoder");
     let error = decoder
         .decode(&packet(frames[0], 0), &CancellationToken::new())
         .expect_err("a 5.1 frame in a stereo track");
@@ -202,7 +202,7 @@ fn ac3_decoder_rejects_a_corrupted_frame() {
     let middle = frame.len() / 2;
     frame[middle] ^= 0x10;
     let mut decoder =
-        NativeAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
+        SoftwareAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
             .expect("decoder");
     let error = decoder
         .decode(&packet(&frame, 1), &CancellationToken::new())
@@ -220,7 +220,7 @@ fn ac3_decoder_reports_e_ac3_as_unsupported() {
     let error = parse_ac3_frame_header(&frame).expect_err("an E-AC-3 header");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let mut decoder =
-        NativeAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
+        SoftwareAc3Decoder::new(fixture.channels, fixture.sample_rate, Limits::default())
             .expect("decoder");
     let error = decoder
         .decode(&packet(&frame, 0), &CancellationToken::new())

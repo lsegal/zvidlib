@@ -42,11 +42,12 @@ pub mod simd;
 pub mod vorbis;
 
 // The AAC encoder, and the platform bindings the macOS and Windows AAC decoders
-// share with it.
+// and the macOS AC-3 decoder share with it.
 #[cfg(all(
     any(
         feature = "aac-encoder",
-        all(feature = "aac-decoder", any(target_os = "macos", windows))
+        all(feature = "aac-decoder", any(target_os = "macos", windows)),
+        all(feature = "ac3-decoder", target_os = "macos")
     ),
     not(target_arch = "wasm32")
 ))]
@@ -105,6 +106,9 @@ mod h264_encoder;
 #[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
 mod avc_level;
 
+#[cfg(feature = "aac-decoder")]
+mod aac_decoder;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
@@ -143,12 +147,14 @@ pub use wasm_api::*;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub use web_playback::WasmOnDemandPlayback;
 
-#[cfg(feature = "ac3-decoder")]
 #[doc(no_inline)]
 pub use ac3::{
-    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, Ac3FrameHeader, NativeAc3Decoder,
-    parse_ac3_frame_header,
+    AC3_FRAME_SAMPLES, AC3_PREROLL_PACKETS, Ac3Config, Eac3Config, Eac3Substream,
+    ac3_packet_samples,
 };
+#[cfg(feature = "ac3-decoder")]
+#[doc(no_inline)]
+pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder};
 #[doc(no_inline)]
 pub use api::{Capability, Error, ErrorKind, Limits, Result, Support, TransferMode};
 #[doc(no_inline)]
@@ -333,6 +339,8 @@ pub use webm_demux::{
     probe_webm,
 };
 
+#[cfg(feature = "aac-decoder")]
+pub use aac_decoder::NativeAacDecoder;
 #[cfg(all(feature = "aac-encoder", not(target_arch = "wasm32")))]
 #[doc(inline)]
 pub use aac_encoder::{aac_audio_encoder_factory, native_aac_audio_encoder_factory};
@@ -343,8 +351,6 @@ pub use av1_decoder::native_av1_video_decoder_factory;
 pub use h264_encoder::native_h264_video_encoder_factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_audio::DefaultAudioOutput;
-#[cfg(all(feature = "aac-decoder", not(target_arch = "wasm32")))]
-pub use native_audio::NativeAacDecoder;
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[doc(no_inline)]
 pub use on_demand_player::{

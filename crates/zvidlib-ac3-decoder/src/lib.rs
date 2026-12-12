@@ -48,14 +48,14 @@ pub const AC3_PREROLL_PACKETS: usize = 1;
 /// L, R, C, LFE, then the surround channels (Ls, Rs, or the single
 /// surround), with whichever of these the stream's audio coding mode lacks
 /// left out. A mono stream is one channel, and a dual-mono (1+1) stream two.
-pub struct NativeAc3Decoder {
+pub struct SoftwareAc3Decoder {
     state: frame::DecoderState,
     channels: u16,
     sample_rate: u32,
     limits: Limits,
 }
 
-impl NativeAc3Decoder {
+impl SoftwareAc3Decoder {
     /// Creates a decoder for a stream the container describes as `channels`
     /// channels, LFE included, at `sample_rate` Hz. Every frame must agree.
     pub fn new(channels: u16, sample_rate: u32, limits: Limits) -> Result<Self> {
@@ -80,7 +80,7 @@ impl NativeAc3Decoder {
     }
 }
 
-impl AudioDecoder for NativeAc3Decoder {
+impl AudioDecoder for SoftwareAc3Decoder {
     fn decode(
         &mut self,
         sample: &EncodedAudioSample,
