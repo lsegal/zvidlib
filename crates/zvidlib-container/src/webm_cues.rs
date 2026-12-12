@@ -282,6 +282,7 @@ impl WebmCuedIndex {
             options,
         };
         index.read_mp3_info_frames(source).await?;
+        index.derive_ac3_configs(source).await?;
         Ok(Some(index))
     }
 
@@ -315,6 +316,51 @@ impl WebmCuedIndex {
                 track.mp3_info_frame = Some(info);
             }
             self.mp3_first_pts.push((id, part.samples[0].pts));
+        }
+        Ok(())
+    }
+
+    /// Gives each AC-3 and E-AC-3 track the `dac3` or `dec3` configuration
+    /// its first packet's sync frames describe, as [`crate::WebmDemuxer`]
+    /// does, both in [`Self::tracks`] and in the template every span's track
+    /// is built from. Indexes the first span to find those packets, and only
+    /// when the file has such a track.
+    async fn derive_ac3_configs<S: ByteSource + ?Sized>(&mut self, source: &S) -> Result<()> {
+        if !self
+            .tracks
+            .iter()
+            .any(|track| matches!(track.codec, Codec::Ac3 | Codec::Eac3))
+        {
+            return Ok(());
+        }
+        let first = self.index_span(source, 0).await?;
+        for mut part in first.tracks {
+            if !matches!(part.codec, Codec::Ac3 | Codec::Eac3) {
+                continue;
+            }
+            part.derive_ac3_config(source, &self.options.limits).await?;
+            if let Some(track) = self.tracks.iter_mut().find(|track| track.id == part.id) {
+                track.decoder_config.clone_from(&part.decoder_config);
+                track.channels = part.channels;
+                track.sample_rate = part.sample_rate;
+            }
+            let template = self
+                .entries
+                .iter_mut()
+                .find(|entry| u64::from(part.id) == entry.number)
+                .and_then(|entry| entry.indexed.as_mut());
+            if let Some(template) = template {
+                template.decoder_config = part.decoder_config;
+                if let TrackMedia::Audio {
+                    channels,
+                    sample_rate,
+                    ..
+                } = &mut template.media
+                {
+                    *channels = part.channels.unwrap_or(*channels);
+                    *sample_rate = part.sample_rate.unwrap_or(*sample_rate);
+                }
+            }
         }
         Ok(())
     }
