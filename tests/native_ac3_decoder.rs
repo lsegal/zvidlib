@@ -20,7 +20,8 @@ use std::task::{Context, Poll, Waker};
 use zvidlib::io::MemorySource;
 use zvidlib::{
     AC3_PREROLL_PACKETS, AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, Limits,
-    Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder, SampleRange, Track, TrackKind, WebmDemuxer,
+    Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder, PlaybackAudioSource, SampleRange, Track,
+    TrackKind, WebmDemuxer,
     WebmDemuxerOptions,
 };
 
