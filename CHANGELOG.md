@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.961 - 2026-12-12
 - Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
 
 ## 0.5.960 - 2026-12-12
