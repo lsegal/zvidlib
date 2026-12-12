@@ -7,6 +7,7 @@
 //! on `zvidlib` rather than on this crate directly.
 
 mod aac_config;
+pub mod ac3;
 pub mod codec_config;
 pub mod conformance;
 pub mod container;
@@ -42,6 +43,7 @@ use zvidlib_vorbis_syntax as vorbis;
 #[allow(unused_imports)]
 use zvidlib_vorbis_syntax::*;
 
+pub use ac3::{AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples};
 pub use codec_config::{DerivedCodecString, derive_codec_string};
 pub use conformance::{
     ExpectedVideoFrame, FrameDigest, VideoDecoderConformanceReport, VideoDecoderConformanceVector,

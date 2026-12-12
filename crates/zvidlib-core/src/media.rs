@@ -91,6 +91,22 @@ pub enum Codec {
     /// is a whole number of interleaved frames. A track's decoder
     /// configuration is the record `crate::PcmConfig::to_bytes` writes.
     Pcm,
+    /// AC-3 (Dolby Digital) audio. MP4 carries it in an `ac-3` sample entry
+    /// whose decoder configuration is a `dac3` box, or in an `mp4a` entry
+    /// whose `esds` names object type `0xA5`; Matroska carries it as `A_AC3`
+    /// with no `CodecPrivate`. The demuxers give every AC-3 track a `dac3`
+    /// configuration, read from its first sync frame when the container has
+    /// none. See `crate::Ac3Config`. zvidlib has no AC-3 decoder, so tracks
+    /// are listed but decoding them reports `ErrorKind::Unsupported`.
+    Ac3,
+    /// E-AC-3 (Dolby Digital Plus) audio. MP4 carries it in an `ec-3` sample
+    /// entry whose decoder configuration is a `dec3` box, or in an `mp4a`
+    /// entry whose `esds` names object type `0xA6`; Matroska carries it as
+    /// `A_EAC3` with no `CodecPrivate`. The demuxers give every E-AC-3 track
+    /// a `dec3` configuration, read from its first packet's sync frames when
+    /// the container has none. See `crate::Eac3Config`. Like
+    /// [`Codec::Ac3`], it is listed but not decoded.
+    Eac3,
 }
 
 /// CPU video pixel formats supported by the portable media layer.
