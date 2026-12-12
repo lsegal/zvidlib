@@ -136,6 +136,49 @@ struct BlockState {
     coefficients: [[f32; 256]; MAX_CHANNELS],
 }
 
+impl BlockState {
+    /// A frame's block state before its first block is read.
+    fn new(header: &Ac3FrameHeader, fscod: usize) -> Self {
+        let full_bandwidth = header.full_bandwidth_channels();
+        let lfe_channel = header.lfe.then_some(full_bandwidth + 1);
+        let mut block = Self {
+            full_bandwidth,
+            last_channel: full_bandwidth + usize::from(header.lfe),
+            lfe_channel,
+            acmod: header.acmod,
+            short_block: [false; MAX_CHANNELS],
+            dither: [false; MAX_CHANNELS],
+            dynamic_range: [1.0; 2],
+            coupling: false,
+            in_coupling: [false; MAX_CHANNELS],
+            phase_flags_in_use: false,
+            coupling_band_sizes: [0; 18],
+            coupling_bands: 0,
+            coupling_coordinates: [[0; 18]; MAX_CHANNELS],
+            phase_flags: [false; 18],
+            rematrix_bands: 0,
+            rematrix_flags: [false; 4],
+            exponent_strategy: [REUSE; MAX_CHANNELS],
+            start: [0; MAX_CHANNELS],
+            end: [0; MAX_CHANNELS],
+            exponents: [[0; 256]; MAX_CHANNELS],
+            parameters: AllocationParameters {
+                fscod,
+                ..AllocationParameters::default()
+            },
+            snr_offset: [0; MAX_CHANNELS],
+            fast_gain: [0; MAX_CHANNELS],
+            delta: [DeltaAllocation::default(); MAX_CHANNELS],
+            bap: [[0; 256]; MAX_CHANNELS],
+            coefficients: [[0.0; 256]; MAX_CHANNELS],
+        };
+        if let Some(lfe) = lfe_channel {
+            block.end[lfe] = 7;
+        }
+        block
+    }
+}
+
 /// Decodes one complete sync frame into `1536 * channels` interleaved
 /// samples in [`CHANNEL_MAP`] order.
 pub(crate) fn decode_frame(
@@ -152,42 +195,7 @@ pub(crate) fn decode_frame(
     let frame = &frame[..header.frame_bytes];
     check_crc(frame)?;
 
-    let full_bandwidth = header.full_bandwidth_channels();
-    let lfe_channel = header.lfe.then_some(full_bandwidth + 1);
-    let mut block = BlockState {
-        full_bandwidth,
-        last_channel: full_bandwidth + usize::from(header.lfe),
-        lfe_channel,
-        acmod: header.acmod,
-        short_block: [false; MAX_CHANNELS],
-        dither: [false; MAX_CHANNELS],
-        dynamic_range: [1.0; 2],
-        coupling: false,
-        in_coupling: [false; MAX_CHANNELS],
-        phase_flags_in_use: false,
-        coupling_band_sizes: [0; 18],
-        coupling_bands: 0,
-        coupling_coordinates: [[0; 18]; MAX_CHANNELS],
-        phase_flags: [false; 18],
-        rematrix_bands: 0,
-        rematrix_flags: [false; 4],
-        exponent_strategy: [REUSE; MAX_CHANNELS],
-        start: [0; MAX_CHANNELS],
-        end: [0; MAX_CHANNELS],
-        exponents: [[0; 256]; MAX_CHANNELS],
-        parameters: AllocationParameters {
-            fscod: parsed.fscod,
-            ..AllocationParameters::default()
-        },
-        snr_offset: [0; MAX_CHANNELS],
-        fast_gain: [0; MAX_CHANNELS],
-        delta: [DeltaAllocation::default(); MAX_CHANNELS],
-        bap: [[0; 256]; MAX_CHANNELS],
-        coefficients: [[0.0; 256]; MAX_CHANNELS],
-    };
-    if let Some(lfe) = lfe_channel {
-        block.end[lfe] = 7;
-    }
+    let mut block = BlockState::new(&header, parsed.fscod);
 
     let channels = usize::from(header.channels);
     let map = CHANNEL_MAP[usize::from(header.acmod)][usize::from(header.lfe)];
@@ -668,4 +676,66 @@ fn rematrix(block: &mut BlockState) {
 
 fn codec(message: &str) -> Error {
     Error::new(ErrorKind::Codec, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a stream's audio blocks signal, read block by block.
+    #[derive(Default)]
+    struct BlockSummary {
+        blocks: usize,
+        /// Blocks with `blksw` set on at least one channel.
+        short_blocks: usize,
+        /// Blocks in which the two dual-mono programs' gains differ.
+        distinct_program_gains: usize,
+    }
+
+    fn summarize(mut stream: &[u8]) -> BlockSummary {
+        let mut summary = BlockSummary::default();
+        while !stream.is_empty() {
+            let mut bits = BitReader::new(stream);
+            let parsed = read_frame_header(stream, &mut bits).expect("frame header");
+            let frame = &stream[..parsed.header.frame_bytes];
+            let mut dither = Dither::from_frame(frame);
+            let mut block = BlockState::new(&parsed.header, parsed.fscod);
+            for index in 0..BLOCKS {
+                decode_block(&mut block, &mut dither, &mut bits, index).expect("block");
+                summary.blocks += 1;
+                summary.short_blocks += usize::from(block.short_block.contains(&true));
+                summary.distinct_program_gains +=
+                    usize::from(block.dynamic_range[0] != block.dynamic_range[1]);
+            }
+            stream = &stream[parsed.header.frame_bytes..];
+        }
+        summary
+    }
+
+    /// The block-switching fixture switches some blocks, not all, to the
+    /// 256-point transform, so it covers the short transform, the overlap
+    /// into and out of short blocks, and long blocks between them.
+    #[test]
+    fn blksw_fixture_mixes_short_and_long_blocks() {
+        let summary = summarize(include_bytes!("../tests/fixtures/ac3_stereo_blksw_48k.ac3"));
+        assert!(summary.short_blocks > 0, "no block sets blksw");
+        assert!(
+            summary.short_blocks < summary.blocks,
+            "every block sets blksw"
+        );
+    }
+
+    /// The dual-mono fixture's second program carries its own `dynrng2`
+    /// gains, which differ from the first program's.
+    #[test]
+    fn dual_mono_fixture_carries_its_own_second_program_gains() {
+        let stream = include_bytes!("../tests/fixtures/ac3_dual_mono_44k.ac3");
+        let header = crate::parse_ac3_frame_header(stream).expect("header");
+        assert_eq!(header.acmod, 0);
+        let summary = summarize(stream);
+        assert!(
+            summary.distinct_program_gains > 0,
+            "dynrng2 always equals dynrng"
+        );
+    }
 }

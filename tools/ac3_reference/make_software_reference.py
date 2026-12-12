@@ -64,6 +64,8 @@ GROUPS = [
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_stereo_coupled_48k.ac3", 2),
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_2_1_lfe_44k.ac3", 4),
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_5_1_48k.ac3", 6),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_stereo_blksw_48k.ac3", 2),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_dual_mono_44k.ac3", 2),
         ],
     ),
     (

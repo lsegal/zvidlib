@@ -1,0 +1,56 @@
+--- a/libaften/a52.h
++++ b/libaften/a52.h
+@@ -79,6 +79,7 @@
+     int blksw[A52_MAX_CHANNELS];
+     int dithflag[A52_MAX_CHANNELS];
+     int dynrng;
++    int dynrng2;
+     uint8_t exp[A52_MAX_CHANNELS][256];
+     int16_t psd[A52_MAX_CHANNELS][256];
+     int16_t mask[A52_MAX_CHANNELS][50];
+--- a/libaften/a52enc.c
++++ b/libaften/a52enc.c
+@@ -919,7 +919,7 @@
+             bitwriter_writebits(bw, 8, block->dynrng);
+             if(ctx->acmod == A52_ACMOD_DUAL_MONO) {
+                 bitwriter_writebits(bw, 1, 1);
+-                bitwriter_writebits(bw, 8, block->dynrng);
++                bitwriter_writebits(bw, 8, block->dynrng2);
+             }
+         }
+         if(block->block_num == 0) {
+@@ -1350,10 +1350,20 @@
+ 
+     for(blk=0; blk<A52_NUM_BLOCKS; blk++) {
+         block = &tctx->frame.blocks[blk];
+-        block->dynrng = calculate_block_dynrng(block->input_samples,
+-                                               ctx->n_all_channels,
+-                                               -ctx->meta.dialnorm,
+-                                               ctx->params.dynrng_profile);
++        if(ctx->acmod == A52_ACMOD_DUAL_MONO) {
++            /* each program's gain from its own channel */
++            block->dynrng = calculate_block_dynrng(block->input_samples, 1,
++                                                   -ctx->meta.dialnorm,
++                                                   ctx->params.dynrng_profile);
++            block->dynrng2 = calculate_block_dynrng(&block->input_samples[1], 1,
++                                                    -ctx->meta.dialnorm,
++                                                    ctx->params.dynrng_profile);
++        } else {
++            block->dynrng = calculate_block_dynrng(block->input_samples,
++                                                   ctx->n_all_channels,
++                                                   -ctx->meta.dialnorm,
++                                                   ctx->params.dynrng_profile);
++        }
+     }
+ }
+ 
+--- a/libaften/cpu_caps.h
++++ b/libaften/cpu_caps.h
+@@ -26,6 +26,7 @@
+ #include "ppc_cpu_caps.h"
+ #else
+ static inline void cpu_caps_detect(void){}
++static inline void apply_simd_restrictions(AftenSimdInstructions *simd_instructions){}
+ #endif
+ 
+ #endif /* CPU_CAPS_H */
