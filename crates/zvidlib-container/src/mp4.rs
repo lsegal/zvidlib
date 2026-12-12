@@ -658,7 +658,10 @@ fn pcm_stbl_box(track: &TrackState) -> Result<Vec<u8>> {
     payload.extend_from_slice(&full_box(*b"stts", 0, 0, stts)?);
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for (index, sample) in track.samples.iter().enumerate() {
-        if runs.last().is_none_or(|&(_, frames)| frames != sample.duration) {
+        if runs
+            .last()
+            .is_none_or(|&(_, frames)| frames != sample.duration)
+        {
             let chunk = u32::try_from(index + 1).map_err(|_| limit("chunk index overflow"))?;
             runs.push((chunk, sample.duration));
         }
@@ -802,7 +805,12 @@ fn sample_entry_rate(track: &TrackState) -> Result<u32> {
     let rate = track.config.encoder.timescale;
     match u16::try_from(rate) {
         Ok(rate) => Ok(u32::from(rate) << 16),
-        Err(_) if matches!(track.config.encoder.codec, Codec::Aac | Codec::Flac | Codec::Pcm) => {
+        Err(_)
+            if matches!(
+                track.config.encoder.codec,
+                Codec::Aac | Codec::Flac | Codec::Pcm
+            ) =>
+        {
             Ok(0)
         }
         Err(_) => Err(limit(format!(

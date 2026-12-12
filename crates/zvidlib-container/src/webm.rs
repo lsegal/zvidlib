@@ -149,7 +149,8 @@ impl<S: ByteSink> WebmMuxer<S> {
         let matroska = configs
             .iter()
             .any(|config| config.encoder.codec == Codec::Pcm);
-        sink.write(&ebml_header(if matroska { "matroska" } else { "webm" })).await?;
+        sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
+            .await?;
         let mut segment = Vec::new();
         write_id(&mut segment, ebml::SEGMENT);
         let segment_size_position = sink.position() + segment.len() as u64;

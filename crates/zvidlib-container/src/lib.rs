@@ -55,8 +55,10 @@ pub use mp3::{
     Mp3InfoFrame, mp3_frame_samples, mp3_preroll_packets,
 };
 pub use mp4::{CoverArt, CoverArtFormat};
-pub use pcm::{MAX_PCM_CHANNELS, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat};
 pub use mp4_demux::{AacTrackConfig, Mp4Demuxer, Mp4DemuxerOptions, probe_mp4};
+pub use pcm::{
+    MAX_PCM_CHANNELS, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
+};
 pub use prefetch::{
     PrefetchedAudioPacketProvider, PrefetchedSampleProvider, SampleCache, TrackSampleLoader,
 };

@@ -462,7 +462,10 @@ fn encode(
     // Two buffers, the first longer than one packet.
     let split = (usize::try_from(PCM_PACKET_FRAMES).unwrap() + 500) * usize::from(channels);
     let mut start = 0_u64;
-    for (index, part) in [&samples[..split], &samples[split..]].into_iter().enumerate() {
+    for (index, part) in [&samples[..split], &samples[split..]]
+        .into_iter()
+        .enumerate()
+    {
         let frames = (part.len() / usize::from(channels)) as u64;
         let buffer = AudioBuffer::new(
             SampleRange::new(start, start + frames).unwrap(),
@@ -761,11 +764,12 @@ mod player {
         for (name, bytes) in [fixture!("pcm_vp9_16k.mp4"), fixture!("pcm_vp9_16k.mkv")] {
             let (track, timing) = open(name, bytes).unwrap();
             let config = track.pcm_config().unwrap();
-            let packets = block_on(track.to_encoded_audio_samples(
-                &MemorySource::new(bytes.to_vec()),
-                &Limits::default(),
-            ))
-            .unwrap();
+            let packets =
+                block_on(track.to_encoded_audio_samples(
+                    &MemorySource::new(bytes.to_vec()),
+                    &Limits::default(),
+                ))
+                .unwrap();
             let mut eager = AudioSampleReader::new(
                 NativePcmDecoder::new(&config, Limits::default()).unwrap(),
                 packets,

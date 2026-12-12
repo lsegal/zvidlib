@@ -143,15 +143,19 @@ mod encoder {
     struct PcmEncoderFactory;
 
     impl PcmEncoderFactory {
-        fn pcm_config(configuration: &AudioEncoderConfig) -> std::result::Result<PcmConfig, String> {
+        fn pcm_config(
+            configuration: &AudioEncoderConfig,
+        ) -> std::result::Result<PcmConfig, String> {
             let (format, bits) = match *configuration.configuration {
                 [] => (PcmSampleFormat::Signed, 16),
                 [bits @ (16 | 24 | 32)] => (PcmSampleFormat::Signed, bits),
                 [bits @ (32 | 64), 1] => (PcmSampleFormat::Float, bits),
                 _ => {
-                    return Err("native PCM encoder configuration is empty, an integer size \
+                    return Err(
+                        "native PCM encoder configuration is empty, an integer size \
                                 (16, 24 or 32), or a float size (32 or 64) followed by 1"
-                        .into());
+                            .into(),
+                    );
                 }
             };
             PcmConfig::new(
@@ -164,7 +168,9 @@ mod encoder {
             .map_err(|error| error.to_string())
         }
 
-        fn validate(configuration: &AudioEncoderConfig) -> std::result::Result<PcmConfig, CodecSupport> {
+        fn validate(
+            configuration: &AudioEncoderConfig,
+        ) -> std::result::Result<PcmConfig, CodecSupport> {
             if configuration.codec != Codec::Pcm {
                 return Err(CodecSupport::UnsupportedCodec);
             }
@@ -255,7 +261,8 @@ mod encoder {
                         "the PCM encoder has already finished",
                     ));
                 }
-                if buffer.sample_rate != self.pcm.sample_rate || buffer.channels != self.pcm.channels
+                if buffer.sample_rate != self.pcm.sample_rate
+                    || buffer.channels != self.pcm.channels
                 {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,

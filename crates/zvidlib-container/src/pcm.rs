@@ -378,7 +378,9 @@ impl PcmConfig {
         let quantize = |sample: f32, bits: u8| -> i64 {
             let scale = (1_i64 << (bits - 1)) as f64;
             // `as` maps NaN to zero.
-            (f64::from(sample) * scale).round().clamp(-scale, scale - 1.0) as i64
+            (f64::from(sample) * scale)
+                .round()
+                .clamp(-scale, scale - 1.0) as i64
         };
         for &sample in samples {
             match self.format {
@@ -482,21 +484,21 @@ impl QuickTimeSound {
             )
         };
         let (format, bits, little_endian) = match &self.entry {
-            b"sowt" => (
-                PcmSampleFormat::Signed,
-                self.integer_size()?,
-                true,
-            ),
-            b"twos" => (
-                PcmSampleFormat::Signed,
-                self.integer_size()?,
-                false,
-            ),
+            b"sowt" => (PcmSampleFormat::Signed, self.integer_size()?, true),
+            b"twos" => (PcmSampleFormat::Signed, self.integer_size()?, false),
             b"raw " => (PcmSampleFormat::Unsigned, 8, true),
             b"in24" => big(24),
             b"in32" => big(32),
-            b"fl32" => (PcmSampleFormat::Float, 32, self.little_endian.unwrap_or(false)),
-            b"fl64" => (PcmSampleFormat::Float, 64, self.little_endian.unwrap_or(false)),
+            b"fl32" => (
+                PcmSampleFormat::Float,
+                32,
+                self.little_endian.unwrap_or(false),
+            ),
+            b"fl64" => (
+                PcmSampleFormat::Float,
+                64,
+                self.little_endian.unwrap_or(false),
+            ),
             _ => return Err(unsupported("unsupported QuickTime sound description")),
         };
         PcmConfig::new(format, bits, little_endian, channels, sample_rate)
@@ -534,12 +536,19 @@ mod tests {
         let mut configs = Vec::new();
         for little_endian in [false, true] {
             for bits in [8, 16, 24, 32] {
-                configs.push(PcmConfig::new(PcmSampleFormat::Signed, bits, little_endian, 2, 48_000).unwrap());
+                configs.push(
+                    PcmConfig::new(PcmSampleFormat::Signed, bits, little_endian, 2, 48_000)
+                        .unwrap(),
+                );
             }
             for bits in [32, 64] {
-                configs.push(PcmConfig::new(PcmSampleFormat::Float, bits, little_endian, 3, 96_000).unwrap());
+                configs.push(
+                    PcmConfig::new(PcmSampleFormat::Float, bits, little_endian, 3, 96_000).unwrap(),
+                );
             }
-            configs.push(PcmConfig::new(PcmSampleFormat::Unsigned, 8, little_endian, 1, 8_000).unwrap());
+            configs.push(
+                PcmConfig::new(PcmSampleFormat::Unsigned, 8, little_endian, 1, 8_000).unwrap(),
+            );
         }
         configs
     }
@@ -729,7 +738,11 @@ mod tests {
             (PcmSampleFormat::Signed, 24, false)
         );
         assert!(sound(b"lpcm", 16, None, None).config().is_err());
-        assert!(sound(b"lpcm", 16, None, Some((44_100.5, 2, 16, 4))).config().is_err());
+        assert!(
+            sound(b"lpcm", 16, None, Some((44_100.5, 2, 16, 4)))
+                .config()
+                .is_err()
+        );
         assert!(sound(b"sowt", 24, None, None).config().is_err());
     }
 }

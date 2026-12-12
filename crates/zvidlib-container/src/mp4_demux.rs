@@ -820,7 +820,11 @@ fn parse_pcm_entry(
                 be_u32(payload, 52)?,
             )),
         ),
-        _ => return Err(unsupported("unsupported QuickTime sound description version")),
+        _ => {
+            return Err(unsupported(
+                "unsupported QuickTime sound description version",
+            ));
+        }
     };
     let mut pcmc = None;
     let mut sampling_rate = None;
@@ -904,7 +908,10 @@ fn pcm_packets(
         return Ok(Vec::new());
     }
     validate_stsc(&b.stsc, &b.chunks)?;
-    let mut durations = b.stts.iter().flat_map(|&(n, duration)| std::iter::repeat_n(duration, n as usize));
+    let mut durations = b
+        .stts
+        .iter()
+        .flat_map(|&(n, duration)| std::iter::repeat_n(duration, n as usize));
     let mut remaining = u64::from(count);
     let mut samples = Vec::new();
     let mut dts = 0_u64;
@@ -1031,10 +1038,10 @@ fn parse_stsz(
     let count = count(body, 4, options.max_samples_per_track, "sample")?;
     ensure_allocation(count, std::mem::size_of::<u32>(), options, "sample sizes")?;
     Ok(Ok({
-    require(body, 8, checked_product(count, 4, "sample sizes")?)?;
-    (0..count)
-        .map(|i| be_u32(body, 8 + i * 4))
-        .collect::<Result<Vec<_>>>()?
+        require(body, 8, checked_product(count, 4, "sample sizes")?)?;
+        (0..count)
+            .map(|i| be_u32(body, 8 + i * 4))
+            .collect::<Result<Vec<_>>>()?
     }))
 }
 
