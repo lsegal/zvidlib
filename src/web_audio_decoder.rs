@@ -100,6 +100,18 @@ impl WebAudioDecoderConfig {
                     description: Some(config.to_codec_private()),
                 })
             }
+            // ALAC has no WebCodecs registration; a browser that decodes it
+            // through FFmpeg takes the complete `alac` box as its
+            // description, as an MP4 sample entry carries it.
+            Codec::Alac => {
+                let config = track.alac_config()?;
+                Ok(Self {
+                    codec: "alac".to_owned(),
+                    sample_rate: config.sample_rate,
+                    channels: u16::from(config.channels),
+                    description: Some(config.to_mp4_box()),
+                })
+            }
             // MPEG audio needs no description: every frame header describes
             // itself. WebCodecs names the whole family `mp3`, Layers I and II
             // included.
@@ -113,7 +125,7 @@ impl WebAudioDecoderConfig {
             }),
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
-                "browser audio decoding supports AAC, Opus, Vorbis, FLAC and MP3 tracks",
+                "browser audio decoding supports AAC, Opus, Vorbis, FLAC, ALAC and MP3 tracks",
             )),
         }
     }
@@ -197,6 +209,15 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "flac-decoder"))]
             Codec::Flac => (None, crate::FLAC_PREROLL_PACKETS),
+            #[cfg(feature = "alac-decoder")]
+            Codec::Alac => (
+                Some(Box::new(crate::NativeAlacDecoder::for_track(
+                    &track, *limits,
+                )?)),
+                crate::ALAC_PREROLL_PACKETS,
+            ),
+            #[cfg(not(feature = "alac-decoder"))]
+            Codec::Alac => (None, crate::ALAC_PREROLL_PACKETS),
             #[cfg(feature = "mp3-decoder")]
             Codec::Mp3 => (
                 Some(Box::new(crate::NativeMp3Decoder::for_track(
@@ -755,6 +776,79 @@ pub(crate) mod tests {
                 assert!(
                     !session.is_software(),
                     "{name} fell back to software in Chromium"
+                );
+            }
+        }
+    }
+
+    /// Issue #800: an MP4 `alac` track and a Matroska `A_ALAC` track decode
+    /// through the pure-Rust fallback to integer samples at their bit depth,
+    /// and through `WebCodecs` instead when the browser decodes ALAC, to the
+    /// same samples within the float conversion of one integer step.
+    #[wasm_bindgen_test]
+    async fn alac_tracks_decode_through_the_software_fallback_or_webcodecs() {
+        let fixtures: [(&str, &[u8], u32); 3] = [
+            (
+                "alac_s16_stereo_44k.m4a",
+                include_bytes!("../tests/fixtures/codec/alac_s16_stereo_44k.m4a"),
+                16,
+            ),
+            (
+                "alac_s16_stereo_44k.mkv",
+                include_bytes!("../tests/fixtures/codec/alac_s16_stereo_44k.mkv"),
+                16,
+            ),
+            (
+                "alac_s24_5_1_48k.mkv",
+                include_bytes!("../tests/fixtures/codec/alac_s24_5_1_48k.mkv"),
+                24,
+            ),
+        ];
+        for (name, bytes, bits) in fixtures {
+            let mut software = WebAudioDecodeSession::open_with(
+                bytes,
+                0,
+                &Limits::default(),
+                BackendChoice::SoftwareOnly,
+            )
+            .await
+            .unwrap();
+            assert!(software.is_software(), "{name}");
+            let length = software.presentation_length();
+            assert!(length > 0, "{name}");
+            let all = read(&mut software, 0, length).await;
+            let channels = all.len() / length as usize;
+            let scale = (1_u32 << (bits - 1)) as f32;
+            assert!(
+                all.iter().all(|sample| (sample * scale).fract() == 0.0),
+                "{name} decoded to a non-integer sample"
+            );
+            assert!(
+                all.iter().any(|sample| sample.abs() > 0.01),
+                "{name} decoded to silence"
+            );
+
+            let mut session = WebAudioDecodeSession::open(bytes, 0, &Limits::default())
+                .await
+                .unwrap();
+            assert_eq!(session.presentation_length(), length, "{name}");
+            for (start, end) in [
+                (0, length),
+                (length / 3, length / 3 + 1_000),
+                (length - 777, length),
+                (length / 2, length / 2 + 1),
+            ] {
+                let got = read(&mut session, start, end).await;
+                let expected = &all[start as usize * channels..end as usize * channels];
+                assert_eq!(got.len(), expected.len(), "{name}");
+                let largest = got
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(
+                    largest <= 1.0 / scale,
+                    "{name} [{start}, {end}) differs by {largest}"
                 );
             }
         }

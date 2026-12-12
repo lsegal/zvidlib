@@ -32,6 +32,7 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod alac;
 pub mod flac;
 pub mod mp3;
 pub mod output;
@@ -142,6 +143,14 @@ pub use wasm_api::*;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub use web_playback::WasmOnDemandPlayback;
 
+#[cfg(feature = "alac-decoder")]
+#[doc(no_inline)]
+pub use alac::NativeAlacDecoder;
+#[doc(no_inline)]
+pub use alac::{
+    ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,
+    alac_frame_length,
+};
 #[doc(no_inline)]
 pub use api::{Capability, Error, ErrorKind, Limits, Result, Support, TransferMode};
 #[doc(no_inline)]

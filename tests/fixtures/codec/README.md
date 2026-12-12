@@ -11,7 +11,7 @@ The fixtures of the codecs zvidlib implements live with the crate that implement
 - `crates/zvidlib-vp8/tests/fixtures/`
 - `crates/zvidlib-vp9-decoder/tests/fixtures/`
 
-This directory keeps the AAC and MP3 fixtures, which the root package's `NativeAacDecoder` and `NativeMp3Decoder` tests and audio benchmarks read.
+This directory keeps the AAC, MP3 and ALAC fixtures, which the root package's `NativeAacDecoder`, `NativeMp3Decoder` and `NativeAlacDecoder` tests and audio benchmarks read.
 
 FFmpeg is only the offline fixture oracle. It is not a build, test, or runtime
 dependency, and zvidlib's native codec implementations may not call or link it.
@@ -141,3 +141,40 @@ commands. The Layer II fixtures are decoded with FFmpeg's floating-point `mp2flo
 decoder, since FFmpeg reads `A_MPEG/L2` with its fixed-point `mp2` one by
 default. MP3 decoders are not bit-exact with each other, so the test compares
 by signal-to-noise ratio.
+
+## ALAC
+
+The fixtures `tests/alac_decode.rs` reads (issue #800).
+`alac_s16_stereo_44k.{m4a,mov,mkv}` hold 10,000 frames of 16-bit stereo at
+44.1 kHz, and `alac_s24_5_1_48k.{m4a,mkv}` 5,000 frames of 24-bit 5.1 at
+48 kHz: the same streams as an MP4 `alac` sample entry, a QuickTime version 1
+sound description whose `alac` box is inside a `wave` box, and a Matroska
+`A_ALAC` track. FFmpeg codes them in 4096-sample frames, so the last frame of
+each is a partial frame whose header carries its sample count, and the
+Matroska blocks' millisecond timestamps cannot time the frames: the demuxer
+has to read each frame's length from its header. The PCM is the one
+`crates/zvidlib-flac-decoder/tests/fixtures/README.md` describes for its FLAC
+fixtures, made by the Python there into `s16.raw` and `s24.raw`, and FFmpeg
+9.1 decodes each fixture back to the exact input:
+
+```sh
+for ext in m4a mov mkv; do
+  ffmpeg -f s16le -ar 44100 -ac 2 -i s16.raw -c:a alac alac_s16_stereo_44k.$ext
+done
+for ext in m4a mkv; do
+  ffmpeg -f s24le -ar 48000 -ch_layout 5.1 -i s24.raw -c:a alac alac_s24_5_1_48k.$ext
+done
+```
+
+`alac_vp9_16k.{mp4,mkv}` are half a second of 64x64 lossless VP9 at 10 fps
+beside a 440 Hz ALAC tone at 16 kHz in stereo, for `OnDemandPlayer`, which
+needs a video track:
+
+```sh
+for ext in mp4 mkv; do
+  ffmpeg -f lavfi -i "testsrc=size=64x64:rate=10:duration=0.5" \
+    -f lavfi -i "sine=frequency=440:sample_rate=16000:duration=0.5" \
+    -filter_complex "[1]aformat=channel_layouts=stereo[a]" -map 0:v -map "[a]" \
+    -c:v libvpx-vp9 -lossless 1 -pix_fmt yuv420p -c:a alac alac_vp9_16k.$ext
+done
+```
