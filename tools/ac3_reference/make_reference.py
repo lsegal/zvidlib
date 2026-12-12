@@ -20,9 +20,17 @@ this from the repository root with that directory:
       ffmpeg -v error -cons_noisegen 1 -i "$fixture" -f f32le \\
         "/tmp/ac3_reference/$(basename "${fixture%.*}").f32"
     done
+    for fixture in crates/zvidlib-container/tests/fixtures/dolby/ac3_*; do
+      name=$(basename "${fixture%.*}")_${fixture##*.}
+      ffmpeg -v error -cons_noisegen 1 -i "$fixture" -f f32le \\
+        "/tmp/ac3_reference/$name.f32"
+    done
     python3 tools/ac3_reference/make_reference.py /tmp/ac3_reference
 
-The fixtures themselves are FFmpeg's AC-3 encoder's output:
+FFmpeg trims the MP4 and Matroska fixtures from #806 as their containers
+say, which is the presentation timeline zvidlib's `AudioSampleReader`
+returns. The raw `.ac3` fixtures are not trimmed. The raw fixtures
+themselves are FFmpeg's AC-3 encoder's output:
 
     D=crates/zvidlib-ac3-decoder/tests/fixtures
     ffmpeg -f lavfi -i "sine=frequency=1000:duration=0.2:sample_rate=32000" \\
@@ -54,6 +62,15 @@ GROUPS = [
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_5_1_48k.ac3", 6),
         ],
     ),
+    (
+        "tests/fixtures/codec/ac3_reference.bin",
+        [
+            ("crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4", 2),
+            ("crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mkv", 2),
+            ("crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mp4", 6),
+            ("crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mkv", 6),
+        ],
+    ),
 ]
 WINDOW = 512
 
@@ -64,7 +81,8 @@ def main():
     for output, fixtures in GROUPS:
         out = bytearray()
         for path, channels in fixtures:
-            name = os.path.splitext(os.path.basename(path))[0]
+            stem, extension = os.path.splitext(os.path.basename(path))
+            name = stem if extension == ".ac3" else f"{stem}_{extension[1:]}"
             pcm = open(os.path.join(sys.argv[1], name + ".f32"), "rb").read()
             samples = struct.unpack(f"<{len(pcm) // 4}f", pcm)
             length = len(samples) // channels

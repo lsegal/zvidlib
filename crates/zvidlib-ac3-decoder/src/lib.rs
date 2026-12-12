@@ -1,8 +1,8 @@
 //! AC-3 (Dolby Digital, ATSC A/52) audio: native, pure-Rust decoding.
 //!
 //! MP4 carries AC-3 in an `ac-3` sample entry and Matroska and WebM as an
-//! `A_AC3` track; in both, every packet is one sync frame of 1536 samples
-//! per channel, which carries its own sample rate and channel layout and
+//! `A_AC3` track; in both, a packet is normally one sync frame of 1536
+//! samples per channel, which carries its own sample rate and channel layout and
 //! decodes on its own apart from the transform overlap with the frame before.
 //!
 //! The decoder covers the whole of A/52's AC-3 syntax: exponents, the
@@ -89,18 +89,28 @@ impl AudioDecoder for NativeAc3Decoder {
         if cancellation.is_canceled() {
             return Err(Error::new(ErrorKind::Canceled, "AC-3 decode canceled"));
         }
-        let expected = sample.decoded_range.len();
-        if expected != u64::from(AC3_SAMPLES_PER_FRAME) {
-            return Err(codec(format!(
-                "AC-3 frame decodes to {AC3_SAMPLES_PER_FRAME} samples for an indexed \
-                 {expected}-sample interval"
-            )));
+        // A packet is normally one sync frame, but a container may group
+        // several; each decodes to its own 1536 samples.
+        let mut samples = Vec::new();
+        let mut rest = sample.data.as_slice();
+        let mut frames = 0_u64;
+        while !rest.is_empty() {
+            let (header, pcm) = frame::decode_frame(&mut self.state, rest)?;
+            if header.channels != self.channels || header.sample_rate != self.sample_rate {
+                return Err(codec(format!(
+                    "AC-3 frame carries {} channels at {} Hz in a track of {} channels at {} Hz",
+                    header.channels, header.sample_rate, self.channels, self.sample_rate
+                )));
+            }
+            samples.extend_from_slice(&pcm);
+            rest = &rest[header.frame_bytes..];
+            frames += 1;
         }
-        let (header, samples) = frame::decode_frame(&mut self.state, &sample.data)?;
-        if header.channels != self.channels || header.sample_rate != self.sample_rate {
+        let decoded = frames * u64::from(AC3_SAMPLES_PER_FRAME);
+        let expected = sample.decoded_range.len();
+        if decoded != expected {
             return Err(codec(format!(
-                "AC-3 frame carries {} channels at {} Hz in a track of {} channels at {} Hz",
-                header.channels, header.sample_rate, self.channels, self.sample_rate
+                "AC-3 packet decodes to {decoded} samples for an indexed {expected}-sample interval"
             )));
         }
         AudioBuffer::new(

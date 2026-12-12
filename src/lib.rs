@@ -32,6 +32,7 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod ac3;
 pub mod flac;
 pub mod mp3;
 pub mod output;
@@ -220,6 +221,12 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
+#[cfg(feature = "ac3-decoder")]
+#[doc(no_inline)]
+pub use ac3::{
+    AC3_PREROLL_PACKETS, AC3_SAMPLES_PER_FRAME, Ac3FrameHeader, NativeAc3Decoder,
+    parse_ac3_frame_header,
+};
 #[cfg(feature = "flac-decoder")]
 #[doc(no_inline)]
 pub use flac::NativeFlacDecoder;

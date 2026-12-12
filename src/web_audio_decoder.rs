@@ -50,7 +50,8 @@ pub struct WebAudioDecoderConfig {
 }
 
 impl WebAudioDecoderConfig {
-    /// The configuration for `track`, an AAC, Opus, Vorbis, FLAC or MP3 track.
+    /// The configuration for `track`, an AAC, Opus, Vorbis, FLAC, MP3 or AC-3
+    /// track.
     pub fn for_track(track: &Track) -> Result<Self> {
         match track.codec {
             Codec::Aac => {
@@ -111,9 +112,21 @@ impl WebAudioDecoderConfig {
                 })?,
                 description: None,
             }),
+            // AC-3 needs no description either: every sync frame describes
+            // itself. Browsers without a Dolby decoder fall back to the
+            // crate's own.
+            Codec::Ac3 => {
+                let config = track.ac3_config()?;
+                Ok(Self {
+                    codec: "ac-3".to_owned(),
+                    sample_rate: config.sample_rate(),
+                    channels: config.channels(),
+                    description: None,
+                })
+            }
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
-                "browser audio decoding supports AAC, Opus, Vorbis, FLAC and MP3 tracks",
+                "browser audio decoding supports AAC, Opus, Vorbis, FLAC, MP3 and AC-3 tracks",
             )),
         }
     }
@@ -206,6 +219,13 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "mp3-decoder"))]
             Codec::Mp3 => (None, track.mp3_preroll_packets()),
+            #[cfg(feature = "ac3-decoder")]
+            Codec::Ac3 => (
+                Some(Box::new(crate::ac3::track_decoder(&track, *limits)?)),
+                crate::AC3_PREROLL_PACKETS,
+            ),
+            #[cfg(not(feature = "ac3-decoder"))]
+            Codec::Ac3 => (None, 1),
             _ => (None, AAC_PREROLL_PACKETS),
         };
 

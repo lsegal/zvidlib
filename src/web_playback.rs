@@ -521,7 +521,8 @@ pub(crate) enum AudioIndex {
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, MP3
-/// when the `mp3-decoder` feature is, and AAC never does.
+/// when the `mp3-decoder` feature is, AC-3 when the `ac3-decoder` feature is,
+/// and AAC never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -543,6 +544,8 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         Codec::Mp3 => Ok(Some(Box::new(crate::NativeMp3Decoder::for_track(
             track, limits,
         )?))),
+        #[cfg(feature = "ac3-decoder")]
+        Codec::Ac3 => Ok(Some(Box::new(crate::ac3::track_decoder(track, limits)?))),
         _ => {
             let _ = limits;
             Ok(None)

@@ -780,14 +780,19 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
             let channels = decoder.channels();
             Ok((Box::new(decoder), channels))
         }
+        #[cfg(feature = "ac3-decoder")]
+        crate::Codec::Ac3 => {
+            let channels = track.ac3_config()?.channels();
+            Ok((Box::new(crate::ac3::track_decoder(track, limits)?), channels))
+        }
         _ => {
             let _ = limits;
             Err(Error::new(
                 ErrorKind::Unsupported,
                 "on-demand playback decodes AAC audio with the aac-decoder feature, Opus audio \
                  with the opus-decoder feature, Vorbis audio with the vorbis-decoder feature, \
-                 FLAC audio with the flac-decoder feature and MP3 audio with the mp3-decoder \
-                 feature",
+                 FLAC audio with the flac-decoder feature, MP3 audio with the mp3-decoder \
+                 feature and AC-3 audio with the ac3-decoder feature",
             ))
         }
     }

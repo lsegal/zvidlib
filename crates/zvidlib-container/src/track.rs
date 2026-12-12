@@ -411,6 +411,26 @@ impl Track {
             .collect()
     }
 
+    /// The decoded PCM interval of every packet of an AC-3 track: one sync
+    /// frame of [`crate::AC3_FRAME_SAMPLES`] each, as MP4 and Matroska store
+    /// them. Reads no sample data. A packet that groups several frames
+    /// decodes to a longer interval than this gives, which the decoder
+    /// reports.
+    pub(crate) fn ac3_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
+        if self.samples.is_empty() {
+            return Err(malformed("audio track contains no samples"));
+        }
+        let frame = u64::from(crate::AC3_FRAME_SAMPLES);
+        (0..self.samples.len() as u64)
+            .map(|index| {
+                let start = index
+                    .checked_mul(frame)
+                    .ok_or_else(|| limit("audio track timing overflow"))?;
+                crate::SampleRange::new(start, start + frame)
+            })
+            .collect()
+    }
+
     /// Reads every indexed audio packet - AAC access units, Opus or Vorbis
     /// packets, FLAC frames - from its validated byte range.
     ///

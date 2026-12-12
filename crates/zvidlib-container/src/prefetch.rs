@@ -319,6 +319,20 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         self.audio_packet_provider(decoded_ranges)
     }
 
+    /// An [`AudioPacketProvider`] for an AC-3 track, answering from this
+    /// loader's cache, with each packet's decoded interval one sync frame of
+    /// [`crate::AC3_FRAME_SAMPLES`]. Reads no packet data. Fails if the track
+    /// is not an AC-3 audio track.
+    pub fn ac3_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio || self.track.codec != Codec::Ac3 {
+            return Err(unsupported(
+                "an AC-3 audio packet provider requires an AC-3 audio track",
+            ));
+        }
+        let decoded_ranges = self.track.ac3_decoded_ranges()?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
     /// An [`AudioPacketProvider`] for an MP3 track, answering from this
     /// loader's cache, with each packet's decoded interval taken from its
     /// frame length or the track's sample durations, as
