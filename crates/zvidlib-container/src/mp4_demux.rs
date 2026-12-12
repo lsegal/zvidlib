@@ -779,7 +779,8 @@ fn parse_stsd(
     // A `dac3` or `dec3` box describes the stream; the sample entry's
     // channel count is fixed at 2 whatever the stream carries.
     if matches!(codec, Codec::Ac3 | Codec::Eac3)
-        && let Some((channels, sample_rate)) = crate::ac3::config_format(codec, &track.decoder_config)?
+        && let Some((channels, sample_rate)) =
+            crate::ac3::config_format(codec, &track.decoder_config)?
     {
         track.channels = Some(channels);
         track.sample_rate = Some(sample_rate);
