@@ -33,10 +33,11 @@
 //! time, and answer the controller's reads from what they decoded. Video
 //! decodes through `WebCodecs` whenever the browser supports the track, which
 //! is usually in hardware (issue #680), and otherwise on the crate's software
-//! decoders, which are synchronous and so sit behind the reads directly. AAC
-//! audio has no software decoder in the browser build, so it always decodes
-//! through `WebCodecs`. Opus, Vorbis and FLAC audio decode through `WebCodecs` where
-//! the browser supports them, and on the crate's software decoders otherwise.
+//! decoders, which are synchronous and so sit behind the reads directly. AAC,
+//! Opus, Vorbis, FLAC and MP3 audio decode through `WebCodecs` where the
+//! browser supports them, and on the crate's software decoders otherwise; a
+//! build without the `aac-decoder` feature has no software AAC decoder, so its
+//! AAC audio decodes only through `WebCodecs`.
 //!
 //! An input with no audio track plays on a clock of its own (issue #681): the
 //! `AudioContext`'s when the page gives one, with nothing scheduled on it, and
@@ -320,15 +321,15 @@ impl AudioOutputBackend for AudioContextBackend {
     }
 }
 
-/// An AAC, Opus, Vorbis or FLAC track's presentation samples, decoded from packets
+/// An AAC, Opus, Vorbis, FLAC or MP3 track's presentation samples, decoded from packets
 /// a [`TrackSampleLoader`] loads on demand.
 ///
 /// `WebCodecs` decodes asynchronously, so it cannot sit behind the
 /// controller's synchronous reads. [`PrefetchAudioSource::prefetch`] decodes
 /// the range it is asked for and a readahead past it instead, and
 /// [`PlaybackAudioSource::read`] answers from those samples, reporting
-/// [`ErrorKind::WouldBlock`] for anything not decoded yet. An Opus, Vorbis or
-/// FLAC track the browser cannot decode, or decodes out of line with its packets,
+/// [`ErrorKind::WouldBlock`] for anything not decoded yet. A track the browser
+/// cannot decode, or decodes out of line with its packets,
 /// goes through the crate's software decoder instead, as
 /// [`crate::web_audio_decoder`] arranges for `MediaInput`.
 pub(crate) struct BrowserAudioSource {
@@ -346,9 +347,10 @@ pub(crate) struct BrowserAudioSource {
 }
 
 impl BrowserAudioSource {
-    /// Fails with [`ErrorKind::Unsupported`] unless `audio` is an AAC, AC-3
-    /// or E-AC-3 track this browser decodes through `WebCodecs`, or an Opus,
-    /// Vorbis, FLAC or MP3 track.
+    /// Fails with [`ErrorKind::Unsupported`] unless `audio` is an AAC, Opus,
+    /// Vorbis, FLAC or MP3 track that this browser decodes through `WebCodecs`
+    /// or the build has a software decoder for, or an AC-3 or E-AC-3 track
+    /// this browser decodes through `WebCodecs`.
     /// `index` is how the track is indexed: whole, with its timing on the
     /// decoded sample clock as its container gives it, or in a cued WebM's
     /// spans. Reads no packet but an Opus track's last, whose first two bytes
@@ -529,7 +531,8 @@ pub(crate) enum AudioIndex {
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, MP3
-/// when the `mp3-decoder` feature is, and AAC, AC-3 and E-AC-3 never do.
+/// when the `mp3-decoder` feature is, and AAC when the `aac-decoder` feature
+/// is; AC-3 and E-AC-3 never do.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -550,6 +553,11 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         #[cfg(feature = "mp3-decoder")]
         Codec::Mp3 => Ok(Some(Box::new(crate::NativeMp3Decoder::for_track(
             track, limits,
+        )?))),
+        #[cfg(feature = "aac-decoder")]
+        Codec::Aac => Ok(Some(Box::new(crate::NativeAacDecoder::new(
+            &track.aac_config()?,
+            limits,
         )?))),
         _ => {
             let _ = limits;
@@ -1340,9 +1348,10 @@ impl WasmOnDemandPlayback {
     /// cue span, however long it is, and its other spans' block headers as
     /// playback or a seek reaches them. The video decodes through `WebCodecs`
     /// when the browser supports the track, and on the crate's software
-    /// decoder otherwise; `videoDecoder` says which. AAC audio decodes through
-    /// `WebCodecs`, and Opus, Vorbis and FLAC audio through `WebCodecs` where
-    /// the browser supports them and the crate's software decoders otherwise.
+    /// decoder otherwise; `videoDecoder` says which. AAC, Opus, Vorbis, FLAC
+    /// and MP3 audio decode through `WebCodecs` where the browser supports them
+    /// and the crate's software decoders otherwise, AAC only with the
+    /// `aac-decoder` feature.
     pub fn open(source: JsValue, options: Option<JsValue>) -> Promise {
         future_to_promise(async move { Ok(Self::open_inner(source, options).await?.into()) })
     }
