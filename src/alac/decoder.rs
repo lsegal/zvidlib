@@ -474,3 +474,131 @@ fn malformed(message: impl Into<String>) -> Error {
 fn unsupported(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unsupported, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes bits most significant first.
+    #[derive(Default)]
+    struct Bits {
+        bytes: Vec<u8>,
+        used: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, value: u64, width: u32) {
+            for bit in (0..width).rev() {
+                if self.used % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.last_mut().unwrap();
+                *last |= (((value >> bit) & 1) as u8) << (7 - self.used % 8);
+                self.used += 1;
+            }
+        }
+    }
+
+    fn config(bit_depth: u8, channels: u8) -> AlacConfig {
+        let mut cookie = [0_u8; 24];
+        cookie[..4].copy_from_slice(&4096_u32.to_be_bytes());
+        cookie[5] = bit_depth;
+        cookie[6..9].copy_from_slice(&[40, 10, 14]);
+        cookie[9] = channels;
+        cookie[20..].copy_from_slice(&48_000_u32.to_be_bytes());
+        AlacConfig::from_magic_cookie(&cookie).unwrap()
+    }
+
+    /// An uncompressed partial frame of `samples`, a single channel element
+    /// for one channel and a channel pair element for two.
+    fn uncompressed(bit_depth: u8, samples: &[Vec<i32>]) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.put(if samples.len() == 2 { 1 } else { 0 }, 3);
+        bits.put(0, 4 + 12);
+        bits.put(1, 1); // partial frame
+        bits.put(0, 2); // no shift
+        bits.put(1, 1); // uncompressed
+        bits.put(samples[0].len() as u64, 32);
+        for index in 0..samples[0].len() {
+            for channel in samples {
+                let mask = (1_u64 << bit_depth) - 1;
+                bits.put(channel[index] as u64 & mask, u32::from(bit_depth));
+            }
+        }
+        bits.put(7, 3);
+        bits.bytes
+    }
+
+    #[test]
+    fn decodes_uncompressed_frames_at_every_bit_depth() {
+        for bit_depth in [16_u8, 20, 24, 32] {
+            let max = if bit_depth == 32 {
+                i32::MAX
+            } else {
+                (1 << (bit_depth - 1)) - 1
+            };
+            let min = -max - 1;
+            let left = vec![0, 1, -1, max, min, 12_345];
+            let right = vec![min, max, 7, -7, 0, -12_345];
+            for channels in [vec![left.clone()], vec![left.clone(), right.clone()]] {
+                let mut decoder = AlacFrameDecoder::new(config(bit_depth, channels.len() as u8));
+                let frame = uncompressed(bit_depth, &channels);
+                assert_eq!(decoder.decode(&frame).unwrap(), left.len(), "{bit_depth}");
+                for (index, expected) in channels.iter().enumerate() {
+                    assert_eq!(
+                        &decoder.channel(index)[..left.len()],
+                        expected,
+                        "{bit_depth}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn places_channels_in_ffmpeg_order() {
+        // 5.1 is coded C, L R, Ls Rs, LFE: one single channel element, two
+        // channel pairs and an LFE element.
+        let mut bits = Bits::default();
+        for (tag, values) in [(0, vec![3]), (1, vec![1, 2]), (1, vec![5, 6]), (3, vec![4])] {
+            bits.put(tag, 3);
+            bits.put(0, 16);
+            bits.put(1, 1);
+            bits.put(0, 2);
+            bits.put(1, 1);
+            bits.put(1, 32);
+            for value in values {
+                bits.put(value, 16);
+            }
+        }
+        bits.put(7, 3);
+        let mut decoder = AlacFrameDecoder::new(config(16, 6));
+        assert_eq!(decoder.decode(&bits.bytes).unwrap(), 1);
+        let order: Vec<i32> = (0..6).map(|channel| decoder.channel(channel)[0]).collect();
+        // L R C LFE Ls Rs.
+        assert_eq!(order, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn malformed_element_headers_are_errors() {
+        let mut decoder = AlacFrameDecoder::new(config(16, 2));
+        let good = uncompressed(16, &[vec![1, 2], vec![3, 4]]);
+        assert_eq!(decoder.decode(&good).unwrap(), 2);
+        // More samples than the frame length.
+        let mut bits = Bits::default();
+        bits.put(1, 3);
+        bits.put(0, 16);
+        bits.put(1, 1);
+        bits.put(0, 2);
+        bits.put(1, 1);
+        bits.put(4097, 32);
+        assert!(decoder.decode(&bits.bytes).is_err());
+        // A mono element in a stereo stream that ends early.
+        let mono = uncompressed(16, &[vec![1, 2]]);
+        assert!(decoder.decode(&mono).is_err());
+        // A coupling element.
+        assert!(decoder.decode(&[0x40, 0, 0, 0]).is_err());
+        // Nothing at all.
+        assert!(decoder.decode(&[]).is_err());
+    }
+}
