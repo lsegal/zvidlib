@@ -10,6 +10,7 @@ use crate::tables::{
 };
 use crate::transform::ChannelTransform;
 use crate::{Error, ErrorKind, Result};
+use std::sync::OnceLock;
 
 /// Index of the coupling channel in the per-channel arrays; the
 /// full-bandwidth channels follow from 1, then the LFE channel.
@@ -21,17 +22,15 @@ const BLOCK_SAMPLES: usize = 256;
 const REUSE: u8 = 0;
 
 /// Decoder state that carries from one frame to the next: the transform
-/// overlap and the dither generator.
+/// overlap.
 pub(crate) struct DecoderState {
     transforms: Vec<ChannelTransform>,
-    dither: Dither,
 }
 
 impl DecoderState {
     pub(crate) fn new() -> Self {
         Self {
             transforms: vec![ChannelTransform::new(); MAX_CHANNELS - 1],
-            dither: Dither::new(),
         }
     }
 
@@ -39,55 +38,67 @@ impl DecoderState {
         for transform in &mut self.transforms {
             transform.reset();
         }
-        self.dither = Dither::new();
-    }
-
-    /// A uniformly distributed dither mantissa of about ±0.354 of full scale
-    /// at 24-bit precision (A/52 section 7.3.4).
-    fn dither_mantissa(&mut self) -> i32 {
-        (((self.dither.next() >> 8) * 181) >> 8) as i32 - 5_931_008
     }
 }
 
-/// The dither generator: an additive lagged Fibonacci generator,
-/// `x[n] = x[n - 24] + x[n - 55]`, seeded exactly as FFmpeg seeds its AC-3
-/// decoder's, so that a decode from the start of a stream reproduces
-/// FFmpeg's output to within float rounding.
+/// The dither generator (A/52 section 7.3.4): an additive lagged Fibonacci
+/// generator, `x[n] = x[n - 24] + x[n - 55]`, seeded from the frame's own
+/// bytes. A frame therefore dithers the same however it was reached, so a
+/// seek decodes exactly what a decode from the start does. The seeding and
+/// the generator are FFmpeg's "consistent noise generation"
+/// (`-cons_noisegen 1`), so the output matches FFmpeg's to within float
+/// rounding.
 struct Dither {
     state: [u32; 64],
     index: usize,
 }
 
 impl Dither {
-    /// FFmpeg's `av_lfg_init` state for seed 0: MD5 digests of the seed and
-    /// the slot index, chained.
-    const SEED: [u32; 64] = [
-        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-        0x00000000, 0x3b376b5e, 0xf56be763, 0xcba2a7fc, 0x9751b2c7, 0x5b1fe69a, 0x860b05af,
-        0x2b2650ca, 0x92a97fb0, 0x7315e8eb, 0x8b6287a3, 0x2ddbd8b3, 0x1d098ca2, 0x6a65b478,
-        0xc9b22db4, 0x9637fbcf, 0xd4427934, 0xb390e2b5, 0x92a84d32, 0x2110b086, 0x25a9182f,
-        0x239295f1, 0xc6f846f7, 0x5c5b3a51, 0xe6a7ba34, 0xd6597325, 0xa537e3df, 0xcb80e534,
-        0xeaecf2dc, 0x9bbb6bd1, 0x2ea8bd11, 0x8c06ce60, 0x6859af1d, 0xf159f64e, 0xc213bd06,
-        0x2a5d7785, 0xe621dc54, 0xb8cb9a8e, 0xe6a491f8, 0x85d7df25, 0x917d9aee, 0xb156c513,
-        0x5bd929dd, 0xf6a9dab1, 0xc3ec5f2a, 0x5215230d, 0xe2b677d7, 0x701e36e7, 0x5405e2c7,
-        0xddcb3ae2, 0x95b866ea, 0x1eb13c9a, 0x346646c2, 0x8ba48526, 0xb325e9bf, 0x29f07d49,
-        0xc986cf38,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: Self::SEED,
-            index: 0,
+    /// Seeds the 64 lags with a running CRC-32 over 64 equal segments of
+    /// `data`.
+    fn from_frame(data: &[u8]) -> Self {
+        let table = crc32_table();
+        let mut state = [0_u32; 64];
+        let mut crc = 1_u32;
+        let mut begin = 0;
+        for (segment, lag) in state.iter_mut().enumerate() {
+            let end = (segment + 1) * data.len() / 64;
+            for &byte in &data[begin..end] {
+                crc = table[usize::from(crc as u8 ^ byte)] ^ (crc >> 8);
+            }
+            *lag = crc;
+            begin = end;
         }
+        Self { state, index: 0 }
     }
 
-    fn next(&mut self) -> u32 {
+    /// A uniformly distributed dither mantissa of about ±0.354 of full scale
+    /// at 24-bit precision.
+    fn mantissa(&mut self) -> i32 {
         let value = self.state[self.index.wrapping_sub(24) & 63]
             .wrapping_add(self.state[self.index.wrapping_sub(55) & 63]);
         self.state[self.index & 63] = value;
         self.index = self.index.wrapping_add(1);
-        value
+        (((value >> 8) * 181) >> 8) as i32 - 5_931_008
     }
+}
+
+/// The CRC-32 (`0x04C11DB7`, unreflected) table in the byte-swapped,
+/// shift-right form FFmpeg's `av_crc` runs, so the register holds the CRC
+/// byte-swapped.
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0_u32; 256];
+        for (i, entry) in table.iter_mut().enumerate() {
+            let mut c = (i as u32) << 24;
+            for _ in 0..8 {
+                c = (c << 1) ^ if c & 0x8000_0000 != 0 { 0x04C1_1DB7 } else { 0 };
+            }
+            *entry = c.swap_bytes();
+        }
+        table
+    })
 }
 
 /// Everything parsed from the audio blocks that later blocks of the same
@@ -131,6 +142,7 @@ pub(crate) fn decode_frame(
     state: &mut DecoderState,
     frame: &[u8],
 ) -> Result<(Ac3FrameHeader, Vec<f32>)> {
+    let mut dither = Dither::from_frame(frame);
     let mut bits = BitReader::new(frame);
     let parsed = read_frame_header(frame, &mut bits)?;
     let header = parsed.header;
@@ -182,7 +194,7 @@ pub(crate) fn decode_frame(
     let mut output = vec![0.0_f32; BLOCKS * BLOCK_SAMPLES * channels];
     let mut pcm = [0.0_f32; BLOCK_SAMPLES];
     for index in 0..BLOCKS {
-        decode_block(&mut block, state, &mut bits, index)?;
+        decode_block(&mut block, &mut dither, &mut bits, index)?;
         for (out_channel, &decoded) in map.iter().enumerate() {
             let channel = decoded + 1;
             let gain_program = if header.acmod == 0 && decoded < 2 {
@@ -211,7 +223,7 @@ pub(crate) fn decode_frame(
 
 fn decode_block(
     block: &mut BlockState,
-    state: &mut DecoderState,
+    dither: &mut Dither,
     bits: &mut BitReader<'_>,
     index: usize,
 ) -> Result<()> {
@@ -380,7 +392,7 @@ fn decode_block(
         bits.skip(length * 8)?;
     }
 
-    decode_mantissas(block, state, bits)?;
+    decode_mantissas(block, dither, bits)?;
 
     if block.acmod == 2 {
         rematrix(block);
@@ -540,16 +552,16 @@ fn grouped(
 
 fn decode_mantissas(
     block: &mut BlockState,
-    state: &mut DecoderState,
+    dither: &mut Dither,
     bits: &mut BitReader<'_>,
 ) -> Result<()> {
     let mut groups = MantissaGroups::default();
     let mut coupling_done = false;
     for channel in 1..=block.last_channel {
-        channel_mantissas(block, state, bits, &mut groups, channel)?;
+        channel_mantissas(block, dither, bits, &mut groups, channel)?;
         let end = if block.in_coupling[channel] {
             if !coupling_done {
-                channel_mantissas(block, state, bits, &mut groups, COUPLING)?;
+                channel_mantissas(block, dither, bits, &mut groups, COUPLING)?;
                 uncouple(block);
                 coupling_done = true;
             }
@@ -564,7 +576,7 @@ fn decode_mantissas(
 
 fn channel_mantissas(
     block: &mut BlockState,
-    state: &mut DecoderState,
+    generator: &mut Dither,
     bits: &mut BitReader<'_>,
     groups: &mut MantissaGroups,
     channel: usize,
@@ -580,7 +592,7 @@ fn channel_mantissas(
     for bin in block.start[channel]..block.end[channel] {
         let exponent = block.exponents[channel][bin];
         let mantissa = match block.bap[channel][bin] {
-            0 if dither => state.dither_mantissa(),
+            0 if dither => generator.mantissa(),
             0 => 0,
             1 => grouped(bits, &mut groups.bap1, 5, 3, 3)?,
             2 => grouped(bits, &mut groups.bap2, 7, 5, 3)?,
