@@ -13,6 +13,8 @@
 //! reports `Unsupported`.
 
 #![cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+// Most of the harness compares PCM, which only macOS decodes.
+#![cfg_attr(not(target_os = "macos"), allow(unused_imports, dead_code))]
 
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -284,9 +286,9 @@ fn ac3_random_access_matches_ffmpeg() {
 fn ac3_decoder_is_unsupported_without_audiotoolbox() {
     for fixture in fixtures() {
         let (track, _) = open(&fixture);
-        let error = NativeAc3Decoder::for_track(&track, Limits::default())
-            .err()
-            .expect("no AC-3 decoder");
+        let Err(error) = NativeAc3Decoder::for_track(&track, Limits::default()) else {
+            panic!("{}: an AC-3 decoder without AudioToolbox", fixture.name);
+        };
         assert_eq!(
             error.kind(),
             zvidlib::ErrorKind::Unsupported,
@@ -356,8 +358,9 @@ fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
     let packet = &mut packets[3];
     packet.decoded_range =
         SampleRange::new(packet.decoded_range.start, packet.decoded_range.end - 256).unwrap();
-    let error = zvidlib::AudioDecoder::decode(&mut decoder, packet, &CancellationToken::new())
-        .err()
-        .expect("a mismatched interval");
+    let Err(error) = zvidlib::AudioDecoder::decode(&mut decoder, packet, &CancellationToken::new())
+    else {
+        panic!("a mismatched interval decoded");
+    };
     assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
 }

@@ -77,6 +77,24 @@ impl NativeAc3Decoder {
     }
 }
 
+impl NativeAc3Decoder {
+    #[cfg(target_os = "macos")]
+    fn decode_pcm(&mut self, data: &[u8], frames: usize) -> Result<Vec<f32>> {
+        let mut samples = Vec::with_capacity(frames * usize::from(self.channels));
+        self.backend.decode(data, frames, &mut samples)?;
+        Ok(samples)
+    }
+
+    /// Never reached: without a backend no decoder is ever created.
+    #[cfg(not(target_os = "macos"))]
+    fn decode_pcm(&mut self, _data: &[u8], _frames: usize) -> Result<Vec<f32>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "AC-3 and E-AC-3 decode only on macOS, through AudioToolbox",
+        ))
+    }
+}
+
 fn check_limits(sample_rate: u32, channels: u16, limits: &Limits) -> Result<()> {
     if sample_rate > limits.max_sample_rate || channels > limits.max_audio_channels {
         return Err(Error::new(
@@ -107,10 +125,7 @@ impl AudioDecoder for NativeAc3Decoder {
                 ),
             ));
         }
-        let mut samples = Vec::with_capacity(frames as usize * usize::from(self.channels));
-        #[cfg(target_os = "macos")]
-        self.backend
-            .decode(&sample.data, frames as usize, &mut samples)?;
+        let samples = self.decode_pcm(&sample.data, frames as usize)?;
         AudioBuffer::new(
             sample.decoded_range,
             self.sample_rate,
