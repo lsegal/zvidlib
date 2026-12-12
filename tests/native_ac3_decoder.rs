@@ -19,9 +19,9 @@ use std::task::{Context, Poll, Waker};
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AC3_PREROLL_PACKETS, AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, Limits,
-    Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder, PlaybackAudioSource, SampleRange, Track,
-    TrackKind, WebmDemuxer,
+    AC3_PREROLL_PACKETS, AudioPacketProvider, AudioSampleReader, AudioTrackTiming,
+    CancellationToken, Codec, Limits, Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder,
+    PlaybackAudioSource, SampleRange, Track, TrackKind, TrackSampleLoader, WebmDemuxer,
     WebmDemuxerOptions,
 };
 
@@ -118,8 +118,7 @@ fn reference_windows() -> Vec<Vec<f32>> {
 fn open(fixture: &Fixture) -> (Track, AudioTrackTiming) {
     let source = MemorySource::new(fixture.bytes.to_vec());
     if fixture.name.ends_with(".mkv") {
-        let demuxer =
-            block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
+        let demuxer = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
         let track = demuxer
             .tracks
             .iter()
@@ -144,6 +143,18 @@ fn open(fixture: &Fixture) -> (Track, AudioTrackTiming) {
 #[cfg(target_os = "macos")]
 fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
     let limits = Limits::default();
+    let (track, _) = open(fixture);
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
+    reader_from(fixture, Box::new(packets))
+}
+
+#[cfg(target_os = "macos")]
+fn reader_from(
+    fixture: &Fixture,
+    packets: Box<dyn AudioPacketProvider>,
+) -> AudioSampleReader<NativeAc3Decoder> {
+    let limits = Limits::default();
     let (track, timing) = open(fixture);
     assert_eq!(track.codec, fixture.codec, "{}", fixture.name);
     let decoder = NativeAc3Decoder::for_track(&track, limits).unwrap();
@@ -153,9 +164,7 @@ fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
         "{}",
         fixture.name
     );
-    let source = MemorySource::new(fixture.bytes.to_vec());
-    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
-    AudioSampleReader::new(
+    AudioSampleReader::from_provider(
         decoder,
         packets,
         fixture.sample_rate,
@@ -278,6 +287,77 @@ fn ac3_decoder_is_unsupported_without_audiotoolbox() {
         let error = NativeAc3Decoder::for_track(&track, Limits::default())
             .err()
             .expect("no AC-3 decoder");
-        assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{}", fixture.name);
+        assert_eq!(
+            error.kind(),
+            zvidlib::ErrorKind::Unsupported,
+            "{}",
+            fixture.name
+        );
     }
+}
+
+/// The on-demand packet provider indexes every packet at one AC-3 frame
+/// without reading it, the intervals the eager read gives, and a reader over
+/// it decodes the same PCM as FFmpeg.
+#[test]
+fn ac3_on_demand_provider_matches_the_eager_packets() {
+    #[cfg(target_os = "macos")]
+    let reference = reference_windows();
+    for (index, fixture) in fixtures().iter().enumerate() {
+        let (track, _) = open(fixture);
+        let source = MemorySource::new(fixture.bytes.to_vec());
+        let eager = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+        let loader = TrackSampleLoader::new(track, source, 1 << 20).unwrap();
+        let prefetched = loader.ac3_packet_provider().unwrap();
+        assert_eq!(prefetched.len(), eager.len(), "{}", fixture.name);
+        for (packet_index, packet) in eager.iter().enumerate() {
+            assert_eq!(
+                prefetched.decoded_range(packet_index),
+                packet.decoded_range,
+                "{}",
+                fixture.name
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            block_on(loader.load(0..prefetched.len(), 0)).unwrap();
+            let mut reader = reader_from(fixture, Box::new(prefetched));
+            let start = window_starts(fixture.presentation_length)[1];
+            let decoded = reader
+                .read(
+                    SampleRange::new(start, start + WINDOW).unwrap(),
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert_matches_reference(
+                fixture,
+                "on demand",
+                start,
+                &decoded.samples,
+                &reference[index * 3 + 1],
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = index;
+    }
+}
+
+/// A packet whose sync frames decode to a different length than its indexed
+/// interval is refused, not played out of time.
+#[cfg(target_os = "macos")]
+#[test]
+fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
+    let fixture = &fixtures()[0];
+    let (track, _) = open(fixture);
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let mut packets =
+        block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+    let mut decoder = NativeAc3Decoder::for_track(&track, Limits::default()).unwrap();
+    let packet = &mut packets[3];
+    packet.decoded_range =
+        SampleRange::new(packet.decoded_range.start, packet.decoded_range.end - 256).unwrap();
+    let error = zvidlib::AudioDecoder::decode(&mut decoder, packet, &CancellationToken::new())
+        .err()
+        .expect("a mismatched interval");
+    assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
 }

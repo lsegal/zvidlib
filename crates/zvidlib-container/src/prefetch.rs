@@ -334,6 +334,34 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         self.audio_packet_provider(decoded_ranges)
     }
 
+    /// An [`AudioPacketProvider`] for an AC-3 or E-AC-3 track, answering from
+    /// this loader's cache, with every packet's decoded interval
+    /// [`crate::AC3_FRAME_SAMPLES`] long: one AC-3 sync frame, or the six
+    /// audio blocks' worth of E-AC-3 sync frames MP4 and Matroska store per
+    /// packet. Reads no packet data. A decoder checks each packet's own sync
+    /// frames against its interval as playback reaches it, so a track packed
+    /// any other way is refused rather than played out of time. Fails if the
+    /// track is not an AC-3 or E-AC-3 audio track.
+    pub fn ac3_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio
+            || !matches!(self.track.codec, Codec::Ac3 | Codec::Eac3)
+        {
+            return Err(unsupported(
+                "an AC-3 audio packet provider requires an AC-3 or E-AC-3 audio track",
+            ));
+        }
+        let frame = u64::from(crate::AC3_FRAME_SAMPLES);
+        let decoded_ranges = (0..self.track.samples.len() as u64)
+            .map(|index| {
+                let start = index
+                    .checked_mul(frame)
+                    .ok_or_else(|| invalid("audio track timing overflow"))?;
+                SampleRange::new(start, start + frame)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
     /// An [`AudioPacketProvider`] for a Vorbis track, answering from this
     /// loader's cache, without reading any packet to learn its interval.
     ///

@@ -1,12 +1,12 @@
 //! The [`NativeAc3Decoder`] front end, over the platform backend.
 
+#[cfg(target_os = "macos")]
+use super::audiotoolbox;
 use super::{Ac3Config, Eac3Config, ac3_packet_samples};
 use crate::{
     AudioBuffer, AudioDecoder, CancellationToken, Codec, EncodedAudioSample, Error, ErrorKind,
     Limits, Result, Track,
 };
-#[cfg(target_os = "macos")]
-use super::audiotoolbox;
 
 /// AC-3 and E-AC-3 decoder: AudioToolbox on macOS.
 ///

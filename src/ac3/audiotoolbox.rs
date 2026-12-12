@@ -22,10 +22,10 @@ use std::ptr;
 
 use crate::aac_encoder::audiotoolbox::{
     AudioBufferList, AudioBufferStruct, AudioConverterDispose, AudioConverterFillComplexBuffer,
-    AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterNew,
-    AudioConverterRef, AudioConverterReset, AudioStreamBasicDescription,
-    AudioStreamPacketDescription, K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
-    K_AUDIO_FORMAT_LINEAR_PCM, NO_MORE_INPUT, OSStatus, fourcc, status_error,
+    AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterNew, AudioConverterRef,
+    AudioConverterReset, AudioStreamBasicDescription, AudioStreamPacketDescription,
+    K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_FORMAT_LINEAR_PCM,
+    NO_MORE_INPUT, OSStatus, fourcc, status_error,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -252,7 +252,11 @@ impl Decoder {
             self.order = Some(order.unwrap_or_else(|| (0..self.channels).collect()));
         }
         let order = self.order.as_deref().unwrap_or_default();
-        if order.iter().enumerate().all(|(index, &source)| index == source) {
+        if order
+            .iter()
+            .enumerate()
+            .all(|(index, &source)| index == source)
+        {
             return Ok(());
         }
         let mut frame = [0.0f32; 8];
@@ -445,7 +449,10 @@ mod tests {
     #[test]
     fn wave_order_moves_the_center_and_lfe_ahead_of_the_surrounds() {
         // AudioToolbox's AC-3 5.1 layout, MPEG_5_1_C: L C R Ls Rs LFE.
-        assert_eq!(wave_order(&[1, 3, 2, 5, 6, 4]), Some(vec![0, 2, 1, 5, 3, 4]));
+        assert_eq!(
+            wave_order(&[1, 3, 2, 5, 6, 4]),
+            Some(vec![0, 2, 1, 5, 3, 4])
+        );
         // E-AC-3 7.1: L C R Ls Rs Lrs Rrs LFE.
         assert_eq!(
             wave_order(&[1, 3, 2, 5, 6, 33, 34, 4]),
