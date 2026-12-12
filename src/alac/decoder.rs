@@ -463,7 +463,7 @@ fn decorrelate_mid_side(out0: &mut [i32], out1: &mut [i32], weight: i32, shift: 
     }
 }
 
-fn truncated(error: symphonia_core::errors::Error) -> Error {
+fn truncated(error: std::io::Error) -> Error {
     malformed(format!("ALAC frame is truncated or malformed: {error}"))
 }
 
