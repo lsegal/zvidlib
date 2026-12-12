@@ -229,6 +229,11 @@ path = "tests/on_demand_cued_webm.rs"
 required-features = ["vp8-decoder", "vp8-encoder", "opus-decoder", "opus-encoder"]
 
 [[test]]
+name = "pcm"
+path = "tests/pcm.rs"
+required-features = ["pcm-decoder", "pcm-encoder"]
+
+[[test]]
 name = "native_mp3_decoder"
 path = "tests/native_mp3_decoder.rs"
 required-features = ["mp3-decoder"]
@@ -257,7 +262,7 @@ zvidlib-build = { workspace = true }
 # the codec features below to build only the codecs and directions an
 # application uses (#635).
 default = ["all", "hardware"]
-all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac", "mp3", "ac3"]
+all = ["h264", "av1", "vp8", "vp9", "hevc", "opus", "vorbis", "aac", "flac", "mp3", "ac3", "pcm"]
 # One shorthand per codec, enabling both of its directions. They mix freely
 # with the direction features: `features = ["av1", "hevc-encoder"]`.
 h264 = ["h264-decoder", "h264-encoder"]
@@ -274,6 +279,7 @@ flac = ["flac-decoder", "flac-encoder"]
 mp3 = ["mp3-decoder"]
 # AC-3 and E-AC-3 are decode-only, so their shorthand is the decoder.
 ac3 = ["ac3-decoder"]
+pcm = ["pcm-decoder", "pcm-encoder"]
 # The native codecs, one feature per codec and direction. Each is additive and
 # enables only the crates that direction needs; where one crate implements both
 # directions (VP8, Opus), both features enable it. The containers, the shared
@@ -320,6 +326,10 @@ mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
 # other target and wherever the platform's decoder refuses a stream (#809);
 # E-AC-3 is unsupported without a platform decoder.
 ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows", "dep:zvidlib-ac3-decoder"]
+# Uncompressed PCM is converted in pure Rust on every target; the features
+# need no dependency, since the format code is built with the containers.
+pcm-decoder = []
+pcm-encoder = []
 # The platform hardware video backends (NVDEC, Media Foundation, VideoToolbox)
 # for whichever enabled codecs have one. Without it the enabled codecs are pure
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and

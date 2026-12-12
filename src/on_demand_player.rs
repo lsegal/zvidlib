@@ -774,6 +774,14 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
                 u16::from(config.channels),
             ))
         }
+        #[cfg(feature = "pcm-decoder")]
+        crate::Codec::Pcm => {
+            let config = track.pcm_config()?;
+            Ok((
+                Box::new(crate::NativePcmDecoder::new(&config, limits)?),
+                config.channels,
+            ))
+        }
         #[cfg(feature = "mp3-decoder")]
         crate::Codec::Mp3 => {
             let decoder = crate::NativeMp3Decoder::for_track(track, limits)?;
@@ -793,7 +801,8 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
                 "on-demand playback decodes AAC audio with the aac-decoder feature, Opus audio \
                  with the opus-decoder feature, Vorbis audio with the vorbis-decoder feature, \
                  FLAC audio with the flac-decoder feature, MP3 audio with the mp3-decoder \
-                 feature, and AC-3 audio (and E-AC-3 on macOS) with the ac3-decoder feature",
+                 feature, PCM audio with the pcm-decoder feature, and AC-3 audio (and E-AC-3 on \
+                 macOS) with the ac3-decoder feature",
             ))
         }
     }
