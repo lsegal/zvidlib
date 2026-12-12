@@ -209,6 +209,9 @@ impl Mp4Demuxer {
             if track.edits.is_empty() {
                 track.mp3_info_frame = track.read_mp3_info_frame(source).await?;
             }
+            // An AC-3 or E-AC-3 track in an `mp4a` entry has only an `esds`,
+            // so its configuration comes from its first sync frames.
+            track.derive_ac3_config(source, &options.limits).await?;
         }
         Ok(demuxer)
     }
@@ -695,6 +698,8 @@ fn parse_stsd(
         // An MP3 sample entry has no configuration box: every frame header
         // describes itself.
         b".mp3" => (Codec::Mp3, 28, TrackKind::Audio),
+        b"ac-3" => (Codec::Ac3, 28, TrackKind::Audio),
+        b"ec-3" => (Codec::Eac3, 28, TrackKind::Audio),
         _ => return Err(unsupported("unsupported MP4 sample entry")),
     };
     if let Some(handler) = track.kind
@@ -727,6 +732,8 @@ fn parse_stsd(
         Codec::Aac => b"esds",
         Codec::Opus => b"dOps",
         Codec::Flac => b"dfLa",
+        Codec::Ac3 => b"dac3",
+        Codec::Eac3 => b"dec3",
         Codec::UncompressedVideo | Codec::Vp8 => {
             return Err(unsupported(
                 "uncompressed MP4 sample entries are not supported",
@@ -768,6 +775,14 @@ fn parse_stsd(
             ));
         }
         track.sample_rate = Some(flac.sample_rate);
+    }
+    // A `dac3` or `dec3` box describes the stream; the sample entry's
+    // channel count is fixed at 2 whatever the stream carries.
+    if matches!(codec, Codec::Ac3 | Codec::Eac3)
+        && let Some((channels, sample_rate)) = crate::ac3::config_format(codec, &track.decoder_config)?
+    {
+        track.channels = Some(channels);
+        track.sample_rate = Some(sample_rate);
     }
     Ok(())
 }
@@ -1588,7 +1603,8 @@ pub(crate) fn parse_aac_config(
 /// The codec an `mp4a` sample entry's `esds` box declares through its
 /// `DecoderConfigDescriptor`'s objectTypeIndication (ISO/IEC 14496-1 7.2.6.6):
 /// AAC for MPEG-4 audio (`0x40`) and the MPEG-2 AAC profiles (`0x66` to
-/// `0x68`), and [`Codec::Mp3`] for MPEG-1 (`0x6B`) and MPEG-2 (`0x69`) audio.
+/// `0x68`), [`Codec::Mp3`] for MPEG-1 (`0x6B`) and MPEG-2 (`0x69`) audio, and
+/// [`Codec::Ac3`] (`0xA5`) and [`Codec::Eac3`] (`0xA6`).
 /// An `esds` whose descriptors cannot be walked to an objectTypeIndication is
 /// read as AAC, as every `esds` was before other object types were known, so
 /// [`parse_aac_config`] still reports what is wrong with it.
@@ -1596,9 +1612,11 @@ fn esds_audio_codec(esds: &[u8]) -> Result<Codec> {
     match esds_object_type(esds) {
         None | Some(0x40 | 0x66..=0x68) => Ok(Codec::Aac),
         Some(0x69 | 0x6b) => Ok(Codec::Mp3),
+        Some(0xa5) => Ok(Codec::Ac3),
+        Some(0xa6) => Ok(Codec::Eac3),
         Some(object_type) => Err(unsupported(format!(
-            "MP4 audio object type 0x{object_type:02X} is unsupported; AAC (0x40, 0x66-0x68) \
-             or MPEG audio (0x69, 0x6B) is required"
+            "MP4 audio object type 0x{object_type:02X} is unsupported; AAC (0x40, 0x66-0x68), \
+             MPEG audio (0x69, 0x6B), AC-3 (0xA5) or E-AC-3 (0xA6) is required"
         ))),
     }
 }
