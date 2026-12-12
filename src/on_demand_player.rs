@@ -800,7 +800,7 @@ fn audio_decoder(track: &Track, limits: Limits) -> Result<(Box<dyn AudioDecoder>
                  with the opus-decoder feature, Vorbis audio with the vorbis-decoder feature, \
                  FLAC audio with the flac-decoder feature, ALAC audio with the alac-decoder \
                  feature, MP3 audio with the mp3-decoder \
-                 feature and AC-3 and E-AC-3 audio with the ac3-decoder feature on macOS",
+                 feature, and AC-3 audio (and E-AC-3 on macOS) with the ac3-decoder feature",
             ))
         }
     }

@@ -148,14 +148,14 @@ pub use wasm_api::*;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub use web_playback::WasmOnDemandPlayback;
 
-#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
-#[doc(no_inline)]
-pub use ac3::NativeAc3Decoder;
 #[doc(no_inline)]
 pub use ac3::{
     AC3_FRAME_SAMPLES, AC3_PREROLL_PACKETS, Ac3Config, Eac3Config, Eac3Substream,
     ac3_packet_samples,
 };
+#[cfg(feature = "ac3-decoder")]
+#[doc(no_inline)]
+pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;

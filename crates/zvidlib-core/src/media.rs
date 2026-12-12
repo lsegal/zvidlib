@@ -94,16 +94,17 @@ pub enum Codec {
     /// whose `esds` names object type `0xA5`; Matroska carries it as `A_AC3`
     /// with no `CodecPrivate`. The demuxers give every AC-3 track a `dac3`
     /// configuration, read from its first sync frame when the container has
-    /// none. See `crate::Ac3Config`. zvidlib has no AC-3 decoder, so tracks
-    /// are listed but decoding them reports `ErrorKind::Unsupported`.
+    /// none. See `crate::Ac3Config`. Tracks decode with `NativeAc3Decoder`,
+    /// built with the `ac3-decoder` feature.
     Ac3,
     /// E-AC-3 (Dolby Digital Plus) audio. MP4 carries it in an `ec-3` sample
     /// entry whose decoder configuration is a `dec3` box, or in an `mp4a`
     /// entry whose `esds` names object type `0xA6`; Matroska carries it as
     /// `A_EAC3` with no `CodecPrivate`. The demuxers give every E-AC-3 track
     /// a `dec3` configuration, read from its first packet's sync frames when
-    /// the container has none. See `crate::Eac3Config`. Like
-    /// [`Codec::Ac3`], it is listed but not decoded.
+    /// the container has none. See `crate::Eac3Config`. zvidlib has no
+    /// E-AC-3 decoder, so tracks are listed but decoding them reports
+    /// `ErrorKind::Unsupported`.
     Eac3,
 }
 

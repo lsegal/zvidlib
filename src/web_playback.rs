@@ -533,7 +533,8 @@ pub(crate) enum AudioIndex {
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, ALAC
 /// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is,
-/// and AAC when the `aac-decoder` feature is; AC-3 and E-AC-3 never do.
+/// AAC when the `aac-decoder` feature is, and AC-3 when the `ac3-decoder`
+/// feature is; E-AC-3 never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -563,6 +564,10 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         Codec::Aac => Ok(Some(Box::new(crate::NativeAacDecoder::new(
             &track.aac_config()?,
             limits,
+        )?))),
+        #[cfg(feature = "ac3-decoder")]
+        Codec::Ac3 => Ok(Some(Box::new(crate::NativeAc3Decoder::for_track(
+            track, limits,
         )?))),
         _ => {
             let _ = limits;
@@ -2877,15 +2882,19 @@ mod tests {
     /// Issue #818: #806's AC-3 and E-AC-3 MP4 and Matroska fixtures play on
     /// demand. Where the browser's `WebCodecs` decodes them, reads over a
     /// suspending source within a small budget are the samples an eager
-    /// `WebAudioDecodeSession` decode gives. Where it does not, opening
-    /// reports `Unsupported`, since the browser build has no software AC-3
-    /// decoder to fall back to.
+    /// `WebAudioDecodeSession` decode gives. Where it does not, an AC-3 track
+    /// falls back to the crate's pure-Rust decoder (#809) and passes the
+    /// same checks, and an E-AC-3 track, which has no software decoder,
+    /// reports `Unsupported` when opening.
     #[wasm_bindgen_test(async)]
     async fn ac3_audio_plays_on_demand_through_webcodecs_or_reports_unsupported() {
-        use crate::web_audio_decoder::tests::{AC3_FIXTURES, Ac3Fixture, browser_decodes};
+        use crate::web_audio_decoder::tests::{
+            AC3_FIXTURES, Ac3Fixture, browser_decodes, software_decodes,
+        };
         for Ac3Fixture {
             name,
             bytes,
+            codec,
             sample_rate,
             length,
             ..
@@ -2909,13 +2918,14 @@ mod tests {
                 limits,
             )
             .await;
-            if !browser_decodes(&config).await {
+            let software = !browser_decodes(&config).await;
+            if software && !software_decodes(codec) {
                 let error = opened.err().unwrap_or_else(|| panic!("{name} opened"));
                 assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
                 continue;
             }
             let mut audio = opened.unwrap();
-            assert!(!audio.is_software(), "{name}");
+            assert_eq!(audio.is_software(), software, "{name}");
             assert_eq!(audio.presentation_length(), length, "{name}");
             assert_eq!(audio.sample_rate(), sample_rate, "{name}");
             let mut eager = WebAudioDecodeSession::open(bytes, 0, &limits)
@@ -2947,7 +2957,7 @@ mod tests {
                 );
                 assert!(audio.packets.loader().resident_bytes() <= budget, "{name}");
             }
-            assert!(!audio.is_software(), "{name}");
+            assert_eq!(audio.is_software(), software, "{name}");
         }
     }
 
