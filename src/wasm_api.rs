@@ -4583,6 +4583,66 @@ mod tests {
         );
     }
 
+    /// Issue #810: an MP4 or Matroska file with an AC-3 or E-AC-3 track
+    /// opens and lists the track whether or not the browser decodes it.
+    /// `decoderConfig()` gives WebCodecs codec `ac-3` or `ec-3`, and
+    /// `getRange()` decodes through WebCodecs where the browser supports it
+    /// and rejects with `UNSUPPORTED` where it does not.
+    #[wasm_bindgen_test(async)]
+    async fn an_input_ac3_track_opens_and_decodes_or_reports_unsupported() {
+        use crate::web_audio_decoder::tests::{AC3_FIXTURES, Ac3Fixture, browser_decodes};
+        for Ac3Fixture {
+            name,
+            bytes,
+            codec,
+            sample_rate,
+            channels,
+            ..
+        } in AC3_FIXTURES
+        {
+            let input = WasmMediaInput::open_inner(
+                Uint8Array::from(bytes).into(),
+                Limits::default().max_allocation_bytes,
+                None,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} failed to open"));
+            let audio = input.audio(0).unwrap();
+            let config = JsFuture::from(audio.decoder_config(None)).await.unwrap();
+            let get = |key: &str| Reflect::get(&config, &key.into()).unwrap();
+            assert_eq!(get("codec").as_string().as_deref(), Some(codec), "{name}");
+            assert_eq!(get("sampleRate").as_f64(), Some(f64::from(sample_rate)));
+            assert_eq!(get("numberOfChannels").as_f64(), Some(f64::from(channels)));
+            assert!(get("description").is_undefined(), "{name}");
+
+            let config = crate::web_audio_decoder::WebAudioDecoderConfig {
+                codec: codec.to_owned(),
+                sample_rate,
+                channels,
+                description: None,
+            };
+            let read = JsFuture::from(audio.get_range(
+                BigInt::from(1_000_u64).into(),
+                BigInt::from(3_000_u64).into(),
+                None,
+            ))
+            .await;
+            if browser_decodes(&config).await {
+                let buffer = read.unwrap_or_else(|_| panic!("{name} did not decode"));
+                let samples: Float32Array = Reflect::get(&buffer, &"samples".into())
+                    .unwrap()
+                    .unchecked_into();
+                assert_eq!(samples.length(), 2_000 * u32::from(channels), "{name}");
+                assert!(
+                    samples.to_vec().iter().any(|sample| sample.abs() > 0.01),
+                    "{name} decoded to silence"
+                );
+            } else {
+                assert_error_code(&read.unwrap_err(), "UNSUPPORTED");
+            }
+        }
+    }
+
     /// Encodes `seconds` of a 48 kHz stereo tone through a browser output's
     /// track 0 and returns the finished file and the PCM that was put.
     async fn browser_audio_output(options: WasmCreateOptions) -> (Vec<u8>, Vec<f32>) {

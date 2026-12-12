@@ -56,7 +56,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
 | **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
 | **PCM** (uncompressed: 8-, 16-, 24- and 32-bit integers, 32- and 64-bit floats) | Pure Rust (up to 8 channels, lossless to 24-bit integers and 32-bit floats) | Pure Rust (little-endian 16-, 24- or 32-bit integers, 32- or 64-bit floats, up to 8 channels) | Pure Rust | Pure Rust |
-| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | None: tracks demux and are listed with their channels and sample rate, and decoding reports `Unsupported` | None | None | None |
+| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | None: tracks demux and are listed with their channels and sample rate, and decoding reports `Unsupported` | None | WebCodecs (`ac-3`, `ec-3`) where the browser's WebCodecs supports them; `Unsupported` otherwise (the file still opens) | None |
 
 ### Containers
 
