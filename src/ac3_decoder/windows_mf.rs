@@ -2,10 +2,10 @@
 //!
 //! Decodes through Microsoft's Dolby Digital (Plus) decoder MFT, a
 //! synchronous transform that takes AC-3 (`MFAudioFormat_Dolby_AC3`) or E-AC-3
-//! (`MFAudioFormat_Dolby_DDPlus`) syncframes and returns interleaved 32-bit
-//! float PCM. It mixes down itself: asked for fewer channels than the stream
-//! carries, it offers a float output type at that count, built from the
-//! stream's own downmix coefficients. Windows editions without the decoder,
+//! (`MFAudioFormat_Dolby_DDPlus`) syncframes and returns interleaved integer
+//! PCM, which is converted to `f32`. It mixes down itself: asked for fewer
+//! channels than the stream carries, it offers an output type at that count,
+//! built from the stream's own downmix coefficients. Windows editions without the decoder,
 //! such as the N editions without the Media Feature Pack, have no such MFT,
 //! and [`Decoder::new`] reports [`ErrorKind::Unsupported`].
 
@@ -14,13 +14,14 @@ use std::ptr;
 
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSDDPlusDecMFT, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3,
-    MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFAudioFormat_PCM,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
+    MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::GUID;
@@ -38,6 +39,59 @@ pub(super) struct Decoder {
     transform: IMFTransform,
     output_size: u32,
     sample_rate: u32,
+    output_format: PcmFormat,
+}
+
+/// The PCM sample format of the MFT's output, converted to `f32` as it is
+/// read. Microsoft's Dolby decoder offers only integer PCM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PcmFormat {
+    Float,
+    Int16,
+    Int24,
+    Int32,
+}
+
+impl PcmFormat {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Int16 => 2,
+            Self::Int24 => 3,
+            Self::Float | Self::Int32 => 4,
+        }
+    }
+
+    /// How much this format is preferred: float, then the most bits.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Float => 3,
+            Self::Int32 => 2,
+            Self::Int24 => 1,
+            Self::Int16 => 0,
+        }
+    }
+
+    /// Appends `bytes`, little-endian samples of this format, to `out` as
+    /// `f32` scaled to [-1, 1).
+    fn append(self, bytes: &[u8], out: &mut Vec<f32>) {
+        let samples = bytes.chunks_exact(self.bytes());
+        match self {
+            Self::Float => out.extend(
+                samples.map(|sample| f32::from_le_bytes(sample.try_into().expect("4 bytes"))),
+            ),
+            Self::Int16 => out.extend(samples.map(|sample| {
+                f32::from(i16::from_le_bytes(sample.try_into().expect("2 bytes"))) / 32_768.0
+            })),
+            Self::Int24 => out.extend(samples.map(|sample| {
+                let value = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
+                value as f32 / 8_388_608.0
+            })),
+            Self::Int32 => out.extend(samples.map(|sample| {
+                (f64::from(i32::from_le_bytes(sample.try_into().expect("4 bytes")))
+                    / 2_147_483_648.0) as f32
+            })),
+        }
+    }
 }
 
 // The MFT is a free-threaded COM object living in the process's multithreaded
@@ -76,12 +130,10 @@ impl Decoder {
                     error,
                 )
             })?;
-            let output = float_output_type(&transform, name, sample_rate, output_channels)?;
+            let (output, output_format) =
+                pcm_output_type(&transform, name, sample_rate, output_channels)?;
             transform.SetOutputType(0, &output, 0).map_err(|error| {
-                unsupported_error(
-                    &format!("the {name} decoder MFT cannot output float PCM"),
-                    error,
-                )
+                unsupported_error(&format!("the {name} decoder MFT cannot output PCM"), error)
             })?;
             let info = transform.GetOutputStreamInfo(0).map_err(|error| {
                 windows_error(
@@ -99,6 +151,7 @@ impl Decoder {
                 transform,
                 output_size: info.cbSize.max(MIN_OUTPUT_BYTES),
                 sample_rate,
+                output_format,
             })
         }
     }
@@ -197,11 +250,8 @@ impl Decoder {
                 buffer
                     .Lock(&mut data, None, Some(&mut length))
                     .map_err(|error| windows_error("could not lock a PCM buffer", error))?;
-                let pcm = std::slice::from_raw_parts(
-                    data.cast::<f32>(),
-                    length as usize / std::mem::size_of::<f32>(),
-                );
-                out.extend_from_slice(pcm);
+                let pcm = std::slice::from_raw_parts(data.cast_const(), length as usize);
+                self.output_format.append(pcm, out);
                 buffer
                     .Unlock()
                     .map_err(|error| windows_error("could not unlock a PCM buffer", error))?;
@@ -277,54 +327,89 @@ fn input_type(subtype: GUID, sample_rate: u32, channels: u16) -> Result<IMFMedia
     }
 }
 
-/// Picks the float PCM type the MFT offers at the track's rate and
-/// `channels`. The MFT completes its offered types with attributes of its own,
-/// such as the channel mask, and rejects a hand-built one without them.
-fn float_output_type(
+/// Picks the PCM type the MFT offers at the track's rate and `channels`,
+/// float if it offers it and otherwise integer PCM of the most bits. The MFT
+/// completes its offered types with attributes of its own, such as the channel
+/// mask, and rejects a hand-built one without them.
+fn pcm_output_type(
     transform: &IMFTransform,
     name: &str,
     sample_rate: u32,
     channels: u16,
-) -> Result<IMFMediaType> {
+) -> Result<(IMFMediaType, PcmFormat)> {
     let mut offered = Vec::new();
+    let mut best: Option<(IMFMediaType, PcmFormat)> = None;
     for index in 0.. {
         let Ok(media_type) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
             break;
         };
-        let (subtype, rate, count) = unsafe {
+        let (subtype, rate, count, bits) = unsafe {
             (
                 media_type.GetGUID(&MF_MT_SUBTYPE).ok(),
                 media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok(),
                 media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok(),
+                media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).ok(),
             )
         };
-        if subtype == Some(MFAudioFormat_Float)
-            && rate == Some(sample_rate)
-            && count == Some(u32::from(channels))
-        {
-            return Ok(media_type);
-        }
+        let format = match (subtype, bits) {
+            (Some(subtype), Some(32) | None) if subtype == MFAudioFormat_Float => {
+                Some(PcmFormat::Float)
+            }
+            (Some(subtype), Some(16)) if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int16),
+            (Some(subtype), Some(24)) if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int24),
+            (Some(subtype), Some(32)) if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int32),
+            _ => None,
+        };
         offered.push(format!(
-            "{} Hz x {}{}",
+            "{} Hz x {} {}",
             rate.unwrap_or(0),
             count.unwrap_or(0),
-            if subtype == Some(MFAudioFormat_Float) {
-                " float"
-            } else {
-                ""
-            }
+            format.map_or_else(|| "other".to_owned(), |format| format!("{format:?}")),
         ));
+        let Some(format) = format else { continue };
+        if rate == Some(sample_rate)
+            && count == Some(u32::from(channels))
+            && best
+                .as_ref()
+                .is_none_or(|(_, current)| format.rank() > current.rank())
+        {
+            best = Some((media_type, format));
+        }
     }
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        format!(
-            "the {name} decoder MFT offers no {sample_rate} Hz {channels}-channel float output \
-             (offered: {})",
-            offered.join(", ")
-        ),
-    ))
+    best.ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the {name} decoder MFT offers no {sample_rate} Hz {channels}-channel PCM output \
+                 (offered: {})",
+                offered.join(", ")
+            ),
+        )
+    })
 }
 
 fn unsupported_error(context: &str, error: windows::core::Error) -> Error {
     Error::new(ErrorKind::Unsupported, format!("{context}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_pcm_converts_to_float() {
+        let mut out = Vec::new();
+        PcmFormat::Int16.append(&[0x00, 0x80, 0xff, 0x7f, 0x00, 0x40], &mut out);
+        PcmFormat::Int24.append(&[0x00, 0x00, 0x80, 0x00, 0x00, 0xc0], &mut out);
+        PcmFormat::Int32.append(&[0x00, 0x00, 0x00, 0x40], &mut out);
+        PcmFormat::Float.append(&0.25_f32.to_le_bytes(), &mut out);
+        assert_eq!(out, [-1.0, 32_767.0 / 32_768.0, 0.5, -1.0, -0.5, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn float_and_wider_pcm_are_preferred() {
+        assert!(PcmFormat::Float.rank() > PcmFormat::Int32.rank());
+        assert!(PcmFormat::Int32.rank() > PcmFormat::Int24.rank());
+        assert!(PcmFormat::Int24.rank() > PcmFormat::Int16.rank());
+    }
 }
