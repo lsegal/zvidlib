@@ -10,6 +10,7 @@
 //! read, only its header and lacing, so indexing costs the same however large
 //! the frames are.
 
+use crate::aac_config::AudioSpecificConfig;
 use crate::audio::AudioTrackTiming;
 use crate::codec::{SampleDependency, TrackKind};
 use crate::ebml::{
@@ -18,6 +19,7 @@ use crate::ebml::{
 use crate::flac::FlacConfig;
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
+use crate::mp4_demux::parse_aac_config;
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
 use crate::track::{Track, TrackSample};
 use crate::vorbis::VorbisConfig;
@@ -436,6 +438,8 @@ pub(crate) struct IndexedTrack {
     pub(crate) flac_block_sizes: Vec<u32>,
     /// An MPEG audio track's layer; see [`Track::mpeg_audio_layer`].
     pub(crate) mpeg_audio_layer: Option<u8>,
+    /// An AAC track's access-unit length; see [`Track::aac_frame_length`].
+    pub(crate) aac_frame_length: Option<u32>,
 }
 
 /// What an indexed track carries.
@@ -1022,6 +1026,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
     let mut height = None;
     let mut color = None;
     let mut sampling_frequency = None;
+    let mut output_sampling_frequency = None;
     let mut channels = None;
     for child in children(payload) {
         let (id, value) = child?;
@@ -1037,6 +1042,9 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                     let (id, value) = child?;
                     match id {
                         ebml::SAMPLING_FREQUENCY => sampling_frequency = Some(read_float(value)?),
+                        ebml::OUTPUT_SAMPLING_FREQUENCY => {
+                            output_sampling_frequency = Some(read_float(value)?);
+                        }
                         ebml::CHANNELS => channels = Some(read_uint(value)?),
                         _ => {}
                     }
@@ -1074,6 +1082,28 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
         // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
             Codec::Mp3 => mp3_track_format(&codec_id, sampling_frequency, channels)?,
+            Codec::Aac => {
+                let format = AacTrackFormat {
+                    codec_id: &codec_id,
+                    codec_private,
+                    sampling_frequency,
+                    output_sampling_frequency,
+                    channels,
+                };
+                match format.resolve() {
+                    Ok(resolved) => resolved,
+                    // A profile zvidlib has no decoder for, such as AAC Main
+                    // or LTP, is skipped like any other unsupported codec.
+                    Err(error) if error.kind() == ErrorKind::Unsupported => {
+                        return Ok(TrackEntry {
+                            number,
+                            codec_id,
+                            indexed: None,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Codec::Opus => {
                 let private = codec_private
                     .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
@@ -1101,7 +1131,11 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 )
             }
         };
-        if channels.is_some_and(|channels| channels != u64::from(header_channels)) {
+        // An AAC track's Channels may count a parametric-stereo stream's
+        // mono core; [`AacTrackFormat::resolve`] checks it.
+        if codec != Codec::Aac
+            && channels.is_some_and(|channels| channels != u64::from(header_channels))
+        {
             return Err(malformed(format!(
                 "{codec_id} Channels disagrees with its CodecPrivate"
             )));
@@ -1121,6 +1155,9 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             ));
         }
         let mpeg_audio_layer = mpeg_audio_layer(&codec_id);
+        let aac_frame_length = (codec == Codec::Aac)
+            .then(|| aac_frame_length(&decoder_config, sample_rate, header_channels))
+            .transpose()?;
         return Ok(TrackEntry {
             number,
             codec_id,
@@ -1138,6 +1175,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 vorbis_packet_heads: Vec::new(),
                 flac_block_sizes: Vec::new(),
                 mpeg_audio_layer,
+                aac_frame_length,
             }),
         });
     }
@@ -1179,6 +1217,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
             mpeg_audio_layer: None,
+            aac_frame_length: None,
         }),
     })
 }
@@ -1203,15 +1242,125 @@ fn video_codec(codec_id: &str) -> Option<Codec> {
 /// blocks rewritten as the `dfLa` box an MP4 FLAC track carries, which
 /// [`Track::flac_config`] reads; a Vorbis track's is its `CodecPrivate` as
 /// stored, which [`Track::vorbis_config`] reads. MPEG audio of every layer
-/// is [`Codec::Mp3`], which [`mpeg_audio_layer`] tells apart.
+/// is [`Codec::Mp3`], which [`mpeg_audio_layer`] tells apart. An AAC track's
+/// is its `AudioSpecificConfig` wrapped in the `esds` box an MP4 AAC track
+/// carries, which [`Track::aac_config`] reads; see [`AacTrackFormat`].
 fn audio_codec(codec_id: &str) -> Option<Codec> {
     match codec_id {
         "A_OPUS" => Some(Codec::Opus),
+        "A_AAC" => Some(Codec::Aac),
+        _ if legacy_aac_profile(codec_id).is_some() => Some(Codec::Aac),
         "A_VORBIS" => Some(Codec::Vorbis),
         "A_FLAC" => Some(Codec::Flac),
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Some(Codec::Mp3),
         _ => None,
     }
+}
+
+/// The profile a legacy Matroska AAC `CodecID` names, which comes before
+/// `A_AAC` and its `CodecPrivate`: `Some(false)` for AAC-LC (`A_AAC/MPEG2/LC`
+/// or `A_AAC/MPEG4/LC`) and `Some(true)` for HE-AAC (`.../LC/SBR`). `None`
+/// for any other ID, the Main, SSR and LTP profiles included: zvidlib decodes
+/// only an AAC-LC core, so those tracks are skipped.
+fn legacy_aac_profile(codec_id: &str) -> Option<bool> {
+    let profile = codec_id
+        .strip_prefix("A_AAC/MPEG2/")
+        .or_else(|| codec_id.strip_prefix("A_AAC/MPEG4/"))?;
+    match profile {
+        "LC" => Some(false),
+        "LC/SBR" => Some(true),
+        _ => None,
+    }
+}
+
+/// What a Matroska AAC track entry says about its stream.
+struct AacTrackFormat<'a> {
+    codec_id: &'a str,
+    codec_private: Option<&'a [u8]>,
+    sampling_frequency: Option<f64>,
+    output_sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+}
+
+impl AacTrackFormat<'_> {
+    /// The track's decoder configuration, channels and sample rate. The
+    /// `CodecPrivate` is the `AudioSpecificConfig`, and becomes the `esds`
+    /// box an MP4 AAC track carries, resolved against the `Audio` element as
+    /// an MP4 track's is against its sample entry: an `OutputSamplingFrequency`
+    /// (or a `SamplingFrequency`) of twice the configuration's rate signals
+    /// SBR the configuration leaves implicit. A legacy `A_AAC/MPEG2/*` or
+    /// `A_AAC/MPEG4/*` track may have no `CodecPrivate`, and its
+    /// configuration is made from the profile in its `CodecID`, its
+    /// `SamplingFrequency` and its `Channels`. Fails with
+    /// [`ErrorKind::Unsupported`] for a stream whose core is not AAC-LC.
+    fn resolve(&self) -> Result<(Vec<u8>, u16, u32)> {
+        let codec_id = self.codec_id;
+        let rate = |value: Option<f64>, name: &str| -> Result<Option<u32>> {
+            value
+                .map(|rate| {
+                    (rate.is_finite() && rate >= 1.0 && rate.fract() == 0.0)
+                        .then(|| u32::try_from(rate as u64).ok())
+                        .flatten()
+                        .ok_or_else(|| malformed(format!("{codec_id} track has an invalid {name}")))
+                })
+                .transpose()
+        };
+        let sampling_frequency = rate(self.sampling_frequency, "SamplingFrequency")?;
+        let output_sampling_frequency =
+            rate(self.output_sampling_frequency, "OutputSamplingFrequency")?;
+        let channels = self
+            .channels
+            .map(|channels| {
+                u16::try_from(channels)
+                    .ok()
+                    .filter(|&channels| channels > 0)
+                    .ok_or_else(|| malformed(format!("{codec_id} track has invalid Channels")))
+            })
+            .transpose()?;
+        let asc = match (self.codec_private, legacy_aac_profile(codec_id)) {
+            (Some(private), _) if !private.is_empty() => private.to_vec(),
+            (_, Some(sbr)) => {
+                let core_rate = sampling_frequency.ok_or_else(|| {
+                    malformed(format!("{codec_id} track has no SamplingFrequency"))
+                })?;
+                let channel_config = match channels.unwrap_or(1) {
+                    channels @ 1..=6 => channels as u8,
+                    8 => 7,
+                    _ => {
+                        return Err(unsupported(format!(
+                            "{codec_id} tracks without CodecPrivate must have 1 to 6 or 8 channels"
+                        )));
+                    }
+                };
+                let sbr_rate = sbr.then(|| {
+                    output_sampling_frequency
+                        .filter(|&output| output != core_rate)
+                        .unwrap_or(core_rate.saturating_mul(2))
+                });
+                crate::aac_config::synthesize_aac_lc_config(core_rate, channel_config, sbr_rate)?
+            }
+            _ => return Err(malformed(format!("{codec_id} track has no CodecPrivate"))),
+        };
+        let esds = crate::esds::esds_box(&asc);
+        let entry_rate = output_sampling_frequency.or(sampling_frequency).unwrap_or(0);
+        // Without Channels, the configuration's own count stands.
+        let channels = match channels {
+            Some(channels) => channels,
+            None => u16::from(AudioSpecificConfig::parse(&asc)?.channel_config),
+        };
+        let config = parse_aac_config(&esds, entry_rate, channels)?;
+        Ok((
+            crate::esds::esds_box(&config.audio_specific_config),
+            config.channels,
+            config.sample_rate,
+        ))
+    }
+}
+
+/// The PCM frames each access unit of a Matroska AAC track decodes to, which
+/// [`Track::aac_frame_length`] records.
+fn aac_frame_length(decoder_config: &[u8], sample_rate: u32, channels: u16) -> Result<u32> {
+    Ok(parse_aac_config(decoder_config, sample_rate, channels)?.frame_length())
 }
 
 /// The MPEG audio layer a Matroska `CodecID` names, which
@@ -1655,6 +1804,7 @@ pub(crate) fn build_track(
         flac_block_sizes: track.flac_block_sizes,
         mp3_info_frame: None,
         mpeg_audio_layer: track.mpeg_audio_layer,
+        aac_frame_length: track.aac_frame_length,
     };
     Ok((track, trim))
 }
