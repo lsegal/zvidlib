@@ -1,6 +1,6 @@
 //! Browser audio decoding for the `web` target: exact sample reads over an
-//! input MP4's AAC, Opus, FLAC or MP3 track or an input WebM or Matroska
-//! file's Opus, Vorbis, FLAC or MP3 track.
+//! input MP4's AAC, Opus, FLAC, MP3 or PCM track or an input WebM or Matroska
+//! file's Opus, Vorbis, FLAC, MP3 or PCM track.
 //!
 //! Reads go through the same [`AudioSampleReader`] native callers use, so
 //! priming, padding, edits and preroll are handled identically. What decodes
@@ -50,7 +50,8 @@ pub struct WebAudioDecoderConfig {
 }
 
 impl WebAudioDecoderConfig {
-    /// The configuration for `track`, an AAC, Opus, Vorbis, FLAC or MP3 track.
+    /// The configuration for `track`, an AAC, Opus, Vorbis, FLAC, MP3 or PCM
+    /// track.
     pub fn for_track(track: &Track) -> Result<Self> {
         match track.codec {
             Codec::Aac => {
@@ -111,9 +112,22 @@ impl WebAudioDecoderConfig {
                 })?,
                 description: None,
             }),
+            // WebCodecs registers little-endian 8-bit unsigned, 16-, 24- and
+            // 32-bit signed and 32-bit float PCM. Any other format is given
+            // the bare `pcm`, which no browser accepts, so it decodes in
+            // software.
+            Codec::Pcm => {
+                let config = track.pcm_config()?;
+                Ok(Self {
+                    codec: config.webcodecs_codec().unwrap_or("pcm").to_owned(),
+                    sample_rate: config.sample_rate,
+                    channels: config.channels,
+                    description: None,
+                })
+            }
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
-                "browser audio decoding supports AAC, Opus, Vorbis, FLAC and MP3 tracks",
+                "browser audio decoding supports AAC, Opus, Vorbis, FLAC, MP3 and PCM tracks",
             )),
         }
     }
@@ -206,10 +220,23 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "mp3-decoder"))]
             Codec::Mp3 => (None, track.mp3_preroll_packets()),
+            #[cfg(feature = "pcm-decoder")]
+            Codec::Pcm => (
+                Some(Box::new(crate::NativePcmDecoder::new(
+                    &track.pcm_config()?,
+                    *limits,
+                )?)),
+                crate::PCM_PREROLL_PACKETS,
+            ),
+            #[cfg(not(feature = "pcm-decoder"))]
+            Codec::Pcm => (None, crate::PCM_PREROLL_PACKETS),
             _ => (None, AAC_PREROLL_PACKETS),
         };
 
         let webcodecs_supported = match choice {
+            // PCM converts exactly in software, so the browser is only asked
+            // when the build has no PCM decoder.
+            BackendChoice::Automatic if track.codec == Codec::Pcm && software.is_some() => false,
             BackendChoice::Automatic => {
                 let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
                     JsAudioDecoder::is_config_supported(&config.to_js()),

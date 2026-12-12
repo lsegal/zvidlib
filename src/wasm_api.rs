@@ -773,21 +773,23 @@ impl WasmCreateOptions {
     }
 
     /// The browser audio codec for [`WasmAudioStream::put`]: `"aac"` (AAC-LC),
-    /// `"opus"`, `"vorbis"` or `"flac"`. An `"mp4"` output defaults to AAC and
-    /// takes AAC, Opus or FLAC; MP4 has no widely supported mapping for Vorbis.
-    /// A `"webm"` output defaults to Opus and takes Opus or Vorbis; WebM
-    /// permits no AAC and does not list FLAC. AAC and Opus encode through
-    /// `WebCodecs`, Opus through zvidlib's own encoder where the browser has no
-    /// `AudioEncoder`, and Vorbis and FLAC, which browsers do not encode,
-    /// always through zvidlib's own encoders. Opus is encoded from 48 kHz PCM,
-    /// the rate it decodes at; FLAC losslessly as 16-bit samples at the rate
-    /// it is given.
+    /// `"opus"`, `"vorbis"`, `"flac"` or `"pcm"`. An `"mp4"` output defaults to
+    /// AAC and takes AAC, Opus, FLAC or PCM; MP4 has no widely supported
+    /// mapping for Vorbis. A `"webm"` output defaults to Opus and takes Opus
+    /// or Vorbis; WebM permits no AAC and lists neither FLAC nor PCM. AAC and
+    /// Opus encode through `WebCodecs`, Opus through zvidlib's own encoder
+    /// where the browser has no `AudioEncoder`, and Vorbis, FLAC and PCM,
+    /// which browsers do not encode, always through zvidlib's own encoders.
+    /// Opus is encoded from 48 kHz PCM, the rate it decodes at; FLAC
+    /// losslessly as 16-bit samples at the rate it is given; PCM as 16-bit
+    /// little-endian `ipcm` samples at the rate it is given.
     #[wasm_bindgen(getter, js_name = audioCodec)]
     pub fn audio_codec(&self) -> String {
         match self.audio_codec {
             Codec::Opus => "opus".to_owned(),
             Codec::Vorbis => "vorbis".to_owned(),
             Codec::Flac => "flac".to_owned(),
+            Codec::Pcm => "pcm".to_owned(),
             _ => "aac".to_owned(),
         }
     }
@@ -799,6 +801,7 @@ impl WasmCreateOptions {
             "opus" => Codec::Opus,
             "vorbis" => Codec::Vorbis,
             "flac" => Codec::Flac,
+            "pcm" => Codec::Pcm,
             other => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
@@ -811,6 +814,12 @@ impl WasmCreateOptions {
                 return Err(js_error(
                     ErrorKind::Unsupported,
                     "WebM does not list FLAC; write it to an mp4 output",
+                ));
+            }
+            (Container::WebM, Codec::Pcm) => {
+                return Err(js_error(
+                    ErrorKind::Unsupported,
+                    "WebM does not list PCM; write it to an mp4 output",
                 ));
             }
             (Container::WebM, Codec::Aac) => {
@@ -1241,10 +1250,10 @@ pub fn video_encode_support(
 
 /// Reports whether this browser build can encode `codec`: `"aac"` (AAC-LC,
 /// the default), which needs the browser's `WebCodecs` `AudioEncoder`, or
-/// `"opus"`, `"vorbis"` or `"flac"`, which zvidlib encodes itself where the
-/// browser cannot. Which container can carry the codec is
-/// `CreateOptions.audioCodec`'s concern: MP4 takes AAC, Opus or FLAC, WebM
-/// Opus or Vorbis.
+/// `"opus"`, `"vorbis"`, `"flac"` or `"pcm"`, which zvidlib encodes itself
+/// where the browser cannot. Which container can carry the codec is
+/// `CreateOptions.audioCodec`'s concern: MP4 takes AAC, Opus, FLAC or PCM,
+/// WebM Opus or Vorbis.
 ///
 /// `hardware` accepts the same values as [`video_encode_support`], for the
 /// same reason: `WebCodecs`' own `isConfigSupported()` is asynchronous and
@@ -1271,6 +1280,7 @@ pub fn audio_encode_support(
         Some("opus") => (Codec::Opus, CodecProfile::Opus),
         Some("vorbis") => (Codec::Vorbis, CodecProfile::Vorbis),
         Some("flac") => (Codec::Flac, CodecProfile::Flac),
+        Some("pcm") => (Codec::Pcm, CodecProfile::Pcm),
         Some(other) => {
             return Err(js_error(
                 ErrorKind::Unsupported,
@@ -2212,11 +2222,11 @@ async fn encode_browser_audio_frame(
 }
 
 /// Whether `codec` is encoded by zvidlib's own encoder rather than
-/// `WebCodecs`: always for Vorbis and FLAC, which browsers do not encode, and
-/// for Opus where the browser has no `AudioEncoder`.
+/// `WebCodecs`: always for Vorbis, FLAC and PCM, which browsers do not
+/// encode, and for Opus where the browser has no `AudioEncoder`.
 fn encodes_in_software(codec: Codec) -> bool {
     match codec {
-        Codec::Vorbis | Codec::Flac => true,
+        Codec::Vorbis | Codec::Flac | Codec::Pcm => true,
         Codec::Opus => {
             !Reflect::has(&js_sys::global(), &JsValue::from_str("AudioEncoder")).unwrap_or(false)
         }
@@ -2225,7 +2235,7 @@ fn encodes_in_software(codec: Codec) -> bool {
 }
 
 /// The crate's own software encoder for a browser audio track's `codec`, Opus,
-/// Vorbis or FLAC, when the build carries the feature for it.
+/// Vorbis, FLAC or PCM, when the build carries the feature for it.
 fn software_audio_encoder(
     codec: Codec,
     configuration: &crate::AudioEncoderConfig,
@@ -2249,20 +2259,26 @@ fn software_audio_encoder(
             configuration,
             &Limits::default(),
         ),
+        #[cfg(feature = "pcm-encoder")]
+        Codec::Pcm => crate::AudioEncoderFactory::create(
+            &crate::native_pcm_audio_encoder_factory(),
+            configuration,
+            &Limits::default(),
+        ),
         _ => {
             let _ = configuration;
             Err(crate::Error::new(
                 crate::ErrorKind::Unsupported,
                 format!(
                     "{codec:?} audio has no software encoder in this build; enable zvidlib's \
-                     opus-encoder, vorbis-encoder or flac-encoder feature"
+                     opus-encoder, vorbis-encoder, flac-encoder or pcm-encoder feature"
                 ),
             ))
         }
     }
 }
 
-/// Encodes one buffer through zvidlib's own Opus, Vorbis or FLAC encoder,
+/// Encodes one buffer through zvidlib's own Opus, Vorbis, FLAC or PCM encoder,
 /// creating it on the first call.
 async fn encode_software_audio_frame(
     track: &Rc<RefCell<BrowserAudioTrack>>,
@@ -2282,6 +2298,7 @@ async fn encode_software_audio_frame(
                     profile: match state.codec {
                         Codec::Vorbis => CodecProfile::Vorbis,
                         Codec::Flac => CodecProfile::Flac,
+                        Codec::Pcm => CodecProfile::Pcm,
                         _ => CodecProfile::Opus,
                     },
                     sample_rate,
