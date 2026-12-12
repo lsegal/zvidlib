@@ -45,6 +45,7 @@ zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.9
 zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.966" }
 zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.966" }
 zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.966" }
+zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.966" }
 zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.966" }
 zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.966" }
 
@@ -203,6 +204,11 @@ path = "tests/on_demand_vorbis.rs"
 required-features = ["vorbis-decoder"]
 
 [[test]]
+name = "software_ac3_decoder"
+path = "tests/software_ac3_decoder.rs"
+required-features = ["ac3-decoder"]
+
+[[test]]
 name = "flac_decode"
 path = "tests/flac_decode.rs"
 required-features = ["flac-decoder"]
@@ -310,8 +316,10 @@ aac-encoder = ["dep:zvidlib-aac-encoder"]
 mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
 # AC-3 and E-AC-3 decode through AudioToolbox on macOS and Media Foundation's
 # Dolby decoder on Windows, with the bindings the AAC encoder and decoder
-# share; other targets report them unsupported.
-ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows"]
+# share. AC-3 also decodes through zvidlib's own pure-Rust decoder on every
+# other target and wherever the platform's decoder refuses a stream (#809);
+# E-AC-3 is unsupported without a platform decoder.
+ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows", "dep:zvidlib-ac3-decoder"]
 # The platform hardware video backends (NVDEC, Media Foundation, VideoToolbox)
 # for whichever enabled codecs have one. Without it the enabled codecs are pure
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
@@ -364,6 +372,7 @@ zvidlib-vorbis-decoder = { workspace = true, optional = true }
 zvidlib-vorbis-encoder = { workspace = true, optional = true }
 zvidlib-flac-syntax = { workspace = true }
 zvidlib-flac-decoder = { workspace = true, optional = true }
+zvidlib-ac3-decoder = { workspace = true, optional = true }
 zvidlib-flac-encoder = { workspace = true, optional = true }
 zvidlib-aac-encoder = { workspace = true, optional = true }
 zvidlib-container = { workspace = true }

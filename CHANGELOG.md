@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+- AC-3 (Dolby Digital) tracks now decode on every target, Linux and the browser included, with zvidlib's own pure-Rust A/52 decoder, `SoftwareAc3Decoder`: mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in WAVE channel order. `NativeAc3Decoder` uses it wherever AudioToolbox or Media Foundation is missing or refuses a stream (Windows Server and N editions among them), so `AudioSampleReader`, `OnDemandPlayer` and browser playback (when WebCodecs lacks AC-3) decode AC-3 everywhere. Its output matches FFmpeg's consistent-noise decode to within float rounding wherever a decode starts. E-AC-3 still decodes only through a platform decoder or WebCodecs (issue #809).
+
 ## 0.5.966 - 2026-12-12
 
 ## 0.5.965 - 2026-12-12

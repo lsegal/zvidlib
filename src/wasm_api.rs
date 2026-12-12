@@ -4569,11 +4569,14 @@ mod tests {
     /// Issue #810: an MP4 or Matroska file with an AC-3 or E-AC-3 track
     /// opens and lists the track whether or not the browser decodes it.
     /// `decoderConfig()` gives WebCodecs codec `ac-3` or `ec-3`, and
-    /// `getRange()` decodes through WebCodecs where the browser supports it
-    /// and rejects with `UNSUPPORTED` where it does not.
+    /// `getRange()` decodes through WebCodecs where the browser supports it,
+    /// through the crate's pure-Rust decoder for AC-3 where it does not
+    /// (#809), and otherwise rejects with `UNSUPPORTED`.
     #[wasm_bindgen_test(async)]
     async fn an_input_ac3_track_opens_and_decodes_or_reports_unsupported() {
-        use crate::web_audio_decoder::tests::{AC3_FIXTURES, Ac3Fixture, browser_decodes};
+        use crate::web_audio_decoder::tests::{
+            AC3_FIXTURES, Ac3Fixture, browser_decodes, software_decodes,
+        };
         for Ac3Fixture {
             name,
             bytes,
@@ -4610,7 +4613,7 @@ mod tests {
                 None,
             ))
             .await;
-            if browser_decodes(&config).await {
+            if browser_decodes(&config).await || software_decodes(codec) {
                 let buffer = read.unwrap_or_else(|_| panic!("{name} did not decode"));
                 let samples: Float32Array = Reflect::get(&buffer, &"samples".into())
                     .unwrap()
