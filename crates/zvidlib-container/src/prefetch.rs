@@ -204,7 +204,9 @@ impl<S: ByteSource> TrackSampleLoader<S> {
     /// explains. An AAC track should use [`Self::aac_packet_provider`], an
     /// Opus track [`Self::opus_packet_provider`], a Vorbis track
     /// [`Self::vorbis_packet_provider`] and a FLAC track
-    /// [`Self::flac_packet_provider`], which derive them for the codec.
+    /// [`Self::flac_packet_provider`], an MP3 track
+    /// [`Self::mp3_packet_provider`] and an AC-3 or E-AC-3 track
+    /// [`Self::ac3_packet_provider`], which derive them for the codec.
     /// Fails if the track is not an audio track or `decoded_ranges` does not
     /// have one interval per sample.
     pub fn audio_packet_provider(
@@ -223,7 +225,7 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         }
         Ok(PrefetchedAudioPacketProvider {
             decoded_ranges,
-            check_opus_durations: false,
+            duration_check: DurationCheck::None,
             cache: self.cache.clone(),
             base: self.base,
         })
@@ -247,7 +249,7 @@ impl<S: ByteSource> TrackSampleLoader<S> {
             ));
         }
         let mut provider = self.audio_packet_provider(decoded_ranges)?;
-        provider.check_opus_durations = true;
+        provider.duration_check = DurationCheck::Opus;
         Ok(provider)
     }
 
@@ -278,29 +280,6 @@ impl<S: ByteSource> TrackSampleLoader<S> {
             .track
             .opus_decoded_ranges(crate::opus::opus_packet_samples(head)?)?;
         self.opus_packet_provider_with_ranges(decoded_ranges)
-    }
-
-    /// An [`AudioPacketProvider`] for an AC-3 or E-AC-3 track, answering from
-    /// this loader's cache. Every packet decodes to as many samples as the
-    /// first, whose sync frames are the only packet data read here; a packet
-    /// that disagrees surfaces as a decoder error when it is decoded. Fails if
-    /// the track is not an AC-3 or E-AC-3 audio track.
-    pub async fn ac3_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
-        if self.track.kind != TrackKind::Audio
-            || !matches!(self.track.codec, Codec::Ac3 | Codec::Eac3)
-        {
-            return Err(unsupported(
-                "an AC-3 audio packet provider requires an AC-3 or E-AC-3 audio track",
-            ));
-        }
-        // `new` refuses an empty track.
-        let first = &self.track.samples[0];
-        let mut packet = vec![0_u8; first.size as usize];
-        read_exact(&self.source, first.offset, &mut packet).await?;
-        let decoded_ranges = self
-            .track
-            .ac3_decoded_ranges(crate::ac3::ac3_packet_samples(&packet)?)?;
-        self.audio_packet_provider(decoded_ranges)
     }
 
     /// An [`AudioPacketProvider`] for an AAC track, answering from this
@@ -355,6 +334,53 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         }
         let decoded_ranges = self.track.mp3_decoded_ranges()?;
         self.audio_packet_provider(decoded_ranges)
+    }
+
+    /// An [`AudioPacketProvider`] for an AC-3 or E-AC-3 track, answering
+    /// from this loader's cache, without reading every packet to learn its
+    /// interval.
+    ///
+    /// An AC-3 sync frame always decodes to 1536 samples, and an E-AC-3 one
+    /// to 256, 512, 768 or 1536, which its header names. Encoders keep that
+    /// count the same for the whole stream, so only the first packet is read
+    /// here, and every packet's interval is the samples it decodes to. The
+    /// rest are checked a packet at a time, as playback reaches each one: a
+    /// packet whose sync frames decode to a different count is read as
+    /// [`ErrorKind::MalformedMedia`], so a track whose intervals would differ
+    /// from the ones [`Track::to_encoded_audio_samples`] gives is refused
+    /// rather than played out of time. Fails if the track is not an AC-3 or
+    /// E-AC-3 audio track.
+    pub async fn ac3_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio
+            || !matches!(self.track.codec, Codec::Ac3 | Codec::Eac3)
+        {
+            return Err(unsupported(
+                "an AC-3 audio packet provider requires an AC-3 or E-AC-3 audio track",
+            ));
+        }
+        // `new` refuses an empty track.
+        let first = &self.track.samples[0];
+        let size = first.size as usize;
+        if size > crate::ac3::MAX_AC3_CONFIG_PACKET_BYTES {
+            return Err(Error::new(
+                ErrorKind::MalformedMedia,
+                "AC-3 packet is larger than any sync frames hold",
+            ));
+        }
+        let mut packet = vec![0_u8; size];
+        read_exact(&self.source, first.offset, &mut packet).await?;
+        let frame = u64::from(crate::ac3::ac3_packet_samples(&packet)?);
+        let decoded_ranges = (0..self.track.samples.len() as u64)
+            .map(|index| {
+                let start = index
+                    .checked_mul(frame)
+                    .ok_or_else(|| limit("audio track timing overflow"))?;
+                SampleRange::new(start, start + frame)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut provider = self.audio_packet_provider(decoded_ranges)?;
+        provider.duration_check = DurationCheck::Ac3;
+        Ok(provider)
     }
 
     /// An [`AudioPacketProvider`] for a Vorbis track, answering from this
@@ -599,9 +625,9 @@ impl SampleProvider for PrefetchedSampleProvider {
 /// loaded yet.
 pub struct PrefetchedAudioPacketProvider {
     decoded_ranges: Vec<SampleRange>,
-    /// Whether each packet is an Opus packet whose interval came from the
-    /// sample table, so its own table of contents must agree with it.
-    check_opus_durations: bool,
+    /// How each packet's own duration is checked against its interval, which
+    /// came from the sample table or the track's first packet.
+    duration_check: DurationCheck,
     cache: SharedCache,
     /// The cache key of the first packet; see [`TrackSampleLoader::with_cache`].
     base: usize,
@@ -621,17 +647,41 @@ impl AudioPacketProvider for PrefetchedAudioPacketProvider {
             return Err(invalid("sample index is out of range"));
         }
         let packet = self.cache.read(self.base + index)?;
-        if self.check_opus_durations
-            && u64::from(crate::opus::opus_packet_samples(&packet)?)
-                != self.decoded_ranges[index].len()
-        {
-            return Err(Error::new(
-                ErrorKind::MalformedMedia,
-                "an Opus packet's duration disagrees with the track's sample table",
-            ));
+        let expected = self.decoded_ranges[index].len();
+        match self.duration_check {
+            DurationCheck::None => {}
+            DurationCheck::Opus => {
+                if u64::from(crate::opus::opus_packet_samples(&packet)?) != expected {
+                    return Err(Error::new(
+                        ErrorKind::MalformedMedia,
+                        "an Opus packet's duration disagrees with the track's sample table",
+                    ));
+                }
+            }
+            DurationCheck::Ac3 => {
+                if u64::from(crate::ac3::ac3_packet_samples(&packet)?) != expected {
+                    return Err(Error::new(
+                        ErrorKind::MalformedMedia,
+                        "an AC-3 packet decodes to a different number of samples than the \
+                         track's first packet",
+                    ));
+                }
+            }
         }
         Ok(packet)
     }
+}
+
+/// How a [`PrefetchedAudioPacketProvider`] checks a packet's own duration
+/// against the interval it was given, as playback reaches the packet.
+#[derive(Clone, Copy)]
+enum DurationCheck {
+    /// The intervals are exact; nothing is checked.
+    None,
+    /// An Opus packet's table of contents must agree with its interval.
+    Opus,
+    /// An AC-3 or E-AC-3 packet's sync frames must decode to its interval.
+    Ac3,
 }
 
 /// The cache a [`TrackSampleLoader`] fills and its providers read, shared
@@ -807,6 +857,7 @@ mod tests {
             flac_block_sizes: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
+            aac_frame_length: None,
         };
         let source = SuspendingSource::new(bytes);
         (track, source)

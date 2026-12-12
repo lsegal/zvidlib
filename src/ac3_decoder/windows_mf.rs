@@ -7,7 +7,8 @@
 //! channels than the stream carries, it offers an output type at that count,
 //! built from the stream's own downmix coefficients. Windows editions without the decoder,
 //! such as the N editions without the Media Feature Pack, have no such MFT,
-//! and [`Decoder::new`] reports [`ErrorKind::Unsupported`].
+//! and Windows Server's only passes the stream through as S/PDIF; there
+//! [`Decoder::new`] reports [`ErrorKind::Unsupported`].
 
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -17,12 +18,12 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFAudioFormat_PCM,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
-    MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_AC3_SPDIF, MFAudioFormat_Dolby_DDPlus,
+    MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::GUID;
@@ -350,6 +351,7 @@ fn pcm_output_type(
     channels: u16,
 ) -> Result<(IMFMediaType, PcmFormat)> {
     let mut offered = Vec::new();
+    let mut pass_through = false;
     let mut best: Option<(IMFMediaType, PcmFormat)> = None;
     for index in 0.. {
         let Ok(media_type) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
@@ -372,6 +374,7 @@ fn pcm_output_type(
                 .filter(|block| block % count == 0)
                 .map(|block| block / count * 8)
         });
+        pass_through |= subtype == Some(MFAudioFormat_Dolby_AC3_SPDIF);
         let format = match (subtype, bits) {
             (Some(subtype), Some(32) | None) if subtype == MFAudioFormat_Float => {
                 Some(PcmFormat::Float)
@@ -401,6 +404,17 @@ fn pcm_output_type(
         }
     }
     best.ok_or_else(|| {
+        // Windows Server's Dolby decoder MFT, among others, does not decode:
+        // it only wraps the stream for S/PDIF pass-through.
+        if pass_through && offered.len() == 1 {
+            return Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "the {name} decoder MFT only passes the stream through as S/PDIF; this \
+                     Windows edition has no Dolby decoder"
+                ),
+            );
+        }
         Error::new(
             ErrorKind::Unsupported,
             format!(

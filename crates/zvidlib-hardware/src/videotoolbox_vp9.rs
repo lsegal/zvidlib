@@ -41,10 +41,10 @@ const CODEC_TYPE_VP9: videotoolbox::ffi::CMVideoCodecType = u32::from_be_bytes(*
 
 /// A decoded picture at the size VideoToolbox returned it, as three tightly packed 4:2:0 planes,
 /// with two little-endian bytes per sample above 8 bits.
-struct RawPicture {
-    width: usize,
-    height: usize,
-    planes: [Vec<u8>; 3],
+pub(crate) struct RawPicture {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) planes: [Vec<u8>; 3],
 }
 
 type OutputQueue = Arc<Mutex<Vec<Result<RawPicture>>>>;
@@ -204,7 +204,7 @@ impl Vp9Decoder {
 
     /// Decodes a chunk and returns the one picture it outputs.
     fn decode(&mut self, sample: &EncodedVideoSample) -> Result<RawPicture> {
-        let sample_buffer = create_sample_buffer(sample, &self.format)?;
+        let sample_buffer = create_sample_buffer(sample, &sample.data, &self.format, "VP9")?;
         let session = self.session()?;
         let _exclusive = exclusive();
         session
@@ -380,7 +380,12 @@ fn drop_session(session: Option<DecompressionSession>) {
 }
 
 /// Crops a picture's planes to `width` x `height`.
-fn crop(picture: &RawPicture, width: usize, height: usize, bit_depth: u8) -> [Vec<u8>; 3] {
+pub(crate) fn crop(
+    picture: &RawPicture,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+) -> [Vec<u8>; 3] {
     let bytes = if bit_depth > 8 { 2 } else { 1 };
     let plane = |index: usize, plane_width: usize, plane_height: usize, stride: usize| {
         picture.planes[index]
@@ -399,7 +404,7 @@ fn crop(picture: &RawPicture, width: usize, height: usize, bit_depth: u8) -> [Ve
 }
 
 /// The biplanar 4:2:0 pixel format a session decodes `bit_depth`-bit pictures into.
-fn pixel_format_for(bit_depth: u8, full_range: bool) -> u32 {
+pub(crate) fn pixel_format_for(bit_depth: u8, full_range: bool) -> u32 {
     match (bit_depth > 8, full_range) {
         (false, false) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         (false, true) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -429,7 +434,7 @@ fn create_session(
         format,
         Some(&attributes),
         move |decoded| {
-            let result = read_picture(decoded, bit_depth, &limits);
+            let result = read_picture(decoded, bit_depth, &limits, "VP9");
             if let Ok(mut queue) = output.lock() {
                 queue.push(result);
             }
@@ -529,14 +534,22 @@ fn create_format_description(
         .ok_or_else(|| codec("VideoToolbox did not return a VP9 format description"))
 }
 
-fn create_sample_buffer(
+pub(crate) fn create_sample_buffer(
     sample: &EncodedVideoSample,
+    data: &[u8],
     format: &CMFormatDescription,
+    name: &str,
 ) -> Result<CMSampleBuffer> {
-    let presentation = i64::try_from(sample.presentation_index.0)
-        .map_err(|_| limit("VP9 presentation index exceeds VideoToolbox timestamp range"))?;
-    let block = CMBlockBuffer::create(&sample.data)
-        .ok_or_else(|| codec("could not allocate a CoreMedia VP9 block buffer"))?;
+    let presentation = i64::try_from(sample.presentation_index.0).map_err(|_| {
+        limit(format!(
+            "{name} presentation index exceeds VideoToolbox timestamp range"
+        ))
+    })?;
+    let block = CMBlockBuffer::create(data).ok_or_else(|| {
+        codec(format!(
+            "could not allocate a CoreMedia {name} block buffer"
+        ))
+    })?;
     let valid_time = |value| raw::CMTime {
         value,
         timescale: 1,
@@ -553,7 +566,7 @@ fn create_sample_buffer(
             epoch: 0,
         },
     };
-    let sample_size = sample.data.len();
+    let sample_size = data.len();
     let mut sample_buffer: raw::CMSampleBufferRef = ptr::null_mut();
     let status = unsafe {
         raw::CMSampleBufferCreateReady(
@@ -570,29 +583,32 @@ fn create_sample_buffer(
     };
     if status != 0 || sample_buffer.is_null() {
         return Err(codec(format!(
-            "could not create a CoreMedia VP9 sample (OSStatus {status})"
+            "could not create a CoreMedia {name} sample (OSStatus {status})"
         )));
     }
     CMSampleBuffer::from_raw(sample_buffer.cast())
-        .ok_or_else(|| codec("CoreMedia did not return a VP9 sample buffer"))
+        .ok_or_else(|| codec(format!("CoreMedia did not return a {name} sample buffer")))
 }
 
 /// Copies a decoded NV12, or for `bit_depth` 10 a 10-bit biplanar, picture out of its pixel
 /// buffer as three 4:2:0 planes.
-fn read_picture(
+pub(crate) fn read_picture(
     decoded: videotoolbox::DecodedFrame,
     bit_depth: u8,
     limits: &Limits,
+    name: &str,
 ) -> Result<RawPicture> {
     if decoded.status != 0 {
         return Err(codec(format!(
-            "VideoToolbox VP9 decode failed with OSStatus {}",
+            "VideoToolbox {name} decode failed with OSStatus {}",
             decoded.status
         )));
     }
-    let buffer = decoded
-        .image_buffer
-        .ok_or_else(|| codec("VideoToolbox completed VP9 decode without an image"))?;
+    let buffer = decoded.image_buffer.ok_or_else(|| {
+        codec(format!(
+            "VideoToolbox completed {name} decode without an image"
+        ))
+    })?;
     if buffer.pixel_format() != pixel_format_for(bit_depth, false)
         && buffer.pixel_format() != pixel_format_for(bit_depth, true)
     {
@@ -613,11 +629,11 @@ fn read_picture(
         .checked_mul(height)
         .and_then(|luma| luma.checked_add(2 * chroma_width * chroma_height))
         .and_then(|samples| samples.checked_mul(bytes_per_sample))
-        .ok_or_else(|| limit("VideoToolbox VP9 picture size overflows"))?;
+        .ok_or_else(|| limit(format!("VideoToolbox {name} picture size overflows")))?;
     if bytes as u64 > limits.max_allocation_bytes {
-        return Err(limit(
-            "VideoToolbox VP9 picture exceeds the allocation limit",
-        ));
+        return Err(limit(format!(
+            "VideoToolbox {name} picture exceeds the allocation limit"
+        )));
     }
     let guard = buffer
         .lock_read_only()

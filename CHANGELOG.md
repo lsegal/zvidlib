@@ -3,12 +3,22 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.963 - 2026-12-12
+
+## 0.5.962 - 2026-12-12
+
+- Matroska `A_AAC` audio tracks, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` IDs with or without `/SBR`, are read as AAC-LC or HE-AAC instead of being skipped, natively, in on-demand playback and in the `web` build. Their `CodecDelay` and `DiscardPadding` trim them as an MP4 edit list does, and `Track::aac_frame_length` gives each block's decoded length (#797).
+- AV1 now decodes in hardware: `native_av1_video_decoder_factory` selects NVDEC on 64-bit Windows and Linux (Ampere and later), Media Foundation on Windows adapters with the D3D11 AV1 decoder and the AV1 Video Extension, and VideoToolbox on Macs whose media engine decodes AV1 (M3 and later), for 8- and 10-bit 4:2:0 Main-profile tracks. Frames match the pure-Rust decoder's, `Yuv420p10` output included. `Prefer` falls back to the pure-Rust decoder on hosts without one, and `Require` now reports `HardwareUnavailable` only there; monochrome tracks stay in software (issue #798).
+
+## 0.5.961 - 2026-12-12
 - Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
+- `OnDemandPlayback` plays videos with AC-3 and E-AC-3 audio in browsers whose WebCodecs decodes them, reading only the first audio packet to index the track; elsewhere opening such a video still reports `UNSUPPORTED` (issue #818).
 
 ## 0.5.960 - 2026-12-12
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
-- AC-3 and E-AC-3 tracks now decode on Windows through Media Foundation's Dolby Digital decoder, with the new `NativeAc3Decoder` behind the `ac3-decoder` feature (`ac3` for short, part of `all`): `AudioSampleReader`, on-demand playback and `TrackSampleLoader::ac3_packet_provider` read them in the stream's native layout, up to 5.1 for AC-3 and 7.1 for E-AC-3, or mixed down to fewer channels by the decoder. Windows editions without the decoder, and other platforms, report `Unsupported` (issue #807).
+- AC-3 and E-AC-3 tracks now decode on Windows through Media Foundation's Dolby Digital decoder, with the new `NativeAc3Decoder` behind the `ac3-decoder` feature (`ac3` for short, part of `all`): `AudioSampleReader` and on-demand playback read them in the stream's native layout, up to 5.1 for AC-3 and 7.1 for E-AC-3, or mixed down to fewer channels by the decoder. Windows editions without a decoding Dolby MFT (the N editions, and Windows Server, whose decoder only passes the stream through as S/PDIF) and other platforms report `Unsupported` (issue #807).
 
 ## 0.5.959 - 2026-12-11
 

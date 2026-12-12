@@ -10,7 +10,9 @@
 //! must match the reference clearly better than it does one sample early or
 //! late, which pins the priming the container trims to the sample.
 //!
-//! Elsewhere there is no backend yet, and the decoder reports `Unsupported`.
+//! A Windows host without a decoding Dolby MFT - Windows Server, whose MFT
+//! only passes the stream through as S/PDIF, or an N edition - and every
+//! other platform must report `Unsupported`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -206,6 +208,22 @@ mod windows {
         windows
     }
 
+    /// Whether this host's Media Foundation decodes Dolby audio. Windows
+    /// Server, which GitHub's runners use, ships a Dolby MFT that only passes
+    /// the stream through as S/PDIF, and the N editions none at all; there
+    /// the decoder must report `Unsupported`, and nothing else.
+    fn host_decodes_dolby() -> bool {
+        let (track, _, _) = open_track(&FIXTURES[0]);
+        match NativeAc3Decoder::for_track(&track, Limits::default()) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+                eprintln!("skipping: {error}");
+                false
+            }
+        }
+    }
+
     fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeAc3Decoder> {
         let limits = Limits::default();
         let (track, timing, source) = open_track(fixture);
@@ -247,6 +265,9 @@ mod windows {
 
     #[test]
     fn ac3_tracks_decode_like_ffmpeg() {
+        if !host_decodes_dolby() {
+            return;
+        }
         for (index, fixture) in FIXTURES.iter().enumerate() {
             let mut reader = open_reader(fixture);
             assert_eq!(
@@ -293,6 +314,9 @@ mod windows {
 
     #[test]
     fn ac3_range_reads_match_a_whole_decode() {
+        if !host_decodes_dolby() {
+            return;
+        }
         for fixture in &FIXTURES {
             let length = fixture.presentation_length;
             let channels = usize::from(fixture.channels);
@@ -331,6 +355,9 @@ mod windows {
     /// prefetches load what reads reach.
     #[test]
     fn ac3_tracks_play_on_demand() {
+        if !host_decodes_dolby() {
+            return;
+        }
         let limits = Limits::default();
         for fixture in &FIXTURES {
             let (track, timing, source) = open_track(fixture);

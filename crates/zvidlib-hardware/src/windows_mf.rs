@@ -2,7 +2,8 @@
 //!
 //! It decodes H.264 for the H.264 factory, HEVC Main for the HEVC factory, VP8 for the VP8
 //! factory and VP9 profile 0 and 10-bit profile 2 (read back from P010 surfaces) for the VP9
-//! factory. D3D11 has no 12-bit VP9 decoder profile. They share the worker thread, the D3D11
+//! factory, and AV1 Main (8-bit, and 10-bit read back from P010 surfaces) for the AV1 factory.
+//! D3D11 has no 12-bit VP9 decoder profile. They share the worker thread, the D3D11
 //! device manager and the transform's input and output loop; a `Bitstream` holds what differs between them.
 
 use std::borrow::Cow;
@@ -15,12 +16,12 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_VP8_VLD,
-    D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoDevice,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    D3D11_DECODER_PROFILE_VP8_VLD, D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2,
+    D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
@@ -36,9 +37,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP80,
-    MFVideoFormat_VP90, MFVideoInterlace_Progressive,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -46,6 +47,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
+use super::av1::{Av1Color, Av1Converter, Av1Picture, Av1Stream};
 use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
@@ -86,6 +88,14 @@ pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
 /// transform is installed. D3D11 has no 12-bit VP9 profile.
 pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
     Format::vp9(bit_depth).is_some_and(|format| probe(format, dimensions))
+}
+
+/// Whether Media Foundation can decode `bit_depth`-bit (8 or 10) AV1 Main in hardware at
+/// `dimensions` on this host: the adapter exposes the D3D11 AV1 profile 0 decoder profile with
+/// NV12 output for 8 bits or P010 output for 10, and a D3D11-aware AV1 decoder transform, such as
+/// the one the AV1 Video Extension registers, is installed.
+pub fn is_av1_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
+    Format::av1(bit_depth).is_some_and(|format| probe(format, dimensions))
 }
 
 fn probe(format: Format, dimensions: VideoDimensions) -> bool {
@@ -163,6 +173,26 @@ pub fn create_vp9(
     )
 }
 
+/// Creates a Media Foundation AV1 decoder for the 8- or 10-bit 4:2:0 Main-profile stream the
+/// track's `av1C` record describes. Its pictures are converted by `convert`, the software
+/// decoder's own conversion, with the color each sequence header names.
+pub fn create_av1(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    convert: Av1Converter,
+) -> Result<Box<dyn VideoDecoder>> {
+    let stream = Av1Stream::new(configuration, limits)?;
+    spawn(
+        configuration,
+        limits,
+        Bitstream::Av1 {
+            stream,
+            convert,
+            colors: HashMap::new(),
+        },
+    )
+}
+
 /// Starts the worker thread that owns the transform and its D3D11 device and decodes
 /// `bitstream`.
 fn spawn(
@@ -192,6 +222,10 @@ enum Format {
     Vp9,
     /// 10-bit VP9 profile 2, output to P010 surfaces.
     Vp9Profile2,
+    /// 8-bit AV1 Main.
+    Av1,
+    /// 10-bit AV1 Main, output to P010 surfaces.
+    Av1TenBit,
 }
 
 impl Format {
@@ -204,12 +238,22 @@ impl Format {
         }
     }
 
+    /// The format that decodes `bit_depth`-bit AV1 Main.
+    fn av1(bit_depth: u8) -> Option<Self> {
+        match bit_depth {
+            8 => Some(Self::Av1),
+            10 => Some(Self::Av1TenBit),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Vp8 => "VP8",
             Self::Vp9 | Self::Vp9Profile2 => "VP9",
+            Self::Av1 | Self::Av1TenBit => "AV1",
         }
     }
 
@@ -219,6 +263,7 @@ impl Format {
             Self::Hevc => MFVideoFormat_HEVC,
             Self::Vp8 => MFVideoFormat_VP80,
             Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
+            Self::Av1 | Self::Av1TenBit => MFVideoFormat_AV1,
         }
     }
 
@@ -233,14 +278,16 @@ impl Format {
                 D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2,
                 "VP9 profile 2 10-bit",
             ),
+            // AV1 profile 0 is the Main profile, at 8 and 10 bits alike.
+            Self::Av1 | Self::Av1TenBit => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1 Main"),
         }
     }
 
     /// The surface the decoder outputs: its DXGI format, Media Foundation subtype and name.
     fn output(self) -> (DXGI_FORMAT, GUID, &'static str) {
         match self {
-            Self::Vp9Profile2 => (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010"),
-            Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 => {
+            Self::Vp9Profile2 | Self::Av1TenBit => (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010"),
+            Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 | Self::Av1 => {
                 (DXGI_FORMAT_NV12, MFVideoFormat_NV12, "NV12")
             }
         }
@@ -266,6 +313,15 @@ enum Bitstream {
         inspector: Box<ChunkInspector>,
         shapes: HashMap<i64, FrameShape>,
     },
+    /// One AV1 temporal unit per sample, with the track's sequence header in front of the first
+    /// one when it has none of its own. A temporal unit shows exactly one frame, whose color
+    /// `colors` holds under the sample's timestamp until it is output. Pictures are cropped from
+    /// the whole decoded surface and converted by `convert`.
+    Av1 {
+        stream: Av1Stream,
+        convert: Av1Converter,
+        colors: HashMap<i64, Av1Color>,
+    },
 }
 
 impl Bitstream {
@@ -276,6 +332,9 @@ impl Bitstream {
             Self::Vp8 { .. } => Format::Vp8,
             Self::Vp9 { bit_depth, .. } => {
                 Format::vp9(*bit_depth).expect("created for a bit depth D3D11 decodes")
+            }
+            Self::Av1 { stream, .. } => {
+                Format::av1(stream.bit_depth()).expect("created for a bit depth D3D11 decodes")
             }
         }
     }
@@ -315,8 +374,8 @@ impl DecoderCore {
         require_hardware(&device, format, configuration.coded_dimensions)?;
         let transform = create_transform(format)?;
         if !matches!(format, Format::H264 | Format::Hevc) {
-            // VP8 and VP9 never reorder, so a decoder that held frames back would return a shown frame
-            // from a later sample than the one that coded it. A decoder that does not know the
+            // VP8, VP9 and AV1 samples show their frame at once, so a decoder that held frames
+            // back would return a shown frame from a later sample than the one that coded it. A decoder that does not know the
             // attribute ignores it.
             if let Ok(attributes) = unsafe { transform.GetAttributes() } {
                 let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
@@ -445,6 +504,10 @@ impl DecoderCore {
             Bitstream::Vp9 { shapes, .. } => shapes.remove(&token),
             _ => None,
         };
+        let color = match &mut self.bitstream {
+            Bitstream::Av1 { colors, .. } => colors.remove(&token),
+            _ => None,
+        };
         if presentation_index.is_none() && !self.hidden.remove(&token) {
             return Err(codec(format!(
                 "decoded {name} frame timestamp does not match a submitted sample"
@@ -456,7 +519,7 @@ impl DecoderCore {
         let Some(presentation_index) = presentation_index.filter(|_| self.output_wanted) else {
             return Ok(None);
         };
-        let frame = self.convert_output(sample, shape)?;
+        let frame = self.convert_output(sample, shape, color)?;
         Ok(Some(DecodedVideoFrame {
             presentation_index,
             frame,
@@ -467,6 +530,7 @@ impl DecoderCore {
         &mut self,
         sample: &IMFSample,
         shape: Option<FrameShape>,
+        color: Option<Av1Color>,
     ) -> Result<VideoFrame> {
         let name = self.name();
         let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|error| {
@@ -518,6 +582,26 @@ impl DecoderCore {
                     shape.bit_depth,
                 )?;
                 vp9_frame(planes, shape, &self.limits)
+            }
+            Bitstream::Av1 { convert, .. } => {
+                let color =
+                    color.ok_or_else(|| codec("decoded AV1 frame has no sequence header"))?;
+                let dimensions = self.configuration.coded_dimensions;
+                let planes = copy_to_planar(
+                    &self._device,
+                    &self.context,
+                    &source,
+                    source_subresource,
+                    dimensions,
+                    color.bit_depth,
+                )?;
+                let picture = Av1Picture {
+                    width: dimensions.width as usize,
+                    height: dimensions.height as usize,
+                    planes,
+                    color,
+                };
+                convert(picture, &self.configuration, &self.limits)
             }
         }
     }
@@ -587,6 +671,11 @@ impl WorkerCore for DecoderCore {
                 }
                 shapes.insert(self.next_identity, last.shape);
                 (Cow::Borrowed(sample.data.as_slice()), true)
+            }
+            Bitstream::Av1 { stream, colors, .. } => {
+                let (data, color) = stream.prepare(&sample.data)?;
+                colors.insert(self.next_identity, color);
+                (data, true)
             }
         };
         let token = self.next_identity;
@@ -661,6 +750,10 @@ impl WorkerCore for DecoderCore {
         {
             inspector.reset();
             shapes.clear();
+        }
+        if let Bitstream::Av1 { stream, colors, .. } = &mut self.bitstream {
+            stream.reset();
+            colors.clear();
         }
         Ok(())
     }
@@ -788,11 +881,13 @@ fn create_transform(format: Format) -> Result<IMFTransform> {
             require_d3d_aware(&transform, format)?;
             Ok(transform)
         }
-        Format::Vp8 | Format::Vp9 | Format::Vp9Profile2 => find_transform(format),
+        Format::Vp8 | Format::Vp9 | Format::Vp9Profile2 | Format::Av1 | Format::Av1TenBit => {
+            find_transform(format)
+        }
     }
 }
 
-/// Windows has no VP8 or VP9 decoder with a fixed CLSID: each is decoded by whichever decoder
+/// Windows has no VP8, VP9 or AV1 decoder with a fixed CLSID: each is decoded by whichever decoder
 /// transform is installed for it, such as the one the VP9 Video Extensions package registers.
 /// The first synchronous, D3D11-aware one in Media Foundation's preferred order is used.
 /// Asynchronous vendor transforms are skipped, as they are for HEVC.
@@ -887,7 +982,7 @@ fn set_input_type(
     }
 }
 
-/// Selects the transform's D3D11 output type for `format`: NV12, or P010 for 10-bit VP9.
+/// Selects the transform's D3D11 output type for `format`: NV12, or P010 for 10-bit VP9 and AV1.
 fn set_output_type(transform: &IMFTransform, format: Format) -> Result<()> {
     let (_, output_subtype, output_name) = format.output();
     for index in 0..64 {
@@ -947,7 +1042,7 @@ fn make_input_sample(data: &[u8], timestamp: i64, name: &str) -> Result<IMFSampl
     Ok(sample)
 }
 
-/// Reads a decoded VP8 or VP9 picture back as the three 4:2:0 planes the software decoder
+/// Reads a decoded VP8, VP9 or AV1 picture back as the three 4:2:0 planes the software decoder
 /// produces: from an NV12 surface for 8 bits, or from a P010 one for 10-bit VP9, whose samples
 /// become two-byte little-endian ones.
 ///
