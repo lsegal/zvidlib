@@ -944,6 +944,13 @@ pub(crate) mod tests {
         },
     ];
 
+    /// Whether the crate decodes WebCodecs codec `codec` in software when the
+    /// browser does not: AC-3 with the `ac3-decoder` feature, and never
+    /// E-AC-3.
+    pub(crate) fn software_decodes(codec: &str) -> bool {
+        codec == "ac-3" && cfg!(feature = "ac3-decoder")
+    }
+
     /// Whether this browser's `WebCodecs` decodes `config`.
     pub(crate) async fn browser_decodes(config: &WebAudioDecoderConfig) -> bool {
         let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
@@ -960,8 +967,9 @@ pub(crate) mod tests {
     /// description. Where the browser's WebCodecs decodes them (some Chromium
     /// builds with platform AC-3 do), reads go through it, give FFmpeg's
     /// level, and a partial read is the same samples as a whole one. Where
-    /// it does not, opening the session reports `Unsupported`, since the
-    /// browser build has no software AC-3 decoder to fall back to.
+    /// it does not, an AC-3 track falls back to the crate's pure-Rust
+    /// decoder (#809) and passes the same checks, and an E-AC-3 track, which
+    /// has no software decoder, reports `Unsupported` when the session opens.
     #[wasm_bindgen_test]
     async fn ac3_tracks_decode_through_webcodecs_or_report_unsupported() {
         for Ac3Fixture {
@@ -991,13 +999,14 @@ pub(crate) mod tests {
             );
 
             let opened = WebAudioDecodeSession::open(bytes, 0, &Limits::default()).await;
-            if !browser_decodes(&config).await {
+            let software = !browser_decodes(&config).await;
+            if software && !software_decodes(codec) {
                 let error = opened.err().unwrap_or_else(|| panic!("{name} opened"));
                 assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
                 continue;
             }
             let mut session = opened.unwrap();
-            assert!(!session.is_software(), "{name}");
+            assert_eq!(session.is_software(), software, "{name}");
             assert_eq!(session.presentation_length(), length, "{name}");
             let all = read(&mut session, 0, length).await;
             assert_eq!(all.len(), length as usize * usize::from(channels), "{name}");
@@ -1027,7 +1036,7 @@ pub(crate) mod tests {
                     "{name} [{start}, {end}) differs by {largest}"
                 );
             }
-            assert!(!session.is_software(), "{name}");
+            assert_eq!(session.is_software(), software, "{name}");
         }
     }
 
