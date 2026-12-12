@@ -32,6 +32,7 @@ pub use zvidlib_opus as opus;
 #[cfg(not(any(feature = "opus-decoder", feature = "opus-encoder")))]
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
+pub mod ac3;
 pub mod flac;
 pub mod mp3;
 pub mod output;
@@ -42,11 +43,12 @@ pub mod simd;
 pub mod vorbis;
 
 // The AAC encoder, and the platform bindings the macOS and Windows AAC decoders
-// share with it.
+// and the macOS AC-3 decoder share with it.
 #[cfg(all(
     any(
         feature = "aac-encoder",
-        all(feature = "aac-decoder", any(target_os = "macos", windows))
+        all(feature = "aac-decoder", any(target_os = "macos", windows)),
+        all(feature = "ac3-decoder", target_os = "macos")
     ),
     not(target_arch = "wasm32")
 ))]
@@ -143,6 +145,14 @@ pub use wasm_api::*;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub use web_playback::WasmOnDemandPlayback;
 
+#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+#[doc(no_inline)]
+pub use ac3::NativeAc3Decoder;
+#[doc(no_inline)]
+pub use ac3::{
+    AC3_FRAME_SAMPLES, AC3_PREROLL_PACKETS, Ac3Config, Eac3Config, Eac3Substream,
+    ac3_packet_samples,
+};
 #[doc(no_inline)]
 pub use api::{Capability, Error, ErrorKind, Limits, Result, Support, TransferMode};
 #[doc(no_inline)]

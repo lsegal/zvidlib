@@ -110,14 +110,14 @@ unsafe extern "C" {
         out_packet_description: *mut AudioStreamPacketDescription,
     ) -> OSStatus;
 
-    fn AudioConverterGetProperty(
+    pub fn AudioConverterGetProperty(
         in_audio_converter: AudioConverterRef,
         in_property_id: u32,
         io_property_data_size: *mut u32,
         out_property_data: *mut c_void,
     ) -> OSStatus;
 
-    fn AudioConverterGetPropertyInfo(
+    pub fn AudioConverterGetPropertyInfo(
         in_audio_converter: AudioConverterRef,
         in_property_id: u32,
         out_size: *mut u32,
