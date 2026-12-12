@@ -45,6 +45,7 @@ zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.9
 zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.959" }
 zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.959" }
 zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.959" }
+zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.959" }
 zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.959" }
 zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.959" }
 

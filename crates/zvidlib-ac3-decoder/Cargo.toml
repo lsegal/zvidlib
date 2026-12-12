@@ -1,0 +1,15 @@
+[package]
+name = "zvidlib-ac3-decoder"
+description = "Pure-Rust AC-3 (Dolby Digital) decoder for zvidlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Test fixtures are not needed to build the crate.
+exclude = ["/tests"]
+
+[dependencies]
+zvidlib-core = { workspace = true }
