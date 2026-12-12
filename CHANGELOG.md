@@ -5,6 +5,7 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 
 - Matroska `A_AAC` audio tracks, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` IDs with or without `/SBR`, are read as AAC-LC or HE-AAC instead of being skipped, natively, in on-demand playback and in the `web` build. Their `CodecDelay` and `DiscardPadding` trim them as an MP4 edit list does, and `Track::aac_frame_length` gives each block's decoded length (#797).
+- In the `web` build with the `aac-decoder` feature, AAC-LC and HE-AAC v1 and v2 tracks from MP4 and Matroska decode through zvidlib's pure-Rust AAC decoder when the browser's WebCodecs `AudioDecoder` rejects them, in `AudioStream` reads and on-demand playback, instead of failing with `UNSUPPORTED`. The software decode presents the same samples as the native decoder (issue #820).
 - AV1 now decodes in hardware: `native_av1_video_decoder_factory` selects NVDEC on 64-bit Windows and Linux (Ampere and later), Media Foundation on Windows adapters with the D3D11 AV1 decoder and the AV1 Video Extension, and VideoToolbox on Macs whose media engine decodes AV1 (M3 and later), for 8- and 10-bit 4:2:0 Main-profile tracks. Frames match the pure-Rust decoder's, `Yuv420p10` output included. `Prefer` falls back to the pure-Rust decoder on hosts without one, and `Require` now reports `HardwareUnavailable` only there; monochrome tracks stay in software (issue #798).
 
 ## 0.5.961 - 2026-12-12

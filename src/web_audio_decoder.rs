@@ -820,6 +820,9 @@ pub(crate) mod tests {
         /// Where the three reference windows start.
         window_starts: [u64; 3],
         min_snr_db: f32,
+        /// Whether the track is HE-AAC, whose spectral band replication a
+        /// mid-stream read does not reproduce sample for sample.
+        sbr: bool,
     }
 
     /// Frames in each native reference window.
@@ -845,6 +848,7 @@ pub(crate) mod tests {
             reference_offset: AAC_LC_MONO_OFFSET,
             window_starts: [0, AAC_LC_LENGTH / 2 + 333, AAC_LC_LENGTH - AAC_WINDOW],
             min_snr_db: 12.0,
+            sbr: false,
         },
         // The same track copied into Matroska, which presents the same PCM.
         AacFixture {
@@ -856,6 +860,7 @@ pub(crate) mod tests {
             reference_offset: AAC_LC_MONO_OFFSET,
             window_starts: [0, AAC_LC_LENGTH / 2 + 333, AAC_LC_LENGTH - AAC_WINDOW],
             min_snr_db: 12.0,
+            sbr: false,
         },
         AacFixture {
             name: "aac_he_v1_stereo_44k.m4a",
@@ -870,6 +875,7 @@ pub(crate) mod tests {
                 AAC_HE_V1_LENGTH - AAC_WINDOW,
             ],
             min_snr_db: 20.0,
+            sbr: true,
         },
         AacFixture {
             name: "aac_he_v1_stereo_44k.mkv",
@@ -884,6 +890,7 @@ pub(crate) mod tests {
                 AAC_HE_V1_LENGTH - AAC_WINDOW,
             ],
             min_snr_db: 20.0,
+            sbr: true,
         },
     ];
 
@@ -896,6 +903,50 @@ pub(crate) mod tests {
             .map(|(decoded, reference)| (decoded - reference) * (decoded - reference))
             .sum();
         10.0 * (signal / noise.max(f32::MIN_POSITIVE)).log10()
+    }
+
+    /// The mono sum of a 44.1 kHz interleaved stereo window, low-passed at
+    /// 4 kHz, under the HE-AAC fixtures' SBR crossover, with a 127-tap
+    /// Hamming-windowed sinc. Only the samples the filter sees whole are kept.
+    fn core_band(stereo: &[f32]) -> Vec<f32> {
+        const TAPS: usize = 127;
+        let mono: Vec<f32> = stereo
+            .chunks_exact(2)
+            .map(|frame| frame[0] + frame[1])
+            .collect();
+        let cutoff = 4_000.0 / 44_100.0;
+        let taps: Vec<f32> = (0..TAPS)
+            .map(|index| {
+                let n = index as f32 - (TAPS - 1) as f32 / 2.0;
+                let sinc = if n == 0.0 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * std::f32::consts::PI * cutoff * n).sin() / (std::f32::consts::PI * n)
+                };
+                let phase = 2.0 * std::f32::consts::PI * index as f32 / (TAPS - 1) as f32;
+                sinc * (0.54 - 0.46 * phase.cos())
+            })
+            .collect();
+        mono.windows(TAPS)
+            .map(|window| {
+                window
+                    .iter()
+                    .zip(&taps)
+                    .map(|(sample, tap)| sample * tap)
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// One channel's energy in an interleaved stereo window, in dB.
+    fn energy_db(stereo: &[f32], channel: usize) -> f32 {
+        let energy: f32 = stereo
+            .iter()
+            .skip(channel)
+            .step_by(2)
+            .map(|sample| sample * sample)
+            .sum();
+        10.0 * energy.max(f32::MIN_POSITIVE).log10()
     }
 
     /// AAC-LC and HE-AAC v1 from MP4 and Matroska decode through the software
@@ -943,15 +994,33 @@ pub(crate) mod tests {
             }
 
             // A read that starts mid-stream decodes its preroll and lines up
-            // with the in-order decode.
+            // with the in-order decode. SBR's noise and sinusoid generators run
+            // on from wherever decoding started, so HE-AAC is held, as the
+            // native tests hold it, to the waveform below the SBR band and to
+            // each channel's energy.
             let start = fixture.length / 2 + 333;
             let middle = read(&mut software, start, start + AAC_WINDOW).await;
             let at = start as usize * fixture.channels;
             let in_order = &all[at..at + window];
-            assert!(
-                snr_db(&middle, in_order) >= fixture.min_snr_db,
-                "{name}: a read at {start} differs from the in-order decode"
-            );
+            if fixture.sbr {
+                let core = snr_db(&core_band(&middle), &core_band(in_order));
+                assert!(
+                    core >= 20.0,
+                    "{name}: core band at {start} is {core:.1} dB off"
+                );
+                for channel in 0..2 {
+                    let difference = energy_db(&middle, channel) - energy_db(in_order, channel);
+                    assert!(
+                        difference.abs() <= 3.0,
+                        "{name}: channel {channel} energy at {start} is {difference:.2} dB off"
+                    );
+                }
+            } else {
+                assert!(
+                    snr_db(&middle, in_order) >= fixture.min_snr_db,
+                    "{name}: a read at {start} differs from the in-order decode"
+                );
+            }
         }
     }
 
