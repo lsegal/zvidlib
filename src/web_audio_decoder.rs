@@ -857,61 +857,83 @@ pub(crate) mod tests {
     /// `ac-3` / `ec-3` and Matroska `A_AC3` / `A_EAC3`, with the WebCodecs
     /// codec, sample rate, channels and presentation length each has, and the
     /// RMS level in dBFS of all its channels together as FFmpeg decodes it.
-    pub(crate) const AC3_FIXTURES: [(&str, &[u8], &str, u32, u16, u64, f32); 6] = [
-        (
-            "ac3_stereo_48k.mp4",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4"),
-            "ac-3",
-            48_000,
-            2,
-            24_000,
-            -24.08,
-        ),
-        (
-            "ac3_stereo_48k.mkv",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mkv"),
-            "ac-3",
-            48_000,
-            2,
-            24_000,
-            -24.08,
-        ),
-        (
-            "ac3_5.1_44k.mp4",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mp4"),
-            "ac-3",
-            44_100,
-            6,
-            22_050,
-            -28.86,
-        ),
-        (
-            "ac3_5.1_44k.mkv",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mkv"),
-            "ac-3",
-            44_100,
-            6,
-            22_050,
-            -28.86,
-        ),
-        (
-            "eac3_5.1_48k.mp4",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mp4"),
-            "ec-3",
-            48_000,
-            6,
-            24_000,
-            -28.86,
-        ),
-        (
-            "eac3_5.1_48k.mkv",
-            include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mkv"),
-            "ec-3",
-            48_000,
-            6,
-            24_000,
-            -28.86,
-        ),
+    pub(crate) struct Ac3Fixture {
+        pub name: &'static str,
+        pub bytes: &'static [u8],
+        pub codec: &'static str,
+        pub sample_rate: u32,
+        pub channels: u16,
+        pub length: u64,
+        pub rms_db: f32,
+    }
+
+    pub(crate) const AC3_FIXTURES: [Ac3Fixture; 6] = [
+        Ac3Fixture {
+            name: "ac3_stereo_48k.mp4",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4"
+            ),
+            codec: "ac-3",
+            sample_rate: 48_000,
+            channels: 2,
+            length: 24_000,
+            rms_db: -24.08,
+        },
+        Ac3Fixture {
+            name: "ac3_stereo_48k.mkv",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mkv"
+            ),
+            codec: "ac-3",
+            sample_rate: 48_000,
+            channels: 2,
+            length: 24_000,
+            rms_db: -24.08,
+        },
+        Ac3Fixture {
+            name: "ac3_5.1_44k.mp4",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mp4"
+            ),
+            codec: "ac-3",
+            sample_rate: 44_100,
+            channels: 6,
+            length: 22_050,
+            rms_db: -28.86,
+        },
+        Ac3Fixture {
+            name: "ac3_5.1_44k.mkv",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/ac3_5.1_44k.mkv"
+            ),
+            codec: "ac-3",
+            sample_rate: 44_100,
+            channels: 6,
+            length: 22_050,
+            rms_db: -28.86,
+        },
+        Ac3Fixture {
+            name: "eac3_5.1_48k.mp4",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mp4"
+            ),
+            codec: "ec-3",
+            sample_rate: 48_000,
+            channels: 6,
+            length: 24_000,
+            rms_db: -28.86,
+        },
+        Ac3Fixture {
+            name: "eac3_5.1_48k.mkv",
+            bytes: include_bytes!(
+                "../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mkv"
+            ),
+            codec: "ec-3",
+            sample_rate: 48_000,
+            channels: 6,
+            length: 24_000,
+            rms_db: -28.86,
+        },
     ];
 
     /// Whether this browser's `WebCodecs` decodes `config`.
@@ -927,14 +949,23 @@ pub(crate) mod tests {
 
     /// Issue #810: an MP4 `ac-3` / `ec-3` track and a Matroska `A_AC3` /
     /// `A_EAC3` track configure WebCodecs with codec `ac-3` or `ec-3` and no
-    /// description. Where the browser decodes them (Safari, and Chromium
-    /// builds with platform AC-3), reads go through WebCodecs, give FFmpeg's
+    /// description. Where the browser's WebCodecs decodes them (some Chromium
+    /// builds with platform AC-3 do), reads go through it, give FFmpeg's
     /// level, and a partial read is the same samples as a whole one. Where
     /// it does not, opening the session reports `Unsupported`, since the
     /// browser build has no software AC-3 decoder to fall back to.
     #[wasm_bindgen_test]
     async fn ac3_tracks_decode_through_webcodecs_or_report_unsupported() {
-        for (name, bytes, codec, sample_rate, channels, length, rms_db) in AC3_FIXTURES {
+        for Ac3Fixture {
+            name,
+            bytes,
+            codec,
+            sample_rate,
+            channels,
+            length,
+            rms_db,
+        } in AC3_FIXTURES
+        {
             let source = MemorySource::new(bytes.to_vec());
             let (track, _) = crate::container::open_audio_track(&source, 0, &Limits::default())
                 .await

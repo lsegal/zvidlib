@@ -4573,8 +4573,16 @@ mod tests {
     /// and rejects with `UNSUPPORTED` where it does not.
     #[wasm_bindgen_test(async)]
     async fn an_input_ac3_track_opens_and_decodes_or_reports_unsupported() {
-        use crate::web_audio_decoder::tests::{AC3_FIXTURES, browser_decodes};
-        for (name, bytes, codec, sample_rate, channels, _, _) in AC3_FIXTURES {
+        use crate::web_audio_decoder::tests::{AC3_FIXTURES, Ac3Fixture, browser_decodes};
+        for Ac3Fixture {
+            name,
+            bytes,
+            codec,
+            sample_rate,
+            channels,
+            ..
+        } in AC3_FIXTURES
+        {
             let input = WasmMediaInput::open_inner(
                 Uint8Array::from(bytes).into(),
                 Limits::default().max_allocation_bytes,
