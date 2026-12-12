@@ -55,14 +55,14 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
 | **MP3** (MPEG-1, 2 and 2.5 Layer III; Layers I and II too) | Symphonia in pure Rust (mono or stereo) | None | WebCodecs (`mp3`), falling back to pure Rust | None |
-| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | Media Foundation (Windows, up to 5.1 for AC-3 and 7.1 for E-AC-3). Elsewhere, and on Windows editions without the Dolby decoder, tracks demux and are listed with their channels and sample rate, and decoding reports `Unsupported` | None | WebCodecs (`ac-3`, `ec-3`) where the browser's WebCodecs supports them; `Unsupported` otherwise (the file still opens) | None |
+| **AC-3 and E-AC-3** (Dolby Digital and Dolby Digital Plus) | AudioToolbox (macOS) and Media Foundation (Windows), up to 5.1 for AC-3 and 7.1 for E-AC-3; other targets, and Windows editions without a decoding Dolby MFT (Windows Server, N editions), list the tracks with their channels and sample rate and report `Unsupported` on decode | None | WebCodecs (`ac-3`, `ec-3`) where the browser's WebCodecs supports them; `Unsupported` otherwise (the file still opens) | None |
 
 ### Containers
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`); AC-3 and E-AC-3 demux only (`ac-3`, `ec-3`, `mp4a` with `esds` object type `0xA5` or `0xA6`) |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; FLAC (`A_FLAC`, Matroska and WebM) read only; AAC-LC and HE-AAC read only (Matroska `A_AAC`, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` with or without `/SBR`); MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 demux only (Matroska `A_AC3`, `A_EAC3`) |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`); AC-3 and E-AC-3 read only (`ac-3`, `ec-3`, `mp4a` with `esds` object type `0xA5` or `0xA6`) |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; FLAC (`A_FLAC`, Matroska and WebM) read only; AAC-LC and HE-AAC read only (Matroska `A_AAC`, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` with or without `/SBR`); MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 read only (Matroska `A_AC3`, `A_EAC3`) |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
@@ -317,7 +317,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | Vorbis (`NativeVorbisDecoder`) | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder | **Software**: vendored Symphonia Vorbis decoder |
 | FLAC (`NativeFlacDecoder`) | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder | **Software**: Symphonia's FLAC decoder |
 | MP3 (`NativeMp3Decoder`) | **Software**: Symphonia's MPEG audio decoder (mono or stereo) | **Software**: Symphonia's MPEG audio decoder | **Software**: Symphonia's MPEG audio decoder |
-| AC-3 and E-AC-3 (`NativeAc3Decoder`) | **Platform**: Media Foundation Dolby Digital decoder MFT (native layout up to 5.1, 7.1 for E-AC-3, or mixed down by the decoder); `Unsupported` where it is not installed | `Unsupported` | `Unsupported` |
+| AC-3 and E-AC-3 (`NativeAc3Decoder`) | **Platform**: Media Foundation's Dolby decoder MFT (up to 5.1, 7.1 for E-AC-3); `Unsupported` on Windows Server and N editions, whose MFT does not decode | **Platform**: AudioToolbox (up to 5.1, 7.1 for E-AC-3) | `Unsupported` |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
@@ -376,7 +376,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | AAC | `aac-decoder` | `aac-encoder` | `aac` |
 | FLAC | `flac-decoder` | `flac-encoder` | `flac` |
 | MP3 | `mp3-decoder` | None | `mp3` |
-| AC-3 / E-AC-3 | `ac3-decoder` | None | `ac3` |
+| AC-3 and E-AC-3 | `ac3-decoder` | None | `ac3` |
 
 - `all` enables every codec feature in the table. The default features are
   `all` and `hardware`.

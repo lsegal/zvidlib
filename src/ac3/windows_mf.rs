@@ -3,12 +3,10 @@
 //! Decodes through Microsoft's Dolby Digital (Plus) decoder MFT, a
 //! synchronous transform that takes AC-3 (`MFAudioFormat_Dolby_AC3`) or E-AC-3
 //! (`MFAudioFormat_Dolby_DDPlus`) syncframes and returns interleaved integer
-//! PCM, which is converted to `f32`. It mixes down itself: asked for fewer
-//! channels than the stream carries, it offers an output type at that count,
-//! built from the stream's own downmix coefficients. Windows editions without the decoder,
-//! such as the N editions without the Media Feature Pack, have no such MFT,
-//! and Windows Server's only passes the stream through as S/PDIF; there
-//! [`Decoder::new`] reports [`ErrorKind::Unsupported`].
+//! PCM in WAVE channel order, which is converted to `f32`. Windows editions
+//! without the decoder, such as the N editions without the Media Feature
+//! Pack, have no such MFT, and Windows Server's only passes the stream through
+//! as S/PDIF; there [`Decoder::new`] reports [`ErrorKind::Unsupported`].
 
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -28,7 +26,6 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::GUID;
 
-use super::Ac3Format;
 use crate::aac_encoder::windows_mf::{ensure_media_foundation, windows_error};
 use crate::{Error, ErrorKind, Result};
 
@@ -37,7 +34,8 @@ use crate::{Error, ErrorKind, Result};
 /// twice that.
 const MIN_OUTPUT_BYTES: u32 = 98_304;
 
-pub(super) struct Decoder {
+/// The Dolby decoder MFT, fed one access unit at a time.
+struct Mft {
     transform: IMFTransform,
     output_size: u32,
     sample_rate: u32,
@@ -99,9 +97,9 @@ impl PcmFormat {
 // The MFT is a free-threaded COM object living in the process's multithreaded
 // apartment (see `ensure_media_foundation`), and it is only ever called from
 // the thread driving this decoder, one call at a time.
-unsafe impl Send for Decoder {}
+unsafe impl Send for Mft {}
 
-impl Drop for Decoder {
+impl Drop for Mft {
     fn drop(&mut self) {
         unsafe {
             let _ = self
@@ -111,18 +109,100 @@ impl Drop for Decoder {
     }
 }
 
+/// The backend [`super::NativeAc3Decoder`] drives: each call returns exactly
+/// its own access unit's PCM.
+pub(super) struct Decoder {
+    mft: Mft,
+    channels: usize,
+    /// Whether the MFT has been seen to hold each unit's PCM back until the
+    /// next unit arrives.
+    trailing: bool,
+    /// The access unit last decoded, whose overlap the next one needs; `None`
+    /// when the MFT is fresh or was just reset.
+    previous: Option<Vec<u8>>,
+    /// The media sample the next unit starts at, which only times the MFT's
+    /// input samples.
+    position: u64,
+}
+
 impl Decoder {
-    /// A decoder for a `format` stream of `channels` channels at
-    /// `sample_rate` that outputs `output_channels` channels.
-    pub(super) fn new(
-        format: Ac3Format,
-        sample_rate: u32,
-        channels: u16,
-        output_channels: u16,
-    ) -> Result<Self> {
+    pub(super) fn new(enhanced: bool, sample_rate: u32, channels: u16) -> Result<Self> {
+        Ok(Self {
+            mft: Mft::new(enhanced, sample_rate, channels)?,
+            channels: usize::from(channels),
+            trailing: false,
+            previous: None,
+            position: 0,
+        })
+    }
+
+    /// Decodes one access unit of `frames` frames, appending its interleaved
+    /// PCM to `out`.
+    pub(super) fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
+        let start = out.len();
+        let position = self.position;
+        if self.trailing {
+            self.decode_trailing(data, position, out)?;
+        } else {
+            self.mft.decode(data, position, out)?;
+            // An MFT that emits nothing for the first unit it is given is
+            // holding that unit's frame back until the next one arrives.
+            if out.len() == start && self.previous.is_none() {
+                self.trailing = true;
+                self.decode_trailing(data, position, out)?;
+            }
+        }
+        let mut previous = self.previous.take().unwrap_or_default();
+        previous.clear();
+        previous.extend_from_slice(data);
+        self.previous = Some(previous);
+        self.position = position + frames as u64;
+        let decoded = (out.len() - start) / self.channels;
+        if decoded != frames {
+            return Err(Error::new(
+                ErrorKind::Codec,
+                format!(
+                    "the Dolby decoder MFT produced {decoded} frames for a {frames}-frame unit"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decodes `data` through an MFT that emits each unit's PCM only once the
+    /// next unit arrives.
+    ///
+    /// A sync frame's PCM depends only on its own unit and the overlap of the
+    /// one before it, so this starts the MFT clean, feeds that pair, and
+    /// pushes the current frame out by repeating its unit. The repeat's own
+    /// PCM is never emitted: the next call starts clean again.
+    fn decode_trailing(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
+        self.mft.reset()?;
+        let mut discarded = Vec::new();
+        if let Some(previous) = &self.previous {
+            self.mft.decode(previous, position, &mut discarded)?;
+        }
+        self.mft.decode(data, position, &mut discarded)?;
+        self.mft.decode(data, position, out)
+    }
+
+    pub(super) fn reset(&mut self) -> Result<()> {
+        self.previous = None;
+        self.mft.reset()
+    }
+}
+
+impl Mft {
+    /// The MFT for an AC-3, or with `enhanced` an E-AC-3, stream of
+    /// `channels` channels at `sample_rate`, outputting the same channels.
+    fn new(enhanced: bool, sample_rate: u32, channels: u16) -> Result<Self> {
         ensure_media_foundation()?;
-        let name = format.name();
-        let subtype = input_subtype(format);
+        let output_channels = channels;
+        let (name, subtype) = if enhanced {
+            ("E-AC-3", MFAudioFormat_Dolby_DDPlus)
+        } else {
+            ("AC-3", MFAudioFormat_Dolby_AC3)
+        };
         let transform = find_transform(subtype, name)?;
         let input = input_type(subtype, sample_rate, channels)?;
         unsafe {
@@ -171,7 +251,7 @@ impl Decoder {
 
     /// Decodes one access unit starting at media sample `position`, appending
     /// whatever interleaved PCM the MFT emits for it to `out`.
-    pub(super) fn decode(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
+    fn decode(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
         let sample = self.access_unit(data, position)?;
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(|error| {
             windows_error("the Dolby decoder MFT refused an access unit", error)
@@ -179,7 +259,7 @@ impl Decoder {
         self.drain_output(out)
     }
 
-    pub(super) fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> Result<()> {
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }
             .map_err(|error| windows_error("the Dolby decoder MFT would not flush", error))
     }
@@ -270,13 +350,6 @@ impl Decoder {
                     .map_err(|error| windows_error("could not unlock a PCM buffer", error))?;
             }
         }
-    }
-}
-
-fn input_subtype(format: Ac3Format) -> GUID {
-    match format {
-        Ac3Format::Ac3 => MFAudioFormat_Dolby_AC3,
-        Ac3Format::Eac3 => MFAudioFormat_Dolby_DDPlus,
     }
 }
 
