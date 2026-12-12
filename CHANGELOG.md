@@ -4,10 +4,11 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
-## 0.5.961 - 2026-12-12
-- Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
-
 - AC-3 and E-AC-3 tracks decode on macOS through AudioToolbox with the new `ac3-decoder` feature (in `ac3` and the default `all`): `NativeAc3Decoder` decodes at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order, sample-aligned with FFmpeg's decode, and `OnDemandPlayer` plays these tracks. `TrackSampleLoader::ac3_packet_provider` indexes them without reading packets. Other targets still report `Unsupported` when decoding (issue #808).
+
+## 0.5.961 - 2026-12-12
+
+- Browser builds decode AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) audio through WebCodecs (`AudioDecoder` with `codec: "ac-3"` or `"ec-3"`) in `AudioStream` reads when the browser's WebCodecs supports them. Elsewhere the file still opens and lists the track, and reads report `UNSUPPORTED` (issue #810).
 
 ## 0.5.960 - 2026-12-12
 
