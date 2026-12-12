@@ -3,7 +3,9 @@
 //! decoding.
 //!
 //! [`NativeAc3Decoder`] decodes through the operating system's decoder where
-//! it has one: AudioToolbox on macOS. Every other target reports
+//! it has one: AudioToolbox on macOS and Media Foundation's Dolby decoder on
+//! Windows. Every other target, and a Windows edition without a decoding
+//! Dolby MFT, reports
 //! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) when a decoder is
 //! created.
 //!
@@ -25,6 +27,8 @@ mod audiotoolbox;
 mod channel_layout;
 #[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
 mod native;
+#[cfg(all(feature = "ac3-decoder", windows))]
+mod windows_mf;
 
 #[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
 pub use native::NativeAc3Decoder;

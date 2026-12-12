@@ -308,9 +308,10 @@ aac-encoder = ["dep:zvidlib-aac-encoder"]
 # MPEG audio (MP3, and Layers I and II) decodes through Symphonia's pure-Rust
 # decoder on every target, the browser's WebCodecs decoder aside (#771).
 mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
-# AC-3 and E-AC-3 decode through AudioToolbox on macOS, with the bindings the
-# AAC encoder and decoder share; other targets report them unsupported.
-ac3-decoder = ["dep:zvidlib-aac-encoder"]
+# AC-3 and E-AC-3 decode through AudioToolbox on macOS and Media Foundation's
+# Dolby decoder on Windows, with the bindings the AAC encoder and decoder
+# share; other targets report them unsupported.
+ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows"]
 # The platform hardware video backends (NVDEC, Media Foundation, VideoToolbox)
 # for whichever enabled codecs have one. Without it the enabled codecs are pure
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
