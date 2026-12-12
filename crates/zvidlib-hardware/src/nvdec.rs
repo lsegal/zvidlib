@@ -2,8 +2,9 @@
 //!
 //! It decodes H.264 for the H.264 factory, HEVC Main for the HEVC factory, VP8 for the VP8
 //! factory and VP9 profile 0 and profile 2 (10- and 12-bit, read back from P016 surfaces) for the
-//! VP9 factory. They share the driver loading, the worker thread that owns the CUDA context, and
-//! the parser callbacks; a `Bitstream` holds what differs between them.
+//! VP9 factory, and AV1 Main (8- and 10-bit 4:2:0) for the AV1 factory. They share the driver
+//! loading, the worker thread that owns the CUDA context, and the parser callbacks; a `Bitstream`
+//! holds what differs between them.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -12,6 +13,7 @@ use std::ptr;
 
 use libloading::Library;
 
+use super::av1::{Av1Color, Av1Converter, Av1Picture, Av1Stream};
 use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
@@ -34,6 +36,7 @@ const CUDA_VIDEO_CODEC_H264: u32 = 4;
 const CUDA_VIDEO_CODEC_HEVC: u32 = 8;
 const CUDA_VIDEO_CODEC_VP8: u32 = 9;
 const CUDA_VIDEO_CODEC_VP9: u32 = 10;
+const CUDA_VIDEO_CODEC_AV1: u32 = 11;
 const CUDA_VIDEO_CHROMA_420: u32 = 1;
 const CUDA_VIDEO_SURFACE_NV12: u32 = 0;
 const CUDA_VIDEO_SURFACE_P016: u32 = 1;
@@ -90,6 +93,12 @@ pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
 /// 0, and 10 or 12 for profile 2, which are read back from P016 surfaces.
 pub fn is_vp9_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
     probe(CUDA_VIDEO_CODEC_VP9, dimensions, bit_depth)
+}
+
+/// Whether NVDEC can decode `bit_depth`-bit (8 or 10) 4:2:0 AV1 Main at `dimensions` on this
+/// host, as Ampere and later adapters do; 10-bit pictures are read back from P016 surfaces.
+pub fn is_av1_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
+    matches!(bit_depth, 8 | 10) && probe(CUDA_VIDEO_CODEC_AV1, dimensions, bit_depth)
 }
 
 fn probe(codec_type: u32, dimensions: VideoDimensions, bit_depth: u8) -> bool {
@@ -160,6 +169,26 @@ pub fn create_vp9(
     )
 }
 
+/// Creates an NVDEC AV1 decoder for the 8- or 10-bit 4:2:0 Main-profile stream the track's
+/// `av1C` record describes. Its pictures are converted by `convert`, the software decoder's own
+/// conversion, with the color each sequence header names.
+pub fn create_av1(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    convert: Av1Converter,
+) -> Result<Box<dyn VideoDecoder>> {
+    let stream = Av1Stream::new(configuration, limits)?;
+    spawn(
+        configuration,
+        limits,
+        Bitstream::Av1 {
+            stream,
+            convert,
+            colors: VecDeque::new(),
+        },
+    )
+}
+
 /// Starts the worker thread that owns the CUDA context and decodes `bitstream`.
 fn spawn(
     configuration: &VideoDecoderConfig,
@@ -208,6 +237,16 @@ enum Bitstream {
         shown: VecDeque<FrameShape>,
         slots: [Option<c_int>; 8],
     },
+    /// One AV1 temporal unit per sample, passed to the parser as one packet, with the track's
+    /// sequence header in front of the first one when it has none of its own. A temporal unit
+    /// shows exactly one frame and AV1 output is never delayed, so pictures are displayed as
+    /// soon as they are decoded, and they are cropped on readback like VP9's. `colors` holds the
+    /// color of each submitted unit's frame until it is displayed.
+    Av1 {
+        stream: Av1Stream,
+        convert: Av1Converter,
+        colors: VecDeque<Av1Color>,
+    },
 }
 
 impl Bitstream {
@@ -217,6 +256,7 @@ impl Bitstream {
             Self::Hevc(_) => CUDA_VIDEO_CODEC_HEVC,
             Self::Vp8 { .. } => CUDA_VIDEO_CODEC_VP8,
             Self::Vp9 { .. } => CUDA_VIDEO_CODEC_VP9,
+            Self::Av1 { .. } => CUDA_VIDEO_CODEC_AV1,
         }
     }
 
@@ -226,12 +266,14 @@ impl Bitstream {
             Self::Hevc(_) => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
+            Self::Av1 { .. } => "AV1",
         }
     }
 
     fn bit_depth(&self) -> u8 {
         match self {
             Self::Vp9 { bit_depth, .. } => *bit_depth,
+            Self::Av1 { stream, .. } => stream.bit_depth(),
             Self::H264(_) | Self::Hevc(_) | Self::Vp8 { .. } => 8,
         }
     }
@@ -410,7 +452,22 @@ impl NvDecoderCore {
                 }
             }
         }
+        let mut colors = Vec::new();
+        if let Bitstream::Av1 {
+            colors: submitted, ..
+        } = &mut self.bitstream
+        {
+            for raw in &raw_frames {
+                let color = submitted
+                    .pop_front()
+                    .ok_or_else(|| codec("NVDEC displayed an AV1 frame no sample showed"))?;
+                if raw.is_some() {
+                    colors.push(color);
+                }
+            }
+        }
         let mut shapes = shapes.into_iter();
+        let mut colors = colors.into_iter();
         let wanted = claim_identities(raw_frames, &mut self.presentation_indexes)?;
         wanted
             .into_iter()
@@ -445,6 +502,28 @@ impl NvDecoderCore {
                         };
                         vp9_frame(planes, shape, &self.limits)?
                     }
+                    Bitstream::Av1 { convert, .. } => {
+                        let color = colors.next().expect("one color per read-back frame");
+                        let dimensions = self.configuration.coded_dimensions;
+                        let planes = if color.bit_depth > 8 {
+                            p016_to_planar(
+                                &raw.data,
+                                raw.pitch,
+                                raw.surface_height,
+                                dimensions,
+                                color.bit_depth,
+                            )?
+                        } else {
+                            nv12_to_planar(&raw.data, raw.pitch, raw.surface_height, dimensions)?
+                        };
+                        let picture = Av1Picture {
+                            width: dimensions.width as usize,
+                            height: dimensions.height as usize,
+                            planes,
+                            color,
+                        };
+                        convert(picture, &self.configuration, &self.limits)?
+                    }
                 };
                 Ok(DecodedVideoFrame {
                     presentation_index,
@@ -478,7 +557,7 @@ impl WorkerCore for NvDecoderCore {
             check_canceled(cancellation)?;
             return self.take_frames();
         }
-        let (data, displayed) = match &self.bitstream {
+        let (data, displayed) = match &mut self.bitstream {
             Bitstream::H264(source) => (
                 source.h264_sample(sample, self.limits.max_allocation_bytes)?,
                 true,
@@ -491,6 +570,12 @@ impl WorkerCore for NvDecoderCore {
                 vp8_sample(sample, self.limits.max_allocation_bytes)?.to_vec(),
                 vp8_frame_is_shown(&sample.data),
             ),
+            Bitstream::Av1 { stream, colors, .. } => {
+                let (data, color) = stream.prepare(&sample.data)?;
+                let data = data.into_owned();
+                colors.push_back(color);
+                (data, true)
+            }
             Bitstream::Vp9 { .. } => unreachable!("VP9 samples are submitted above"),
         };
         let timestamp = self.next_timestamp;
@@ -553,6 +638,10 @@ impl WorkerCore for NvDecoderCore {
             shown.clear();
             *slots = [None; 8];
         }
+        if let Bitstream::Av1 { stream, colors, .. } = &mut self.bitstream {
+            stream.reset();
+            colors.clear();
+        }
         Ok(())
     }
 }
@@ -596,6 +685,7 @@ impl NvRuntime {
             (CUDA_VIDEO_CODEC_VP8, _) => "VP8".to_owned(),
             (CUDA_VIDEO_CODEC_VP9, 8) => "VP9 profile 0".to_owned(),
             (CUDA_VIDEO_CODEC_VP9, _) => format!("VP9 profile 2 {bit_depth}-bit"),
+            (CUDA_VIDEO_CODEC_AV1, _) => format!("AV1 Main {bit_depth}-bit"),
             _ => "HEVC Main".to_owned(),
         };
         let mut caps = CuvidDecodeCaps {
@@ -834,7 +924,12 @@ unsafe extern "system" fn sequence_callback(
         let display_width = format.display_area.right - format.display_area.left;
         let display_height = format.display_area.bottom - format.display_area.top;
         let (width, height) = (state.dimensions.width, state.dimensions.height);
-        let matches = if state.crop_on_readback {
+        let matches = if state.codec_type == CUDA_VIDEO_CODEC_AV1 {
+            // The AV1 parser's display area is the render size, which a stream may signal apart
+            // from the frame size the software decoder outputs; the coded surface holds the
+            // frame, which is what is cropped.
+            format.coded_width >= width && format.coded_height >= height
+        } else if state.crop_on_readback {
             // The VP8 parser rounds an odd display size down to even, but the coded surface it
             // decodes still holds every row and column of the frame, which is what is cropped.
             let display_matches =
