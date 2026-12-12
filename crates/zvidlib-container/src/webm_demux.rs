@@ -19,6 +19,7 @@ use crate::flac::FlacConfig;
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
+use crate::pcm::PcmConfig;
 use crate::track::{Track, TrackSample};
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
@@ -1023,6 +1024,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
     let mut color = None;
     let mut sampling_frequency = None;
     let mut channels = None;
+    let mut bit_depth = None;
     for child in children(payload) {
         let (id, value) = child?;
         match id {
@@ -1038,6 +1040,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                     match id {
                         ebml::SAMPLING_FREQUENCY => sampling_frequency = Some(read_float(value)?),
                         ebml::CHANNELS => channels = Some(read_uint(value)?),
+                        ebml::BIT_DEPTH => bit_depth = Some(read_uint(value)?),
                         _ => {}
                     }
                 }
@@ -1074,6 +1077,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
         // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
             Codec::Mp3 => mp3_track_format(&codec_id, sampling_frequency, channels)?,
+            Codec::Pcm => pcm_track_format(&codec_id, sampling_frequency, channels, bit_depth)?,
             Codec::Opus => {
                 let private = codec_private
                     .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
@@ -1210,6 +1214,7 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
         "A_VORBIS" => Some(Codec::Vorbis),
         "A_FLAC" => Some(Codec::Flac),
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Some(Codec::Mp3),
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => Some(Codec::Pcm),
         _ => None,
     }
 }
@@ -1250,6 +1255,30 @@ fn mp3_track_format(
         }
     };
     Ok((Vec::new(), channels, sample_rate))
+}
+
+/// The decoder configuration, channels and sample rate of an `A_PCM/*`
+/// track, from its `Audio` element's `SamplingFrequency`, `Channels` and
+/// `BitDepth`: PCM has no `CodecPrivate`. `Channels` defaults to one, as
+/// Matroska specifies; the other two are required.
+fn pcm_track_format(
+    codec_id: &str,
+    sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+    bit_depth: Option<u64>,
+) -> Result<(Vec<u8>, u16, u32)> {
+    let sample_rate = sampling_frequency
+        .filter(|rate| rate.is_finite() && *rate >= 1.0 && rate.fract() == 0.0)
+        .and_then(|rate| u32::try_from(rate as u64).ok())
+        .ok_or_else(|| malformed(format!("{codec_id} track has no valid SamplingFrequency")))?;
+    let channels = u16::try_from(channels.unwrap_or(1))
+        .map_err(|_| unsupported(format!("{codec_id} track has too many channels")))?;
+    let bit_depth = bit_depth
+        .and_then(|bits| u8::try_from(bits).ok())
+        .ok_or_else(|| malformed(format!("{codec_id} track has no valid BitDepth")))?;
+    let config = PcmConfig::from_matroska(codec_id, bit_depth, channels, sample_rate)
+        .ok_or_else(|| unsupported(format!("unsupported Matroska PCM codec {codec_id}")))??;
+    Ok((config.to_bytes(), config.channels, config.sample_rate))
 }
 
 /// Wraps a track's `CodecPrivate` in the MP4 box a [`Track`] carries, so
