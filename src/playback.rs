@@ -1399,6 +1399,7 @@ mod tests {
                 flac_block_sizes: Vec::new(),
                 mp3_info_frame: None,
                 mpeg_audio_layer: None,
+                aac_frame_length: None,
             }
         }
 

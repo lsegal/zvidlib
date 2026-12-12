@@ -39,7 +39,7 @@ Building something with zvidlib? Open a pull request to add it here.
 | --- | --- | --- | --- | --- | --- |
 | **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0, frame-coded and interlaced (field pictures and MBAFF) | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I, P and B pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
-| **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | — | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | Main, 8- and 10-bit 4:2:0: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
@@ -63,7 +63,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
 | **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`), PCM (`ipcm`, `fpcm`; QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` read too); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`); AC-3 and E-AC-3 demux only (`ac-3`, `ec-3`, `mp4a` with `esds` object type `0xA5` or `0xA6`) |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; PCM (Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE`, written with the `matroska` document type); FLAC (`A_FLAC`, Matroska and WebM) read only; MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 demux only (Matroska `A_AC3`, `A_EAC3`) |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; PCM (Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE`, written with the `matroska` document type); FLAC (`A_FLAC`, Matroska and WebM) read only; AAC-LC and HE-AAC read only (Matroska `A_AAC`, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` with or without `/SBR`); MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 demux only (Matroska `A_AC3`, `A_EAC3`) |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
@@ -294,7 +294,7 @@ Decoders return `Rgba8` frames by default. For 10-bit AV1 or HEVC Main 10, set `
 | H.264 Baseline, Main, High (`native_h264_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | VP8 (`native_vp8_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | pure Rust | NVDEC (64-bit), then pure Rust |
 | VP9 profile 0 (`native_vp9_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
-| AV1 Main (`native_av1_video_decoder_factory`) | pure Rust | pure Rust | pure Rust |
+| AV1 Main (`native_av1_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 
 Every native encoder, by operating system, and what does the encoding. A *hardware* encoder runs on the GPU or media engine. A *platform* encoder is the operating system's own codec; it reports `CodecImplementation::Hardware` because zvidlib runs none of the codec itself. A *software* encoder is zvidlib's own pure-Rust code and reports `CodecImplementation::Software`. `VideoEncoder::implementation()` and `backend_name()` report which one a created video encoder is.
 
@@ -513,7 +513,7 @@ zvidlib's core is complete: exact reads, synchronized writes, two containers, se
 1. **More AV1 encoding tools.** The native AV1 encoder codes 8-bit 4:2:0 color and monochrome key frames and inter frames predicted from the previous frame. More references, compound prediction, the loop filters and adaptive entropy coding come next. Browsers already encode AV1 with every tool through WebCodecs.
 2. **More HEVC encoding tools.** The software HEVC encoder codes IDR, P and B pictures from one reference per list with 16x16 coding units. More references, coding-unit and transform splits and AMP come next. Hardware HEVC encoders already use them.
 3. **Playback backends.** A browser `Playback` backend over a `MediaInput` (`Playback.play()` and `present()` report `UNSUPPORTED` today; `OnDemandPlayback` plays a URL or `Blob` read on demand, and [`examples/web_canvas`](examples/web_canvas) shows the equivalent loop built from `get(n)` and Web Audio), and portable native audio devices beyond default-device PCM output.
-4. **More hardware.** Hardware encoders on Linux, hardware HEVC Main 10 decoding, and hardware AV1 decoding.
+4. **More hardware.** Hardware encoders on Linux and hardware HEVC Main 10 decoding.
 5. **Fragmented MP4 writing** for streaming and crash-safe recording.
 6. **WebM VP8 alternate-reference frames.** A VP8 frame the encoder hid as a separate block is currently indexed as a frame of its own, and reading it fails.
 7. **npm package.** Publish the browser package to npm alongside the GitHub release asset.

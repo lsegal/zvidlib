@@ -1251,6 +1251,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         flac_block_sizes: Vec::new(),
         mp3_info_frame: None,
         mpeg_audio_layer: None,
+        aac_frame_length: None,
     })
 }
 
@@ -2516,6 +2517,7 @@ mod tests {
             flac_block_sizes: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
+            aac_frame_length: None,
             ..track
         };
         let error =
@@ -2645,6 +2647,7 @@ mod tests {
             flac_block_sizes: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
+            aac_frame_length: None,
         };
         (track, bytes)
     }

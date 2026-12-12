@@ -212,7 +212,44 @@ fn explicit_sbr_config(asc: &[u8], config: &AudioSpecificConfig) -> Result<Vec<u
     writer.write(SBR_SYNC, 11);
     writer.write(u32::from(AOT_SBR), 5);
     writer.write(1, 1);
-    let rate = config.sbr_sample_rate.expect("an SBR configuration");
+    write_frequency(
+        &mut writer,
+        config.sbr_sample_rate.expect("an SBR configuration"),
+    );
+    if config.ps {
+        writer.write(PS_SYNC, 11);
+        writer.write(1, 1);
+    }
+    Ok(writer.finish())
+}
+
+/// An AAC-LC `AudioSpecificConfig` for a stream no container gave one for:
+/// a legacy Matroska `A_AAC/MPEG2/*` or `A_AAC/MPEG4/*` track, whose
+/// `CodecID` names the profile and whose `Audio` element gives the core's
+/// sample rate and channels. An `sbr_sample_rate` adds the
+/// backward-compatible SBR extension, as AudioToolbox and FFmpeg write
+/// HE-AAC.
+pub(crate) fn synthesize_aac_lc_config(
+    core_sample_rate: u32,
+    channel_config: u8,
+    sbr_sample_rate: Option<u32>,
+) -> Result<Vec<u8>> {
+    let mut writer = BitWriter::default();
+    writer.write(u32::from(AOT_LC), 5);
+    write_frequency(&mut writer, core_sample_rate);
+    writer.write(u32::from(channel_config), 4);
+    // GASpecificConfig: frameLengthFlag, dependsOnCoreCoder, extensionFlag.
+    writer.write(0, 3);
+    let asc = writer.finish();
+    let Some(sbr_sample_rate) = sbr_sample_rate else {
+        return Ok(asc);
+    };
+    let mut config = AudioSpecificConfig::parse(&asc)?;
+    config.sbr_sample_rate = Some(sbr_sample_rate);
+    explicit_sbr_config(&asc, &config)
+}
+
+fn write_frequency(writer: &mut BitWriter, rate: u32) {
     match FREQUENCIES.iter().position(|&frequency| frequency == rate) {
         Some(index) => writer.write(index as u32, 4),
         None => {
@@ -220,11 +257,6 @@ fn explicit_sbr_config(asc: &[u8], config: &AudioSpecificConfig) -> Result<Vec<u
             writer.write(rate, 24);
         }
     }
-    if config.ps {
-        writer.write(PS_SYNC, 11);
-        writer.write(1, 1);
-    }
-    Ok(writer.finish())
 }
 
 fn read_object_type(bits: &mut AscBits) -> Result<u8> {
