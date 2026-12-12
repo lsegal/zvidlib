@@ -1,4 +1,4 @@
-//! The platform hardware video backends zvidlib's H.264, HEVC, VP8 and VP9 factories
+//! The platform hardware video backends zvidlib's H.264, HEVC, VP8, VP9 and AV1 factories
 //! select between: NVIDIA NVDEC on 64-bit Windows and Linux, Media Foundation
 //! on Windows, and VideoToolbox on macOS, with the readback and reframing they
 //! share.
@@ -6,6 +6,16 @@
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
 //! Depend on `zvidlib` rather than on this crate directly.
 
+// The av1C and sequence header handling shared by the NVDEC, Media Foundation and VideoToolbox
+// AV1 decoders.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    target_os = "macos",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[doc(hidden)]
+pub mod av1;
 // Annex B and length-prefixed reframing for the platform encoders: Media Foundation on Windows
 // and VideoToolbox on macOS.
 #[cfg(any(windows, target_os = "macos", all(test, not(target_arch = "wasm32"))))]

@@ -15,6 +15,7 @@ zvidlib-build = { workspace = true }
 [dependencies]
 zvidlib-core = { workspace = true }
 zvidlib-color = { workspace = true }
+zvidlib-av1-syntax = { workspace = true }
 zvidlib-hevc-syntax = { workspace = true }
 zvidlib-vp9-syntax = { workspace = true }
 
