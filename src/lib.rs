@@ -37,6 +37,7 @@ pub mod alac;
 pub mod flac;
 pub mod mp3;
 pub mod output;
+pub mod pcm;
 pub mod playback;
 pub mod previews;
 pub mod simd;
@@ -277,6 +278,16 @@ pub use opus::{
 };
 #[doc(no_inline)]
 pub use output::{MediaOutput, OutputOptions};
+#[cfg(feature = "pcm-decoder")]
+#[doc(no_inline)]
+pub use pcm::NativePcmDecoder;
+#[cfg(feature = "pcm-encoder")]
+#[doc(no_inline)]
+pub use pcm::native_pcm_audio_encoder_factory;
+#[doc(no_inline)]
+pub use pcm::{
+    MAX_PCM_CHANNELS, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
+};
 #[doc(no_inline)]
 pub use playback::{
     AudioOutputBackend, AudioOutputKind, IndexedPresentationTimeline, LazyPresentationTimeline,

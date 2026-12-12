@@ -87,6 +87,21 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
                 profile: CodecProfile::Flac,
             })
         }
+        // WebCodecs registers little-endian `pcm-u8`, `pcm-s16`, `pcm-s24`,
+        // `pcm-s32` and `pcm-f32`; zvidlib decodes every other format itself.
+        Codec::Pcm => {
+            let config = crate::PcmConfig::from_bytes(decoder_config)?;
+            let codec_string = config.webcodecs_codec().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unsupported,
+                    "this PCM format has no WebCodecs codec string",
+                )
+            })?;
+            Ok(DerivedCodecString {
+                codec_string: codec_string.into(),
+                profile: CodecProfile::Pcm,
+            })
+        }
         Codec::Vp9 => {
             let config = Vp9CodecConfig::parse(decoder_config)?;
             Ok(DerivedCodecString {

@@ -89,6 +89,14 @@ pub enum Codec {
     /// channel layout); Matroska carries the cookie as an `A_ALAC` track's
     /// `CodecPrivate`. Every packet is one ALAC frame. See `crate::AlacConfig`.
     Alac,
+    /// Uncompressed linear PCM audio: 8-, 16-, 24- and 32-bit integers and
+    /// 32- and 64-bit floats. MP4 carries it in ISO/IEC 23003-5 `ipcm` and
+    /// `fpcm` sample entries and the QuickTime `lpcm`, `sowt`, `twos`,
+    /// `raw `, `in24`, `in32`, `fl32` and `fl64` ones; Matroska as
+    /// `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE`. Every packet
+    /// is a whole number of interleaved frames. A track's decoder
+    /// configuration is the record `crate::PcmConfig::to_bytes` writes.
+    Pcm,
     /// AC-3 (Dolby Digital) audio. MP4 carries it in an `ac-3` sample entry
     /// whose decoder configuration is a `dac3` box, or in an `mp4a` entry
     /// whose `esds` names object type `0xA5`; Matroska carries it as `A_AC3`

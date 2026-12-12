@@ -156,12 +156,13 @@ impl VideoDecoding {
     }
 }
 
-/// The packets of the loader's AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 or
-/// E-AC-3 track, indexed without reading them, and how many of them a read decodes
-/// ahead of the first it needs. Reads no packet but an Opus track's last,
-/// whose first bytes give its length, and an AC-3 or E-AC-3 track's first,
-/// whose sync frames give every packet's; a Vorbis track's intervals come from
-/// the first bytes the WebM demuxer recorded. Fails with [`ErrorKind::ResourceLimit`] if the loader's
+/// The packets of the loader's AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3
+/// or E-AC-3 track, indexed without reading them, and how many of them a read
+/// decodes ahead of the first it needs. Reads no packet but an Opus track's
+/// last, whose first bytes give its length, and an AC-3 or E-AC-3 track's
+/// first, whose sync frames give every packet's; a Vorbis track's intervals
+/// come from the first bytes the WebM demuxer recorded. Fails with
+/// [`ErrorKind::ResourceLimit`] if the loader's
 /// budget cannot hold a packet together with its preroll packets.
 pub(crate) async fn audio_packets<S: ByteSource>(
     loader: &TrackSampleLoader<S>,
@@ -180,11 +181,12 @@ pub(crate) async fn audio_packets<S: ByteSource>(
             loader.mp3_packet_provider()?,
             loader.track().mp3_preroll_packets(),
         ),
+        Codec::Pcm => (loader.pcm_packet_provider()?, crate::PCM_PREROLL_PACKETS),
         Codec::Ac3 | Codec::Eac3 => (loader.ac3_packet_provider().await?, AC3_PREROLL_PACKETS),
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 and E-AC-3 \
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3 and E-AC-3 \
                  audio tracks",
             ));
         }

@@ -232,6 +232,9 @@ impl<S: ByteSink> Mp4Muxer<S> {
 }
 
 fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
+    if config.encoder.codec == Codec::Pcm {
+        return validate_pcm_track(config);
+    }
     let expected_config = match config.encoder.codec {
         Codec::UncompressedVideo => {
             return Err(invalid(
@@ -325,7 +328,40 @@ fn validate_cover_art(cover_art: &CoverArt) -> Result<()> {
     Ok(())
 }
 
+/// A PCM track's decoder configuration is the record
+/// [`crate::PcmConfig::to_bytes`] writes, from which the muxer writes an
+/// ISO/IEC 23003-5 `ipcm` or `fpcm` sample entry and its `pcmC` box. Its
+/// timescale is its sample rate, so every frame lasts one tick.
+fn validate_pcm_track(config: &Mp4TrackConfig) -> Result<()> {
+    let Mp4TrackFormat::Audio { channels } = config.format else {
+        return Err(invalid("codec and MP4 track kind are incompatible"));
+    };
+    let pcm = crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?;
+    pcm.to_mp4()?;
+    if config.encoder.timescale != pcm.sample_rate {
+        return Err(invalid(
+            "a PCM track's timescale must equal its sample rate",
+        ));
+    }
+    if pcm.channels != channels {
+        return Err(invalid(
+            "the PCM configuration's channel count disagrees with the track format",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_sample(track: &TrackState, sample: &EncodedSample) -> Result<()> {
+    if track.config.encoder.codec == Codec::Pcm {
+        let pcm = crate::PcmConfig::from_bytes(&track.config.encoder.decoder_config)?;
+        if pcm.frames_in(sample.data.len() as u64).ok() != Some(u64::from(sample.duration))
+            || sample.pts != sample.dts
+        {
+            return Err(invalid(
+                "a PCM sample must be whole frames lasting one tick each",
+            ));
+        }
+    }
     if sample.duration == 0 {
         return Err(invalid("encoded sample duration must be nonzero"));
     }
@@ -581,6 +617,9 @@ fn dinf_box() -> Result<Vec<u8>> {
 }
 
 fn stbl_box(track: &TrackState) -> Result<Vec<u8>> {
+    if track.config.encoder.codec == Codec::Pcm {
+        return pcm_stbl_box(track);
+    }
     let mut payload = stsd_box(track)?;
     payload.extend_from_slice(&stts_box(track)?);
     if track.samples.iter().any(|sample| sample.pts != sample.dts) {
@@ -593,6 +632,55 @@ fn stbl_box(track: &TrackState) -> Result<Vec<u8>> {
         payload.extend_from_slice(&stss_box(track)?);
     }
     payload.extend_from_slice(&sdtp_box(track)?);
+    make_box(*b"stbl", payload)
+}
+
+/// A PCM track's sample table, laid out as FFmpeg and QuickTime lay one
+/// out: one sample per frame, of the fixed frame size and one tick long,
+/// and each written packet a chunk of its frames.
+fn pcm_stbl_box(track: &TrackState) -> Result<Vec<u8>> {
+    let pcm = crate::PcmConfig::from_bytes(&track.config.encoder.decoder_config)?;
+    let frames: u64 = track
+        .samples
+        .iter()
+        .map(|sample| u64::from(sample.duration))
+        .sum();
+    let frames = u32_checked(frames, "PCM frame count")?;
+    let mut payload = stsd_box(track)?;
+    let mut stts = Vec::new();
+    if frames > 0 {
+        stts.extend_from_slice(&1_u32.to_be_bytes());
+        stts.extend_from_slice(&frames.to_be_bytes());
+        stts.extend_from_slice(&1_u32.to_be_bytes());
+    } else {
+        stts.extend_from_slice(&0_u32.to_be_bytes());
+    }
+    payload.extend_from_slice(&full_box(*b"stts", 0, 0, stts)?);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for (index, sample) in track.samples.iter().enumerate() {
+        if runs
+            .last()
+            .is_none_or(|&(_, frames)| frames != sample.duration)
+        {
+            let chunk = u32::try_from(index + 1).map_err(|_| limit("chunk index overflow"))?;
+            runs.push((chunk, sample.duration));
+        }
+    }
+    let mut stsc = u32_checked(runs.len() as u64, "stsc entry count")?
+        .to_be_bytes()
+        .to_vec();
+    for (first_chunk, frames) in runs {
+        stsc.extend_from_slice(&first_chunk.to_be_bytes());
+        stsc.extend_from_slice(&frames.to_be_bytes());
+        stsc.extend_from_slice(&1_u32.to_be_bytes());
+    }
+    payload.extend_from_slice(&full_box(*b"stsc", 0, 0, stsc)?);
+    let mut stsz = u32_checked(pcm.bytes_per_frame() as u64, "PCM frame size")?
+        .to_be_bytes()
+        .to_vec();
+    stsz.extend_from_slice(&frames.to_be_bytes());
+    payload.extend_from_slice(&full_box(*b"stsz", 0, 0, stsz)?);
+    payload.extend_from_slice(&co64_box(track)?);
     make_box(*b"stbl", payload)
 }
 
@@ -662,6 +750,22 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
     body.extend_from_slice(&0_u16.to_be_bytes());
     body.extend_from_slice(&0_u16.to_be_bytes());
     body.extend_from_slice(&sample_entry_rate(track)?.to_be_bytes());
+    if track.config.encoder.codec == Codec::Pcm {
+        let (entry, pcmc) =
+            crate::PcmConfig::from_bytes(&track.config.encoder.decoder_config)?.to_mp4()?;
+        body.extend_from_slice(&pcmc);
+        // ISO/IEC 14496-12's `srat` box carries a rate the 16.16 field
+        // cannot.
+        if u16::try_from(track.config.encoder.timescale).is_err() {
+            body.extend_from_slice(&full_box(
+                *b"srat",
+                0,
+                0,
+                track.config.encoder.timescale.to_be_bytes().to_vec(),
+            )?);
+        }
+        return make_box(entry, body);
+    }
     body.extend_from_slice(&track.config.encoder.decoder_config);
     make_box(
         match track.config.encoder.codec {
@@ -685,6 +789,10 @@ fn sample_entry_size(track: &TrackState) -> Result<u16> {
         let flac = crate::FlacConfig::from_dfla(&track.config.encoder.decoder_config)?;
         return Ok(u16::from(flac.bits_per_sample));
     }
+    if track.config.encoder.codec == Codec::Pcm {
+        let pcm = crate::PcmConfig::from_bytes(&track.config.encoder.decoder_config)?;
+        return Ok(u16::from(pcm.bits_per_sample));
+    }
     Ok(16)
 }
 
@@ -697,7 +805,14 @@ fn sample_entry_rate(track: &TrackState) -> Result<u32> {
     let rate = track.config.encoder.timescale;
     match u16::try_from(rate) {
         Ok(rate) => Ok(u32::from(rate) << 16),
-        Err(_) if matches!(track.config.encoder.codec, Codec::Aac | Codec::Flac) => Ok(0),
+        Err(_)
+            if matches!(
+                track.config.encoder.codec,
+                Codec::Aac | Codec::Flac | Codec::Pcm
+            ) =>
+        {
+            Ok(0)
+        }
         Err(_) => Err(limit(format!(
             "MP4 audio sample rate {rate} does not fit the sample entry"
         ))),

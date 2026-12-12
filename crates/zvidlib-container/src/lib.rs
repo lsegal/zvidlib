@@ -18,6 +18,7 @@ pub mod esds;
 pub mod mp3;
 pub mod mp4;
 pub mod mp4_demux;
+pub mod pcm;
 pub mod prefetch;
 pub mod track;
 pub mod webm;
@@ -62,6 +63,9 @@ pub use mp3::{
 };
 pub use mp4::{CoverArt, CoverArtFormat};
 pub use mp4_demux::{AacTrackConfig, Mp4Demuxer, Mp4DemuxerOptions, probe_mp4};
+pub use pcm::{
+    MAX_PCM_CHANNELS, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
+};
 pub use prefetch::{
     PrefetchedAudioPacketProvider, PrefetchedSampleProvider, SampleCache, TrackSampleLoader,
 };

@@ -1,11 +1,14 @@
 //! `SoftwareAc3Decoder` against FFmpeg's decode of the same AC-3 streams
 //! (#809).
 //!
-//! The fixtures are raw AC-3 elementary streams from FFmpeg's encoder, one
-//! per kind of stream the decoder has to handle: mono at 32 kHz, coupled
+//! The fixtures are raw AC-3 elementary streams, one per kind of stream the
+//! decoder has to handle. FFmpeg's encoder made mono at 32 kHz, coupled
 //! stereo with rematrixing and dithered coupling bins at 48 kHz, 2/1 with the
 //! LFE channel at 44.1 kHz (whose frames alternate between two sizes), and
-//! 5.1 at 48 kHz. `tools/ac3_reference/make_software_reference.py` records three
+//! 5.1 at 48 kHz. Aften, which FFmpeg's encoder cannot stand in for, made
+//! stereo at 48 kHz whose transients switch blocks to the 256-point
+//! transform, and dual mono (1+1) at 44.1 kHz whose two programs carry
+//! different dynamic range gains (#822). `tools/ac3_reference/make_software_reference.py` records three
 //! windows of FFmpeg's decode of each, with the dither seeded from each
 //! frame as zvidlib's decoder seeds it, so the two agree to within float
 //! rounding.
@@ -32,7 +35,7 @@ struct Fixture {
     channels: u16,
 }
 
-const FIXTURES: [Fixture; 4] = [
+const FIXTURES: [Fixture; 6] = [
     Fixture {
         name: "ac3_mono_32k.ac3",
         bytes: include_bytes!("fixtures/ac3_mono_32k.ac3"),
@@ -56,6 +59,18 @@ const FIXTURES: [Fixture; 4] = [
         bytes: include_bytes!("fixtures/ac3_5_1_48k.ac3"),
         sample_rate: 48_000,
         channels: 6,
+    },
+    Fixture {
+        name: "ac3_stereo_blksw_48k.ac3",
+        bytes: include_bytes!("fixtures/ac3_stereo_blksw_48k.ac3"),
+        sample_rate: 48_000,
+        channels: 2,
+    },
+    Fixture {
+        name: "ac3_dual_mono_44k.ac3",
+        bytes: include_bytes!("fixtures/ac3_dual_mono_44k.ac3"),
+        sample_rate: 44_100,
+        channels: 2,
     },
 ];
 
@@ -235,6 +250,8 @@ fn ac3_frame_headers_describe_their_streams() {
         (48_000, 2, 2, false, 192_000),
         (44_100, 4, 4, true, 192_000),
         (48_000, 6, 7, true, 384_000),
+        (48_000, 2, 2, false, 192_000),
+        (44_100, 2, 0, false, 128_000),
     ];
     for (fixture, (sample_rate, channels, acmod, lfe, bit_rate)) in FIXTURES.iter().zip(expected) {
         let header = parse_ac3_frame_header(fixture.bytes).expect("header");

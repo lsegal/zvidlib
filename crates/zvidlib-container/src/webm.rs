@@ -10,7 +10,10 @@
 //! WebM permits only VP8, VP9 and AV1 video and Vorbis or Opus audio. zvidlib
 //! encodes VP8, VP9 and AV1 video and Opus and Vorbis audio, so those are what
 //! it writes: an AAC track is refused rather than written into a file no WebM
-//! player would accept.
+//! player would accept. Uncompressed PCM audio is written too, as Matroska's
+//! `A_PCM/INT/LIT`, `A_PCM/INT/BIG` or `A_PCM/FLOAT/IEEE`; a file with a PCM
+//! track declares the `matroska` document type, since WebM does not list
+//! PCM.
 //!
 //! An audio track's encoder delay is written as its `CodecDelay` and its end
 //! padding as its last block's `DiscardPadding`, so a reader trims the decoded
@@ -143,7 +146,11 @@ impl<S: ByteSink> WebmMuxer<S> {
             validate_track_config(config)?;
         }
 
-        sink.write(&ebml_header()).await?;
+        let matroska = configs
+            .iter()
+            .any(|config| config.encoder.codec == Codec::Pcm);
+        sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
+            .await?;
         let mut segment = Vec::new();
         write_id(&mut segment, ebml::SEGMENT);
         let segment_size_position = sink.position() + segment.len() as u64;
@@ -519,6 +526,19 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 ));
             }
         }
+        (Codec::Pcm, Mp4TrackFormat::Audio { channels }) => {
+            let pcm = crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?;
+            if pcm.channels != channels {
+                return Err(invalid(
+                    "the audio codec configuration's channel count disagrees with the track format",
+                ));
+            }
+            if config.encoder.timescale != pcm.sample_rate {
+                return Err(invalid(
+                    "a PCM track's timescale must equal its sample rate",
+                ));
+            }
+        }
         (Codec::Aac, _) | (_, Mp4TrackFormat::Audio { .. }) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -604,6 +624,11 @@ fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
         // A Vorbis encoder's configuration is already the Xiph-laced
         // headers Matroska carries.
         Codec::Vorbis => Ok(("A_VORBIS", config.encoder.decoder_config.clone())),
+        // PCM has no CodecPrivate: the CodecID and BitDepth describe it.
+        Codec::Pcm => Ok((
+            crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?.matroska_codec_id()?,
+            Vec::new(),
+        )),
         _ => Err(Error::new(
             ErrorKind::Unsupported,
             "codec is not a WebM output codec",
@@ -651,13 +676,13 @@ fn to_ticks(pts: u64, timescale: u32) -> Result<u64> {
         .map_err(|_| Error::new(ErrorKind::ResourceLimit, "WebM timestamp overflow"))
 }
 
-fn ebml_header() -> Vec<u8> {
+fn ebml_header(doc_type: &str) -> Vec<u8> {
     let mut payload = Vec::new();
     write_uint(&mut payload, ebml::EBML_VERSION, 1);
     write_uint(&mut payload, ebml::EBML_READ_VERSION, 1);
     write_uint(&mut payload, ebml::EBML_MAX_ID_LENGTH, 4);
     write_uint(&mut payload, ebml::EBML_MAX_SIZE_LENGTH, 8);
-    write_string(&mut payload, ebml::DOC_TYPE, "webm");
+    write_string(&mut payload, ebml::DOC_TYPE, doc_type);
     write_uint(&mut payload, ebml::DOC_TYPE_VERSION, 4);
     // SimpleBlock needs a version 2 reader.
     write_uint(&mut payload, ebml::DOC_TYPE_READ_VERSION, 2);
@@ -733,7 +758,9 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                 write_uint(&mut entry, ebml::TRACK_TYPE, ebml::TRACK_TYPE_AUDIO);
                 write_uint(&mut entry, ebml::FLAG_LACING, 0);
                 write_string(&mut entry, ebml::CODEC_ID, codec_id);
-                write_element(&mut entry, ebml::CODEC_PRIVATE, &private);
+                if !private.is_empty() {
+                    write_element(&mut entry, ebml::CODEC_PRIVATE, &private);
+                }
                 let delay = codec_delay(config)?;
                 if config.encoder.codec == Codec::Opus {
                     // Opus's delay and preroll are on its 48 kHz clock.
@@ -749,6 +776,10 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                     f64::from(config.encoder.timescale),
                 );
                 write_uint(&mut audio, ebml::CHANNELS, u64::from(channels));
+                if config.encoder.codec == Codec::Pcm {
+                    let pcm = crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?;
+                    write_uint(&mut audio, ebml::BIT_DEPTH, u64::from(pcm.bits_per_sample));
+                }
                 write_element(&mut entry, ebml::AUDIO, &audio);
             }
         }

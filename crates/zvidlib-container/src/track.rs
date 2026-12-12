@@ -16,6 +16,7 @@ use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::mp4_demux::{AacTrackConfig, parse_aac_config};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
+use crate::pcm::PcmConfig;
 use crate::timeline::FrameIndex;
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
@@ -286,6 +287,32 @@ impl Track {
         Ok(config)
     }
 
+    /// Reads the PCM format a PCM track's `decoder_config` records, the
+    /// record [`PcmConfig::to_bytes`] writes, which every container's PCM
+    /// description is read into.
+    pub fn pcm_config(&self) -> Result<PcmConfig> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Pcm {
+            return Err(unsupported("PCM configuration requires a PCM audio track"));
+        }
+        let config = PcmConfig::from_bytes(&self.decoder_config)?;
+        if self.channels != Some(config.channels) {
+            return Err(malformed(
+                "PCM configuration channel count disagrees with the track",
+            ));
+        }
+        Ok(config)
+    }
+
+    /// The decoded PCM interval of every packet of a PCM track: each
+    /// packet's size in frames. Reads no sample data.
+    pub(crate) fn pcm_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
+        let config = self.pcm_config()?;
+        if self.samples.is_empty() {
+            return Err(malformed("audio track contains no samples"));
+        }
+        config.decoded_ranges(self.samples.iter().map(|sample| sample.size))
+    }
+
     /// Parses the `dac3` box of an AC-3 track, which the demuxers read from
     /// its first sync frame when the container carries none.
     pub fn ac3_config(&self) -> Result<crate::Ac3Config> {
@@ -363,10 +390,11 @@ impl Track {
             Codec::Flac => Ok(self.flac_config()?.sample_rate),
             Codec::Alac => Ok(self.alac_config()?.sample_rate),
             Codec::Mp3 => self.mp3_sample_rate(),
+            Codec::Pcm => Ok(self.pcm_config()?.sample_rate),
             Codec::Ac3 => Ok(self.ac3_config()?.sample_rate()),
             Codec::Eac3 => Ok(self.eac3_config()?.sample_rate()),
             _ => Err(unsupported(
-                "audio packets require an AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 or E-AC-3 track",
+                "audio packets require an AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3 or E-AC-3 track",
             )),
         }
     }
@@ -484,6 +512,7 @@ impl Track {
             Codec::Flac => Some(self.flac_decoded_ranges()?),
             Codec::Alac => Some(self.alac_decoded_ranges()?),
             Codec::Mp3 => Some(self.mp3_decoded_ranges()?),
+            Codec::Pcm => Some(self.pcm_decoded_ranges()?),
             _ => None,
         };
         let mut total_bytes = 0_u64;
@@ -872,10 +901,10 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
     }
 }
 
-/// An [`AudioPacketProvider`] that reads an AAC, Vorbis, FLAC, ALAC, MP3 or
-/// AC-3 track's compressed packets from a [`ByteSource`] on demand, holding
-/// only `track`'s index (and
-/// whatever `S` itself caches) rather than every packet's bytes.
+/// An [`AudioPacketProvider`] that reads an AAC, Vorbis, FLAC, ALAC, MP3, AC-3
+/// or PCM track's compressed packets from a [`ByteSource`] on demand, holding
+/// only `track`'s index (and whatever `S` itself caches) rather than every
+/// packet's bytes.
 ///
 /// The audio counterpart of [`TrackSampleProvider`], with the same requirement
 /// that `S::read_at`'s future resolve the first time it is polled: a source
@@ -888,9 +917,9 @@ impl<S: ByteSource + Send> SampleProvider for TrackSampleProvider<S> {
 /// Vorbis packet's from the block sizes of it and the packet before it, which
 /// [`Track::vorbis_packet_heads`] names. A FLAC frame's is its block size,
 /// from the sample durations or [`Track::flac_block_sizes`], an ALAC frame's
-/// its length, from the sample durations or [`Track::alac_frame_lengths`], and
-/// an AC-3 packet's one sync frame of [`crate::AC3_FRAME_SAMPLES`]. An Opus
-/// packet's interval is in its
+/// its length, from the sample durations or [`Track::alac_frame_lengths`], an
+/// AC-3 packet's one sync frame of [`crate::AC3_FRAME_SAMPLES`], and a PCM
+/// packet's is its size in frames. An Opus packet's interval is in its
 /// own table-of-contents byte, which only the packet has, so Opus tracks use
 /// [`crate::TrackSampleLoader::opus_packet_provider`] or
 /// [`Track::to_encoded_audio_samples`]; [`Self::new`] rejects them.
@@ -901,17 +930,24 @@ pub struct TrackAudioPacketProvider<S> {
 }
 
 impl<S: ByteSource + Send> TrackAudioPacketProvider<S> {
-    /// Fails if `track` is not an AAC, Vorbis, FLAC, ALAC, MP3 or AC-3 audio
+    /// Fails if `track` is not an AAC, Vorbis, FLAC, ALAC, MP3, AC-3 or PCM audio
     /// track; reads no packet data.
     pub fn new(track: Track, source: S) -> Result<Self> {
         if track.kind != TrackKind::Audio
             || !matches!(
                 track.codec,
-                Codec::Aac | Codec::Vorbis | Codec::Flac | Codec::Alac | Codec::Mp3 | Codec::Ac3
+                Codec::Aac
+                    | Codec::Vorbis
+                    | Codec::Flac
+                    | Codec::Alac
+                    | Codec::Mp3
+                    | Codec::Ac3
+                    | Codec::Pcm
             )
         {
             return Err(unsupported(
-                "an on-demand audio packet provider requires an AAC, Vorbis, FLAC, ALAC, MP3 or AC-3 audio track",
+                "an on-demand audio packet provider requires an AAC, Vorbis, FLAC, ALAC, MP3, AC-3 \
+                 or PCM audio track",
             ));
         }
         if track.samples.is_empty() {
@@ -922,6 +958,7 @@ impl<S: ByteSource + Send> TrackAudioPacketProvider<S> {
             Codec::Flac => track.flac_decoded_ranges()?,
             Codec::Alac => track.alac_decoded_ranges()?,
             Codec::Mp3 => track.mp3_decoded_ranges()?,
+            Codec::Pcm => track.pcm_decoded_ranges()?,
             Codec::Ac3 => track.ac3_decoded_ranges()?,
             _ => track.aac_decoded_ranges(track.audio_sample_rate()?)?,
         };

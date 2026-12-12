@@ -11,7 +11,7 @@ The fixtures of the codecs zvidlib implements live with the crate that implement
 - `crates/zvidlib-vp8/tests/fixtures/`
 - `crates/zvidlib-vp9-decoder/tests/fixtures/`
 
-This directory keeps the AAC, MP3 and ALAC fixtures, which the root package's `NativeAacDecoder`, `NativeMp3Decoder` and `NativeAlacDecoder` tests and audio benchmarks read.
+This directory keeps the AAC, MP3, PCM and ALAC fixtures, which the root package's `NativeAacDecoder`, `NativeMp3Decoder`, `NativePcmDecoder` and `NativeAlacDecoder` tests and audio benchmarks read.
 
 FFmpeg is only the offline fixture oracle. It is not a build, test, or runtime
 dependency, and zvidlib's native codec implementations may not call or link it.
@@ -159,6 +159,68 @@ decoder, since FFmpeg reads `A_MPEG/L2` with its fixed-point `mp2` one by
 default. MP3 decoders are not bit-exact with each other, so the test compares
 by signal-to-noise ratio.
 
+## PCM
+
+The uncompressed PCM fixtures are what `tests/pcm.rs` decodes (#799). Each
+holds PCM generated with integer arithmetic only, so the test regenerates it
+exactly and compares the decode sample for sample. For channel `c` and frame
+`n` it is a triangle wave `|((n * (step + step_per_channel * c)) mod 4A) - 2A| - A`
+plus the top `noise_bits` bits of a per-channel xorshift32 (shifts 13, 17, 5,
+seeded with `0x9E3779B9 ^ (c + 1) * 0x85EBCA6B`) less half their range: the
+same generator `crates/zvidlib-flac-decoder/tests/fixtures/README.md`
+describes.
+
+- `pcm_sowt_s16_stereo_44k.mov` (QuickTime `sowt`), `pcm_ipcm_s16_stereo_44k.mp4`
+  (ISO/IEC 23003-5 `ipcm` with `pcmC`) and `pcm_s16_stereo_44k.mkv` (Matroska
+  `A_PCM/INT/LIT`) hold 5,000 frames of 16-bit stereo at 44.1 kHz, with
+  `A = 12000`, `step = 480`, `step_per_channel = 53` and 4 noise bits.
+- `pcm_in24_mono_48k.mov` (QuickTime `in24`, big-endian per its `wave` box's
+  `enda`) holds 5,000 frames of 24-bit mono at 48 kHz, with `A = 3000000`,
+  `step = 120000`, `step_per_channel = 13001` and 8 noise bits.
+- `pcm_lpcm_f32_3ch_48k.mov` (a QuickTime version 2 `lpcm` sound description
+  with float flags) holds 2,000 frames of three-channel 32-bit float at
+  48 kHz: the 24-bit generator with `A = 3000000`, `step = 90000`,
+  `step_per_channel = 7001` and 8 noise bits, each sample divided by `2^23`,
+  which a float holds exactly.
+
+FFmpeg writes every QuickTime and MP4 track above as one sample per frame in a
+single chunk, so the demuxer regroups the frames into packets.
+
+```python
+import struct
+
+def gen(channels, frames, amp, k0, kstep, noise_bits):
+    states = [(0x9E3779B9 ^ ((c + 1) * 0x85EBCA6B)) & 0xFFFFFFFF for c in range(channels)]
+    out = []
+    for n in range(frames):
+        for c in range(channels):
+            s = states[c]
+            s ^= (s << 13) & 0xFFFFFFFF
+            s ^= s >> 17
+            s ^= (s << 5) & 0xFFFFFFFF
+            states[c] = s
+            t = (n * (k0 + kstep * c)) % (4 * amp)
+            out.append(abs(t - 2 * amp) - amp + (s >> (32 - noise_bits)) - (1 << (noise_bits - 1)))
+    return out
+
+open("s16.raw", "wb").write(b"".join(struct.pack("<h", v) for v in gen(2, 5000, 12000, 480, 53, 4)))
+open("s24.raw", "wb").write(b"".join(struct.pack("<i", v)[:3] for v in gen(1, 5000, 3000000, 120000, 13001, 8)))
+open("f32.raw", "wb").write(b"".join(struct.pack("<f", v / 8388608) for v in gen(3, 2000, 3000000, 90000, 7001, 8)))
+```
+
+```sh
+ffmpeg -f s16le -ar 44100 -ac 2 -i s16.raw -c:a pcm_s16le pcm_sowt_s16_stereo_44k.mov
+ffmpeg -f s16le -ar 44100 -ac 2 -i s16.raw -c:a pcm_s16le pcm_ipcm_s16_stereo_44k.mp4
+ffmpeg -f s16le -ar 44100 -ac 2 -i s16.raw -c:a pcm_s16le pcm_s16_stereo_44k.mkv
+ffmpeg -f s24le -ar 48000 -ac 1 -i s24.raw -c:a pcm_s24be pcm_in24_mono_48k.mov
+ffmpeg -f f32le -ar 48000 -ac 3 -i f32.raw -c:a pcm_f32le pcm_lpcm_f32_3ch_48k.mov
+```
+
+`pcm_vp9_16k.{mp4,mkv}` are half a second of 64x64 lossless VP9 at 10 fps
+beside a 440 Hz 16-bit PCM tone at 16 kHz in stereo, for `OnDemandPlayer`,
+which needs a video track. The MP4's `ipcm` track interleaves its frames with
+the video in chunks of 2,048, 1,024 and 832 frames. They were generated with
+
 ## ALAC
 
 The fixtures `tests/alac_decode.rs` reads (issue #800).
@@ -192,6 +254,8 @@ for ext in mp4 mkv; do
   ffmpeg -f lavfi -i "testsrc=size=64x64:rate=10:duration=0.5" \
     -f lavfi -i "sine=frequency=440:sample_rate=16000:duration=0.5" \
     -filter_complex "[1]aformat=channel_layouts=stereo[a]" -map 0:v -map "[a]" \
+    -c:v libvpx-vp9 -lossless 1 -pix_fmt yuv420p -c:a pcm_s16le pcm_vp9_16k.$ext
+
     -c:v libvpx-vp9 -lossless 1 -pix_fmt yuv420p -c:a alac alac_vp9_16k.$ext
 done
 ```

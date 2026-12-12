@@ -201,6 +201,9 @@ pub enum CodecProfile {
     Flac,
     /// ALAC has a single profile.
     Alac,
+    /// Uncompressed PCM has a single profile; its sample format is in its
+    /// configuration.
+    Pcm,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.

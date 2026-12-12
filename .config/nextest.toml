@@ -24,13 +24,16 @@
 # decodes its output through AVFoundation, and VideoToolbox refused to create
 # `native_h264_encoder`'s hardware encoder (OSStatus -12903) while that decode
 # ran beside it.
+# `pcm` plays a VP9 video through `OnDemandPlayer` under `Prefer`, and
+# VideoToolbox failed `native_h264_encoder`'s hardware encoder (OSStatus
+# -19092) while that decode ran beside it (#799).
 hardware = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = '''
     binary(vp9_hardware) | binary(native_hevc_encoder) | binary(native_hevc_hardware)
     | binary(native_h264_encoder) | binary(native_h264_software_encoder)
-    | binary(vp9_conformance) | binary(preview_index)
+    | binary(vp9_conformance) | binary(preview_index) | binary(pcm)
     | (kind(lib) & test(/videotoolbox|windows_mf|nvdec|media_foundation|audiotoolbox|hardware/))
     | (kind(lib) & binary_id(zvidlib-h264-decoder))
 '''

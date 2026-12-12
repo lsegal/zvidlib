@@ -353,6 +353,20 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         self.audio_packet_provider(decoded_ranges)
     }
 
+    /// An [`AudioPacketProvider`] for a PCM track, answering from this
+    /// loader's cache, with each packet's decoded interval its size in
+    /// frames: the intervals [`Track::to_encoded_audio_samples`] gives, from
+    /// the index alone. Fails if the track is not a PCM audio track.
+    pub fn pcm_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio || self.track.codec != Codec::Pcm {
+            return Err(unsupported(
+                "a PCM audio packet provider requires a PCM audio track",
+            ));
+        }
+        let decoded_ranges = self.track.pcm_decoded_ranges()?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
     /// An [`AudioPacketProvider`] for an AC-3 or E-AC-3 track, answering
     /// from this loader's cache, without reading every packet to learn its
     /// interval.

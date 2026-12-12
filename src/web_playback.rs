@@ -372,12 +372,13 @@ impl BrowserAudioSource {
                 | Codec::Flac
                 | Codec::Alac
                 | Codec::Mp3
+                | Codec::Pcm
                 | Codec::Ac3
                 | Codec::Eac3
         ) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, AC-3 and E-AC-3 \
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3 and E-AC-3 \
                  audio tracks",
             ));
         }
@@ -388,8 +389,11 @@ impl BrowserAudioSource {
         .await
         .map_err(|error| normalize_js_error(error, "querying WebCodecs audio decoder support"))?
         .unchecked_into();
-        let webcodecs_supported = support.get_supported().unwrap_or(false);
         let software = software_audio_decoder(&audio, limits)?;
+        // PCM converts exactly in software, so WebCodecs is only used when
+        // the build has no PCM decoder.
+        let webcodecs_supported = support.get_supported().unwrap_or(false)
+            && !(audio.codec == Codec::Pcm && software.is_some());
         if !webcodecs_supported && software.is_none() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -532,7 +536,7 @@ pub(crate) enum AudioIndex {
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, ALAC
-/// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is,
+/// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is, PCM when the `pcm-decoder` feature is,
 /// AAC when the `aac-decoder` feature is, and AC-3 when the `ac3-decoder`
 /// feature is; E-AC-3 never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
@@ -559,6 +563,11 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         #[cfg(feature = "mp3-decoder")]
         Codec::Mp3 => Ok(Some(Box::new(crate::NativeMp3Decoder::for_track(
             track, limits,
+        )?))),
+        #[cfg(feature = "pcm-decoder")]
+        Codec::Pcm => Ok(Some(Box::new(crate::NativePcmDecoder::new(
+            &track.pcm_config()?,
+            limits,
         )?))),
         #[cfg(feature = "aac-decoder")]
         Codec::Aac => Ok(Some(Box::new(crate::NativeAacDecoder::new(
