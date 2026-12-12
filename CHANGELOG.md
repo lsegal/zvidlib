@@ -5,6 +5,10 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Uncompressed PCM audio now opens, decodes and encodes as the new `Codec::Pcm`: MP4 `ipcm`/`fpcm` sample entries (with `pcmC`), the QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` sound descriptions, and Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE` tracks read into a `PcmConfig`, with QuickTime's one-sample-per-frame tables regrouped into packets of at most 4,096 frames. `NativePcmDecoder` decodes 8-, 16-, 24- and 32-bit integer and 32- and 64-bit float PCM of one to eight channels sample-exactly, natively and in the browser, and `native_pcm_audio_encoder_factory` encodes little-endian integer or float PCM that `Mp4Muxer` writes as `ipcm`/`fpcm` and `WebmMuxer` as Matroska `A_PCM/*`; the browser export takes `audioCodec = "pcm"` for MP4 outputs. They are behind the new `pcm-decoder` and `pcm-encoder` features (`pcm`, part of `all`) (issue #799).
 
+## 0.5.967 - 2026-12-12
+
+- AC-3 (Dolby Digital) tracks now decode on every target, Linux and the browser included, with zvidlib's own pure-Rust A/52 decoder, `SoftwareAc3Decoder`: mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in WAVE channel order. `NativeAc3Decoder` uses it wherever AudioToolbox or Media Foundation is missing or refuses a stream (Windows Server and N editions among them), so `AudioSampleReader`, `OnDemandPlayer` and browser playback (when WebCodecs lacks AC-3) decode AC-3 everywhere. Its output matches FFmpeg's consistent-noise decode to within float rounding wherever a decode starts. E-AC-3 still decodes only through a platform decoder or WebCodecs (issue #809).
+
 ## 0.5.966 - 2026-12-12
 
 ## 0.5.965 - 2026-12-12
