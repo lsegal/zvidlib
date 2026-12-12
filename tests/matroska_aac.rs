@@ -195,10 +195,13 @@ fn plays_a_matroska_aac_track_on_demand_as_its_mp4_source() {
         OnDemandPlayer, PlaybackAudioOutput,
     };
 
+    /// Each buffer the output was asked to play: its samples and where they go.
+    type Scheduled = Vec<(SampleRange, Vec<f32>)>;
+
     #[derive(Clone, Default)]
     struct Output {
         clock: Arc<Mutex<u64>>,
-        scheduled: Arc<Mutex<Vec<(SampleRange, Vec<f32>)>>>,
+        scheduled: Arc<Mutex<Scheduled>>,
     }
 
     impl AudioOutputBackend for Output {
