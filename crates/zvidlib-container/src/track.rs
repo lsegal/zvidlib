@@ -262,6 +262,68 @@ impl Track {
         Ok(config)
     }
 
+    /// Parses the `dac3` box of an AC-3 track, which the demuxers read from
+    /// its first sync frame when the container carries none.
+    pub fn ac3_config(&self) -> Result<crate::Ac3Config> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Ac3 {
+            return Err(unsupported(
+                "AC-3 configuration requires an AC-3 audio track",
+            ));
+        }
+        crate::Ac3Config::from_dac3(&self.decoder_config)
+    }
+
+    /// Parses the `dec3` box of an E-AC-3 track, which the demuxers read from
+    /// its first packet's sync frames when the container carries none.
+    pub fn eac3_config(&self) -> Result<crate::Eac3Config> {
+        if self.kind != TrackKind::Audio || self.codec != Codec::Eac3 {
+            return Err(unsupported(
+                "E-AC-3 configuration requires an E-AC-3 audio track",
+            ));
+        }
+        crate::Eac3Config::from_dec3(&self.decoder_config)
+    }
+
+    /// Gives an AC-3 or E-AC-3 track whose container stores no `dac3` or
+    /// `dec3` box one read from its first packet's sync frames, and takes
+    /// its channels and sample rate from it. Does nothing for any other
+    /// track, one that has its box already, or one with no packets.
+    pub(crate) async fn derive_ac3_config<S: ByteSource + ?Sized>(
+        &mut self,
+        source: &S,
+        limits: &Limits,
+    ) -> Result<()> {
+        if self.kind != TrackKind::Audio
+            || !matches!(self.codec, Codec::Ac3 | Codec::Eac3)
+            || crate::ac3::config_format(self.codec, &self.decoder_config)?.is_some()
+        {
+            return Ok(());
+        }
+        let Some(first) = self.samples.first() else {
+            return Ok(());
+        };
+        let size = first.size as usize;
+        if size > crate::ac3::MAX_AC3_CONFIG_PACKET_BYTES {
+            return Err(malformed("AC-3 packet is larger than any sync frames hold"));
+        }
+        let mut packet = vec![0_u8; size];
+        self.read_sample_into(source, 0, &mut packet).await?;
+        let config = crate::ac3::derive_config(self.codec, &packet)?;
+        let (channels, sample_rate) = crate::ac3::config_format(self.codec, &config)?
+            .expect("a derived configuration is a dac3 or dec3 box");
+        if u32::from(channels) > u32::from(limits.max_audio_channels)
+            || sample_rate > limits.max_sample_rate
+        {
+            return Err(limit(
+                "AC-3 channels or sample rate exceed the configured limits",
+            ));
+        }
+        self.decoder_config = config;
+        self.channels = Some(channels);
+        self.sample_rate = Some(sample_rate);
+        Ok(())
+    }
+
     /// The sample rate this audio track decodes at: the AAC
     /// `AudioSpecificConfig`'s, the Vorbis identification header's or the
     /// FLAC `STREAMINFO`'s, or 48 kHz for Opus, which always decodes at that
@@ -276,8 +338,10 @@ impl Track {
             Codec::Vorbis => Ok(self.vorbis_config()?.sample_rate),
             Codec::Flac => Ok(self.flac_config()?.sample_rate),
             Codec::Mp3 => self.mp3_sample_rate(),
+            Codec::Ac3 => Ok(self.ac3_config()?.sample_rate()),
+            Codec::Eac3 => Ok(self.eac3_config()?.sample_rate()),
             _ => Err(unsupported(
-                "audio packets require an AAC, Opus, Vorbis, FLAC or MP3 track",
+                "audio packets require an AAC, Opus, Vorbis, FLAC, MP3, AC-3 or E-AC-3 track",
             )),
         }
     }
@@ -408,8 +472,13 @@ impl Track {
             // An Opus packet's own table of contents says how long it
             // decodes. Muxers shorten the last sample's duration to trim
             // the stream's end - FFmpeg does - so the sample table cannot.
+            // An AC-3 or E-AC-3 packet's sync frames say so too.
+            let packet_samples = match self.codec {
+                Codec::Ac3 | Codec::Eac3 => crate::ac3::ac3_packet_samples(&data)?,
+                _ => crate::opus::opus_packet_samples(&data)?,
+            };
             let decoded_end = decoded_start
-                .checked_add(u64::from(crate::opus::opus_packet_samples(&data)?))
+                .checked_add(u64::from(packet_samples))
                 .ok_or_else(|| limit("audio track timing overflow"))?;
             if decoded_end <= decoded_start {
                 return Err(malformed("audio packet has an empty decoded interval"));

@@ -209,6 +209,9 @@ impl Mp4Demuxer {
             if track.edits.is_empty() {
                 track.mp3_info_frame = track.read_mp3_info_frame(source).await?;
             }
+            // An AC-3 or E-AC-3 track in an `mp4a` entry has only an `esds`,
+            // so its configuration comes from its first sync frames.
+            track.derive_ac3_config(source, &options.limits).await?;
         }
         Ok(demuxer)
     }
@@ -695,6 +698,8 @@ fn parse_stsd(
         // An MP3 sample entry has no configuration box: every frame header
         // describes itself.
         b".mp3" => (Codec::Mp3, 28, TrackKind::Audio),
+        b"ac-3" => (Codec::Ac3, 28, TrackKind::Audio),
+        b"ec-3" => (Codec::Eac3, 28, TrackKind::Audio),
         _ => return Err(unsupported("unsupported MP4 sample entry")),
     };
     if let Some(handler) = track.kind
@@ -727,6 +732,8 @@ fn parse_stsd(
         Codec::Aac => b"esds",
         Codec::Opus => b"dOps",
         Codec::Flac => b"dfLa",
+        Codec::Ac3 => b"dac3",
+        Codec::Eac3 => b"dec3",
         Codec::UncompressedVideo | Codec::Vp8 => {
             return Err(unsupported(
                 "uncompressed MP4 sample entries are not supported",
@@ -768,6 +775,15 @@ fn parse_stsd(
             ));
         }
         track.sample_rate = Some(flac.sample_rate);
+    }
+    // A `dac3` or `dec3` box describes the stream; the sample entry's
+    // channel count is fixed at 2 whatever the stream carries.
+    if matches!(codec, Codec::Ac3 | Codec::Eac3)
+        && let Some((channels, sample_rate)) =
+            crate::ac3::config_format(codec, &track.decoder_config)?
+    {
+        track.channels = Some(channels);
+        track.sample_rate = Some(sample_rate);
     }
     Ok(())
 }
@@ -1589,7 +1605,8 @@ pub(crate) fn parse_aac_config(
 /// The codec an `mp4a` sample entry's `esds` box declares through its
 /// `DecoderConfigDescriptor`'s objectTypeIndication (ISO/IEC 14496-1 7.2.6.6):
 /// AAC for MPEG-4 audio (`0x40`) and the MPEG-2 AAC profiles (`0x66` to
-/// `0x68`), and [`Codec::Mp3`] for MPEG-1 (`0x6B`) and MPEG-2 (`0x69`) audio.
+/// `0x68`), [`Codec::Mp3`] for MPEG-1 (`0x6B`) and MPEG-2 (`0x69`) audio, and
+/// [`Codec::Ac3`] (`0xA5`) and [`Codec::Eac3`] (`0xA6`).
 /// An `esds` whose descriptors cannot be walked to an objectTypeIndication is
 /// read as AAC, as every `esds` was before other object types were known, so
 /// [`parse_aac_config`] still reports what is wrong with it.
@@ -1597,9 +1614,11 @@ fn esds_audio_codec(esds: &[u8]) -> Result<Codec> {
     match esds_object_type(esds) {
         None | Some(0x40 | 0x66..=0x68) => Ok(Codec::Aac),
         Some(0x69 | 0x6b) => Ok(Codec::Mp3),
+        Some(0xa5) => Ok(Codec::Ac3),
+        Some(0xa6) => Ok(Codec::Eac3),
         Some(object_type) => Err(unsupported(format!(
-            "MP4 audio object type 0x{object_type:02X} is unsupported; AAC (0x40, 0x66-0x68) \
-             or MPEG audio (0x69, 0x6B) is required"
+            "MP4 audio object type 0x{object_type:02X} is unsupported; AAC (0x40, 0x66-0x68), \
+             MPEG audio (0x69, 0x6B), AC-3 (0xA5) or E-AC-3 (0xA6) is required"
         ))),
     }
 }
@@ -2766,6 +2785,13 @@ mod tests {
     }
 
     fn mux_aac(timescale: u32, esds: Vec<u8>) -> Vec<u8> {
+        let packets = (0..3_u8).map(|index| vec![index + 1; 8]).collect();
+        mux_mp4a(timescale, esds, packets, 1_024)
+    }
+
+    /// An MP4 with one `mp4a` track carrying `esds` and `packets`, each
+    /// `duration` ticks long.
+    fn mux_mp4a(timescale: u32, esds: Vec<u8>, packets: Vec<Vec<u8>>, duration: u32) -> Vec<u8> {
         use crate::io::MemorySink;
         use crate::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
         block_on(async {
@@ -2783,12 +2809,12 @@ mod tests {
             )
             .await
             .unwrap();
-            for index in 0..3_u8 {
+            for (index, data) in (0_i64..).zip(packets) {
                 let sample = crate::EncodedSample {
-                    data: vec![index + 1; 8],
-                    dts: i64::from(index) * 1_024,
-                    pts: i64::from(index) * 1_024,
-                    duration: 1_024,
+                    data,
+                    dts: index * i64::from(duration),
+                    pts: index * i64::from(duration),
+                    duration,
                     is_sync: true,
                     dependency: SampleDependency::INDEPENDENT,
                 };
@@ -2877,13 +2903,67 @@ mod tests {
         assert_eq!(demuxer.tracks[0].codec, Codec::Aac);
         demuxer.tracks[0].aac_config().unwrap();
 
-        let source = MemorySource::new(mux_aac(48_000, esds_with_object_type(0xa5)));
+        let source = MemorySource::new(mux_aac(48_000, esds_with_object_type(0xa4)));
         let error = match block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())) {
-            Ok(_) => panic!("an AC-3 esds must be rejected"),
+            Ok(_) => panic!("an unknown esds object type must be rejected"),
             Err(error) => error,
         };
         assert_eq!(error.kind(), ErrorKind::Unsupported);
-        assert!(error.to_string().contains("0xA5"), "{error}");
+        assert!(error.to_string().contains("0xA4"), "{error}");
+    }
+
+    /// Issue #806: an `mp4a` entry whose `esds` names AC-3 (`0xA5`) or E-AC-3
+    /// (`0xA6`) opens as that codec, with the `dac3` or `dec3` configuration
+    /// its first sync frames describe in place of the `esds`, and the
+    /// channels and rate they give rather than the entry's fixed two.
+    #[test]
+    fn mp4a_entries_with_dolby_object_types_read_their_first_sync_frames() {
+        let cases: [(&[u8], u8, Codec); 2] = [
+            (
+                include_bytes!("../tests/fixtures/dolby/ac3_5.1_44k.mp4"),
+                0xa5,
+                Codec::Ac3,
+            ),
+            (
+                include_bytes!("../tests/fixtures/dolby/eac3_5.1_48k.mp4"),
+                0xa6,
+                Codec::Eac3,
+            ),
+        ];
+        for (fixture, object_type, codec) in cases {
+            let fixture_source = MemorySource::new(fixture.to_vec());
+            let movie = block_on(Mp4Demuxer::open(
+                &fixture_source,
+                Mp4DemuxerOptions::default(),
+            ))
+            .unwrap();
+            let original = &movie.tracks[0];
+            let rate = original.sample_rate.unwrap();
+            let packets =
+                block_on(original.to_encoded_audio_samples(&fixture_source, &Limits::default()))
+                    .unwrap()
+                    .into_iter()
+                    .map(|packet| packet.data)
+                    .collect();
+            let bytes = mux_mp4a(rate, esds_with_object_type(object_type), packets, 1_536);
+            let source = MemorySource::new(bytes);
+            let demuxer =
+                block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+            let track = &demuxer.tracks[0];
+            assert_eq!(track.codec, codec, "0x{object_type:02x}");
+            assert_eq!(track.channels, Some(6), "0x{object_type:02x}");
+            assert_eq!(track.audio_sample_rate().unwrap(), rate);
+            assert_eq!(track.samples.len(), original.samples.len());
+            match codec {
+                Codec::Ac3 => {
+                    assert_eq!(track.ac3_config().unwrap(), original.ac3_config().unwrap())
+                }
+                _ => assert_eq!(
+                    track.eac3_config().unwrap().substreams,
+                    original.eac3_config().unwrap().substreams
+                ),
+            }
+        }
     }
 
     /// Only a sample entry rate of 0 defers to the AudioSpecificConfig: a
