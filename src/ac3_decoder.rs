@@ -49,7 +49,7 @@ impl Ac3Format {
 /// Every access unit decodes to its whole 1536-frame interval (E-AC-3 units
 /// carrying fewer audio blocks to fewer). A backend that holds each unit's PCM
 /// back until the next unit arrives is driven so that each call still returns
-/// its own unit's PCM; see [`NativeAc3Decoder::decode_trailing`].
+/// its own unit's PCM, by restarting it on the unit before.
 // Only the platforms with a backend construct one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct NativeAc3Decoder {

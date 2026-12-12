@@ -13,16 +13,16 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus,
-    MFAudioFormat_Float, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    CLSID_MSDDPlusDecMFT, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3,
+    MFAudioFormat_Dolby_DDPlus, MFAudioFormat_Float, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::GUID;
 
 use super::Ac3Format;
@@ -217,23 +217,23 @@ fn input_subtype(format: Ac3Format) -> GUID {
     }
 }
 
+/// Finds the Dolby decoder MFT: through the registry's audio decoders that
+/// take `subtype`, whatever output they register, and otherwise by the CLSID
+/// of Microsoft's Dolby Digital Plus decoder, which decodes both AC-3 and
+/// E-AC-3 but is not enumerated on every Windows edition that ships it.
 fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Audio,
         guidSubtype: subtype,
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Audio,
-        guidSubtype: MFAudioFormat_Float,
     };
     let mut list: *mut Option<IMFActivate> = ptr::null_mut();
     let mut count = 0_u32;
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_AUDIO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             Some(&input),
-            Some(&output),
+            None,
             &mut list,
             &mut count,
         )
@@ -248,14 +248,17 @@ fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
         if !list.is_null() {
             CoTaskMemFree(Some(list.cast_const().cast()));
         }
-        let activate = found.first().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unsupported,
-                format!("no Media Foundation {name} decoder is installed"),
+        if let Some(transform) = found
+            .iter()
+            .find_map(|activate| activate.ActivateObject::<IMFTransform>().ok())
+        {
+            return Ok(transform);
+        }
+        CoCreateInstance(&CLSID_MSDDPlusDecMFT, None, CLSCTX_INPROC_SERVER).map_err(|error| {
+            unsupported_error(
+                &format!("no Media Foundation {name} decoder is installed"),
+                error,
             )
-        })?;
-        activate.ActivateObject().map_err(|error| {
-            unsupported_error(&format!("could not activate the {name} decoder MFT"), error)
         })
     }
 }
