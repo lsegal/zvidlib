@@ -153,6 +153,19 @@ Copyright (c) 2019-2022 The Project Symphonia Developers.
 
 ---
 
+`src/alac/decoder.rs` is the ALAC decoder of
+[Symphonia](https://github.com/pdeljanov/Symphonia), `symphonia-codec-alac`
+0.5.5, modified by zvidlib to decode into its own buffers in FFmpeg's channel
+order and to report malformed frames as errors rather than panics; the changes
+are listed at the top of the file. It is covered by the Mozilla Public License,
+version 2.0, and keeps its notice. A copy of the license is at
+<https://mozilla.org/MPL/2.0/>, and its source, as modified, is the file
+itself.
+
+Copyright (c) 2019-2022 The Project Symphonia Developers.
+
+---
+
 `crates/zvidlib-vorbis-encoder/src/vorbis_encoder/` is a port of the encoder in libvorbis 1.3.7
 (https://xiph.org/vorbis/), and its `tables/gen_*.rs` files are generated from
 libvorbis's own tables by `tools/vorbis_encoder/gen_tables.py`. The tools under

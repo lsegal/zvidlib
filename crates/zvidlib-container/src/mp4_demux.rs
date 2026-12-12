@@ -684,6 +684,57 @@ fn parse_stbl(
     Ok(())
 }
 
+/// Reads an `alac` sample entry's configuration: the `alac` full box holding
+/// the magic cookie, which an MP4 entry carries directly and a QuickTime
+/// sound description (version 1 or 2) inside a `wave` box. The cookie is
+/// authoritative for the format: a version 2 description's channel field is
+/// always 3, and the 16.16 rate field cannot hold a rate above 65,535 Hz.
+fn parse_alac_entry(
+    payload: &[u8],
+    track: &mut TrackBuilder,
+    budget: &mut Budget,
+    options: &Mp4DemuxerOptions,
+) -> Result<()> {
+    let prefix = match be_u16(payload, 8)? {
+        0 => 28,
+        1 => 44,
+        2 => 64,
+        _ => return Err(unsupported("unsupported ALAC sample entry version")),
+    };
+    let body = payload
+        .get(prefix..)
+        .ok_or_else(|| malformed("ALAC sample entry is truncated"))?;
+    let nested = children(body, 7, budget, options)?;
+    let config = match nested.iter().find(|child| &child.kind == b"alac") {
+        Some(config) => config.whole.to_vec(),
+        None => {
+            let wave = nested
+                .iter()
+                .find(|child| &child.kind == b"wave")
+                .ok_or_else(|| malformed("codec configuration box is missing"))?;
+            children(wave.payload, 8, budget, options)?
+                .into_iter()
+                .find(|child| &child.kind == b"alac")
+                .ok_or_else(|| malformed("codec configuration box is missing"))?
+                .whole
+                .to_vec()
+        }
+    };
+    let alac = crate::AlacConfig::from_mp4_box(&config)?;
+    if u32::from(alac.channels) > u32::from(options.limits.max_audio_channels)
+        || alac.sample_rate > options.limits.max_sample_rate
+    {
+        return Err(limit(
+            "ALAC channels or sample rate exceed the configured limits",
+        ));
+    }
+    track.channels = Some(u16::from(alac.channels));
+    track.sample_rate = Some(alac.sample_rate);
+    track.decoder_config = config;
+    track.codec = Some(Codec::Alac);
+    Ok(())
+}
+
 fn parse_stsd(
     payload: &[u8],
     track: &mut TrackBuilder,
@@ -712,6 +763,7 @@ fn parse_stsd(
         b"mp4a" => (Codec::Aac, 28, TrackKind::Audio),
         b"Opus" => (Codec::Opus, 28, TrackKind::Audio),
         b"fLaC" => (Codec::Flac, 28, TrackKind::Audio),
+        b"alac" => (Codec::Alac, 28, TrackKind::Audio),
         // An MP3 sample entry has no configuration box: every frame header
         // describes itself.
         b".mp3" => (Codec::Mp3, 28, TrackKind::Audio),
@@ -740,6 +792,9 @@ fn parse_stsd(
         track.decoder_config = Vec::new();
         track.codec = Some(codec);
         return Ok(());
+    }
+    if codec == Codec::Alac {
+        return parse_alac_entry(entry.payload, track, budget, options);
     }
     let config_kind = match codec {
         Codec::H264 => b"avcC",
@@ -1249,6 +1304,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         presentation_order: Vec::new(),
         vorbis_packet_heads: Vec::new(),
         flac_block_sizes: Vec::new(),
+        alac_frame_lengths: Vec::new(),
         mp3_info_frame: None,
         mpeg_audio_layer: None,
         aac_frame_length: None,
@@ -2515,6 +2571,7 @@ mod tests {
         let unrecorded = Track {
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
@@ -2645,6 +2702,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,

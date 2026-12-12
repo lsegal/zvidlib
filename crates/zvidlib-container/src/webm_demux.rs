@@ -11,6 +11,7 @@
 //! the frames are.
 
 use crate::aac_config::AudioSpecificConfig;
+use crate::alac::AlacConfig;
 use crate::audio::AudioTrackTiming;
 use crate::codec::{SampleDependency, TrackKind};
 use crate::ebml::{
@@ -35,10 +36,13 @@ const MAX_HEADER: usize = 12;
 /// Enough of an unlaced block for its track number (up to eight bytes),
 /// timestamp and flags, and the head of its frame: the first byte holds a VP8
 /// frame's `show_frame` bit and a Vorbis packet's mode number, and a FLAC
-/// frame's header gives its block size within [`FRAME_HEAD`] bytes.
+/// frame's header gives its block size, and an ALAC frame's its length,
+/// within [`FRAME_HEAD`] bytes.
 const BLOCK_PREFIX: usize = 8 + 3 + FRAME_HEAD;
 /// How much of each frame's start a block scan keeps.
 const FRAME_HEAD: usize = crate::FLAC_FRAME_HEADER_BLOCK_SIZE_BYTES;
+// An ALAC frame's length is within its first bytes too.
+const _: () = assert!(crate::ALAC_FRAME_HEADER_BYTES <= FRAME_HEAD);
 /// The Matroska invisible flag, in both SimpleBlock and Block flags.
 const INVISIBLE: u8 = 0x08;
 
@@ -438,6 +442,12 @@ pub(crate) struct IndexedTrack {
     /// A FLAC track's frames' block sizes, in frame order; see
     /// [`Track::flac_block_sizes`].
     pub(crate) flac_block_sizes: Vec<u32>,
+    /// An ALAC track's frames' lengths, in frame order; see
+    /// [`Track::alac_frame_lengths`].
+    pub(crate) alac_frame_lengths: Vec<u32>,
+    /// An ALAC track's magic cookie, whose frame length a whole frame's
+    /// header leaves implicit.
+    pub(crate) alac_config: Option<AlacConfig>,
     /// An MPEG audio track's layer; see [`Track::mpeg_audio_layer`].
     pub(crate) mpeg_audio_layer: Option<u8>,
     /// An AAC track's access-unit length; see [`Track::aac_frame_length`].
@@ -797,7 +807,7 @@ impl ParsedBlock {
             std::mem::size_of::<Frame>()
                 + std::mem::size_of::<TrackSample>()
                 + usize::from(track.codec == Codec::Vorbis)
-                + if track.codec == Codec::Flac {
+                + if matches!(track.codec, Codec::Flac | Codec::Alac) {
                     std::mem::size_of::<u32>()
                 } else {
                     0
@@ -819,6 +829,11 @@ impl ParsedBlock {
                 track
                     .flac_block_sizes
                     .push(crate::flac_frame_block_size(head.bytes())?);
+            }
+            if let Some(config) = &track.alac_config {
+                track
+                    .alac_frame_lengths
+                    .push(crate::alac_frame_length(head.bytes(), config)?);
             }
             track.frames.push(Frame {
                 offset,
@@ -1119,6 +1134,16 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 let head = OpusHead::from_identification_header(private)?;
                 (head.to_dops(), u16::from(head.channels), OPUS_SAMPLE_RATE)
             }
+            Codec::Alac => {
+                let private = codec_private
+                    .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
+                let config = AlacConfig::from_magic_cookie(private)?;
+                (
+                    config.to_mp4_box(),
+                    u16::from(config.channels),
+                    config.sample_rate,
+                )
+            }
             Codec::Flac => {
                 let private = codec_private
                     .ok_or_else(|| malformed(format!("{codec_id} track has no CodecPrivate")))?;
@@ -1149,7 +1174,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 "{codec_id} Channels disagrees with its CodecPrivate"
             )));
         }
-        if matches!(codec, Codec::Vorbis | Codec::Flac)
+        if matches!(codec, Codec::Vorbis | Codec::Flac | Codec::Alac)
             && sampling_frequency.is_some_and(|rate| (rate - f64::from(sample_rate)).abs() > 0.5)
         {
             return Err(malformed(format!(
@@ -1164,6 +1189,11 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             ));
         }
         let mpeg_audio_layer = mpeg_audio_layer(&codec_id);
+        let alac_config = if codec == Codec::Alac {
+            Some(AlacConfig::from_mp4_box(&decoder_config)?)
+        } else {
+            None
+        };
         let aac_frame_length = (codec == Codec::Aac)
             .then(|| aac_frame_length(&decoder_config, sample_rate, header_channels))
             .transpose()?;
@@ -1183,6 +1213,8 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 blocks: Vec::new(),
                 vorbis_packet_heads: Vec::new(),
                 flac_block_sizes: Vec::new(),
+                alac_frame_lengths: Vec::new(),
+                alac_config,
                 mpeg_audio_layer,
                 aac_frame_length,
             }),
@@ -1225,6 +1257,8 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             blocks: Vec::new(),
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
+            alac_config: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
         }),
@@ -1249,7 +1283,9 @@ fn video_codec(codec_id: &str) -> Option<Codec> {
 /// rewritten as the `dOps` box an MP4 Opus track carries, so
 /// [`Track::opus_config`] reads either, and a FLAC track's is its metadata
 /// blocks rewritten as the `dfLa` box an MP4 FLAC track carries, which
-/// [`Track::flac_config`] reads; a Vorbis track's is its `CodecPrivate` as
+/// [`Track::flac_config`] reads, and an ALAC track's is its magic cookie
+/// wrapped in the `alac` box an MP4 ALAC track carries, which
+/// [`Track::alac_config`] reads; a Vorbis track's is its `CodecPrivate` as
 /// stored, which [`Track::vorbis_config`] reads. MPEG audio of every layer
 /// is [`Codec::Mp3`], which [`mpeg_audio_layer`] tells apart. An AAC track's
 /// is its `AudioSpecificConfig` wrapped in the `esds` box an MP4 AAC track
@@ -1263,6 +1299,7 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
         _ if legacy_aac_profile(codec_id).is_some() => Some(Codec::Aac),
         "A_VORBIS" => Some(Codec::Vorbis),
         "A_FLAC" => Some(Codec::Flac),
+        "A_ALAC" => Some(Codec::Alac),
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Some(Codec::Mp3),
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => Some(Codec::Pcm),
         "A_AC3" => Some(Codec::Ac3),
@@ -1862,6 +1899,7 @@ pub(crate) fn build_track(
         presentation_order,
         vorbis_packet_heads: track.vorbis_packet_heads,
         flac_block_sizes: track.flac_block_sizes,
+        alac_frame_lengths: track.alac_frame_lengths,
         mp3_info_frame: None,
         mpeg_audio_layer: track.mpeg_audio_layer,
         aac_frame_length: track.aac_frame_length,

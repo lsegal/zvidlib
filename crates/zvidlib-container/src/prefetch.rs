@@ -203,8 +203,9 @@ impl<S: ByteSource> TrackSampleLoader<S> {
     /// reading every packet depends on the codec, as [`AudioPacketProvider`]
     /// explains. An AAC track should use [`Self::aac_packet_provider`], an
     /// Opus track [`Self::opus_packet_provider`], a Vorbis track
-    /// [`Self::vorbis_packet_provider`] and a FLAC track
-    /// [`Self::flac_packet_provider`], an MP3 track
+    /// [`Self::vorbis_packet_provider`], a FLAC track
+    /// [`Self::flac_packet_provider`], an ALAC track
+    /// [`Self::alac_packet_provider`], an MP3 track
     /// [`Self::mp3_packet_provider`] and an AC-3 or E-AC-3 track
     /// [`Self::ac3_packet_provider`], which derive them for the codec.
     /// Fails if the track is not an audio track or `decoded_ranges` does not
@@ -318,6 +319,22 @@ impl<S: ByteSource> TrackSampleLoader<S> {
             ));
         }
         let decoded_ranges = self.track.flac_decoded_ranges()?;
+        self.audio_packet_provider(decoded_ranges)
+    }
+
+    /// An [`AudioPacketProvider`] for an ALAC track, answering from this
+    /// loader's cache, with each frame's decoded interval its length: the
+    /// sample durations of an MP4 track, or the lengths a WebM track records
+    /// as [`Track::alac_frame_lengths`]. The intervals are the ones
+    /// [`Track::to_encoded_audio_samples`] gives, and building them reads no
+    /// packet data. Fails if the track is not an ALAC audio track.
+    pub fn alac_packet_provider(&self) -> Result<PrefetchedAudioPacketProvider> {
+        if self.track.kind != TrackKind::Audio || self.track.codec != Codec::Alac {
+            return Err(unsupported(
+                "an ALAC audio packet provider requires an ALAC audio track",
+            ));
+        }
+        let decoded_ranges = self.track.alac_decoded_ranges()?;
         self.audio_packet_provider(decoded_ranges)
     }
 
@@ -869,6 +886,7 @@ mod tests {
             samples,
             vorbis_packet_heads: Vec::new(),
             flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,

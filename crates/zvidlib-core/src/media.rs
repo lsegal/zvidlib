@@ -83,6 +83,12 @@ pub enum Codec {
     /// and WebM carry Layer III as `A_MPEG/L3` with no `CodecPrivate`. Every
     /// packet is one MPEG audio frame. See `crate::NativeMp3Decoder`.
     Mp3,
+    /// Apple Lossless (ALAC) audio. MP4 carries it in an `alac` sample entry
+    /// whose decoder configuration is an `alac` full box holding the stream's
+    /// magic cookie (`ALACSpecificConfig`, optionally followed by a `chan`
+    /// channel layout); Matroska carries the cookie as an `A_ALAC` track's
+    /// `CodecPrivate`. Every packet is one ALAC frame. See `crate::AlacConfig`.
+    Alac,
     /// Uncompressed linear PCM audio: 8-, 16-, 24- and 32-bit integers and
     /// 32- and 64-bit floats. MP4 carries it in ISO/IEC 23003-5 `ipcm` and
     /// `fpcm` sample entries and the QuickTime `lpcm`, `sowt`, `twos`,

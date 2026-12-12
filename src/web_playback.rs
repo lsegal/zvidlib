@@ -370,6 +370,7 @@ impl BrowserAudioSource {
                 | Codec::Opus
                 | Codec::Vorbis
                 | Codec::Flac
+                | Codec::Alac
                 | Codec::Mp3
                 | Codec::Pcm
                 | Codec::Ac3
@@ -377,7 +378,7 @@ impl BrowserAudioSource {
         ) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC, MP3, PCM, AC-3 and E-AC-3 \
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3 and E-AC-3 \
                  audio tracks",
             ));
         }
@@ -534,8 +535,8 @@ pub(crate) enum AudioIndex {
 
 /// The crate's software decoder for `track`, if the browser build has one:
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
-/// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, MP3
-/// when the `mp3-decoder` feature is, PCM when the `pcm-decoder` feature is,
+/// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, ALAC
+/// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is, PCM when the `pcm-decoder` feature is,
 /// AAC when the `aac-decoder` feature is, and AC-3 when the `ac3-decoder`
 /// feature is; E-AC-3 never does.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
@@ -554,6 +555,10 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
         Codec::Flac => Ok(Some(Box::new(crate::NativeFlacDecoder::new(
             &track.flac_config()?,
             limits,
+        )?))),
+        #[cfg(feature = "alac-decoder")]
+        Codec::Alac => Ok(Some(Box::new(crate::NativeAlacDecoder::for_track(
+            track, limits,
         )?))),
         #[cfg(feature = "mp3-decoder")]
         Codec::Mp3 => Ok(Some(Box::new(crate::NativeMp3Decoder::for_track(
@@ -2962,6 +2967,79 @@ mod tests {
                 assert!(audio.packets.loader().resident_bytes() <= budget, "{name}");
             }
             assert_eq!(audio.is_software(), software, "{name}");
+        }
+    }
+
+    /// Issue #800: an MP4 `alac` track and a Matroska `A_ALAC` track play on
+    /// demand, through `WebCodecs` where the browser decodes ALAC and through
+    /// the pure-Rust decoder either way, and their reads are the samples an
+    /// eager decode of the whole track gives.
+    #[wasm_bindgen_test(async)]
+    async fn alac_audio_plays_on_demand_through_webcodecs_or_software() {
+        for bytes in [
+            include_bytes!("../tests/fixtures/codec/alac_s16_stereo_44k.m4a").as_slice(),
+            include_bytes!("../tests/fixtures/codec/alac_s24_5_1_48k.mkv").as_slice(),
+        ] {
+            let limits = Limits::default();
+            let source = MemorySource::new(bytes.to_vec());
+            let (track, timing) = crate::container::open_audio_track(&source, 0, &limits)
+                .await
+                .unwrap();
+            assert_eq!(track.codec, Codec::Alac);
+            let config = WebAudioDecoderConfig::for_track(&track).unwrap();
+            assert_eq!(config.codec, "alac");
+            let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
+                JsAudioDecoder::is_config_supported(&config.to_js()),
+            ))
+            .await
+            .unwrap()
+            .unchecked_into();
+            let browser_decodes = support.get_supported().unwrap_or(false);
+            let mut eager = WebAudioDecodeSession::open(bytes, 0, &limits)
+                .await
+                .unwrap();
+            let length = eager.presentation_length();
+            let cancellation = CancellationToken::new();
+
+            for software in [false, true] {
+                let reader = make_suspending_reader(bytes);
+                let mut audio = BrowserAudioSource::open(
+                    track.clone(),
+                    AudioIndex::Whole(timing.clone()),
+                    RangeSource::open(reader).await.unwrap(),
+                    64 * 1024,
+                    limits,
+                )
+                .await
+                .unwrap();
+                if software {
+                    audio.use_software();
+                }
+                assert_eq!(audio.presentation_length(), length);
+                assert_eq!(audio.sample_rate(), config.sample_rate);
+                for wanted in [
+                    SampleRange::new(0, 4_096).unwrap(),
+                    SampleRange::new(length - 2_000, length).unwrap(),
+                    SampleRange::new(length / 2, length / 2 + 1).unwrap(),
+                ] {
+                    audio.reset().unwrap();
+                    audio.prefetch(wanted).await.unwrap();
+                    let got = audio.read(wanted, &cancellation).unwrap().samples;
+                    let expected = eager
+                        .get_range(wanted, &cancellation)
+                        .await
+                        .unwrap()
+                        .samples;
+                    let largest = largest_difference(&got, &expected);
+                    assert!(
+                        largest < 1e-4,
+                        "[{}, {}) differs by {largest} (software: {software})",
+                        wanted.start,
+                        wanted.end
+                    );
+                }
+                assert_eq!(audio.is_software(), software || !browser_decodes);
+            }
         }
     }
 

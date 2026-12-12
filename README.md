@@ -11,12 +11,12 @@
 [![Maintainability](https://qlty.sh/gh/lsegal/projects/zvidlib/maintainability.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
 [![Code Coverage](https://qlty.sh/gh/lsegal/projects/zvidlib/coverage.svg)](https://qlty.sh/gh/lsegal/projects/zvidlib)
 
-zvidlib decodes, encodes and muxes video and audio: H.264, HEVC, AV1, VP8 and VP9 video and AAC, Opus, Vorbis, FLAC and uncompressed PCM audio, in MP4 and WebM (and Matroska for PCM), and decodes MP3 audio as well. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
+zvidlib decodes, encodes and muxes video and audio: H.264, HEVC, AV1, VP8 and VP9 video and AAC, Opus, Vorbis, FLAC and uncompressed PCM audio, in MP4 and WebM (and Matroska for PCM), and decodes MP3 and Apple Lossless (ALAC) audio as well. It runs natively and in WebAssembly from one API. Ask for frame `n` with `get(n)` and you get exactly frame `n`, even in streams full of B-frames and long groups of pictures. Ask for a sample range and you get exactly those samples. Write frame `n` with `put(n)` and zvidlib encodes it, keeps the audio aligned to it, and muxes the result into a file any player can open.
 
 It's built for apps that treat video as data: editors, compositors, recorders, timeline UIs, thumbnailers, and render pipelines that draw into a GL or WebGL canvas and need the file to match what was drawn.
 
 - **Frame-exact indexed `get` and `put`.** Every read returns the frame you asked for, never the nearest keyframe. zvidlib keeps decoded frames and decoder state between requests, so sequential access stays fast. A seek-preview tier answers scrubs instantly while the exact frame decodes behind it.
-- **Sample-exact audio.** AAC, Opus and Vorbis decode and encode alongside the video, and MP3 decodes. Read any exact sample range (`AudioSampleReader` natively, `AudioStream.getRange()` in the browser), or exactly the samples covered by a video frame. Priming, padding and edit lists are handled, so gapless round trips come back sample for sample, and audio is muxed in sync with the video into MP4 and WebM.
+- **Sample-exact audio.** AAC, Opus and Vorbis decode and encode alongside the video, and MP3 and ALAC decode. Read any exact sample range (`AudioSampleReader` natively, `AudioStream.getRange()` in the browser), or exactly the samples covered by a video frame. Priming, padding and edit lists are handled, so gapless round trips come back sample for sample, and audio is muxed in sync with the video into MP4 and WebM.
 - **One API, native and WebAssembly.** The same concepts work in Rust on Windows, macOS and Linux, and in JavaScript through a `wasm-bindgen` package with BigInt-safe frame indices, `Blob` and stream I/O, and stable error codes.
 - **Hardware first, pure Rust always.** zvidlib uses NVDEC, Media Foundation (NVENC, Quick Sync, AMF), VideoToolbox and browser WebCodecs when they're available. When they aren't, it falls back to its own pure-Rust codecs, which are checked against libvpx, libdav1d and FFmpeg.
 - **No FFmpeg dependency.** No C toolchain, no system codec packages, no GPL. Codecs and containers are Rust crates you can trim down to what your app uses with [Cargo features](#choosing-codecs).
@@ -58,13 +58,14 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | **PCM** (uncompressed: 8-, 16-, 24- and 32-bit integers, 32- and 64-bit floats) | Pure Rust (up to 8 channels, lossless to 24-bit integers and 32-bit floats) | Pure Rust (little-endian 16-, 24- or 32-bit integers, 32- or 64-bit floats, up to 8 channels) | Pure Rust | Pure Rust |
 | **AC-3** (Dolby Digital) | AudioToolbox (macOS) and Media Foundation (Windows), up to 5.1; zvidlib's own pure-Rust A/52 decoder (mono through 5.1) on every other target and wherever the platform decoder refuses a stream (Windows Server and N editions, whose Dolby MFT does not decode) | None | WebCodecs (`ac-3`), falling back to pure Rust | None |
 | **E-AC-3** (Dolby Digital Plus) | AudioToolbox (macOS) and Media Foundation (Windows), up to 7.1; other targets, and Windows editions without a decoding Dolby MFT (Windows Server, N editions), list the tracks with their channels and sample rate and report `Unsupported` on decode | None | WebCodecs (`ec-3`) where the browser's WebCodecs supports it; `Unsupported` otherwise (the file still opens) | None |
+| **ALAC** (Apple Lossless) | Pure Rust (derived from Symphonia's ALAC decoder; 16, 20, 24 and 32 bits, up to 8 channels, lossless to 24 bits) | None | WebCodecs (`alac`) where the browser decodes it, falling back to pure Rust | None |
 
 ### Containers
 
 | Container | Read | Write | Video | Audio |
 | --- | --- | --- | --- | --- |
-| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`), PCM (`ipcm`, `fpcm`; QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` read too); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`); AC-3 and E-AC-3 read only (`ac-3`, `ec-3`, `mp4a` with `esds` object type `0xA5` or `0xA6`) |
-| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; PCM (Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE`, written with the `matroska` document type); FLAC (`A_FLAC`, Matroska and WebM) read only; AAC-LC and HE-AAC read only (Matroska `A_AAC`, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` with or without `/SBR`); MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 read only (Matroska `A_AC3`, `A_EAC3`) |
+| **MP4** (ISO BMFF) | Ordinary and fragmented files, edit lists, cover art | Seekable MP4 with edit lists, gapless audio trims and generated or supplied cover art | H.264 (`avc1`, `avc3`), HEVC, AV1, VP9 (`vp09`) | AAC, Opus, FLAC (`fLaC`), PCM (`ipcm`, `fpcm`; QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` read too); MP3 read only (`mp4a` with `esds` object type `0x6B` or `0x69`, `.mp3`); AC-3 and E-AC-3 read only (`ac-3`, `ec-3`, `mp4a` with `esds` object type `0xA5` or `0xA6`); ALAC read only (`alac`, also QuickTime `.mov`) |
+| **WebM** | Seekable files and live `MediaRecorder` captures (unknown-size segments and clusters, every lacing mode) | Seekable WebM with `Cues`, which browsers can seek | AV1, VP8, VP9; H.264 and HEVC read from Matroska | Opus, Vorbis; PCM (Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE`, written with the `matroska` document type); FLAC (`A_FLAC`, Matroska and WebM) read only; AAC-LC and HE-AAC read only (Matroska `A_AAC`, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` with or without `/SBR`); MP3 read only (Matroska `A_MPEG/L3`); AC-3 and E-AC-3 read only (Matroska `A_AC3`, `A_EAC3`); ALAC read only (Matroska `A_ALAC`) |
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
@@ -227,7 +228,7 @@ function render() {
 requestAnimationFrame(render);
 ```
 
-Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC, Opus, Vorbis, FLAC and MP3 audio decode through WebCodecs or zvidlib's software decoders, and PCM audio through zvidlib's software decoder. AC-3 and E-AC-3 audio decode through WebCodecs (`ac-3`, `ec-3`) where the browser supports them; elsewhere opening a video with such audio reports `UNSUPPORTED`, since the browser build has no software decoder for them yet. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
+Playback is addressed by time: `playback.seek(12.5)` moves it to 12.5 seconds, and `present()` gives the `time` of the frame it returns. A WebM with `Cues` opens from its header and `Cues` alone, however long it is, and its blocks are indexed as playback reaches them, so its `frameCount` is `null`. The server must answer range requests and, cross-origin, expose `Content-Range` through CORS. Video decodes through WebCodecs when the browser supports the track, and on zvidlib's software decoders otherwise (`playback.videoDecoder` says which); AAC, Opus, Vorbis, FLAC, ALAC and MP3 audio decode through WebCodecs or zvidlib's software decoders, and PCM audio through zvidlib's software decoder. AC-3 and E-AC-3 audio decode through WebCodecs (`ac-3`, `ec-3`) where the browser supports them; elsewhere opening a video with such audio reports `UNSUPPORTED`, since the browser build has no software decoder for them yet. A video with no audio track needs no `audioContext`: it plays on `performance.now()`, or on the context's clock when one is given.
 
 Record a canvas to WebM (or `"mp4"`) with synchronized Opus audio:
 
@@ -322,6 +323,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | MP3 (`NativeMp3Decoder`) | **Software**: Symphonia's MPEG audio decoder (mono or stereo) | **Software**: Symphonia's MPEG audio decoder | **Software**: Symphonia's MPEG audio decoder |
 | PCM (`NativePcmDecoder`) | **Software**: pure Rust | **Software**: pure Rust | **Software**: pure Rust |
 | AC-3 and E-AC-3 (`NativeAc3Decoder`) | **Platform**: Media Foundation's Dolby decoder MFT (up to 5.1, 7.1 for E-AC-3); on Windows Server and N editions, whose MFT does not decode, AC-3 falls back to zvidlib's pure-Rust decoder and E-AC-3 is `Unsupported` | **Platform**: AudioToolbox (up to 5.1, 7.1 for E-AC-3), falling back to the pure-Rust AC-3 decoder | **Software**: zvidlib's pure-Rust AC-3 decoder (mono through 5.1); E-AC-3 unsupported |
+| ALAC (`NativeAlacDecoder`) | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
@@ -382,6 +384,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
 | MP3 | `mp3-decoder` | None | `mp3` |
 | PCM | `pcm-decoder` | `pcm-encoder` | `pcm` |
 | AC-3 and E-AC-3 | `ac3-decoder` | None | `ac3` |
+| ALAC | `alac-decoder` | None | `alac` |
 
 - `all` enables every codec feature in the table. The default features are
   `all` and `hardware`.
@@ -392,7 +395,7 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   host with no backend.
 - Features are additive and mix freely. The containers, the codec traits and
   the configuration records the containers read and write (`OpusHead`,
-  `VorbisConfig`, `FlacConfig`, `PcmConfig`, the AV1, VP9 and HEVC syntax) are built in every
+  `VorbisConfig`, `FlacConfig`, `AlacConfig`, `PcmConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
 - The pure-Rust H.264 decoder decodes 8-bit 4:2:0 streams only: a 4:2:2,

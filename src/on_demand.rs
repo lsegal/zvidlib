@@ -156,8 +156,8 @@ impl VideoDecoding {
     }
 }
 
-/// The packets of the loader's AAC, Opus, Vorbis, FLAC, MP3, PCM, AC-3 or
-/// E-AC-3 track, indexed without reading them, and how many of them a read
+/// The packets of the loader's AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3
+/// or E-AC-3 track, indexed without reading them, and how many of them a read
 /// decodes ahead of the first it needs. Reads no packet but an Opus track's
 /// last, whose first bytes give its length, and an AC-3 or E-AC-3 track's
 /// first, whose sync frames give every packet's; a Vorbis track's intervals
@@ -176,6 +176,7 @@ pub(crate) async fn audio_packets<S: ByteSource>(
         Codec::Aac => (loader.aac_packet_provider()?, AAC_PREROLL_PACKETS),
         Codec::Vorbis => (loader.vorbis_packet_provider()?, VORBIS_PREROLL_PACKETS),
         Codec::Flac => (loader.flac_packet_provider()?, FLAC_PREROLL_PACKETS),
+        Codec::Alac => (loader.alac_packet_provider()?, crate::ALAC_PREROLL_PACKETS),
         Codec::Mp3 => (
             loader.mp3_packet_provider()?,
             loader.track().mp3_preroll_packets(),
@@ -185,7 +186,7 @@ pub(crate) async fn audio_packets<S: ByteSource>(
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC, MP3, PCM, AC-3 and E-AC-3 \
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, ALAC, MP3, PCM, AC-3 and E-AC-3 \
                  audio tracks",
             ));
         }

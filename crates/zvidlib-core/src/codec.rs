@@ -199,6 +199,8 @@ pub enum CodecProfile {
     Vorbis,
     /// FLAC has a single profile.
     Flac,
+    /// ALAC has a single profile.
+    Alac,
     /// Uncompressed PCM has a single profile; its sample format is in its
     /// configuration.
     Pcm,
