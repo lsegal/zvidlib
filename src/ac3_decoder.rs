@@ -115,6 +115,30 @@ impl NativeAc3Decoder {
         })
     }
 
+    /// A decoder for an AC-3 or E-AC-3 track that outputs every channel its
+    /// `dac3` or `dec3` describes, in the decoder's native layout. An E-AC-3
+    /// track's main program is decoded; further independent substreams, such
+    /// as a second language, are skipped.
+    pub fn for_track(track: &crate::Track, limits: Limits) -> Result<Self> {
+        let (format, sample_rate, channels) = match track.codec {
+            crate::Codec::Ac3 => {
+                let config = track.ac3_config()?;
+                (Ac3Format::Ac3, config.sample_rate(), config.channels())
+            }
+            crate::Codec::Eac3 => {
+                let config = track.eac3_config()?;
+                (Ac3Format::Eac3, config.sample_rate(), config.channels())
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the AC-3 decoder requires an AC-3 or E-AC-3 audio track",
+                ));
+            }
+        };
+        Self::new(format, sample_rate, channels, channels, limits)
+    }
+
     /// The channel count of the decoded PCM.
     pub fn channels(&self) -> u16 {
         self.channels

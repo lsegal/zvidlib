@@ -63,6 +63,11 @@ pub(crate) const INDEX_CACHE_BYTES: u64 = 64 * 1024;
 /// second covers the decoder's own start-up.
 pub(crate) const AAC_PREROLL_PACKETS: usize = 2;
 
+/// How many packets an AC-3 or E-AC-3 read decodes ahead of the first one it
+/// needs: a sync frame's first block overlaps the previous frame's last, so
+/// one packet fills the overlap.
+pub(crate) const AC3_PREROLL_PACKETS: usize = 1;
+
 /// `video` decoded on the crate's own decoder from samples a fresh
 /// [`TrackSampleLoader`] of `budget_bytes` loads on demand from `source`.
 ///
@@ -175,10 +180,12 @@ pub(crate) async fn audio_packets<S: ByteSource>(
             loader.mp3_packet_provider()?,
             loader.track().mp3_preroll_packets(),
         ),
+        // A sync frame's first audio block overlaps the previous frame's last.
+        Codec::Ac3 | Codec::Eac3 => (loader.ac3_packet_provider().await?, AC3_PREROLL_PACKETS),
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "on-demand playback supports AAC, Opus, Vorbis, FLAC and MP3 audio tracks",
+                "on-demand playback supports AAC, Opus, Vorbis, FLAC, MP3 and AC-3/E-AC-3 audio tracks",
             ));
         }
     };

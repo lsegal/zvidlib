@@ -382,6 +382,28 @@ impl Track {
         Ok(crate::Mp3InfoFrame::parse(&frame))
     }
 
+    /// The decoded PCM interval of every AC-3 or E-AC-3 packet, each
+    /// `packet_samples` long: a stream keeps its sync frames' block count
+    /// throughout, so the first packet's, read from its sync frames, times
+    /// them all. Reads no sample data.
+    pub(crate) fn ac3_decoded_ranges(
+        &self,
+        packet_samples: u32,
+    ) -> Result<Vec<crate::SampleRange>> {
+        if packet_samples == 0 {
+            return Err(malformed("audio packet has an empty decoded interval"));
+        }
+        let packet = u64::from(packet_samples);
+        (0..self.samples.len() as u64)
+            .map(|index| {
+                let start = index
+                    .checked_mul(packet)
+                    .ok_or_else(|| limit("audio track timing overflow"))?;
+                crate::SampleRange::new(start, start + packet)
+            })
+            .collect()
+    }
+
     /// The decoded PCM interval of every MP3 packet. Reads no sample data.
     ///
     /// A Matroska track, whose timestamps are too coarse to time a frame by,
