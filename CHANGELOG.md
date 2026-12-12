@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.969 - 2026-12-12
 - Uncompressed PCM audio now opens, decodes and encodes as the new `Codec::Pcm`: MP4 `ipcm`/`fpcm` sample entries (with `pcmC`), the QuickTime `lpcm`, `sowt`, `twos`, `raw `, `in24`, `in32`, `fl32` and `fl64` sound descriptions, and Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE` tracks read into a `PcmConfig`, with QuickTime's one-sample-per-frame tables regrouped into packets of at most 4,096 frames. `NativePcmDecoder` decodes 8-, 16-, 24- and 32-bit integer and 32- and 64-bit float PCM of one to eight channels sample-exactly, natively and in the browser, and `native_pcm_audio_encoder_factory` encodes little-endian integer or float PCM that `Mp4Muxer` writes as `ipcm`/`fpcm` and `WebmMuxer` as Matroska `A_PCM/*`; the browser export takes `audioCodec = "pcm"` for MP4 outputs. They are behind the new `pcm-decoder` and `pcm-encoder` features (`pcm`, part of `all`) (issue #799).
 
 ## 0.5.968 - 2026-12-12
