@@ -244,7 +244,9 @@ impl WebAudioDecodeSession {
                 )?)),
                 AC3_PREROLL_PACKETS,
             ),
-            Codec::Ac3 | Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
+            #[cfg(not(feature = "ac3-decoder"))]
+            Codec::Ac3 => (None, AC3_PREROLL_PACKETS),
+            Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
             #[cfg(feature = "aac-decoder")]
             Codec::Aac => (
                 Some(Box::new(crate::NativeAacDecoder::new(

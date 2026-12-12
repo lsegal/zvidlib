@@ -4,7 +4,9 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
-- AC-3 (Dolby Digital) tracks now decode on every target, Linux, Windows and the browser included, with zvidlib's own pure-Rust A/52 decoder, `SoftwareAc3Decoder`: mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in WAVE channel order. `NativeAc3Decoder` uses it wherever AudioToolbox is missing or refuses a stream, so `AudioSampleReader`, `OnDemandPlayer` and browser playback (when WebCodecs lacks AC-3) decode AC-3 everywhere. Its output matches FFmpeg's consistent-noise decode to within float rounding wherever a decode starts. E-AC-3 still decodes only through AudioToolbox or WebCodecs (issue #809).
+- AC-3 (Dolby Digital) tracks now decode on every target, Linux and the browser included, with zvidlib's own pure-Rust A/52 decoder, `SoftwareAc3Decoder`: mono through 5.1 with or without LFE, coupling, rematrixing, dither and dynamic range, never downmixed, in WAVE channel order. `NativeAc3Decoder` uses it wherever AudioToolbox or Media Foundation is missing or refuses a stream (Windows Server and N editions among them), so `AudioSampleReader`, `OnDemandPlayer` and browser playback (when WebCodecs lacks AC-3) decode AC-3 everywhere. Its output matches FFmpeg's consistent-noise decode to within float rounding wherever a decode starts. E-AC-3 still decodes only through a platform decoder or WebCodecs (issue #809).
+
+## 0.5.966 - 2026-12-12
 
 ## 0.5.965 - 2026-12-12
 
@@ -27,6 +29,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.960 - 2026-12-12
 
 - AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) tracks now open instead of failing the whole file: MP4 `ac-3` and `ec-3` sample entries, `mp4a` entries whose `esds` names object type `0xA5` or `0xA6`, and Matroska `A_AC3` and `A_EAC3` tracks demux as the new `Codec::Ac3` and `Codec::Eac3`, listed with their channels (LFE and E-AC-3 dependent substreams included) and sample rate. `Track::ac3_config` and `Track::eac3_config` read the `dac3` and `dec3` configuration, which the demuxers read from the first sync frames when the container stores none. zvidlib has no AC-3 decoder yet, so decoding these tracks reports `Unsupported` (issue #806).
+- AC-3 and E-AC-3 tracks now decode on Windows too, through Media Foundation's Dolby Digital decoder: `NativeAc3Decoder` and `OnDemandPlayer` decode them there at the stream's own sample rate and channel count, up to 5.1 for AC-3 and 7.1 for E-AC-3, in WAVE channel order. Windows editions without a decoding Dolby MFT (the N editions, and Windows Server, whose decoder only passes the stream through as S/PDIF) report `Unsupported` (issue #807).
 
 ## 0.5.959 - 2026-12-11
 

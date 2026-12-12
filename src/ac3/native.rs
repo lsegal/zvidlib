@@ -2,7 +2,9 @@
 //! pure-Rust decoder.
 
 #[cfg(target_os = "macos")]
-use super::audiotoolbox;
+use super::audiotoolbox as backend;
+#[cfg(windows)]
+use super::windows_mf as backend;
 use super::{Ac3Config, Eac3Config, ac3_packet_samples};
 use crate::{
     AudioBuffer, AudioDecoder, CancellationToken, Codec, EncodedAudioSample, Error, ErrorKind,
@@ -10,27 +12,27 @@ use crate::{
 };
 use zvidlib_ac3_decoder::SoftwareAc3Decoder;
 
-/// AC-3 and E-AC-3 decoder: AudioToolbox on macOS, and zvidlib's own
-/// pure-Rust AC-3 decoder everywhere else and wherever AudioToolbox refuses
-/// a stream.
+/// AC-3 and E-AC-3 decoder: AudioToolbox on macOS, Media Foundation's Dolby
+/// decoder on Windows, and zvidlib's own pure-Rust AC-3 decoder on every
+/// other target and wherever the platform's decoder refuses an AC-3 stream.
 ///
 /// Decodes a track's main program, its dependent substreams' extra channels
 /// included, at the stream's own sample rate and channel count, up to 5.1 for
-/// AC-3 and 7.1 for E-AC-3. E-AC-3 decodes only through AudioToolbox, so off
-/// macOS creating an E-AC-3 decoder reports [`ErrorKind::Unsupported`].
+/// AC-3 and 7.1 for E-AC-3. E-AC-3 decodes only through a platform decoder,
+/// so elsewhere creating an E-AC-3 decoder reports [`ErrorKind::Unsupported`].
 pub struct NativeAc3Decoder {
     backend: Backend,
     sample_rate: u32,
     channels: u16,
-    /// For the AudioToolbox backend's buffers; the pure-Rust decoder keeps
-    /// its own.
-    #[cfg(target_os = "macos")]
+    /// For the platform backend's buffers; the pure-Rust decoder keeps its
+    /// own.
+    #[cfg(any(target_os = "macos", windows))]
     limits: Limits,
 }
 
 enum Backend {
-    #[cfg(target_os = "macos")]
-    AudioToolbox(audiotoolbox::Decoder),
+    #[cfg(any(target_os = "macos", windows))]
+    Platform(backend::Decoder),
     Software(SoftwareAc3Decoder),
 }
 
@@ -81,23 +83,24 @@ impl NativeAc3Decoder {
             backend,
             sample_rate,
             channels,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             limits,
         })
     }
 
-    /// AudioToolbox where it takes the stream, and the pure-Rust decoder for
-    /// AC-3 otherwise.
+    /// The platform's decoder where it takes the stream, and the pure-Rust
+    /// decoder for AC-3 otherwise.
     fn backend(enhanced: bool, sample_rate: u32, channels: u16, limits: Limits) -> Result<Backend> {
-        #[cfg(target_os = "macos")]
-        let platform = match audiotoolbox::Decoder::new(enhanced, sample_rate, channels) {
-            Ok(decoder) => return Ok(Backend::AudioToolbox(decoder)),
+        #[cfg(any(target_os = "macos", windows))]
+        let platform = match backend::Decoder::new(enhanced, sample_rate, channels) {
+            Ok(decoder) => return Ok(Backend::Platform(decoder)),
             Err(error) => error,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let platform = Error::new(
             ErrorKind::Unsupported,
-            "E-AC-3 decodes only on macOS, through AudioToolbox",
+            "E-AC-3 decodes only on macOS, through AudioToolbox, and on Windows, through Media \
+             Foundation",
         );
         if enhanced {
             return Err(platform);
@@ -141,8 +144,8 @@ impl AudioDecoder for NativeAc3Decoder {
             ));
         }
         match &mut self.backend {
-            #[cfg(target_os = "macos")]
-            Backend::AudioToolbox(decoder) => {
+            #[cfg(any(target_os = "macos", windows))]
+            Backend::Platform(decoder) => {
                 let mut samples = Vec::with_capacity(frames as usize * usize::from(self.channels));
                 decoder.decode(&sample.data, frames as usize, &mut samples)?;
                 AudioBuffer::new(
@@ -159,8 +162,8 @@ impl AudioDecoder for NativeAc3Decoder {
 
     fn reset(&mut self) -> Result<()> {
         match &mut self.backend {
-            #[cfg(target_os = "macos")]
-            Backend::AudioToolbox(decoder) => decoder.reset(),
+            #[cfg(any(target_os = "macos", windows))]
+            Backend::Platform(decoder) => decoder.reset(),
             Backend::Software(decoder) => decoder.reset(),
         }
     }

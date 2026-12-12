@@ -384,8 +384,8 @@ mod player {
                 presentation_length: 0,
             };
             // The player decodes through `NativeAc3Decoder`, so the eager
-            // reader does too: AudioToolbox on macOS, the pure-Rust decoder
-            // elsewhere.
+            // reader does too: the platform's decoder on macOS and Windows
+            // where it takes the stream, the pure-Rust decoder elsewhere.
             let limits = Limits::default();
             let source = MemorySource::new(bytes.to_vec());
             let (track, timing) =
@@ -393,8 +393,8 @@ mod player {
             let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
             let decoder = NativeAc3Decoder::for_track(&track, limits).unwrap();
             // The pure-Rust decoder decodes every frame the same however a
-            // read reached it; AudioToolbox agrees with itself to within
-            // float rounding.
+            // read reached it; a platform decoder agrees with itself to
+            // within float rounding.
             let tolerance = if decoder.is_software() { 0.0 } else { 1e-3 };
             let mut eager = AudioSampleReader::new(
                 decoder,
