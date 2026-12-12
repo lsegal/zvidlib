@@ -49,6 +49,35 @@ themselves are FFmpeg's AC-3 encoder's output:
     ffmpeg -f lavfi -i "anoisesrc=d=0.2:c=pink:r=48000:a=0.3:seed=11" \\
       -af "pan=5.1(side)|FL=c0|FR=0.5*c0|FC=0.3*c0|LFE=0.8*c0|SL=0.2*c0|SR=-0.4*c0" \\
       -c:a ac3 -b:a 384k $D/ac3_5_1_48k.ac3
+
+FFmpeg's encoder never switches a block to the 256-point transform and cannot
+write dual mono (1+1, `acmod` 0), so those two fixtures come from Aften 0.0.8
+(https://aften.sourceforge.net/, LGPL-2.1), built from its source with
+`aften-dual-mono-dynrng2.patch` beside this script applied. The patch gives
+each dual-mono program its own dynamic range gain, which stock Aften copies
+from the first program to the second, and adds the build fix Homebrew applies
+for non-x86 hosts. Aften's threaded encoder hangs on macOS, so it runs with
+one thread:
+
+    tar xf aften-0.0.8.tar.bz2
+    patch -d aften-0.0.8 -p1 < tools/ac3_reference/aften-dual-mono-dynrng2.patch
+    cmake -S aften-0.0.8 -B aften-build -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    make -C aften-build aften_exe
+    AFTEN="aften-build/aften -threads 1"
+    ffmpeg -f lavfi -i "anoisesrc=d=0.25:c=white:r=48000:a=0.02:seed=5" \\
+      -f lavfi -i "aevalsrc=exprs='if(lt(mod(t\\,0.06)\\,0.03)\\,(random(0)-0.5)*1.6*exp(-mod(t\\,0.06)*120)*gte(mod(t\\,0.06)\\,0.01)\\,0)|0.6*sin(2*PI*660*t)*gte(mod(t+0.02\\,0.07)\\,0.035)':s=48000:d=0.25" \\
+      -filter_complex "[0]asplit[n1][n2];[1]channelsplit[a][b];[a][n1]amix=inputs=2:normalize=0[l];[b][n2]amix=inputs=2:normalize=0[r];[l][r]join=inputs=2:channel_layout=stereo" \\
+      -c:a pcm_s16le /tmp/blksw.wav
+    $AFTEN -s 1 -b 192 /tmp/blksw.wav $D/ac3_stereo_blksw_48k.ac3
+    ffmpeg -f lavfi -i "anoisesrc=d=0.25:c=pink:r=44100:a=0.4:seed=13" \\
+      -f lavfi -i "sine=frequency=330:duration=0.25:sample_rate=44100" \\
+      -filter_complex "[1]volume=0.05[q];[0][q]amerge=inputs=2" \\
+      -c:a pcm_s16le /tmp/dual.wav
+    $AFTEN -acmod 0 -dynrng 0 -b 128 /tmp/dual.wav $D/ac3_dual_mono_44k.ac3
+
+The noise bed under the block-switching fixture's bursts matters: Aften's
+transient detector never switches a block whose preceding half is
+near-silent.
 """
 
 import os
@@ -64,6 +93,8 @@ GROUPS = [
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_stereo_coupled_48k.ac3", 2),
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_2_1_lfe_44k.ac3", 4),
             ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_5_1_48k.ac3", 6),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_stereo_blksw_48k.ac3", 2),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/ac3_dual_mono_44k.ac3", 2),
         ],
     ),
     (
