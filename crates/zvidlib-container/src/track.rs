@@ -104,6 +104,13 @@ pub struct Track {
     /// [`Self::flac_block_sizes`] for FLAC; empty for every other track, an
     /// MP4 ALAC track's sample durations being exact already.
     pub alac_frame_lengths: Vec<u32>,
+    /// The PCM frames each packet of a WebM AAC track decodes to,
+    /// [`AacTrackConfig::frame_length`]: 1024, or 2048 for HE-AAC. A
+    /// Matroska block's timestamp is too coarse to give an access unit's
+    /// decoded length, so this is where every packet's decoded interval comes
+    /// from; `None` for every other track, an MP4 AAC track's sample
+    /// durations being exact already.
+    pub aac_frame_length: Option<u32>,
 }
 
 impl Track {
@@ -425,15 +432,10 @@ impl Track {
             }
             None => 3,
         };
-        let frame = u64::from(crate::mp3::mp3_frame_samples(layer, sample_rate));
-        (0..self.samples.len() as u64)
-            .map(|index| {
-                let start = index
-                    .checked_mul(frame)
-                    .ok_or_else(|| limit("audio track timing overflow"))?;
-                crate::SampleRange::new(start, start + frame)
-            })
-            .collect()
+        fixed_frame_ranges(
+            self.samples.len(),
+            crate::mp3::mp3_frame_samples(layer, sample_rate),
+        )
     }
 
     /// Reads every indexed audio packet - AAC access units, Opus or Vorbis
@@ -522,10 +524,17 @@ impl Track {
         Ok(packets)
     }
 
-    /// The decoded PCM interval of every AAC packet, from the sample table's
-    /// durations alone. Reads no sample data.
+    /// The decoded PCM interval of every AAC packet: one access unit of
+    /// [`Self::aac_frame_length`] frames each for a WebM track, and
+    /// otherwise the sample table's durations. Reads no sample data.
     pub(crate) fn aac_decoded_ranges(&self, sample_rate: u32) -> Result<Vec<crate::SampleRange>> {
-        self.table_decoded_ranges(&self.samples, sample_rate)
+        let Some(frame) = self.aac_frame_length else {
+            return self.table_decoded_ranges(&self.samples, sample_rate);
+        };
+        if frame == 0 {
+            return Err(malformed("AAC frame length must be nonzero"));
+        }
+        fixed_frame_ranges(self.samples.len(), frame)
     }
 
     /// The decoded PCM interval of every Opus packet: the sample table's
@@ -728,6 +737,23 @@ impl Track {
             edits,
         })
     }
+}
+
+/// The decoded intervals of `count` packets of `frame` PCM frames each, back
+/// to back from zero.
+fn fixed_frame_ranges(count: usize, frame: u32) -> Result<Vec<crate::SampleRange>> {
+    let frame = u64::from(frame);
+    (0..count as u64)
+        .map(|index| {
+            let start = index
+                .checked_mul(frame)
+                .ok_or_else(|| limit("audio track timing overflow"))?;
+            let end = start
+                .checked_add(frame)
+                .ok_or_else(|| limit("audio track timing overflow"))?;
+            crate::SampleRange::new(start, end)
+        })
+        .collect()
 }
 
 /// The timing a LAME tag gives an MP3 track of `decoded_length` samples

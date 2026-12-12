@@ -1087,6 +1087,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         alac_frame_lengths: Vec::new(),
         mp3_info_frame: None,
         mpeg_audio_layer: None,
+        aac_frame_length: None,
     })
 }
 
@@ -2344,6 +2345,7 @@ mod tests {
             alac_frame_lengths: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
+            aac_frame_length: None,
             ..track
         };
         let error =
@@ -2474,6 +2476,7 @@ mod tests {
             alac_frame_lengths: Vec::new(),
             mp3_info_frame: None,
             mpeg_audio_layer: None,
+            aac_frame_length: None,
         };
         (track, bytes)
     }

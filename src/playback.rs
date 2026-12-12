@@ -1400,6 +1400,7 @@ mod tests {
                 alac_frame_lengths: Vec::new(),
                 mp3_info_frame: None,
                 mpeg_audio_layer: None,
+                aac_frame_length: None,
             }
         }
 
