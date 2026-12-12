@@ -45,7 +45,8 @@ pub mod vorbis;
 #[cfg(all(
     any(
         feature = "aac-encoder",
-        all(feature = "aac-decoder", any(target_os = "macos", windows))
+        all(feature = "aac-decoder", any(target_os = "macos", windows)),
+        all(feature = "ac3-decoder", windows)
     ),
     not(target_arch = "wasm32")
 ))]
@@ -104,6 +105,8 @@ mod h264_encoder;
 #[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
 mod avc_level;
 
+#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+mod ac3_decoder;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
 
@@ -338,6 +341,8 @@ pub use h264_encoder::native_h264_video_encoder_factory;
 pub use native_audio::DefaultAudioOutput;
 #[cfg(all(feature = "aac-decoder", not(target_arch = "wasm32")))]
 pub use native_audio::NativeAacDecoder;
+#[cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
+pub use ac3_decoder::{Ac3Format, NativeAc3Decoder};
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[doc(no_inline)]
 pub use on_demand_player::{

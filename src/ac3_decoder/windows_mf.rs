@@ -1,0 +1,321 @@
+//! Windows Media Foundation backend for [`super::NativeAc3Decoder`].
+//!
+//! Decodes through Microsoft's Dolby Digital (Plus) decoder MFT, a
+//! synchronous transform that takes AC-3 (`MFAudioFormat_Dolby_AC3`) or E-AC-3
+//! (`MFAudioFormat_Dolby_DDPlus`) syncframes and returns interleaved 32-bit
+//! float PCM. It mixes down itself: asked for fewer channels than the stream
+//! carries, it offers a float output type at that count, built from the
+//! stream's own downmix coefficients. Windows editions without the decoder,
+//! such as the N editions without the Media Feature Pack, have no such MFT,
+//! and [`Decoder::new`] reports [`ErrorKind::Unsupported`].
+
+use std::mem::ManuallyDrop;
+use std::ptr;
+
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus,
+    MFAudioFormat_Float, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::core::GUID;
+
+use super::Ac3Format;
+use crate::aac_encoder::windows_mf::{ensure_media_foundation, windows_error};
+use crate::{Error, ErrorKind, Result};
+
+/// The output buffer to offer when the MFT names no size: an E-AC-3 access
+/// unit of 1536 frames of 7.1 `f32` is 48 KiB, and this leaves room for
+/// twice that.
+const MIN_OUTPUT_BYTES: u32 = 98_304;
+
+pub(super) struct Decoder {
+    transform: IMFTransform,
+    output_size: u32,
+    sample_rate: u32,
+}
+
+// The MFT is a free-threaded COM object living in the process's multithreaded
+// apartment (see `ensure_media_foundation`), and it is only ever called from
+// the thread driving this decoder, one call at a time.
+unsafe impl Send for Decoder {}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+    }
+}
+
+impl Decoder {
+    /// A decoder for a `format` stream of `channels` channels at
+    /// `sample_rate` that outputs `output_channels` channels.
+    pub(super) fn new(
+        format: Ac3Format,
+        sample_rate: u32,
+        channels: u16,
+        output_channels: u16,
+    ) -> Result<Self> {
+        ensure_media_foundation()?;
+        let name = format.name();
+        let subtype = input_subtype(format);
+        let transform = find_transform(subtype, name)?;
+        let input = input_type(subtype, sample_rate, channels)?;
+        unsafe {
+            transform.SetInputType(0, &input, 0).map_err(|error| {
+                unsupported_error(
+                    &format!("the {name} decoder MFT rejected the track's configuration"),
+                    error,
+                )
+            })?;
+            let output = float_output_type(&transform, name, sample_rate, output_channels)?;
+            transform.SetOutputType(0, &output, 0).map_err(|error| {
+                unsupported_error(
+                    &format!("the {name} decoder MFT cannot output float PCM"),
+                    error,
+                )
+            })?;
+            let info = transform.GetOutputStreamInfo(0).map_err(|error| {
+                windows_error(&format!("the {name} decoder MFT has no output stream"), error)
+            })?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .and_then(|()| transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))
+                .map_err(|error| {
+                    windows_error(&format!("the {name} decoder MFT would not start"), error)
+                })?;
+            Ok(Self {
+                transform,
+                output_size: info.cbSize.max(MIN_OUTPUT_BYTES),
+                sample_rate,
+            })
+        }
+    }
+
+    /// Decodes one access unit starting at media sample `position`, appending
+    /// whatever interleaved PCM the MFT emits for it to `out`.
+    pub(super) fn decode(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
+        let sample = self.access_unit(data, position)?;
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }
+            .map_err(|error| windows_error("the Dolby decoder MFT refused an access unit", error))?;
+        self.drain_output(out)
+    }
+
+    pub(super) fn reset(&mut self) -> Result<()> {
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }
+            .map_err(|error| windows_error("the Dolby decoder MFT would not flush", error))
+    }
+
+    fn access_unit(&self, data: &[u8], position: u64) -> Result<IMFSample> {
+        let bytes = u32::try_from(data.len())
+            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AC-3 access unit is too large"))?;
+        let time = i64::try_from(position).unwrap_or(i64::MAX / 10_000_000) * 10_000_000
+            / i64::from(self.sample_rate.max(1));
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(bytes.max(1))
+                .map_err(|error| windows_error("could not allocate an AC-3 buffer", error))?;
+            let mut destination = ptr::null_mut();
+            buffer
+                .Lock(&mut destination, None, None)
+                .map_err(|error| windows_error("could not lock an AC-3 buffer", error))?;
+            ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
+            buffer
+                .Unlock()
+                .map_err(|error| windows_error("could not unlock an AC-3 buffer", error))?;
+            buffer
+                .SetCurrentLength(bytes)
+                .map_err(|error| windows_error("could not size an AC-3 buffer", error))?;
+            let sample = MFCreateSample()
+                .map_err(|error| windows_error("could not create an AC-3 sample", error))?;
+            sample
+                .AddBuffer(&buffer)
+                .and_then(|()| sample.SetSampleTime(time))
+                .map_err(|error| windows_error("could not describe an AC-3 sample", error))?;
+            Ok(sample)
+        }
+    }
+
+    /// Collects every PCM buffer the MFT has ready, stopping when it asks for
+    /// more input.
+    fn drain_output(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        loop {
+            unsafe {
+                let buffer = MFCreateMemoryBuffer(self.output_size)
+                    .map_err(|error| windows_error("could not allocate a PCM buffer", error))?;
+                let sample = MFCreateSample()
+                    .map_err(|error| windows_error("could not create a PCM sample", error))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|error| windows_error("could not create a PCM sample", error))?;
+                let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(Some(sample)),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0;
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                let sample = ManuallyDrop::take(&mut buffers[0].pSample);
+                drop(ManuallyDrop::take(&mut buffers[0].pEvents));
+                match result {
+                    Ok(()) => {}
+                    Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    // The output type is fixed to the track's rate and the
+                    // requested channel count, so a stream that wants another
+                    // one is not the stream the track described.
+                    Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        return Err(Error::new(
+                            ErrorKind::Codec,
+                            "Dolby decoder output format changed unexpectedly",
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(Error::new(
+                            ErrorKind::Codec,
+                            format!("malformed AC-3 access unit: {error}"),
+                        ));
+                    }
+                }
+                let Some(sample) = sample else { continue };
+                let buffer = sample
+                    .ConvertToContiguousBuffer()
+                    .map_err(|error| windows_error("could not read a PCM sample", error))?;
+                let mut data = ptr::null_mut();
+                let mut length = 0;
+                buffer
+                    .Lock(&mut data, None, Some(&mut length))
+                    .map_err(|error| windows_error("could not lock a PCM buffer", error))?;
+                let pcm = std::slice::from_raw_parts(
+                    data.cast::<f32>(),
+                    length as usize / std::mem::size_of::<f32>(),
+                );
+                out.extend_from_slice(pcm);
+                buffer
+                    .Unlock()
+                    .map_err(|error| windows_error("could not unlock a PCM buffer", error))?;
+            }
+        }
+    }
+}
+
+fn input_subtype(format: Ac3Format) -> GUID {
+    match format {
+        Ac3Format::Ac3 => MFAudioFormat_Dolby_AC3,
+        Ac3Format::Eac3 => MFAudioFormat_Dolby_DDPlus,
+    }
+}
+
+fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Audio,
+        guidSubtype: subtype,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Audio,
+        guidSubtype: MFAudioFormat_Float,
+    };
+    let mut list: *mut Option<IMFActivate> = ptr::null_mut();
+    let mut count = 0_u32;
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_AUDIO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &mut list,
+            &mut count,
+        )
+        .map_err(|error| windows_error(&format!("could not enumerate {name} decoder MFTs"), error))?;
+        // Take ownership of every activation object before freeing the array,
+        // so each is released whether or not it is the one activated.
+        let found = (0..count as usize)
+            .filter_map(|index| (*list.add(index)).take())
+            .collect::<Vec<_>>();
+        if !list.is_null() {
+            CoTaskMemFree(Some(list.cast_const().cast()));
+        }
+        let activate = found.first().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                format!("no Media Foundation {name} decoder is installed"),
+            )
+        })?;
+        activate.ActivateObject().map_err(|error| {
+            unsupported_error(&format!("could not activate the {name} decoder MFT"), error)
+        })
+    }
+}
+
+fn input_type(subtype: GUID, sample_rate: u32, channels: u16) -> Result<IMFMediaType> {
+    unsafe {
+        let media_type = MFCreateMediaType()
+            .map_err(|error| windows_error("could not create a media type", error))?;
+        media_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .and_then(|()| media_type.SetGUID(&MF_MT_SUBTYPE, &subtype))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate))
+            .and_then(|()| media_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels)))
+            .map_err(|error| windows_error("could not describe the AC-3 input", error))?;
+        Ok(media_type)
+    }
+}
+
+/// Picks the float PCM type the MFT offers at the track's rate and
+/// `channels`. The MFT completes its offered types with attributes of its own,
+/// such as the channel mask, and rejects a hand-built one without them.
+fn float_output_type(
+    transform: &IMFTransform,
+    name: &str,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<IMFMediaType> {
+    let mut offered = Vec::new();
+    for index in 0.. {
+        let Ok(media_type) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
+            break;
+        };
+        let (subtype, rate, count) = unsafe {
+            (
+                media_type.GetGUID(&MF_MT_SUBTYPE).ok(),
+                media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok(),
+                media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok(),
+            )
+        };
+        if subtype == Some(MFAudioFormat_Float)
+            && rate == Some(sample_rate)
+            && count == Some(u32::from(channels))
+        {
+            return Ok(media_type);
+        }
+        offered.push(format!(
+            "{} Hz x {}{}",
+            rate.unwrap_or(0),
+            count.unwrap_or(0),
+            if subtype == Some(MFAudioFormat_Float) {
+                " float"
+            } else {
+                ""
+            }
+        ));
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "the {name} decoder MFT offers no {sample_rate} Hz {channels}-channel float output \
+             (offered: {})",
+            offered.join(", ")
+        ),
+    ))
+}
+
+fn unsupported_error(context: &str, error: windows::core::Error) -> Error {
+    Error::new(ErrorKind::Unsupported, format!("{context}: {error}"))
+}
