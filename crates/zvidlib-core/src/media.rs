@@ -83,6 +83,14 @@ pub enum Codec {
     /// and WebM carry Layer III as `A_MPEG/L3` with no `CodecPrivate`. Every
     /// packet is one MPEG audio frame. See `crate::NativeMp3Decoder`.
     Mp3,
+    /// Uncompressed linear PCM audio: 8-, 16-, 24- and 32-bit integers and
+    /// 32- and 64-bit floats. MP4 carries it in ISO/IEC 23003-5 `ipcm` and
+    /// `fpcm` sample entries and the QuickTime `lpcm`, `sowt`, `twos`,
+    /// `raw `, `in24`, `in32`, `fl32` and `fl64` ones; Matroska as
+    /// `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE`. Every packet
+    /// is a whole number of interleaved frames. A track's decoder
+    /// configuration is the record `crate::PcmConfig::to_bytes` writes.
+    Pcm,
 }
 
 /// CPU video pixel formats supported by the portable media layer.

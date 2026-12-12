@@ -5,6 +5,7 @@ use crate::codec::{SampleDependency, TrackKind};
 use crate::io::ByteSource;
 use crate::media::{Codec, VideoDimensions};
 use crate::mp4::{CoverArt, CoverArtFormat};
+use crate::pcm::PcmConfig;
 use crate::track::{EditMapping, Track, TrackSample, read_exact};
 use crate::{Error, ErrorKind, Limits, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -334,6 +335,9 @@ struct TrackBuilder {
     ctts: Vec<(u32, i64)>,
     stsc: Vec<(u32, u32, u32)>,
     sizes: Vec<u32>,
+    /// An `stsz` box's fixed sample size and count, left unexpanded: a PCM
+    /// track has one sample per frame, far more than its packets.
+    fixed_sizes: Option<(u32, u32)>,
     chunks: Vec<u64>,
     sync: Option<BTreeSet<u32>>,
     dependencies: Vec<SampleDependency>,
@@ -655,8 +659,18 @@ fn parse_stbl(
             b"stts" => track.stts = parse_u32_pairs(child.payload, options, "stts")?,
             b"ctts" => track.ctts = parse_ctts(child.payload, options)?,
             b"stsc" => track.stsc = parse_u32_triples(child.payload, options)?,
-            b"stsz" => track.sizes = parse_stsz(child.payload, options)?,
-            b"stz2" => track.sizes = parse_stz2(child.payload, options)?,
+            b"stsz" => {
+                track.fixed_sizes = None;
+                track.sizes = Vec::new();
+                match parse_stsz(child.payload, options)? {
+                    Ok(sizes) => track.sizes = sizes,
+                    Err(fixed) => track.fixed_sizes = Some(fixed),
+                }
+            }
+            b"stz2" => {
+                track.fixed_sizes = None;
+                track.sizes = parse_stz2(child.payload, options)?;
+            }
             b"stco" => track.chunks = parse_offsets(child.payload, options, false)?,
             b"co64" => track.chunks = parse_offsets(child.payload, options, true)?,
             b"stss" => track.sync = Some(parse_sync(child.payload, options)?),
@@ -684,6 +698,9 @@ fn parse_stsd(
         ));
     }
     let entry = one_child(&body[4..], 6, budget, options)?;
+    if crate::pcm::is_quicktime_pcm(&entry.kind) || matches!(&entry.kind, b"ipcm" | b"fpcm") {
+        return parse_pcm_entry(&entry, track, budget, options);
+    }
     let (codec, prefix, kind) = match &entry.kind {
         b"avc1" | b"avc3" => (Codec::H264, 78, TrackKind::Video),
         b"hvc1" | b"hev1" => (Codec::Hevc, 78, TrackKind::Video),
@@ -772,6 +789,177 @@ fn parse_stsd(
     Ok(())
 }
 
+/// Reads an ISO/IEC 23003-5 `ipcm` or `fpcm` sample entry, or a QuickTime
+/// PCM sound description, as a [`Codec::Pcm`] track.
+fn parse_pcm_entry(
+    entry: &Child<'_>,
+    track: &mut TrackBuilder,
+    budget: &mut Budget,
+    options: &Mp4DemuxerOptions,
+) -> Result<()> {
+    if track.kind.is_some_and(|kind| kind != TrackKind::Audio) {
+        return Err(malformed("sample entry and track handler disagree"));
+    }
+    let payload = entry.payload;
+    let version = be_u16(payload, 8)?;
+    let channels = be_u16(payload, 16)?;
+    let sample_size = be_u16(payload, 18)?;
+    let fixed_rate = be_u32(payload, 24)?;
+    let iso = matches!(&entry.kind, b"ipcm" | b"fpcm");
+    // A QuickTime sound description's version says how many fields follow
+    // the common ones; an ISO entry's version adds none.
+    let (extension, v2) = match (iso, version) {
+        (true, _) | (false, 0) => (28, None),
+        (false, 1) => (44, None),
+        (false, 2) => (
+            64,
+            Some((
+                f64::from_bits(be_u64(payload, 32)?),
+                be_u32(payload, 40)?,
+                be_u32(payload, 48)?,
+                be_u32(payload, 52)?,
+            )),
+        ),
+        _ => return Err(unsupported("unsupported QuickTime sound description version")),
+    };
+    let mut pcmc = None;
+    let mut sampling_rate = None;
+    let mut little_endian = None;
+    let extensions = payload
+        .get(extension..)
+        .ok_or_else(|| malformed("PCM sample entry is truncated"))?;
+    let nested = children(extensions, 7, budget, options)?;
+    for child in &nested {
+        match &child.kind {
+            b"pcmC" => pcmc = Some(child.payload),
+            b"srat" => sampling_rate = Some(be_u32(full(child.payload)?.1, 0)?),
+            b"enda" => little_endian = Some(be_u16(child.payload, 0)? != 0),
+            b"wave" => {
+                for inner in children(child.payload, 8, budget, options)? {
+                    if &inner.kind == b"enda" {
+                        little_endian = Some(be_u16(inner.payload, 0)? != 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let config = if iso {
+        let pcmc = pcmc.ok_or_else(|| malformed("PCM sample entry has no pcmC box"))?;
+        // An `srat` box gives a rate the 16.16 field cannot hold; failing
+        // that, a rate written as 0 is the media timescale's.
+        let rate = match (sampling_rate, fixed_rate >> 16) {
+            (Some(rate), _) => rate,
+            (None, 0) => track
+                .timescale
+                .ok_or_else(|| malformed("PCM sample entry gives no sample rate"))?,
+            (None, rate) => rate,
+        };
+        PcmConfig::from_pcmc(&entry.kind, pcmc, channels, rate)?
+    } else {
+        crate::pcm::QuickTimeSound {
+            entry: entry.kind,
+            channels,
+            sample_size,
+            sample_rate: fixed_rate >> 16,
+            v2,
+            little_endian,
+        }
+        .config()?
+    };
+    if u32::from(config.channels) > u32::from(options.limits.max_audio_channels)
+        || config.sample_rate > options.limits.max_sample_rate
+    {
+        return Err(limit(
+            "PCM channel count or sample rate exceeds the configured limits",
+        ));
+    }
+    track.codec = Some(Codec::Pcm);
+    track.channels = Some(config.channels);
+    track.sample_rate = Some(config.sample_rate);
+    track.decoder_config = config.to_bytes();
+    Ok(())
+}
+
+/// The samples of a PCM track whose `stsz` gives every sample one fixed
+/// size, regrouped into packets: QuickTime and FFmpeg store such a track as
+/// one sample per frame, so each chunk's frames become packets of at most
+/// [`crate::PCM_PACKET_FRAMES`] frames, timed by the frames' `stts`
+/// durations. A fixed size of 1, which old QuickTime files write, also
+/// means one frame per sample.
+fn pcm_packets(
+    b: &TrackBuilder,
+    fixed: u32,
+    count: u32,
+    options: &Mp4DemuxerOptions,
+) -> Result<Vec<TrackSample>> {
+    let config = PcmConfig::from_bytes(&b.decoder_config)?;
+    let frame_bytes = config.bytes_per_frame() as u64;
+    if u64::from(fixed) != frame_bytes && fixed != 1 {
+        return Err(malformed(
+            "a PCM track's fixed sample size disagrees with its frame size",
+        ));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    validate_stsc(&b.stsc, &b.chunks)?;
+    let mut durations = b.stts.iter().flat_map(|&(n, duration)| std::iter::repeat_n(duration, n as usize));
+    let mut remaining = u64::from(count);
+    let mut samples = Vec::new();
+    let mut dts = 0_u64;
+    for (index, &chunk_offset) in b.chunks.iter().enumerate() {
+        if remaining == 0 {
+            return Err(malformed("chunks contain more samples than stsz"));
+        }
+        let frames = u64::from(stsc_entry(&b.stsc, index)?.1).min(remaining);
+        remaining -= frames;
+        let mut offset = chunk_offset;
+        let mut left = frames;
+        while left > 0 {
+            let packet = left.min(u64::from(crate::PCM_PACKET_FRAMES));
+            left -= packet;
+            let mut duration = 0_u64;
+            for _ in 0..packet {
+                let frame = durations
+                    .next()
+                    .ok_or_else(|| malformed("decode timing count does not match samples"))?;
+                if frame == 0 {
+                    return Err(malformed("sample duration is zero"));
+                }
+                duration += u64::from(frame);
+            }
+            if samples.len() >= options.max_samples_per_track as usize {
+                return Err(limit("sample count limit exceeded"));
+            }
+            let size = packet * frame_bytes;
+            samples.push(TrackSample {
+                offset,
+                size: u32::try_from(size).map_err(|_| limit("PCM packet size overflow"))?,
+                dts,
+                pts: i64::try_from(dts).map_err(|_| limit("decode timestamp exceeds i64"))?,
+                duration: u32::try_from(duration)
+                    .map_err(|_| limit("PCM packet duration overflow"))?,
+                dependency: SampleDependency::INDEPENDENT,
+                is_sync: true,
+            });
+            offset = offset
+                .checked_add(size)
+                .ok_or_else(|| malformed("sample offset overflow"))?;
+            dts = dts
+                .checked_add(duration)
+                .ok_or_else(|| limit("decode timestamp overflow"))?;
+        }
+    }
+    if remaining != 0 {
+        return Err(malformed("chunks contain fewer samples than stsz"));
+    }
+    if durations.next().is_some() {
+        return Err(malformed("decode timing count does not match samples"));
+    }
+    Ok(samples)
+}
+
 fn parse_u32_pairs(
     payload: &[u8],
     options: &Mp4DemuxerOptions,
@@ -829,16 +1017,25 @@ fn parse_u32_triples(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Vec<
         .collect()
 }
 
-fn parse_stsz(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Vec<u32>> {
+/// The sizes an `stsz` box lists, or its fixed size and sample count, which
+/// [`finalize_track`] expands for every track but PCM.
+fn parse_stsz(
+    payload: &[u8],
+    options: &Mp4DemuxerOptions,
+) -> Result<std::result::Result<Vec<u32>, (u32, u32)>> {
     let (_, body) = full(payload)?;
     let fixed = be_u32(body, 0)?;
+    if fixed != 0 {
+        return Ok(Err((fixed, be_u32(body, 4)?)));
+    }
     let count = count(body, 4, options.max_samples_per_track, "sample")?;
     ensure_allocation(count, std::mem::size_of::<u32>(), options, "sample sizes")?;
-    if fixed != 0 {
-        return Ok(vec![fixed; count]);
-    }
+    Ok(Ok({
     require(body, 8, checked_product(count, 4, "sample sizes")?)?;
-    (0..count).map(|i| be_u32(body, 8 + i * 4)).collect()
+    (0..count)
+        .map(|i| be_u32(body, 8 + i * 4))
+        .collect::<Result<Vec<_>>>()?
+    }))
 }
 
 fn parse_stz2(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Vec<u32>> {
@@ -934,6 +1131,22 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
     let timescale = b
         .timescale
         .ok_or_else(|| malformed("media header is missing"))?;
+    if let Some((fixed, count)) = b.fixed_sizes.take() {
+        if codec == Codec::Pcm {
+            b.samples = pcm_packets(&b, fixed, count, options)?;
+        } else {
+            if count > options.max_samples_per_track {
+                return Err(limit("sample count limit exceeded"));
+            }
+            ensure_allocation(
+                count as usize,
+                std::mem::size_of::<u32>(),
+                options,
+                "sample sizes",
+            )?;
+            b.sizes = vec![fixed; count as usize];
+        }
+    }
     if b.sizes.len() > options.max_samples_per_track as usize {
         return Err(limit("sample count limit exceeded"));
     }
@@ -1051,27 +1264,11 @@ fn expand_chunks(stsc: &[(u32, u32, u32)], chunks: &[u64], sizes: &[u32]) -> Res
     if sizes.is_empty() {
         return Ok(Vec::new());
     }
-    if stsc.is_empty() || chunks.is_empty() {
-        return Err(malformed("sample-to-chunk or chunk offsets are missing"));
-    }
-    if stsc[0].0 != 1 {
-        return Err(malformed("first stsc entry must start at chunk one"));
-    }
-    if stsc.windows(2).any(|entries| entries[0].0 >= entries[1].0) {
-        return Err(malformed("stsc first-chunk values are not increasing"));
-    }
-    if stsc.iter().any(|entry| entry.1 == 0 || entry.2 != 1) {
-        return Err(malformed("invalid or unsupported stsc entry"));
-    }
+    validate_stsc(stsc, chunks)?;
     let mut out = Vec::with_capacity(sizes.len());
     let mut sample = 0;
     for (ci, &chunk_offset) in chunks.iter().enumerate() {
-        let chunk_number = u32::try_from(ci + 1).map_err(|_| limit("chunk index overflow"))?;
-        let entry = stsc
-            .iter()
-            .rev()
-            .find(|e| e.0 <= chunk_number)
-            .ok_or_else(|| malformed("chunk has no stsc mapping"))?;
+        let entry = stsc_entry(stsc, ci)?;
         let mut offset = chunk_offset;
         for _ in 0..entry.1 {
             if sample >= sizes.len() {
@@ -1088,6 +1285,31 @@ fn expand_chunks(stsc: &[(u32, u32, u32)], chunks: &[u64], sizes: &[u32]) -> Res
         return Err(malformed("chunks contain fewer samples than stsz"));
     }
     Ok(out)
+}
+
+fn validate_stsc(stsc: &[(u32, u32, u32)], chunks: &[u64]) -> Result<()> {
+    if stsc.is_empty() || chunks.is_empty() {
+        return Err(malformed("sample-to-chunk or chunk offsets are missing"));
+    }
+    if stsc[0].0 != 1 {
+        return Err(malformed("first stsc entry must start at chunk one"));
+    }
+    if stsc.windows(2).any(|entries| entries[0].0 >= entries[1].0) {
+        return Err(malformed("stsc first-chunk values are not increasing"));
+    }
+    if stsc.iter().any(|entry| entry.1 == 0 || entry.2 != 1) {
+        return Err(malformed("invalid or unsupported stsc entry"));
+    }
+    Ok(())
+}
+
+/// The `stsc` entry of the zero-based chunk `index`.
+fn stsc_entry(stsc: &[(u32, u32, u32)], index: usize) -> Result<&(u32, u32, u32)> {
+    let chunk_number = u32::try_from(index + 1).map_err(|_| limit("chunk index overflow"))?;
+    stsc.iter()
+        .rev()
+        .find(|e| e.0 <= chunk_number)
+        .ok_or_else(|| malformed("chunk has no stsc mapping"))
 }
 
 #[derive(Clone, Copy, Default)]
