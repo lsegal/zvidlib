@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.963 - 2026-12-12
+
 ## 0.5.962 - 2026-12-12
 
 - Matroska `A_AAC` audio tracks, and the legacy `A_AAC/MPEG2/LC` and `A_AAC/MPEG4/LC` IDs with or without `/SBR`, are read as AAC-LC or HE-AAC instead of being skipped, natively, in on-demand playback and in the `web` build. Their `CodecDelay` and `DiscardPadding` trim them as an MP4 edit list does, and `Track::aac_frame_length` gives each block's decoded length (#797).
