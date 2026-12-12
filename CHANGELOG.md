@@ -5,6 +5,8 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - Apple Lossless (ALAC) audio now opens and decodes: MP4 and QuickTime `alac` sample entries and Matroska `A_ALAC` tracks read as the new `Codec::Alac`, and the new `NativeAlacDecoder` (the `alac-decoder` feature, part of `all`) decodes 16-, 20-, 24- and 32-bit streams of up to eight channels in pure Rust on every platform, bit-exactly against FFmpeg, through `AudioSampleReader` and on-demand playback. In the browser it decodes through WebCodecs where the browser supports ALAC and falls back to the pure-Rust decoder (issue #800).
 
+## 0.5.964 - 2026-12-12
+
 ## 0.5.963 - 2026-12-12
 
 ## 0.5.962 - 2026-12-12
