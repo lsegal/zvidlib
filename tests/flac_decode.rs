@@ -7,7 +7,7 @@
 
 mod audio_support;
 
-use audio_support::{Fixture, Source, eager_packets, open};
+use audio_support::{Fixture, Source};
 use zvidlib::io::MemorySource;
 use zvidlib::{
     AudioPacketProvider, AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, ErrorKind,
@@ -270,6 +270,7 @@ fn a_track_whose_streaminfo_exceeds_the_limits_is_refused() {
 mod player {
     use super::*;
     use audio_support::player::{OnDemandPlayback, play_on_demand};
+    use audio_support::{eager_packets, open};
 
     #[test]
     fn plays_flac_audio_on_demand() {

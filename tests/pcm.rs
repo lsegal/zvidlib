@@ -11,7 +11,7 @@ mod audio_support;
 
 use std::process::{Command, Stdio};
 
-use audio_support::{Fixture, Source, block_on, eager_packets, open};
+use audio_support::{Fixture, Source, block_on, open};
 use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
@@ -610,6 +610,7 @@ fn ffmpeg_decodes_pcm_written_by_zvidlib_to_the_same_bytes() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
+    use audio_support::eager_packets;
     use audio_support::player::{OnDemandPlayback, play_on_demand};
 
     #[test]

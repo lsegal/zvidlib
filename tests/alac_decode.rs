@@ -8,7 +8,7 @@
 
 mod audio_support;
 
-use audio_support::{Fixture, Source, eager_packets, open};
+use audio_support::{Fixture, Source};
 use zvidlib::io::MemorySource;
 use zvidlib::{
     ALAC_PREROLL_PACKETS, AlacConfig, AudioDecoder, AudioPacketProvider, AudioSampleReader,
@@ -309,6 +309,7 @@ fn a_track_whose_magic_cookie_exceeds_the_limits_is_refused() {
 mod player {
     use super::*;
     use audio_support::player::{OnDemandPlayback, play_on_demand};
+    use audio_support::{eager_packets, open};
 
     #[test]
     fn plays_alac_audio_on_demand() {
