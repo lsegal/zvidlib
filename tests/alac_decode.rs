@@ -80,16 +80,9 @@ fn reader(
     packets: Box<dyn AudioPacketProvider>,
 ) -> AudioSampleReader<NativeAlacDecoder> {
     let config = track.alac_config().unwrap();
-    AudioSampleReader::from_provider(
-        NativeAlacDecoder::new(&config, Limits::default()).unwrap(),
-        packets,
-        config.sample_rate,
-        u16::from(config.channels),
-        timing,
-        ALAC_PREROLL_PACKETS,
-        Limits::default(),
-    )
-    .unwrap()
+    let decoder = NativeAlacDecoder::new(&config, Limits::default()).unwrap();
+    let format = (config.sample_rate, u16::from(config.channels));
+    audio_support::reader(decoder, format, timing, ALAC_PREROLL_PACKETS, packets)
 }
 
 /// Ranges out of order: the start, the end, back to the start across a frame

@@ -125,16 +125,9 @@ fn reader(
     packets: Box<dyn AudioPacketProvider>,
 ) -> AudioSampleReader<NativePcmDecoder> {
     let config = track.pcm_config().unwrap();
-    AudioSampleReader::from_provider(
-        NativePcmDecoder::new(&config, Limits::default()).unwrap(),
-        packets,
-        config.sample_rate,
-        config.channels,
-        timing,
-        PCM_PREROLL_PACKETS,
-        Limits::default(),
-    )
-    .unwrap()
+    let decoder = NativePcmDecoder::new(&config, Limits::default()).unwrap();
+    let format = (config.sample_rate, config.channels);
+    audio_support::reader(decoder, format, timing, PCM_PREROLL_PACKETS, packets)
 }
 
 /// Ranges out of order: the start, the end, back across a packet boundary,

@@ -13,8 +13,9 @@ use std::task::{Context, Poll, Waker};
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AudioTrackTiming, EncodedAudioSample, Limits, Mp4Demuxer, Mp4DemuxerOptions, SampleRange,
-    Track, TrackKind, WebmDemuxer, WebmDemuxerOptions,
+    AudioDecoder, AudioPacketProvider, AudioSampleReader, AudioTrackTiming, EncodedAudioSample,
+    Limits, Mp4Demuxer, Mp4DemuxerOptions, SampleRange, Track, TrackKind, WebmDemuxer,
+    WebmDemuxerOptions,
 };
 
 pub fn block_on<F: Future>(future: F) -> F::Output {
@@ -96,6 +97,27 @@ fn audio_track(tracks: &[Track]) -> Track {
 pub fn eager_packets(track: &Track, bytes: &[u8]) -> Vec<EncodedAudioSample> {
     let source = MemorySource::new(bytes.to_vec());
     block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap()
+}
+
+/// A reader that decodes `packets` through `decoder` at `sample_rate` with
+/// `channels` channels, under the default limits.
+pub fn reader<D: AudioDecoder>(
+    decoder: D,
+    (sample_rate, channels): (u32, u16),
+    timing: AudioTrackTiming,
+    preroll_packets: usize,
+    packets: Box<dyn AudioPacketProvider>,
+) -> AudioSampleReader<D> {
+    AudioSampleReader::from_provider(
+        decoder,
+        packets,
+        sample_rate,
+        channels,
+        timing,
+        preroll_packets,
+        Limits::default(),
+    )
+    .unwrap()
 }
 
 /// A fixture's audio track, held to the [`Source`] it was made from.
