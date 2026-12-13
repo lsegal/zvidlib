@@ -113,22 +113,10 @@ impl VideoDecoderFactory for Vp9DecoderFactory {
         self.capability_without_parsing(configuration)
             .into_result(&DECODER_SUPPORT_MESSAGES)?;
         parse_configuration(configuration, limits)?;
-        if configuration.hardware != HardwarePreference::Avoid {
-            let hardware_errors = match create_hardware(configuration, limits) {
-                Ok(decoder) => return Ok(decoder),
-                Err(errors) => errors,
-            };
-            if configuration.hardware == HardwarePreference::Require {
-                let detail = if hardware_errors.is_empty() {
-                    "no accelerated backend exists for this target".to_owned()
-                } else {
-                    hardware_errors.join("; ")
-                };
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    format!("hardware VP9 decoding is unavailable ({detail})"),
-                ));
-            }
+        if let Some(decoder) = try_hardware_decoder(configuration.hardware, "VP9", || {
+            create_hardware(configuration, limits)
+        })? {
+            return Ok(decoder);
         }
         Ok(Box::new(Vp9Decoder {
             limits: *limits,

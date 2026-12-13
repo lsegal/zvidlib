@@ -215,6 +215,39 @@ pub enum HardwarePreference {
     Avoid,
 }
 
+/// Asks `create_hardware` for a hardware decoder unless `preference` is
+/// [`HardwarePreference::Avoid`]: the decoder it creates, or `None` for the
+/// caller to fall back to its software decoder. When `preference` is
+/// [`HardwarePreference::Require`] and no backend accepted the
+/// configuration, the error is `Unsupported` and lists each backend's
+/// refusal; `codec` names the codec in it.
+#[doc(hidden)]
+pub fn try_hardware_decoder(
+    preference: HardwarePreference,
+    codec: &str,
+    create_hardware: impl FnOnce() -> std::result::Result<Box<dyn VideoDecoder>, Vec<String>>,
+) -> crate::Result<Option<Box<dyn VideoDecoder>>> {
+    if preference == HardwarePreference::Avoid {
+        return Ok(None);
+    }
+    let errors = match create_hardware() {
+        Ok(decoder) => return Ok(Some(decoder)),
+        Err(errors) => errors,
+    };
+    if preference != HardwarePreference::Require {
+        return Ok(None);
+    }
+    let detail = if errors.is_empty() {
+        "no accelerated backend exists for this target".to_owned()
+    } else {
+        errors.join("; ")
+    };
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!("hardware {codec} decoding is unavailable ({detail})"),
+    ))
+}
+
 /// The implementation class selected by a codec factory.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]

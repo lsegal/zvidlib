@@ -420,6 +420,20 @@ fn create_session(
     limits: Limits,
     output: OutputQueue,
 ) -> Result<DecompressionSession> {
+    let _exclusive = exclusive();
+    create_decompression_session(format, bit_depth, full_range, limits, output, "VP9")
+}
+
+/// A VideoToolbox session that decodes `format` in hardware into `output`, or an error when
+/// VideoToolbox would only decode it in software. `codec` names the codec in errors.
+pub(crate) fn create_decompression_session(
+    format: &CMFormatDescription,
+    bit_depth: u8,
+    full_range: bool,
+    limits: Limits,
+    output: OutputQueue,
+    codec_name: &'static str,
+) -> Result<DecompressionSession> {
     let pixel_format = CFNumber::from_u64(u64::from(pixel_format_for(bit_depth, full_range)));
     let pixel_format_key = unsafe {
         CFType::from_raw_retained(raw::kCVPixelBufferPixelFormatTypeKey.cast_mut().cast())
@@ -429,12 +443,11 @@ fn create_session(
         &pixel_format_key as &dyn AsCFType,
         &pixel_format as &dyn AsCFType,
     )]);
-    let _exclusive = exclusive();
     let session = DecompressionSession::new_with_image_buffer_attributes(
         format,
         Some(&attributes),
         move |decoded| {
-            let result = read_picture(decoded, bit_depth, &limits, "VP9");
+            let result = read_picture(decoded, bit_depth, &limits, codec_name);
             if let Ok(mut queue) = output.lock() {
                 queue.push(result);
             }
@@ -442,7 +455,7 @@ fn create_session(
     )
     .map_err(|error| {
         unsupported(format!(
-            "could not create VideoToolbox VP9 decoder: {error}"
+            "could not create VideoToolbox {codec_name} decoder: {error}"
         ))
     })?;
 
@@ -453,7 +466,7 @@ fn create_session(
     }
     .map_err(|error| {
         codec(format!(
-            "could not inspect VideoToolbox VP9 decoder: {error}"
+            "could not inspect VideoToolbox {codec_name} decoder: {error}"
         ))
     })?
     .is_some_and(|value| {
