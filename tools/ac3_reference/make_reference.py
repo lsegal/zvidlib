@@ -20,7 +20,6 @@ this from the repository root with that directory:
 """
 
 import os
-import struct
 import sys
 
 DIRECTORY = "crates/zvidlib-container/tests/fixtures/dolby"
