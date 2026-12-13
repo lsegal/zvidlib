@@ -110,6 +110,8 @@ mod avc_level;
 
 #[cfg(feature = "aac-decoder")]
 mod aac_decoder;
+#[cfg(all(windows, any(feature = "aac-decoder", feature = "ac3-decoder")))]
+mod media_foundation_audio;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
