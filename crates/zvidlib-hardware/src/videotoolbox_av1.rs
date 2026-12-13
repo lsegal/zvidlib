@@ -10,14 +10,14 @@
 
 use std::sync::{Arc, Mutex, Once};
 
-use apple_cf::cf::{AsCFType, CFData, CFDictionary, CFNumber, CFString, CFType};
+use apple_cf::cf::{AsCFType, CFData, CFDictionary, CFString, CFType};
 use apple_cf::cm::CMFormatDescription;
 use apple_cf::raw;
 use videotoolbox::DecompressionSession;
 
 use crate::av1::{Av1Converter, Av1Picture, Av1Stream, configured_bit_depth};
 use crate::videotoolbox_vp9::{
-    RawPicture, create_sample_buffer, crop, pixel_format_for, read_picture,
+    RawPicture, create_decompression_session, create_sample_buffer, crop,
 };
 use crate::{
     CancellationToken, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind, Limits, Result,
@@ -208,50 +208,7 @@ fn create_session(
     limits: Limits,
     output: OutputQueue,
 ) -> Result<DecompressionSession> {
-    let pixel_format = CFNumber::from_u64(u64::from(pixel_format_for(bit_depth, full_range)));
-    let pixel_format_key = unsafe {
-        CFType::from_raw_retained(raw::kCVPixelBufferPixelFormatTypeKey.cast_mut().cast())
-    }
-    .ok_or_else(|| codec("CoreVideo pixel-format key is unavailable"))?;
-    let attributes = CFDictionary::from_pairs(&[(
-        &pixel_format_key as &dyn AsCFType,
-        &pixel_format as &dyn AsCFType,
-    )]);
-    let session = DecompressionSession::new_with_image_buffer_attributes(
-        format,
-        Some(&attributes),
-        move |decoded| {
-            let result = read_picture(decoded, bit_depth, &limits, "AV1");
-            if let Ok(mut queue) = output.lock() {
-                queue.push(result);
-            }
-        },
-    )
-    .map_err(|error| {
-        unsupported(format!(
-            "could not create VideoToolbox AV1 decoder: {error}"
-        ))
-    })?;
-
-    let using_hardware = unsafe {
-        session.copy_property(
-            videotoolbox::ffi::kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-        )
-    }
-    .map_err(|error| {
-        codec(format!(
-            "could not inspect VideoToolbox AV1 decoder: {error}"
-        ))
-    })?
-    .is_some_and(|value| {
-        value.as_ptr().cast_const() == unsafe { videotoolbox::ffi::kCFBooleanTrue }.cast()
-    });
-    if !using_hardware {
-        return Err(unsupported(
-            "VideoToolbox created a software decoder instead of a hardware decoder",
-        ));
-    }
-    Ok(session)
+    create_decompression_session(format, bit_depth, full_range, limits, output, "AV1")
 }
 
 /// The format description of an AV1 track: its `av1C` record, without the box's size and type,

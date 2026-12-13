@@ -31,7 +31,7 @@ pub use codec::{
     EncoderConfig, EncoderFuture, ExactFrameReader, HardwarePreference, SEEK_LATENCY_BUDGET,
     SampleDependency, Seek, SeekPreviewSource, TrackKind, VideoDecoder, VideoDecoderConfig,
     VideoDecoderFactory, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
-    uncompressed_video_decoder_factory,
+    try_hardware_decoder, uncompressed_video_decoder_factory,
 };
 pub use codec_config::Vp9CodecConfig;
 pub use media::{

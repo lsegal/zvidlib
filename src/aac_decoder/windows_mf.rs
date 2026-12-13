@@ -6,22 +6,21 @@
 //! Its output trails its input by one access unit, which
 //! [`super::NativeAacDecoder`] compensates for.
 
-use std::mem::ManuallyDrop;
 use std::ptr;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_Float, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_Float,
+    MFCreateMediaType, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_REGISTER_TYPE_INFO,
+    MFTEnumEx,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use crate::aac_encoder::windows_mf::{ensure_media_foundation, windows_error};
+use crate::media_foundation_audio;
 use crate::{AacTrackConfig, Error, ErrorKind, Result};
 
 /// `audioProfileLevelIndication` `0xFE`, "no audio profile specified": the
@@ -103,94 +102,24 @@ impl Decoder {
     }
 
     fn access_unit(&self, data: &[u8], position: u64) -> Result<IMFSample> {
-        let bytes = u32::try_from(data.len())
-            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AAC access unit is too large"))?;
-        let time = i64::try_from(position).unwrap_or(i64::MAX / 10_000_000) * 10_000_000
-            / i64::from(self.sample_rate);
-        unsafe {
-            let buffer = MFCreateMemoryBuffer(bytes.max(1))
-                .map_err(|error| windows_error("could not allocate an AAC buffer", error))?;
-            let mut destination = ptr::null_mut();
-            buffer
-                .Lock(&mut destination, None, None)
-                .map_err(|error| windows_error("could not lock an AAC buffer", error))?;
-            ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
-            buffer
-                .Unlock()
-                .map_err(|error| windows_error("could not unlock an AAC buffer", error))?;
-            buffer
-                .SetCurrentLength(bytes)
-                .map_err(|error| windows_error("could not size an AAC buffer", error))?;
-            let sample = MFCreateSample()
-                .map_err(|error| windows_error("could not create an AAC sample", error))?;
-            sample
-                .AddBuffer(&buffer)
-                .and_then(|()| sample.SetSampleTime(time))
-                .map_err(|error| windows_error("could not describe an AAC sample", error))?;
-            Ok(sample)
-        }
+        media_foundation_audio::access_unit(data, position, self.sample_rate, "AAC")
     }
 
     /// Collects every PCM buffer the MFT has ready, stopping when it asks for
     /// more input.
     fn drain_output(&mut self, out: &mut Vec<f32>) -> Result<()> {
-        loop {
-            unsafe {
-                let buffer = MFCreateMemoryBuffer(self.output_size)
-                    .map_err(|error| windows_error("could not allocate a PCM buffer", error))?;
-                let sample = MFCreateSample()
-                    .map_err(|error| windows_error("could not create a PCM sample", error))?;
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|error| windows_error("could not create a PCM sample", error))?;
-                let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: ManuallyDrop::new(Some(sample)),
-                    dwStatus: 0,
-                    pEvents: ManuallyDrop::new(None),
-                }];
-                let mut status = 0;
-                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
-                let sample = ManuallyDrop::take(&mut buffers[0].pSample);
-                drop(ManuallyDrop::take(&mut buffers[0].pEvents));
-                match result {
-                    Ok(()) => {}
-                    Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                    // The output type is fixed to the track's rate and channel
-                    // count, so a stream that wants another one is not the
-                    // stream the track described.
-                    Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        return Err(Error::new(
-                            ErrorKind::Codec,
-                            "AAC decoder output format changed unexpectedly",
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(Error::new(
-                            ErrorKind::Codec,
-                            format!("malformed AAC access unit: {error}"),
-                        ));
-                    }
-                }
-                let Some(sample) = sample else { continue };
-                let buffer = sample
-                    .ConvertToContiguousBuffer()
-                    .map_err(|error| windows_error("could not read a PCM sample", error))?;
-                let mut data = ptr::null_mut();
-                let mut length = 0;
-                buffer
-                    .Lock(&mut data, None, Some(&mut length))
-                    .map_err(|error| windows_error("could not lock a PCM buffer", error))?;
-                let pcm = std::slice::from_raw_parts(
-                    data.cast::<f32>(),
-                    length as usize / std::mem::size_of::<f32>(),
+        media_foundation_audio::drain_output(
+            &self.transform,
+            self.output_size,
+            "AAC",
+            "AAC",
+            |pcm| {
+                out.extend(
+                    pcm.chunks_exact(4)
+                        .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap())),
                 );
-                out.extend_from_slice(pcm);
-                buffer
-                    .Unlock()
-                    .map_err(|error| windows_error("could not unlock a PCM buffer", error))?;
-            }
-        }
+            },
+        )
     }
 }
 

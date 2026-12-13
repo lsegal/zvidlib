@@ -68,6 +68,30 @@ fn hardware_bit_depth(record: &Av1CodecConfigurationRecord) -> Option<u8> {
     Some(if record.high_bitdepth { 10 } else { 8 })
 }
 
+/// A hardware backend's AV1 decode state: the track's stream, the conversion its pictures go
+/// through, and `colors`, which holds the color of each submitted frame until it is output, in
+/// whatever collection the backend keys its output by.
+pub struct Av1Decode<C> {
+    pub stream: Av1Stream,
+    pub convert: Av1Converter,
+    pub colors: C,
+}
+
+impl<C: Default> Av1Decode<C> {
+    /// Reads the track's `av1C` record, as [`Av1Stream::new`] does, with no frame submitted yet.
+    pub fn new(
+        configuration: &VideoDecoderConfig,
+        limits: &Limits,
+        convert: Av1Converter,
+    ) -> Result<Self> {
+        Ok(Self {
+            stream: Av1Stream::new(configuration, limits)?,
+            convert,
+            colors: C::default(),
+        })
+    }
+}
+
 /// Follows a track's sequence headers across the temporal units handed to a hardware decoder.
 pub struct Av1Stream {
     limits: Limits,

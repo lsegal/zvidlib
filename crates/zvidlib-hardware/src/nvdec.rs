@@ -13,7 +13,7 @@ use std::ptr;
 
 use libloading::Library;
 
-use super::av1::{Av1Color, Av1Converter, Av1Picture, Av1Stream};
+use super::av1::{Av1Color, Av1Converter, Av1Decode, Av1Picture};
 use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
@@ -177,16 +177,8 @@ pub fn create_av1(
     limits: &Limits,
     convert: Av1Converter,
 ) -> Result<Box<dyn VideoDecoder>> {
-    let stream = Av1Stream::new(configuration, limits)?;
-    spawn(
-        configuration,
-        limits,
-        Bitstream::Av1 {
-            stream,
-            convert,
-            colors: VecDeque::new(),
-        },
-    )
+    let decode = Av1Decode::new(configuration, limits, convert)?;
+    spawn(configuration, limits, Bitstream::Av1(decode))
 }
 
 /// Starts the worker thread that owns the CUDA context and decodes `bitstream`.
@@ -242,11 +234,7 @@ enum Bitstream {
     /// shows exactly one frame and AV1 output is never delayed, so pictures are displayed as
     /// soon as they are decoded, and they are cropped on readback like VP9's. `colors` holds the
     /// color of each submitted unit's frame until it is displayed.
-    Av1 {
-        stream: Av1Stream,
-        convert: Av1Converter,
-        colors: VecDeque<Av1Color>,
-    },
+    Av1(Av1Decode<VecDeque<Av1Color>>),
 }
 
 impl Bitstream {
@@ -256,7 +244,7 @@ impl Bitstream {
             Self::Hevc(_) => CUDA_VIDEO_CODEC_HEVC,
             Self::Vp8 { .. } => CUDA_VIDEO_CODEC_VP8,
             Self::Vp9 { .. } => CUDA_VIDEO_CODEC_VP9,
-            Self::Av1 { .. } => CUDA_VIDEO_CODEC_AV1,
+            Self::Av1(_) => CUDA_VIDEO_CODEC_AV1,
         }
     }
 
@@ -266,14 +254,14 @@ impl Bitstream {
             Self::Hevc(_) => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
-            Self::Av1 { .. } => "AV1",
+            Self::Av1(_) => "AV1",
         }
     }
 
     fn bit_depth(&self) -> u8 {
         match self {
             Self::Vp9 { bit_depth, .. } => *bit_depth,
-            Self::Av1 { stream, .. } => stream.bit_depth(),
+            Self::Av1(Av1Decode { stream, .. }) => stream.bit_depth(),
             Self::H264(_) | Self::Hevc(_) | Self::Vp8 { .. } => 8,
         }
     }
@@ -453,9 +441,9 @@ impl NvDecoderCore {
             }
         }
         let mut colors = Vec::new();
-        if let Bitstream::Av1 {
+        if let Bitstream::Av1(Av1Decode {
             colors: submitted, ..
-        } = &mut self.bitstream
+        }) = &mut self.bitstream
         {
             for raw in &raw_frames {
                 let color = submitted
@@ -502,7 +490,7 @@ impl NvDecoderCore {
                         };
                         vp9_frame(planes, shape, &self.limits)?
                     }
-                    Bitstream::Av1 { convert, .. } => {
+                    Bitstream::Av1(Av1Decode { convert, .. }) => {
                         let color = colors.next().expect("one color per read-back frame");
                         let dimensions = self.configuration.coded_dimensions;
                         let planes = if color.bit_depth > 8 {
@@ -570,7 +558,7 @@ impl WorkerCore for NvDecoderCore {
                 vp8_sample(sample, self.limits.max_allocation_bytes)?.to_vec(),
                 vp8_frame_is_shown(&sample.data),
             ),
-            Bitstream::Av1 { stream, colors, .. } => {
+            Bitstream::Av1(Av1Decode { stream, colors, .. }) => {
                 let (data, color) = stream.prepare(&sample.data)?;
                 let data = data.into_owned();
                 colors.push_back(color);
@@ -638,7 +626,7 @@ impl WorkerCore for NvDecoderCore {
             shown.clear();
             *slots = [None; 8];
         }
-        if let Bitstream::Av1 { stream, colors, .. } = &mut self.bitstream {
+        if let Bitstream::Av1(Av1Decode { stream, colors, .. }) = &mut self.bitstream {
             stream.reset();
             colors.clear();
         }

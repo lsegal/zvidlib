@@ -47,7 +47,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
-use super::av1::{Av1Color, Av1Converter, Av1Picture, Av1Stream};
+use super::av1::{Av1Color, Av1Converter, Av1Decode, Av1Picture};
 use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
@@ -181,16 +181,8 @@ pub fn create_av1(
     limits: &Limits,
     convert: Av1Converter,
 ) -> Result<Box<dyn VideoDecoder>> {
-    let stream = Av1Stream::new(configuration, limits)?;
-    spawn(
-        configuration,
-        limits,
-        Bitstream::Av1 {
-            stream,
-            convert,
-            colors: HashMap::new(),
-        },
-    )
+    let decode = Av1Decode::new(configuration, limits, convert)?;
+    spawn(configuration, limits, Bitstream::Av1(decode))
 }
 
 /// Starts the worker thread that owns the transform and its D3D11 device and decodes
@@ -317,11 +309,7 @@ enum Bitstream {
     /// one when it has none of its own. A temporal unit shows exactly one frame, whose color
     /// `colors` holds under the sample's timestamp until it is output. Pictures are cropped from
     /// the whole decoded surface and converted by `convert`.
-    Av1 {
-        stream: Av1Stream,
-        convert: Av1Converter,
-        colors: HashMap<i64, Av1Color>,
-    },
+    Av1(Av1Decode<HashMap<i64, Av1Color>>),
 }
 
 impl Bitstream {
@@ -333,7 +321,7 @@ impl Bitstream {
             Self::Vp9 { bit_depth, .. } => {
                 Format::vp9(*bit_depth).expect("created for a bit depth D3D11 decodes")
             }
-            Self::Av1 { stream, .. } => {
+            Self::Av1(Av1Decode { stream, .. }) => {
                 Format::av1(stream.bit_depth()).expect("created for a bit depth D3D11 decodes")
             }
         }
@@ -505,7 +493,7 @@ impl DecoderCore {
             _ => None,
         };
         let color = match &mut self.bitstream {
-            Bitstream::Av1 { colors, .. } => colors.remove(&token),
+            Bitstream::Av1(Av1Decode { colors, .. }) => colors.remove(&token),
             _ => None,
         };
         if presentation_index.is_none() && !self.hidden.remove(&token) {
@@ -583,7 +571,7 @@ impl DecoderCore {
                 )?;
                 vp9_frame(planes, shape, &self.limits)
             }
-            Bitstream::Av1 { convert, .. } => {
+            Bitstream::Av1(Av1Decode { convert, .. }) => {
                 let color =
                     color.ok_or_else(|| codec("decoded AV1 frame has no sequence header"))?;
                 let dimensions = self.configuration.coded_dimensions;
@@ -672,7 +660,7 @@ impl WorkerCore for DecoderCore {
                 shapes.insert(self.next_identity, last.shape);
                 (Cow::Borrowed(sample.data.as_slice()), true)
             }
-            Bitstream::Av1 { stream, colors, .. } => {
+            Bitstream::Av1(Av1Decode { stream, colors, .. }) => {
                 let (data, color) = stream.prepare(&sample.data)?;
                 colors.insert(self.next_identity, color);
                 (data, true)
@@ -751,7 +739,7 @@ impl WorkerCore for DecoderCore {
             inspector.reset();
             shapes.clear();
         }
-        if let Bitstream::Av1 { stream, colors, .. } = &mut self.bitstream {
+        if let Bitstream::Av1(Av1Decode { stream, colors, .. }) = &mut self.bitstream {
             stream.reset();
             colors.clear();
         }
