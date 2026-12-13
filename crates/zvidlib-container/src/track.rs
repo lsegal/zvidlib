@@ -643,18 +643,12 @@ impl Track {
     /// samples. Reads no sample data.
     pub(crate) fn flac_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
         let config = self.flac_config()?;
-        if self.samples.is_empty() {
-            return Err(malformed("audio track contains no samples"));
-        }
-        if self.flac_block_sizes.is_empty() {
-            return self.table_decoded_ranges(&self.samples, config.sample_rate);
-        }
-        if self.flac_block_sizes.len() != self.samples.len() {
-            return Err(malformed(
-                "a FLAC track records a different number of block sizes than samples",
-            ));
-        }
-        FlacConfig::decoded_ranges(self.flac_block_sizes.iter().copied())
+        self.frame_decoded_ranges(
+            &self.flac_block_sizes,
+            config.sample_rate,
+            "a FLAC track records a different number of block sizes than samples",
+            FlacConfig::decoded_ranges,
+        )
     }
 
     /// The decoded PCM interval of every ALAC frame: from the lengths
@@ -663,18 +657,38 @@ impl Track {
     /// samples. Reads no sample data.
     pub(crate) fn alac_decoded_ranges(&self) -> Result<Vec<crate::SampleRange>> {
         let config = self.alac_config()?;
+        self.frame_decoded_ranges(
+            &self.alac_frame_lengths,
+            config.sample_rate,
+            "an ALAC track records a different number of frame lengths than samples",
+            AlacConfig::decoded_ranges,
+        )
+    }
+
+    /// The decoded PCM interval of every frame of a track whose WebM demuxer
+    /// records each frame's length in `lengths`: from those lengths, through
+    /// the codec's `decoded_ranges`, and for an MP4 track, which records
+    /// none, from the sample table's durations. `mismatch` is the error when
+    /// `lengths` does not hold one length per sample.
+    fn frame_decoded_ranges<'a>(
+        &self,
+        lengths: &'a [u32],
+        sample_rate: u32,
+        mismatch: &'static str,
+        decoded_ranges: impl FnOnce(
+            std::iter::Copied<std::slice::Iter<'a, u32>>,
+        ) -> Result<Vec<crate::SampleRange>>,
+    ) -> Result<Vec<crate::SampleRange>> {
         if self.samples.is_empty() {
             return Err(malformed("audio track contains no samples"));
         }
-        if self.alac_frame_lengths.is_empty() {
-            return self.table_decoded_ranges(&self.samples, config.sample_rate);
+        if lengths.is_empty() {
+            return self.table_decoded_ranges(&self.samples, sample_rate);
         }
-        if self.alac_frame_lengths.len() != self.samples.len() {
-            return Err(malformed(
-                "an ALAC track records a different number of frame lengths than samples",
-            ));
+        if lengths.len() != self.samples.len() {
+            return Err(malformed(mismatch));
         }
-        AlacConfig::decoded_ranges(self.alac_frame_lengths.iter().copied())
+        decoded_ranges(lengths.iter().copied())
     }
 
     /// The decoded PCM interval of each of `samples`, the track's leading
