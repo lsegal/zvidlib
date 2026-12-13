@@ -7,30 +7,21 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::process::{Command, Stdio};
-use std::task::{Context, Poll, Waker};
+mod audio_support;
 
+use std::process::{Command, Stdio};
+
+use audio_support::{Fixture, Source, block_on, eager_packets, open};
 use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioPacketProvider, AudioSampleReader,
-    AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport, EncodedAudioSample,
-    ErrorKind, FrameIndex, Limits, Mp4Demuxer, Mp4DemuxerOptions, NativePcmDecoder,
+    AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport,
+    ErrorKind, FrameIndex, Limits, NativePcmDecoder,
     PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat, SampleRange, Track,
-    TrackAudioPacketProvider, TrackKind, TrackSampleLoader, WebmDemuxer, WebmDemuxerOptions,
+    TrackAudioPacketProvider, TrackSampleLoader,
     WebmMuxer, native_pcm_audio_encoder_factory,
 };
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
-}
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -39,45 +30,6 @@ macro_rules! fixture {
             include_bytes!(concat!("fixtures/codec/", $name)).as_slice(),
         )
     };
-}
-
-/// The PCM a fixture was made from, as `tests/fixtures/codec/README.md`
-/// generates it: per channel, a triangle wave plus xorshift noise,
-/// interleaved.
-struct Source {
-    channels: u16,
-    sample_rate: u32,
-    /// The integer scale: the decoded `f32` times `2^(bits - 1)` is the
-    /// generated integer.
-    bits: u8,
-    frames: u64,
-    amplitude: i64,
-    step: i64,
-    step_per_channel: i64,
-    noise_bits: u32,
-}
-
-impl Source {
-    fn samples(&self) -> Vec<i32> {
-        let mut states: Vec<u32> = (0..u32::from(self.channels))
-            .map(|channel| 0x9e37_79b9 ^ (channel + 1).wrapping_mul(0x85eb_ca6b))
-            .collect();
-        let mut samples = Vec::with_capacity(self.frames as usize * usize::from(self.channels));
-        for n in 0..self.frames as i64 {
-            for (channel, state) in states.iter_mut().enumerate() {
-                *state ^= *state << 13;
-                *state ^= *state >> 17;
-                *state ^= *state << 5;
-                let step = self.step + self.step_per_channel * channel as i64;
-                let phase = (n * step) % (4 * self.amplitude);
-                let triangle = (phase - 2 * self.amplitude).abs() - self.amplitude;
-                let noise =
-                    i64::from(*state >> (32 - self.noise_bits)) - (1 << (self.noise_bits - 1));
-                samples.push((triangle + noise) as i32);
-            }
-        }
-        samples
-    }
 }
 
 const S16_STEREO: Source = Source {
@@ -113,44 +65,17 @@ const F32_3CH: Source = Source {
     noise_bits: 8,
 };
 
-struct Fixture {
-    name: &'static str,
-    bytes: Vec<u8>,
-    track: Track,
-    timing: AudioTrackTiming,
-    source: &'static Source,
-    /// The format the fixture's sample entry or `CodecID` describes.
-    format: (PcmSampleFormat, u8, bool),
-}
-
-/// Opens the audio track of an MP4 or QuickTime file or, by its `.mkv`
-/// name, a Matroska file.
-fn open(name: &str, bytes: &[u8]) -> zvidlib::Result<(Track, AudioTrackTiming)> {
-    let source = MemorySource::new(bytes.to_vec());
-    if name.ends_with(".mkv") {
-        let demuxer = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default()))?;
-        let track = demuxer
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Audio)
-            .cloned()
-            .expect("an audio track");
-        let timing = demuxer.audio_timing(track.id)?;
-        Ok((track, timing))
-    } else {
-        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default()))?;
-        let track = movie
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Audio)
-            .cloned()
-            .expect("an audio track");
-        let timing = track.audio_timing(movie.movie_timescale)?;
-        Ok((track, timing))
-    }
-}
+/// The format a fixture's sample entry or `CodecID` describes.
+type Format = (PcmSampleFormat, u8, bool);
 
 fn fixtures() -> Vec<Fixture> {
+    fixtures_with_formats()
+        .into_iter()
+        .map(|(fixture, _)| fixture)
+        .collect()
+}
+
+fn fixtures_with_formats() -> Vec<(Fixture, Format)> {
     use PcmSampleFormat::{Float, Signed};
     [
         (
@@ -180,17 +105,7 @@ fn fixtures() -> Vec<Fixture> {
         ),
     ]
     .into_iter()
-    .map(|((name, bytes), source, format)| {
-        let (track, timing) = open(name, bytes).unwrap();
-        Fixture {
-            name,
-            bytes: bytes.to_vec(),
-            track,
-            timing,
-            source,
-            format,
-        }
-    })
+    .map(|((name, bytes), source, format)| (Fixture::open(name, bytes, source), format))
     .collect()
 }
 
@@ -199,51 +114,29 @@ impl Fixture {
         self.track.pcm_config().unwrap()
     }
 
-    fn eager_packets(&self) -> Vec<EncodedAudioSample> {
-        let source = MemorySource::new(self.bytes.clone());
-        block_on(
-            self.track
-                .to_encoded_audio_samples(&source, &Limits::default()),
-        )
-        .unwrap()
-    }
-
     fn reader(&self, packets: Box<dyn AudioPacketProvider>) -> AudioSampleReader<NativePcmDecoder> {
-        let config = self.config();
-        AudioSampleReader::from_provider(
-            NativePcmDecoder::new(&config, Limits::default()).unwrap(),
-            packets,
-            config.sample_rate,
-            config.channels,
-            self.timing.clone(),
-            PCM_PREROLL_PACKETS,
-            Limits::default(),
-        )
-        .unwrap()
-    }
-
-    /// The integer samples a decoded range holds.
-    fn integers(&self, samples: &[f32]) -> Vec<i32> {
-        integers(self.name, samples, self.source.bits)
-    }
-
-    /// The source's samples over `range`.
-    fn expected(&self, reference: &[i32], range: SampleRange) -> Vec<i32> {
-        let channels = usize::from(self.source.channels);
-        reference[range.start as usize * channels..range.end as usize * channels].to_vec()
+        reader(&self.track, self.timing.clone(), packets)
     }
 }
 
-fn integers(name: &str, samples: &[f32], bits: u8) -> Vec<i32> {
-    let scale = f64::from(1_u32 << (bits - 1));
-    samples
-        .iter()
-        .map(|&sample| {
-            let value = f64::from(sample) * scale;
-            assert_eq!(value.fract(), 0.0, "{name}: a sample is not an integer");
-            value as i32
-        })
-        .collect()
+
+/// A reader that decodes `track` from `packets`.
+fn reader(
+    track: &Track,
+    timing: AudioTrackTiming,
+    packets: Box<dyn AudioPacketProvider>,
+) -> AudioSampleReader<NativePcmDecoder> {
+    let config = track.pcm_config().unwrap();
+    AudioSampleReader::from_provider(
+        NativePcmDecoder::new(&config, Limits::default()).unwrap(),
+        packets,
+        config.sample_rate,
+        config.channels,
+        timing,
+        PCM_PREROLL_PACKETS,
+        Limits::default(),
+    )
+    .unwrap()
 }
 
 /// Ranges out of order: the start, the end, back across a packet boundary,
@@ -261,7 +154,7 @@ fn ranges(length: u64) -> Vec<SampleRange> {
 
 #[test]
 fn ffmpeg_tracks_demux_as_pcm_with_their_format() {
-    for fixture in fixtures() {
+    for (fixture, format) in fixtures_with_formats() {
         let name = fixture.name;
         let source = fixture.source;
         assert_eq!(fixture.track.codec, Codec::Pcm, "{name}");
@@ -274,7 +167,7 @@ fn ffmpeg_tracks_demux_as_pcm_with_their_format() {
         let config = fixture.config();
         assert_eq!(
             (config.format, config.bits_per_sample, config.little_endian),
-            fixture.format,
+            format,
             "{name}"
         );
         // QuickTime and MP4 store one sample per frame; the demuxer regroups
@@ -726,102 +619,22 @@ fn ffmpeg_decodes_pcm_written_by_zvidlib_to_the_same_bytes() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use zvidlib::{
-        AudioOutputBackend, AudioOutputOpener, NativeAudioOutput, OnDemandOptions, OnDemandPlayer,
-        PlaybackAudioOutput,
-    };
-
-    #[derive(Clone, Default)]
-    struct Recorded {
-        clock: Arc<Mutex<u64>>,
-        buffers: Arc<Mutex<Vec<AudioBuffer>>>,
-    }
-
-    struct Backend(Recorded);
-
-    impl AudioOutputBackend for Backend {
-        fn clock_samples(&self) -> u64 {
-            *self.0.clock.lock().unwrap()
-        }
-        fn start(&mut self, _: u64) -> zvidlib::Result<()> {
-            Ok(())
-        }
-        fn schedule(&mut self, buffer: AudioBuffer, _: u64) -> zvidlib::Result<()> {
-            self.0.buffers.lock().unwrap().push(buffer);
-            Ok(())
-        }
-        fn cancel_queued(&mut self, _: u64) -> zvidlib::Result<()> {
-            Ok(())
-        }
-        fn stop(&mut self) -> zvidlib::Result<()> {
-            Ok(())
-        }
-    }
+    use audio_support::{OnDemandPlayback, play_on_demand};
 
     #[test]
     fn plays_and_seeks_pcm_audio_on_demand() {
         for (name, bytes) in [fixture!("pcm_vp9_16k.mp4"), fixture!("pcm_vp9_16k.mkv")] {
             let (track, timing) = open(name, bytes).unwrap();
-            let config = track.pcm_config().unwrap();
-            let packets =
-                block_on(track.to_encoded_audio_samples(
-                    &MemorySource::new(bytes.to_vec()),
-                    &Limits::default(),
-                ))
-                .unwrap();
-            let mut eager = AudioSampleReader::new(
-                NativePcmDecoder::new(&config, Limits::default()).unwrap(),
-                packets,
-                config.sample_rate,
-                config.channels,
-                timing,
-                PCM_PREROLL_PACKETS,
-                Limits::default(),
-            )
-            .unwrap();
-
-            let recorded = Recorded::default();
-            let opener_recorded = recorded.clone();
-            let opener: AudioOutputOpener = Box::new(move |_, _| {
-                Ok(
-                    Box::new(NativeAudioOutput(Backend(opener_recorded.clone())))
-                        as Box<dyn PlaybackAudioOutput>,
-                )
-            });
-            let mut player = OnDemandPlayer::with_output(
-                MemorySource::new(bytes.to_vec()),
-                OnDemandOptions::default(),
-                opener,
-            )
-            .unwrap();
-            assert_eq!(player.sample_rate(), Some(16_000), "{name}");
-            assert_eq!(player.audio_tracks()[0].codec, Codec::Pcm, "{name}");
-            player.play().unwrap();
-            for _ in 0..4 {
-                *recorded.clock.lock().unwrap() += 1_600;
-                player.present().unwrap();
-            }
-            player.seek(std::time::Duration::from_millis(100)).unwrap();
-            player.present().unwrap();
-
-            let buffers = recorded.buffers.lock().unwrap();
-            assert!(!buffers.is_empty(), "{name}: no audio was scheduled");
-            assert!(
-                buffers.iter().any(|buffer| buffer.range.start == 1_600),
-                "{name}: nothing was scheduled from the seek"
-            );
-            for buffer in buffers.iter() {
-                let expected = eager
-                    .get_range(buffer.range, &CancellationToken::new())
-                    .unwrap();
-                assert_eq!(buffer.channels, 2, "{name}");
-                assert!(
-                    buffer.samples == expected.samples,
-                    "{name}: {:?} differs from the eager decode",
-                    buffer.range
-                );
-            }
+            let packets = eager_packets(&track, bytes);
+            let mut eager = reader(&track, timing, Box::new(packets));
+            let expect = OnDemandPlayback {
+                codec: Codec::Pcm,
+                sample_rate: 16_000,
+                channels: 2,
+                seek: std::time::Duration::from_millis(100),
+                tolerance: 0.0,
+            };
+            play_on_demand(name, bytes, &mut eager, &expect);
         }
     }
 }
