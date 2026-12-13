@@ -16,11 +16,10 @@ use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioPacketProvider, AudioSampleReader,
-    AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport,
-    ErrorKind, FrameIndex, Limits, NativePcmDecoder,
-    PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat, SampleRange, Track,
-    TrackAudioPacketProvider, TrackSampleLoader,
-    WebmMuxer, native_pcm_audio_encoder_factory,
+    AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport, ErrorKind, FrameIndex,
+    Limits, NativePcmDecoder, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
+    SampleRange, Track, TrackAudioPacketProvider, TrackSampleLoader, WebmMuxer,
+    native_pcm_audio_encoder_factory,
 };
 
 macro_rules! fixture {
@@ -118,7 +117,6 @@ impl Fixture {
         reader(&self.track, self.timing.clone(), packets)
     }
 }
-
 
 /// A reader that decodes `track` from `packets`.
 fn reader(
@@ -619,7 +617,7 @@ fn ffmpeg_decodes_pcm_written_by_zvidlib_to_the_same_bytes() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
-    use audio_support::{OnDemandPlayback, play_on_demand};
+    use audio_support::player::{OnDemandPlayback, play_on_demand};
 
     #[test]
     fn plays_and_seeks_pcm_audio_on_demand() {

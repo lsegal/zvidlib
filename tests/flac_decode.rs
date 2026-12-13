@@ -7,12 +7,12 @@
 
 mod audio_support;
 
-
 use audio_support::{Fixture, Source, eager_packets, open};
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AudioPacketProvider, AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, ErrorKind, FLAC_PREROLL_PACKETS, FlacConfig, Limits, NativeFlacDecoder, SampleRange, Track, TrackAudioPacketProvider,
-    TrackSampleLoader,
+    AudioPacketProvider, AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, ErrorKind,
+    FLAC_PREROLL_PACKETS, FlacConfig, Limits, NativeFlacDecoder, SampleRange, Track,
+    TrackAudioPacketProvider, TrackSampleLoader,
 };
 
 macro_rules! fixture {
@@ -67,7 +67,10 @@ impl Fixture {
         self.track.flac_config().unwrap()
     }
 
-    fn reader(&self, packets: Box<dyn AudioPacketProvider>) -> AudioSampleReader<NativeFlacDecoder> {
+    fn reader(
+        &self,
+        packets: Box<dyn AudioPacketProvider>,
+    ) -> AudioSampleReader<NativeFlacDecoder> {
         reader(&self.track, self.timing.clone(), packets)
     }
 }
@@ -273,7 +276,7 @@ fn a_track_whose_streaminfo_exceeds_the_limits_is_refused() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
-    use audio_support::{OnDemandPlayback, play_on_demand};
+    use audio_support::player::{OnDemandPlayback, play_on_demand};
 
     #[test]
     fn plays_flac_audio_on_demand() {

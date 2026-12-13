@@ -19,9 +19,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+mod audio_support;
+
+use audio_support::block_on;
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
@@ -29,18 +29,6 @@ use zvidlib::{
     NativeMp3Decoder, OnDemandAudioSource, PlaybackAudioSource, PrefetchAudioSource, SampleRange,
     TrackAudioPacketProvider, TrackSampleLoader,
 };
-
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
-    loop {
-        match Pin::new(&mut future).poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
 
 /// Frames in each reference window.
 const WINDOW: u64 = 512;
@@ -129,25 +117,13 @@ fn window_starts(length: u64) -> [u64; 3] {
 
 /// The fixture's reference windows, in [`window_starts`] order.
 fn reference_windows(index: usize) -> Vec<Vec<f32>> {
-    let bytes = include_bytes!("fixtures/codec/mp3_reference.bin");
-    let mut offset = 0;
-    let mut windows = Vec::new();
-    for (position, fixture) in FIXTURES.iter().enumerate() {
-        for _ in 0..3 {
-            let len = WINDOW as usize * usize::from(fixture.channels) * 4;
-            if position == index {
-                windows.push(
-                    bytes[offset..offset + len]
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                        .collect(),
-                );
-            }
-            offset += len;
-        }
-    }
-    assert_eq!(offset, bytes.len(), "reference size");
-    windows
+    audio_support::reference_windows(
+        include_bytes!("fixtures/codec/mp3_reference.bin"),
+        FIXTURES.iter().map(|fixture| fixture.channels),
+        WINDOW,
+        3,
+        index,
+    )
 }
 
 fn open_reader(fixture: &Fixture) -> AudioSampleReader<NativeMp3Decoder> {

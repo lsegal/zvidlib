@@ -179,10 +179,7 @@ pub fn reference_windows(
 }
 
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
-pub use player::{OnDemandPlayback, play_on_demand};
-
-#[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
-mod player {
+pub mod player {
     use std::time::Duration;
 
     use zvidlib::io::MemorySource;
@@ -234,12 +231,13 @@ mod player {
         player.seek(expect.seek).unwrap();
         player.present().unwrap();
 
-        let seek_start =
-            expect.seek.as_millis() as u64 * u64::from(expect.sample_rate) / 1_000;
+        let seek_start = expect.seek.as_millis() as u64 * u64::from(expect.sample_rate) / 1_000;
         let buffers = backend.scheduled.lock().unwrap();
         assert!(!buffers.is_empty(), "{name}: no audio was scheduled");
         assert!(
-            buffers.iter().any(|buffer| buffer.range.start == seek_start),
+            buffers
+                .iter()
+                .any(|buffer| buffer.range.start == seek_start),
             "{name}: nothing was scheduled from the seek"
         );
         for buffer in buffers.iter() {

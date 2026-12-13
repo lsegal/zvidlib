@@ -8,13 +8,12 @@
 
 mod audio_support;
 
-
 use audio_support::{Fixture, Source, eager_packets, open};
 use zvidlib::io::MemorySource;
 use zvidlib::{
     ALAC_PREROLL_PACKETS, AlacConfig, AudioDecoder, AudioPacketProvider, AudioSampleReader,
-    AudioTrackTiming, CancellationToken, Codec, ErrorKind, Limits, NativeAlacDecoder, SampleRange, Track, TrackAudioPacketProvider,
-    TrackSampleLoader,
+    AudioTrackTiming, CancellationToken, Codec, ErrorKind, Limits, NativeAlacDecoder, SampleRange,
+    Track, TrackAudioPacketProvider, TrackSampleLoader,
 };
 
 macro_rules! fixture {
@@ -66,7 +65,10 @@ impl Fixture {
         self.track.alac_config().unwrap()
     }
 
-    fn reader(&self, packets: Box<dyn AudioPacketProvider>) -> AudioSampleReader<NativeAlacDecoder> {
+    fn reader(
+        &self,
+        packets: Box<dyn AudioPacketProvider>,
+    ) -> AudioSampleReader<NativeAlacDecoder> {
         reader(&self.track, self.timing.clone(), packets)
     }
 }
@@ -313,7 +315,7 @@ fn a_track_whose_magic_cookie_exceeds_the_limits_is_refused() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
-    use audio_support::{OnDemandPlayback, play_on_demand};
+    use audio_support::player::{OnDemandPlayback, play_on_demand};
 
     #[test]
     fn plays_alac_audio_on_demand() {

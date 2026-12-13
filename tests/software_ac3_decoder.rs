@@ -21,9 +21,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+mod audio_support;
+
+use audio_support::block_on;
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
@@ -31,18 +31,6 @@ use zvidlib::{
     ErrorKind, Limits, OnDemandAudioSource, PlaybackAudioSource, PrefetchAudioSource, SampleRange,
     SoftwareAc3Decoder, TrackAudioPacketProvider, TrackSampleLoader,
 };
-
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
-    loop {
-        match Pin::new(&mut future).poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
 
 /// Frames in each reference window.
 const WINDOW: u64 = 512;
@@ -105,25 +93,13 @@ fn window_starts(length: u64) -> [u64; 3] {
 
 /// The fixture's reference windows, in [`window_starts`] order.
 fn reference_windows(index: usize) -> Vec<Vec<f32>> {
-    let bytes = include_bytes!("fixtures/codec/ac3_software_reference.bin");
-    let mut offset = 0;
-    let mut windows = Vec::new();
-    for (position, fixture) in FIXTURES.iter().enumerate() {
-        for _ in 0..3 {
-            let len = WINDOW as usize * usize::from(fixture.channels) * 4;
-            if position == index {
-                windows.push(
-                    bytes[offset..offset + len]
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                        .collect(),
-                );
-            }
-            offset += len;
-        }
-    }
-    assert_eq!(offset, bytes.len(), "reference size");
-    windows
+    audio_support::reference_windows(
+        include_bytes!("fixtures/codec/ac3_software_reference.bin"),
+        FIXTURES.iter().map(|fixture| fixture.channels),
+        WINDOW,
+        3,
+        index,
+    )
 }
 
 fn open_reader(fixture: &Fixture) -> AudioSampleReader<SoftwareAc3Decoder> {
@@ -330,38 +306,8 @@ fn ac3_tracks_play_on_demand() {
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
 mod player {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use zvidlib::{
-        AudioBuffer, AudioOutputBackend, AudioOutputOpener, NativeAc3Decoder, NativeAudioOutput,
-        OnDemandOptions, OnDemandPlayer, PlaybackAudioOutput,
-    };
-
-    #[derive(Clone, Default)]
-    struct Recorded {
-        clock: Arc<Mutex<u64>>,
-        buffers: Arc<Mutex<Vec<AudioBuffer>>>,
-    }
-
-    struct Backend(Recorded);
-
-    impl AudioOutputBackend for Backend {
-        fn clock_samples(&self) -> u64 {
-            *self.0.clock.lock().unwrap()
-        }
-        fn start(&mut self, _: u64) -> zvidlib::Result<()> {
-            Ok(())
-        }
-        fn schedule(&mut self, buffer: AudioBuffer, _: u64) -> zvidlib::Result<()> {
-            self.0.buffers.lock().unwrap().push(buffer);
-            Ok(())
-        }
-        fn cancel_queued(&mut self, _: u64) -> zvidlib::Result<()> {
-            Ok(())
-        }
-        fn stop(&mut self) -> zvidlib::Result<()> {
-            Ok(())
-        }
-    }
+    use audio_support::player::{OnDemandPlayback, play_on_demand};
+    use zvidlib::NativeAc3Decoder;
 
     #[test]
     fn plays_ac3_audio_on_demand() {
@@ -376,13 +322,6 @@ mod player {
             ),
         ];
         for (name, bytes) in fixtures {
-            let fixture = Fixture {
-                name,
-                bytes,
-                sample_rate: 48_000,
-                channels: 2,
-                presentation_length: 0,
-            };
             // The player decodes through `NativeAc3Decoder`, so the eager
             // reader does too: the platform's decoder on macOS and Windows
             // where it takes the stream, the pure-Rust decoder elsewhere.
@@ -399,62 +338,22 @@ mod player {
             let mut eager = AudioSampleReader::new(
                 decoder,
                 packets,
-                fixture.sample_rate,
-                fixture.channels,
+                48_000,
+                2,
                 timing,
                 AC3_PREROLL_PACKETS,
                 limits,
             )
             .unwrap();
 
-            let recorded = Recorded::default();
-            let opener_recorded = recorded.clone();
-            let opener: AudioOutputOpener = Box::new(move |_, _| {
-                Ok(
-                    Box::new(NativeAudioOutput(Backend(opener_recorded.clone())))
-                        as Box<dyn PlaybackAudioOutput>,
-                )
-            });
-            let mut player = OnDemandPlayer::with_output(
-                MemorySource::new(bytes.to_vec()),
-                OnDemandOptions::default(),
-                opener,
-            )
-            .unwrap();
-            assert_eq!(player.sample_rate(), Some(48_000), "{name}");
-            assert_eq!(player.audio_tracks()[0].codec, Codec::Ac3, "{name}");
-            player.play().unwrap();
-            for _ in 0..4 {
-                *recorded.clock.lock().unwrap() += 4_800;
-                player.present().unwrap();
-            }
-            player.seek(std::time::Duration::from_millis(200)).unwrap();
-            player.present().unwrap();
-
-            let buffers = recorded.buffers.lock().unwrap();
-            assert!(!buffers.is_empty(), "{name}: no audio was scheduled");
-            assert!(
-                buffers.iter().any(|buffer| buffer.range.start == 9_600),
-                "{name}: nothing was scheduled from the seek"
-            );
-            for buffer in buffers.iter() {
-                let expected = eager
-                    .get_range(buffer.range, &CancellationToken::new())
-                    .unwrap();
-                assert_eq!(buffer.channels, 2, "{name}");
-                assert_eq!(buffer.samples.len(), expected.samples.len(), "{name}");
-                let largest = buffer
-                    .samples
-                    .iter()
-                    .zip(&expected.samples)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f32, f32::max);
-                assert!(
-                    largest <= tolerance,
-                    "{name}: {:?} differs from the eager decode by {largest}",
-                    buffer.range
-                );
-            }
+            let expect = OnDemandPlayback {
+                codec: Codec::Ac3,
+                sample_rate: 48_000,
+                channels: 2,
+                seek: std::time::Duration::from_millis(200),
+                tolerance,
+            };
+            play_on_demand(name, bytes, &mut eager, &expect);
         }
     }
 }
