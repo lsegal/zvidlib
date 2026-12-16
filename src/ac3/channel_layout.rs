@@ -79,6 +79,20 @@ mod tests {
     }
 
     #[test]
+    fn wave_order_places_the_center_pair_and_back_center_after_the_rears() {
+        // Lc C Cs R Rc L LFE: the front-of-center pair and the back center go
+        // after the front channels and LFE, in that order.
+        assert_eq!(
+            wave_order(&[7, 3, 9, 2, 8, 1, 4]),
+            Some(vec![5, 3, 1, 6, 0, 4, 2])
+        );
+        // The direct surrounds rank as the side pair, after the back center.
+        assert_eq!(wave_order(&[11, 9, 10, 1, 2]), Some(vec![3, 4, 1, 2, 0]));
+        // A direct and a plain surround on the same side collide.
+        assert_eq!(wave_order(&[5, 10]), None);
+    }
+
+    #[test]
     fn wave_order_refuses_unknown_and_repeated_labels() {
         assert_eq!(wave_order(&[1, 2, 42]), None);
         assert_eq!(wave_order(&[1, 1]), None);
