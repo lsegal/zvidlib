@@ -107,20 +107,11 @@ impl DefaultAudioOutput {
             sample_rate,
             channels,
         )
-        .map_err(|offered| {
-            if offered.is_empty() {
-                unsupported(format!(
-                    "default audio device does not support {sample_rate} Hz with {channels} channels"
-                ))
-            } else {
-                let offered: Vec<String> =
-                    offered.iter().map(SampleFormat::to_string).collect();
-                unsupported(format!(
-                    "default audio device supports {sample_rate} Hz with {channels} channels \
-                     only in unsupported sample formats: {}",
-                    offered.join(", ")
-                ))
-            }
+        .ok_or_else(|| {
+            unsupported(format!(
+                "default audio device does not support {sample_rate} Hz with {channels} channels \
+                 in a sample format zvidlib can write"
+            ))
         })?;
         let config = StreamConfig {
             channels,
@@ -296,14 +287,13 @@ const OUTPUT_SAMPLE_FORMATS: [SampleFormat; 10] = [
 /// matching the media's rate and channel count are ranked by
 /// [`OUTPUT_SAMPLE_FORMATS`] rather than taken first-come.
 ///
-/// The error carries the formats that did match the rate and channel count but
-/// that the writer cannot convert into, which is empty when nothing matched at
-/// all.
+/// Returns `None` when no configuration matches the rate and channel count in
+/// a format the writer can convert into.
 fn select_output_format(
     supported: impl IntoIterator<Item = SupportedStreamConfigRange>,
     sample_rate: u32,
     channels: u16,
-) -> std::result::Result<SampleFormat, Vec<SampleFormat>> {
+) -> Option<SampleFormat> {
     let offered: Vec<SampleFormat> = supported
         .into_iter()
         .filter(|config| {
@@ -316,7 +306,6 @@ fn select_output_format(
     OUTPUT_SAMPLE_FORMATS
         .into_iter()
         .find(|format| offered.contains(format))
-        .ok_or(offered)
 }
 
 fn unsupported(message: impl Into<String>) -> Error {
@@ -330,6 +319,314 @@ fn io(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpal::Sample;
+
+    /// Fills one device buffer of `len` samples and reads it back as `f64`.
+    type Fill = Box<dyn FnMut(usize) -> Vec<f64> + Send>;
+    type Fail = Box<dyn FnMut(String) + Send>;
+
+    /// What the fake device and its stream saw, shared with the test.
+    #[derive(Default)]
+    struct Recorded {
+        format: Option<SampleFormat>,
+        config: Option<StreamConfig>,
+        fill: Option<Fill>,
+        fail: Option<Fail>,
+        played: usize,
+        paused: usize,
+    }
+
+    #[derive(Clone)]
+    struct FakeDevice {
+        configs: std::result::Result<Vec<SupportedStreamConfigRange>, String>,
+        open_error: Option<String>,
+        play_error: Option<String>,
+        pause_error: Option<String>,
+        recorded: Arc<Mutex<Recorded>>,
+    }
+
+    impl FakeDevice {
+        fn offering(configs: Vec<SupportedStreamConfigRange>) -> Self {
+            Self {
+                configs: Ok(configs),
+                open_error: None,
+                play_error: None,
+                pause_error: None,
+                recorded: Arc::default(),
+            }
+        }
+
+        fn stereo(format: SampleFormat) -> Self {
+            Self::offering(vec![config_range(2, 8_000, 192_000, format)])
+        }
+
+        fn fill(&self, len: usize) -> Vec<f64> {
+            let mut recorded = self.recorded.lock().unwrap();
+            (recorded.fill.as_mut().expect("stream opened"))(len)
+        }
+
+        fn fail(&self, message: &str) {
+            let mut recorded = self.recorded.lock().unwrap();
+            (recorded.fail.as_mut().expect("stream opened"))(message.to_owned());
+        }
+    }
+
+    impl OutputDevice for FakeDevice {
+        fn output_configs(&self) -> std::result::Result<Vec<SupportedStreamConfigRange>, String> {
+            self.configs.clone()
+        }
+
+        fn open_stream<T: SizedSample + FromSample<f32>>(
+            &self,
+            config: &StreamConfig,
+            mut fill: impl FnMut(&mut [T]) + Send + 'static,
+            fail: impl FnMut(String) + Send + 'static,
+        ) -> std::result::Result<Box<dyn OutputStream>, String> {
+            if let Some(error) = &self.open_error {
+                return Err(error.clone());
+            }
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.format = Some(T::FORMAT);
+            recorded.config = Some(config.clone());
+            recorded.fill = Some(Box::new(move |len| {
+                let mut buffer = vec![T::EQUILIBRIUM; len];
+                fill(&mut buffer);
+                buffer
+                    .into_iter()
+                    .map(|sample| sample.to_float_sample().to_sample::<f64>())
+                    .collect()
+            }));
+            recorded.fail = Some(Box::new(fail));
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl OutputStream for FakeDevice {
+        fn play(&self) -> std::result::Result<(), String> {
+            self.recorded.lock().unwrap().played += 1;
+            self.play_error.clone().map_or(Ok(()), Err)
+        }
+
+        fn pause(&self) -> std::result::Result<(), String> {
+            self.recorded.lock().unwrap().paused += 1;
+            self.pause_error.clone().map_or(Ok(()), Err)
+        }
+    }
+
+    fn open(device: &FakeDevice) -> Result<DefaultAudioOutput> {
+        DefaultAudioOutput::open_on(Some(device.clone()), 48_000, 2)
+    }
+
+    fn open_error(device: Option<FakeDevice>) -> Error {
+        match DefaultAudioOutput::open_on(device, 48_000, 2) {
+            Ok(_) => panic!("the device should be refused"),
+            Err(error) => error,
+        }
+    }
+
+    fn stereo(samples: &[f32]) -> AudioBuffer {
+        let frames = samples.len() as u64 / 2;
+        AudioBuffer {
+            range: crate::SampleRange {
+                start: 0,
+                end: frames,
+            },
+            sample_rate: 48_000,
+            channels: 2,
+            samples: samples.to_vec(),
+        }
+    }
+
+    fn assert_error(error: Error, kind: ErrorKind, message: &str) {
+        assert_eq!(error.kind(), kind);
+        assert!(
+            error.to_string().contains(message),
+            "{error} does not mention {message:?}"
+        );
+    }
+
+    #[test]
+    fn open_reports_a_missing_default_device_as_unsupported() {
+        assert_error(
+            open_error(None),
+            ErrorKind::Unsupported,
+            "no default native audio output device",
+        );
+    }
+
+    #[test]
+    fn open_reports_a_failed_configuration_query_as_unsupported() {
+        let mut device = FakeDevice::offering(Vec::new());
+        device.configs = Err("device unplugged".into());
+        assert_error(
+            open_error(Some(device)),
+            ErrorKind::Unsupported,
+            "cannot query native audio output: device unplugged",
+        );
+    }
+
+    #[test]
+    fn open_refuses_a_device_without_the_media_rate_and_channel_count() {
+        let device = FakeDevice::offering(vec![
+            config_range(2, 8_000, 44_100, SampleFormat::F32),
+            config_range(6, 48_000, 48_000, SampleFormat::F32),
+        ]);
+        assert_error(
+            open_error(Some(device.clone())),
+            ErrorKind::Unsupported,
+            "does not support 48000 Hz with 2 channels",
+        );
+        assert!(device.recorded.lock().unwrap().format.is_none());
+    }
+
+    #[test]
+    fn open_reports_a_stream_the_device_will_not_build_as_unsupported() {
+        let mut device = FakeDevice::stereo(SampleFormat::F32);
+        device.open_error = Some("device busy".into());
+        assert_error(
+            open_error(Some(device)),
+            ErrorKind::Unsupported,
+            "cannot open native audio output: device busy",
+        );
+    }
+
+    #[test]
+    fn open_builds_the_stream_in_the_negotiated_format_at_the_media_rate() {
+        for format in OUTPUT_SAMPLE_FORMATS {
+            let device = FakeDevice::stereo(format);
+            let output = open(&device).expect("open");
+            assert_eq!(output.clock_samples(), 0);
+            let recorded = device.recorded.lock().unwrap();
+            assert_eq!(recorded.format, Some(format));
+            assert_eq!(
+                recorded.config,
+                Some(StreamConfig {
+                    channels: 2,
+                    sample_rate: cpal::SampleRate(48_000),
+                    buffer_size: cpal::BufferSize::Default,
+                })
+            );
+            assert_eq!((recorded.played, recorded.paused), (0, 0));
+        }
+    }
+
+    #[test]
+    fn callback_plays_queued_pcm_in_order_then_silence_and_counts_frames() {
+        let device = FakeDevice::stereo(SampleFormat::F32);
+        let mut output = open(&device).expect("open");
+        output
+            .schedule(stereo(&[0.5, -0.5, 0.25, -0.25]), 0)
+            .unwrap();
+        output.schedule(stereo(&[]), 0).unwrap();
+        output.schedule(stereo(&[1.0, -1.0]), 0).unwrap();
+
+        assert_eq!(device.fill(4), [0.5, -0.5, 0.25, -0.25]);
+        assert_eq!(output.clock_samples(), 2);
+        // The empty buffer is skipped, and the queue runs dry mid-buffer.
+        assert_eq!(device.fill(6), [1.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(output.clock_samples(), 5);
+        assert_eq!(device.fill(2), [0.0, 0.0]);
+        assert_eq!(output.clock_samples(), 6);
+    }
+
+    #[test]
+    fn callback_converts_samples_into_an_integer_device_format() {
+        let device = FakeDevice::stereo(SampleFormat::I16);
+        let mut output = open(&device).expect("open");
+        output.schedule(stereo(&[0.5, -1.0]), 0).unwrap();
+        assert_eq!(device.fill(4), [0.5, -1.0, 0.0, 0.0]);
+        assert_eq!(output.clock_samples(), 2);
+    }
+
+    #[test]
+    fn start_and_stop_play_and_pause_the_stream() {
+        let device = FakeDevice::stereo(SampleFormat::F32);
+        let mut output = open(&device).expect("open");
+        output.start(0).unwrap();
+        output.stop().unwrap();
+        let recorded = device.recorded.lock().unwrap();
+        assert_eq!((recorded.played, recorded.paused), (1, 1));
+    }
+
+    #[test]
+    fn start_and_stop_report_stream_failures_as_io_errors() {
+        let mut device = FakeDevice::stereo(SampleFormat::F32);
+        device.play_error = Some("play refused".into());
+        device.pause_error = Some("pause refused".into());
+        let mut output = open(&device).expect("open");
+        assert_error(
+            output.start(0).unwrap_err(),
+            ErrorKind::Io,
+            "cannot start native audio output: play refused",
+        );
+        assert_error(
+            output.stop().unwrap_err(),
+            ErrorKind::Io,
+            "cannot stop native audio output: pause refused",
+        );
+    }
+
+    #[test]
+    fn a_stream_error_fails_later_start_and_schedule_calls() {
+        let device = FakeDevice::stereo(SampleFormat::F32);
+        let mut output = open(&device).expect("open");
+        device.fail("device disconnected");
+        let message = "native audio output failed: device disconnected";
+        assert_error(output.start(0).unwrap_err(), ErrorKind::Io, message);
+        assert_error(
+            output.schedule(stereo(&[0.0, 0.0]), 0).unwrap_err(),
+            ErrorKind::Io,
+            message,
+        );
+        assert_eq!(device.recorded.lock().unwrap().played, 0);
+    }
+
+    #[test]
+    fn schedule_refuses_pcm_with_the_wrong_channel_count() {
+        let device = FakeDevice::stereo(SampleFormat::F32);
+        let mut output = open(&device).expect("open");
+        let mono = AudioBuffer {
+            range: crate::SampleRange { start: 0, end: 1 },
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.5],
+        };
+        assert_error(
+            output.schedule(mono, 0).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "channel count does not match",
+        );
+        assert_eq!(device.fill(2), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn cancel_queued_drops_pending_pcm_and_refuses_the_old_generation() {
+        let device = FakeDevice::stereo(SampleFormat::F32);
+        let mut output = open(&device).expect("open");
+        output.schedule(stereo(&[0.5, 0.5, 0.25, 0.25]), 0).unwrap();
+        assert_eq!(device.fill(2), [0.5, 0.5]);
+
+        output.cancel_queued(1).unwrap();
+        assert_error(
+            output.schedule(stereo(&[1.0, 1.0]), 0).unwrap_err(),
+            ErrorKind::Canceled,
+            "canceled playback generation",
+        );
+        output.schedule(stereo(&[-0.5, -0.5]), 1).unwrap();
+        assert_eq!(device.fill(4), [-0.5, -0.5, 0.0, 0.0]);
+        assert_eq!(output.clock_samples(), 3);
+    }
+
+    #[test]
+    fn default_device_either_opens_or_reports_unsupported() {
+        // CI hosts have no audio hardware and developer machines do; both
+        // must end in an open output or an `Unsupported` error, never a panic.
+        match DefaultAudioOutput::open(48_000, 2) {
+            Ok(output) => assert_eq!(output.clock_samples(), 0),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::Unsupported),
+        }
+    }
+
     fn config_range(
         channels: u16,
         min_rate: u32,
@@ -356,7 +653,7 @@ mod tests {
         ];
         assert_eq!(
             select_output_format(supported, 48_000, 2),
-            Ok(SampleFormat::F32)
+            Some(SampleFormat::F32)
         );
     }
 
@@ -364,7 +661,7 @@ mod tests {
     fn output_format_accepts_a_device_that_offers_only_one_narrow_format() {
         for format in OUTPUT_SAMPLE_FORMATS {
             let supported = vec![config_range(2, 48_000, 48_000, format)];
-            assert_eq!(select_output_format(supported, 48_000, 2), Ok(format));
+            assert_eq!(select_output_format(supported, 48_000, 2), Some(format));
         }
     }
 
@@ -377,13 +674,13 @@ mod tests {
         ];
         assert_eq!(
             select_output_format(supported, 48_000, 2),
-            Ok(SampleFormat::I16)
+            Some(SampleFormat::I16)
         );
     }
 
     #[test]
     fn output_format_reports_no_offered_format_when_the_rate_is_unavailable() {
         let supported = vec![config_range(2, 8_000, 44_100, SampleFormat::F32)];
-        assert_eq!(select_output_format(supported, 48_000, 2), Err(Vec::new()));
+        assert_eq!(select_output_format(supported, 48_000, 2), None);
     }
 }
