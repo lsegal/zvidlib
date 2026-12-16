@@ -257,3 +257,22 @@ fn check_batch_limit(limit: usize, actual: usize) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Reaching the last frame index through `put_video` would take 2^64
+    // writes, so the overflow guard is checked directly.
+    #[test]
+    fn advance_stops_at_the_maximum_frame_index() {
+        assert_eq!(advance(FrameIndex(0)).unwrap(), 1);
+        assert_eq!(advance(FrameIndex(u64::MAX - 1)).unwrap(), u64::MAX);
+        let error = advance(FrameIndex(u64::MAX)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(
+            error.message(),
+            "indexed output cannot advance beyond the maximum frame index"
+        );
+    }
+}

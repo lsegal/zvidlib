@@ -23,6 +23,7 @@ use std::ptr;
 use super::channel_layout::{
     CHANNEL_DESCRIPTION, CHANNEL_LAYOUT_HEADER, layout_labels, wave_order,
 };
+use super::native::PlatformDecoder;
 use crate::aac_encoder::audiotoolbox::{
     AudioBufferList, AudioBufferStruct, AudioConverterDispose, AudioConverterFillComplexBuffer,
     AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterNew, AudioConverterRef,
@@ -139,27 +140,6 @@ impl Decoder {
             previous: None,
             scratch: Vec::new(),
         })
-    }
-
-    /// Decodes one access unit of `frames` frames, appending its interleaved
-    /// PCM, in WAVE channel order, to `out`.
-    pub(super) fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
-        if frames <= OUTPUT_DELAY || frames > MAX_FRAMES {
-            return Err(Error::new(
-                ErrorKind::Codec,
-                format!("an AC-3 access unit cannot decode to {frames} frames"),
-            ));
-        }
-        self.reset_converter()?;
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.decode_aligned(data, frames, &mut scratch, out);
-        self.scratch = scratch;
-        result?;
-        let mut previous = self.previous.take().unwrap_or_default();
-        previous.clear();
-        previous.extend_from_slice(data);
-        self.previous = Some(previous);
-        Ok(())
     }
 
     fn decode_aligned(
@@ -339,8 +319,31 @@ impl Decoder {
             ))
         }
     }
+}
 
-    pub(super) fn reset(&mut self) -> Result<()> {
+impl PlatformDecoder for Decoder {
+    /// Decodes one access unit of `frames` frames, appending its interleaved
+    /// PCM, in WAVE channel order, to `out`.
+    fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
+        if frames <= OUTPUT_DELAY || frames > MAX_FRAMES {
+            return Err(Error::new(
+                ErrorKind::Codec,
+                format!("an AC-3 access unit cannot decode to {frames} frames"),
+            ));
+        }
+        self.reset_converter()?;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.decode_aligned(data, frames, &mut scratch, out);
+        self.scratch = scratch;
+        result?;
+        let mut previous = self.previous.take().unwrap_or_default();
+        previous.clear();
+        previous.extend_from_slice(data);
+        self.previous = Some(previous);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
         self.previous = None;
         self.reset_converter()
     }

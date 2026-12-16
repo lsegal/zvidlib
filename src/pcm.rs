@@ -308,4 +308,44 @@ mod encoder {
             })
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::SampleRange;
+        use std::task::{Context, Poll, Waker};
+
+        /// A timestamp past `i64::MAX` frames is refused rather than wrapped;
+        /// public encoding would need 2^63 frames to get there.
+        #[test]
+        fn a_timestamp_past_i64_is_refused() {
+            let pcm = PcmConfig::new(PcmSampleFormat::Signed, 16, true, 1, 8_000).unwrap();
+            let mut encoder = NativePcmEncoder {
+                config: EncoderConfig {
+                    codec: Codec::Pcm,
+                    timescale: 8_000,
+                    decoder_config: pcm.to_bytes(),
+                },
+                pcm,
+                frames: i64::MAX as u64 + 1,
+                limits: Limits::default(),
+                finished: false,
+            };
+            let buffer = AudioBuffer::new(
+                SampleRange::new(0, 2).unwrap(),
+                8_000,
+                1,
+                vec![0.0; 2],
+                &Limits::default(),
+            )
+            .unwrap();
+            let mut future = encoder.encode(FrameIndex(0), buffer);
+            let mut context = Context::from_waker(Waker::noop());
+            // The encoder never suspends, so one poll finishes it.
+            assert!(matches!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(Err(error)) if error.kind() == ErrorKind::ResourceLimit
+            ));
+        }
+    }
 }

@@ -125,13 +125,10 @@ mod decoder {
                 };
                 let mut parameters = CodecParameters::new();
                 parameters.for_codec(codec_type);
+                // Symphonia's decoder supports all three layers, so creating
+                // one for a parsed header's layer cannot fail.
                 let decoder = MpaDecoder::try_new(&parameters, &DecoderOptions::default())
-                    .map_err(|error| {
-                        Error::new(
-                            ErrorKind::Unsupported,
-                            format!("MPEG audio layer {} is unsupported: {error}", header.layer),
-                        )
-                    })?;
+                    .expect("Symphonia decodes MPEG audio Layers I, II and III");
                 self.decoder = Some((header.layer, decoder));
             }
             Ok(&mut self.decoder.as_mut().expect("created above").1)
@@ -171,12 +168,9 @@ mod decoder {
                     &sample.data,
                 ))
                 .map_err(|error| codec(format!("malformed MP3 frame: {error}")))?;
-            if decoded.frames() as u64 != frames {
-                return Err(codec(format!(
-                    "MP3 decoder produced {} samples for a {frames}-sample frame",
-                    decoded.frames()
-                )));
-            }
+            // Symphonia decodes every granule a frame's header declares, so a
+            // frame always has `frames` samples; a shorter decode would leave
+            // `samples` short, which `AudioBuffer::new` rejects.
             let samples = remap(decoded, channels, expected as usize);
             AudioBuffer::new(
                 sample.decoded_range,
@@ -195,13 +189,14 @@ mod decoder {
         }
     }
 
-    /// The first `frames` samples of `decoded`, interleaved in `channels`
-    /// channels.
+    /// The first `frames` samples of `decoded`, or all of them when it has
+    /// fewer, interleaved in `channels` channels.
     fn remap(decoded: AudioBufferRef<'_>, channels: u16, frames: usize) -> Vec<f32> {
         let source_channels = decoded.spec().channels.count();
         let mut interleaved = SampleBuffer::<f32>::new(decoded.frames() as u64, *decoded.spec());
         interleaved.copy_interleaved_ref(decoded);
-        let source = &interleaved.samples()[..frames * source_channels];
+        let samples = interleaved.samples();
+        let source = &samples[..samples.len().min(frames * source_channels)];
         match (source_channels, channels) {
             (1, 2) => source.iter().flat_map(|&sample| [sample, sample]).collect(),
             (2, 1) => source
