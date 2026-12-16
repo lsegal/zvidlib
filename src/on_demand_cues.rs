@@ -963,8 +963,8 @@ mod tests {
 
     /// A WebM of `groups` groups of pictures of VP8 at 30 fps, the muxer
     /// cueing each one's key frame, and a stereo Opus track of 20 ms packets
-    /// from `audio_from` seconds on when it is given. The frames and packets are not real VP8 or Opus;
-    /// nothing here decodes them.
+    /// from `audio_from` seconds on when it is given. The frames and packets
+    /// are not real VP8 or Opus; nothing here decodes them.
     fn webm(groups: u64, audio_from: Option<f64>) -> Vec<u8> {
         let limits = Limits::default();
         let mut configs = vec![Mp4TrackConfig {
@@ -1057,7 +1057,7 @@ mod tests {
         spans.spans.borrow_mut().insert(span, Rc::new(indexed));
     }
 
-    fn video_track(spans: &CuedSpans<MemorySource>, span: &mut WebmCueSpan) -> usize {
+    fn video_track(spans: &CuedSpans<MemorySource>, span: &WebmCueSpan) -> usize {
         let id = spans.index().video_track;
         span.tracks.iter().position(|track| track.id == id).unwrap()
     }
