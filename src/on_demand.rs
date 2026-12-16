@@ -379,6 +379,93 @@ fn vp9_color_range(track: &Track, samples: &[EncodedVideoSample]) -> ColorRange 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::MemorySource;
+    use crate::{SampleDependency, TrackKind, TrackSample};
+    use std::task::{Context, Poll, Waker};
+
+    /// Polls `future` once: every source these tests read is in memory, so
+    /// nothing they await ever suspends.
+    fn ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut context = Context::from_waker(Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("an in-memory read suspended"),
+        }
+    }
+
+    /// A one-sample `codec` track configured by `decoder_config`, its sample
+    /// the first `size` bytes of the source.
+    fn track(kind: TrackKind, codec: Codec, decoder_config: Vec<u8>, size: u32) -> Track {
+        Track {
+            id: 1,
+            kind,
+            codec,
+            timescale: 1000,
+            duration: 40,
+            dimensions: (kind == TrackKind::Video).then(|| VideoDimensions::new(16, 16, &Limits::default()).unwrap()),
+            channels: None,
+            sample_rate: None,
+            language: None,
+            decoder_config,
+            edits: Vec::new(),
+            samples: vec![TrackSample {
+                offset: 0,
+                size,
+                dts: 0,
+                pts: 0,
+                duration: 40,
+                dependency: SampleDependency::INDEPENDENT,
+                is_sync: true,
+            }],
+            presentation_order: vec![0],
+            vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
+            mp3_info_frame: None,
+            mpeg_audio_layer: None,
+            aac_frame_length: None,
+        }
+    }
+
+    /// An `av1C` box for 8-bit monochrome Main profile at level 2.0, its
+    /// `configOBUs` holding `config_obus`.
+    fn av1c(config_obus: &[u8]) -> Vec<u8> {
+        let mut record = vec![0x81, 0x04, 0x1c, 0];
+        record.extend_from_slice(config_obus);
+        let mut bytes = (8 + record.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"av1C");
+        bytes.extend_from_slice(&record);
+        bytes
+    }
+
+    /// An AV1 OBU of `obu_type` with a size field.
+    fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![(obu_type << 3) | 0x02, payload.len() as u8];
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// A reduced still-picture sequence header for a 1x1 8-bit monochrome
+    /// Main profile stream in `full_range` or studio range.
+    fn av1_sequence_header(full_range: bool) -> Vec<u8> {
+        // seq_profile 0, still_picture, reduced_still_picture_header, level
+        // 2.0, one width and one height bit, 1x1, no coding tools, 8-bit,
+        // monochrome, no color description, then color_range, no film grain
+        // and the trailing one bit.
+        let bits = format!(
+            "000110010000000000000000000001{}01",
+            u8::from(full_range)
+        );
+        let mut bytes = Vec::new();
+        for chunk in bits.as_bytes().chunks(8) {
+            let mut byte = 0_u8;
+            for (index, bit) in chunk.iter().enumerate() {
+                byte |= (bit - b'0') << (7 - index);
+            }
+            bytes.push(byte);
+        }
+        obu(1, &bytes)
+    }
 
     fn sample(data: Vec<u8>) -> EncodedVideoSample {
         EncodedVideoSample {
@@ -413,5 +500,196 @@ mod tests {
             vp9_profile(CodecProfile::Vp9Profile0, &[sample(vec![0xff])]),
             CodecProfile::Vp9Profile0
         );
+    }
+
+    /// A video track without dimensions cannot be configured, and an AV1 or
+    /// VP9 track without samples has no first frame to read its color range
+    /// from; both are refused when the input opens.
+    #[test]
+    fn opening_a_video_track_without_dimensions_or_samples_is_refused() {
+        let source = MemorySource::new(vec![0_u8; 4]);
+        let mut undimensioned = track(TrackKind::Video, Codec::Av1, av1c(&[]), 4);
+        undimensioned.dimensions = None;
+        let error = ready(VideoDecoding::open(
+            &undimensioned,
+            &source,
+            HardwarePreference::Avoid,
+            Limits::default(),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        assert!(error.to_string().contains("no dimensions"), "{error}");
+
+        for (codec, config) in [
+            (Codec::Av1, av1c(&[])),
+            (Codec::Vp9, zvidlib_vp9_syntax::vpcc_box(10, 0, false)),
+        ] {
+            let mut empty = track(TrackKind::Video, codec, config, 4);
+            empty.samples.clear();
+            empty.presentation_order.clear();
+            let error = ready(VideoDecoding::open(
+                &empty,
+                &source,
+                HardwarePreference::Avoid,
+                Limits::default(),
+            ))
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), ErrorKind::MalformedMedia, "{codec:?}");
+            assert!(error.to_string().contains("no samples"), "{error}");
+        }
+    }
+
+    /// A VP9 track whose first sample is not a frame header takes its color
+    /// range from `vpcC`, and limits that allow no cached frame refuse the
+    /// on-demand source the decoder would read into.
+    #[cfg(feature = "vp9-decoder")]
+    #[test]
+    fn a_vp9_source_falls_back_to_vpcc_range_and_honors_frame_limits() {
+        let video = track(
+            TrackKind::Video,
+            Codec::Vp9,
+            zvidlib_vp9_syntax::vpcc_box(10, 0, true),
+            1,
+        );
+        let source = MemorySource::new(vec![0xff]);
+        let decoding = ready(VideoDecoding::open(
+            &video,
+            &source,
+            HardwarePreference::Avoid,
+            Limits::default(),
+        ))
+        .unwrap();
+        assert_eq!(decoding.configuration.color_range, ColorRange::Full);
+        assert_eq!(decoding.configuration.profile, CodecProfile::Vp9Profile0);
+
+        let limits = Limits {
+            max_cached_frames: 0,
+            ..Limits::default()
+        };
+        let error = ready(crate_video_source(
+            &video,
+            MemorySource::new(vec![0xff]),
+            DEFAULT_VIDEO_BUDGET_BYTES,
+            HardwarePreference::Avoid,
+            limits,
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    }
+
+    /// `vpcC`'s `videoFullRangeFlag` decides a VP9 track's range only when
+    /// the first sample does not parse; limited range when neither says.
+    #[test]
+    fn vp9_color_range_falls_back_to_vpcc_then_limited() {
+        let unparsable = [sample(vec![0xff])];
+        let full = track(
+            TrackKind::Video,
+            Codec::Vp9,
+            zvidlib_vp9_syntax::vpcc_box(10, 0, true),
+            1,
+        );
+        assert_eq!(vp9_color_range(&full, &unparsable), ColorRange::Full);
+        let studio = track(
+            TrackKind::Video,
+            Codec::Vp9,
+            zvidlib_vp9_syntax::vpcc_box(10, 0, false),
+            1,
+        );
+        assert_eq!(vp9_color_range(&studio, &unparsable), ColorRange::Limited);
+        let unconfigured = track(TrackKind::Video, Codec::Vp9, Vec::new(), 1);
+        assert_eq!(vp9_color_range(&unconfigured, &[]), ColorRange::Limited);
+    }
+
+    /// An AV1 track's range comes from the sequence header among `av1C`'s
+    /// `configOBUs`, skipping any metadata OBU before it, and from the first
+    /// sample when `av1C` carries none; limited when neither parses.
+    #[test]
+    fn av1_color_range_reads_config_obus_then_the_first_sample() {
+        let limits = Limits::default();
+        let metadata = obu(5, &[0xac, 0x02, 7, 8]);
+
+        let mut config_obus = metadata.clone();
+        config_obus.extend_from_slice(&av1_sequence_header(true));
+        let configured = track(TrackKind::Video, Codec::Av1, av1c(&config_obus), 1);
+        assert_eq!(
+            av1_color_range(&configured, &[], &limits),
+            ColorRange::Full
+        );
+
+        let metadata_only = track(TrackKind::Video, Codec::Av1, av1c(&metadata), 1);
+        let full_frame = [sample(av1_sequence_header(true))];
+        assert_eq!(
+            av1_color_range(&metadata_only, &full_frame, &limits),
+            ColorRange::Full
+        );
+        let studio_frame = [sample(av1_sequence_header(false))];
+        assert_eq!(
+            av1_color_range(&metadata_only, &studio_frame, &limits),
+            ColorRange::Limited
+        );
+        assert_eq!(
+            av1_color_range(&metadata_only, &[], &limits),
+            ColorRange::Limited
+        );
+        assert_eq!(
+            av1_color_range(&metadata_only, &[sample(vec![0xff, 0xff])], &limits),
+            ColorRange::Limited
+        );
+    }
+
+    /// Every video codec with a decoder in this build has a factory; any
+    /// other codec is refused as unsupported.
+    #[test]
+    fn decoder_factory_covers_the_crate_decoders_and_refuses_the_rest() {
+        #[cfg(feature = "h264-decoder")]
+        assert!(decoder_factory(Codec::H264).is_ok());
+        #[cfg(feature = "hevc-decoder")]
+        assert!(decoder_factory(Codec::Hevc).is_ok());
+        #[cfg(feature = "av1-decoder")]
+        assert!(decoder_factory(Codec::Av1).is_ok());
+        #[cfg(feature = "vp8-decoder")]
+        assert!(decoder_factory(Codec::Vp8).is_ok());
+        #[cfg(feature = "vp9-decoder")]
+        assert!(decoder_factory(Codec::Vp9).is_ok());
+        let error = decoder_factory(Codec::Aac).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    /// An audio track in a codec on-demand playback cannot decode is refused
+    /// without reading its packets.
+    #[test]
+    fn audio_packets_refuses_an_unsupported_codec() {
+        let loader = TrackSampleLoader::new(
+            track(TrackKind::Audio, Codec::H264, Vec::new(), 4),
+            MemorySource::new(vec![0_u8; 4]),
+            DEFAULT_AUDIO_BUDGET_BYTES,
+        )
+        .unwrap();
+        let error = ready(audio_packets(&loader)).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    /// The silence standing in for a missing audio track lasts as long as the
+    /// video, reads as zeros at its clock rate, and prefetches nothing.
+    #[test]
+    fn silent_audio_lasts_the_video_and_reads_zeros() {
+        let mut silence = SilentAudioSource {
+            sample_rate: VIDEO_ONLY_CLOCK_RATE,
+            length: 96_000,
+            limits: Limits::default(),
+        };
+        assert_eq!(silence.sample_rate(), VIDEO_ONLY_CLOCK_RATE);
+        assert_eq!(silence.presentation_length(), 96_000);
+        let range = SampleRange::new(10, 20).unwrap();
+        let buffer = silence
+            .read(range, &CancellationToken::default())
+            .unwrap();
+        assert_eq!(buffer.range, range);
+        assert!(buffer.samples.iter().all(|&sample| sample == 0.0));
+        ready(silence.prefetch(range)).unwrap();
+        silence.reset().unwrap();
     }
 }
