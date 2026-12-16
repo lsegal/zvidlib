@@ -1134,9 +1134,19 @@ mod tests {
             ErrorKind::WouldBlock
         );
         block_on(timeline.prepare(end)).unwrap();
-        // Frame 28: the last span leaves out frame 29 too.
-        let last = u64::try_from(spans.index().span_start(2).unwrap()).unwrap() + 8 * 1000 / 30 + 1;
-        assert_eq!(timeline.frame_for_audio_sample(end).unwrap(), FrameIndex(last));
+        // The last span's last frame: it leaves out frame 29 too.
+        let last = spans.indexed(2).unwrap();
+        let last = spans
+            .video(&last)
+            .unwrap()
+            .samples
+            .iter()
+            .map(|sample| sample.pts);
+        let last = last.max().unwrap() as u64;
+        assert_eq!(
+            timeline.frame_for_audio_sample(end).unwrap(),
+            FrameIndex(last)
+        );
     }
 
     #[test]
