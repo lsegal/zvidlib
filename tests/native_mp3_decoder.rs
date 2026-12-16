@@ -426,3 +426,195 @@ fn mp3_tracks_are_trimmed_by_an_in_stream_lame_info_frame() {
         }
     }
 }
+
+/// An MPEG-1 frame at 48 kHz whose side information and data are all zero,
+/// which decodes to silence: Layer I at 64 kbit/s (64 bytes, room for
+/// Symphonia's read of both channels' bit allocations) or Layer III at
+/// 32 kbit/s (96 bytes), mono or stereo.
+fn silent_frame(layer: u8, channels: u16) -> Vec<u8> {
+    let (layer_bits, bit_rate_and_sample_rate, size) = match layer {
+        1 => (0xff, 0x24, 64),
+        _ => (0xfb, 0x14, 96),
+    };
+    let mode = if channels == 1 { 0xc0 } else { 0x00 };
+    let mut frame = vec![0; size];
+    frame[..4].copy_from_slice(&[0xff, layer_bits, bit_rate_and_sample_rate, mode]);
+    frame
+}
+
+fn packet(start: u64, len: u64, data: Vec<u8>) -> zvidlib::EncodedAudioSample {
+    zvidlib::EncodedAudioSample {
+        decoded_range: SampleRange::new(start, start + len).unwrap(),
+        data,
+    }
+}
+
+fn decoder(sample_rate: u32, channels: u16) -> NativeMp3Decoder {
+    NativeMp3Decoder::new(sample_rate, channels, Limits::default()).unwrap()
+}
+
+fn fixture_track(name: &str) -> (zvidlib::Track, Vec<zvidlib::EncodedAudioSample>) {
+    let fixture = FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == name)
+        .unwrap();
+    let limits = Limits::default();
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let (track, _) = block_on(zvidlib::container::open_audio_track(&source, 0, &limits)).unwrap();
+    let packets = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
+    (track, packets)
+}
+
+#[test]
+fn mp3_decoders_reject_unsupported_shapes_and_limits() {
+    let error_kind = |sample_rate, channels, limits| {
+        NativeMp3Decoder::new(sample_rate, channels, limits)
+            .err()
+            .map(|error| error.kind())
+    };
+    let limits = Limits::default();
+    assert_eq!(error_kind(48_000, 0, limits), Some(ErrorKind::Unsupported));
+    assert_eq!(error_kind(48_000, 3, limits), Some(ErrorKind::Unsupported));
+    assert_eq!(error_kind(0, 2, limits), Some(ErrorKind::ResourceLimit));
+    let low_rate = Limits {
+        max_sample_rate: 44_100,
+        ..limits
+    };
+    assert_eq!(
+        error_kind(48_000, 2, low_rate),
+        Some(ErrorKind::ResourceLimit)
+    );
+    let mono_only = Limits {
+        max_audio_channels: 1,
+        ..limits
+    };
+    assert_eq!(
+        error_kind(48_000, 2, mono_only),
+        Some(ErrorKind::ResourceLimit)
+    );
+
+    let decoder = decoder(22_050, 1);
+    assert_eq!((decoder.sample_rate(), decoder.channels()), (22_050, 1));
+}
+
+#[test]
+fn mp3_decoders_for_tracks_require_an_mp3_track_with_channels() {
+    let limits = Limits::default();
+    let (track, _) = fixture_track("mp3_mono_22k.mkv");
+    let decoder = NativeMp3Decoder::for_track(&track, limits).unwrap();
+    assert_eq!((decoder.sample_rate(), decoder.channels()), (22_050, 1));
+
+    let not_mp3 = zvidlib::Track {
+        codec: Codec::Aac,
+        ..track.clone()
+    };
+    let error = NativeMp3Decoder::for_track(&not_mp3, limits).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+    let no_channels = zvidlib::Track {
+        channels: None,
+        ..track
+    };
+    let error = NativeMp3Decoder::for_track(&no_channels, limits)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+}
+
+#[test]
+fn mp3_decodes_reject_frames_that_do_not_fit_the_track() {
+    use zvidlib::AudioDecoder;
+    let cancellation = CancellationToken::new();
+    let decode_error = |decoder: &mut NativeMp3Decoder, sample| {
+        decoder
+            .decode(&sample, &cancellation)
+            .err()
+            .map(|error| error.kind())
+    };
+
+    let canceled = CancellationToken::new();
+    canceled.cancel();
+    let error = decoder(48_000, 1)
+        .decode(&packet(0, 1152, silent_frame(3, 1)), &canceled)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Canceled);
+
+    // A 48 kHz frame in a 44.1 kHz track.
+    assert_eq!(
+        decode_error(&mut decoder(44_100, 1), packet(0, 1152, silent_frame(3, 1))),
+        Some(ErrorKind::MalformedMedia)
+    );
+    // An interval longer than the frame decodes.
+    assert_eq!(
+        decode_error(&mut decoder(48_000, 1), packet(0, 1153, silent_frame(3, 1))),
+        Some(ErrorKind::MalformedMedia)
+    );
+    // A packet longer than its header's frame size.
+    let mut long = silent_frame(3, 1);
+    long.push(0);
+    assert_eq!(
+        decode_error(&mut decoder(48_000, 1), packet(0, 1152, long)),
+        Some(ErrorKind::Codec)
+    );
+
+    // A Layer I frame decodes its 384 samples; a Layer III frame after it
+    // in the same track is refused, and a reset keeps the layer.
+    let mut layers = decoder(48_000, 1);
+    let buffer = layers
+        .decode(&packet(0, 384, silent_frame(1, 1)), &cancellation)
+        .unwrap();
+    assert_eq!(buffer.samples, vec![0.0; 384]);
+    assert_eq!(
+        decode_error(&mut layers, packet(384, 1152, silent_frame(3, 1))),
+        Some(ErrorKind::Codec)
+    );
+    layers.reset().unwrap();
+    assert_eq!(
+        decode_error(&mut layers, packet(384, 1152, silent_frame(3, 1))),
+        Some(ErrorKind::Codec)
+    );
+
+    // A stereo frame after a mono one, which Symphonia refuses mid-stream.
+    let mut modes = decoder(48_000, 2);
+    modes
+        .decode(&packet(0, 1152, silent_frame(3, 1)), &cancellation)
+        .unwrap();
+    assert_eq!(
+        decode_error(&mut modes, packet(1152, 1152, silent_frame(3, 2))),
+        Some(ErrorKind::Codec)
+    );
+}
+
+/// A mono track's frames decoded by a stereo decoder land in both channels,
+/// and a stereo track's frames decoded by a mono decoder are mixed down to
+/// the mean of the two channels.
+#[test]
+fn mp3_frames_are_remapped_to_the_track_channel_count() {
+    use zvidlib::AudioDecoder;
+    let cancellation = CancellationToken::new();
+    for (name, native, mapped) in [("mp3_mono_22k.mkv", 1, 2), ("mp3_stereo_44k.mp4", 2, 1)] {
+        let (track, packets) = fixture_track(name);
+        let sample_rate = track.audio_sample_rate().unwrap();
+        let mut native_decoder = decoder(sample_rate, native);
+        let mut mapped_decoder = decoder(sample_rate, mapped);
+        let mut audible = false;
+        for packet in packets.iter().take(12) {
+            let source = native_decoder.decode(packet, &cancellation).unwrap();
+            let remapped = mapped_decoder.decode(packet, &cancellation).unwrap();
+            assert_eq!(remapped.channels, mapped, "{name}");
+            let expected: Vec<f32> = if native == 1 {
+                source.samples.iter().flat_map(|&s| [s, s]).collect()
+            } else {
+                source
+                    .samples
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0] + pair[1]) * 0.5)
+                    .collect()
+            };
+            assert_eq!(remapped.samples, expected, "{name}");
+            audible |= source.samples.iter().any(|&s| s != 0.0);
+        }
+        assert!(audible, "{name} decodes only silence in its first packets");
+    }
+}

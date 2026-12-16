@@ -15,11 +15,11 @@ use audio_support::{Fixture, Source, block_on, open};
 use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
-    AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioPacketProvider, AudioSampleReader,
-    AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport, ErrorKind, FrameIndex,
-    Limits, NativePcmDecoder, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
-    SampleRange, Track, TrackAudioPacketProvider, TrackSampleLoader, WebmMuxer,
-    native_pcm_audio_encoder_factory,
+    AudioBuffer, AudioDecoder, AudioEncoderConfig, AudioEncoderFactory, AudioPacketProvider,
+    AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, CodecProfile, CodecSupport,
+    EncodedAudioSample, ErrorKind, FrameIndex, Limits, NativePcmDecoder, PCM_PACKET_FRAMES,
+    PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat, SampleRange, Track, TrackAudioPacketProvider,
+    TrackSampleLoader, WebmMuxer, native_pcm_audio_encoder_factory,
 };
 
 macro_rules! fixture {
@@ -629,4 +629,124 @@ mod player {
             play_on_demand(name, bytes, &mut eager, &expect);
         }
     }
+}
+
+/// Sixteen-bit stereo packets of `frames` frames, with the indexed interval
+/// `decoded_frames` long.
+fn s16_stereo_packet(frames: usize, decoded_frames: u64) -> EncodedAudioSample {
+    EncodedAudioSample {
+        decoded_range: SampleRange::new(0, decoded_frames).unwrap(),
+        data: (0..frames * 4).map(|byte| byte as u8).collect(),
+    }
+}
+
+fn s16_stereo() -> PcmConfig {
+    PcmConfig::new(PcmSampleFormat::Signed, 16, true, 2, 48_000).unwrap()
+}
+
+#[test]
+fn the_decoder_rejects_canceled_mismatched_and_oversized_packets() {
+    let mut decoder = NativePcmDecoder::new(&s16_stereo(), Limits::default()).unwrap();
+    let decoded = decoder
+        .decode(&s16_stereo_packet(3, 3), &CancellationToken::new())
+        .unwrap();
+    assert_eq!(decoded.samples.len(), 6);
+    assert_eq!(decoded.samples[0], f32::from(0x0100_i16) / 32_768.0);
+    decoder.reset().unwrap();
+
+    let canceled = CancellationToken::new();
+    canceled.cancel();
+    let error = decoder
+        .decode(&s16_stereo_packet(3, 3), &canceled)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Canceled);
+
+    let error = decoder
+        .decode(&s16_stereo_packet(3, 4), &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Codec);
+
+    // Three stereo frames decode to 24 bytes of `f32`.
+    let limits = Limits {
+        max_allocation_bytes: 23,
+        ..Limits::default()
+    };
+    let mut decoder = NativePcmDecoder::new(&s16_stereo(), limits).unwrap();
+    let error = decoder
+        .decode(&s16_stereo_packet(3, 3), &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+}
+
+#[test]
+fn the_encoder_refuses_other_profiles_and_timescales() {
+    let factory = native_pcm_audio_encoder_factory();
+    let mut profile = encoder_config(48_000, 2, Vec::new());
+    profile.profile = CodecProfile::Opus;
+    assert_eq!(
+        factory.capability(&profile),
+        CodecSupport::UnsupportedProfile
+    );
+    let error = factory.create(&profile, &Limits::default()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+    let mut timescale = encoder_config(48_000, 2, Vec::new());
+    timescale.timescale = 90_000;
+    assert!(matches!(
+        factory.capability(&timescale),
+        CodecSupport::InvalidConfiguration { .. }
+    ));
+    let error = factory
+        .create(&timescale, &Limits::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let error = factory
+        .create(&encoder_config(48_000, 2, vec![20]), &Limits::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+fn buffer(sample_rate: u32, channels: u16, frames: u64) -> AudioBuffer {
+    AudioBuffer::new(
+        SampleRange::new(0, frames).unwrap(),
+        sample_rate,
+        channels,
+        vec![0.25; (frames * u64::from(channels)) as usize],
+        &Limits::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_encoder_rejects_mismatched_oversized_and_late_buffers() {
+    let factory = native_pcm_audio_encoder_factory();
+    let config = encoder_config(44_100, 2, vec![24]);
+    let mut encoder = factory.create(&config, &Limits::default()).unwrap();
+    let format = encoder.format();
+    assert_eq!((format.sample_rate, format.channels), (44_100, 2));
+
+    for mismatched in [buffer(48_000, 2, 4), buffer(44_100, 1, 4)] {
+        let error = block_on(encoder.encode(FrameIndex(0), mismatched)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    let packets = block_on(encoder.encode(FrameIndex(0), buffer(44_100, 2, 4))).unwrap();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].data.len(), 4 * 2 * 3);
+    assert_eq!(packets[0].duration, 4);
+
+    block_on(encoder.finish()).unwrap();
+    let error = block_on(encoder.encode(FrameIndex(1), buffer(44_100, 2, 4))).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+
+    // Four stereo 24-bit frames encode to 24 bytes.
+    let limits = Limits {
+        max_allocation_bytes: 23,
+        ..Limits::default()
+    };
+    let mut encoder = factory.create(&config, &limits).unwrap();
+    let error = block_on(encoder.encode(FrameIndex(0), buffer(44_100, 2, 4))).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
 }
