@@ -961,22 +961,11 @@ mod tests {
     /// An Opus packet's samples: 20 ms at 48 kHz.
     const PACKET: u64 = 960;
 
-    /// How [`webm`] lays out its tracks.
-    #[derive(Clone, Copy, Default)]
-    struct Layout {
-        /// Leaves out each group's last frame, so a span's last frame ends
-        /// before the next span starts.
-        gap_before_key_frames: bool,
-        /// Where the Opus track's first packet is, in seconds, or no Opus
-        /// track.
-        audio_from: Option<f64>,
-    }
-
     /// A WebM of `groups` groups of pictures of VP8 at 30 fps, the muxer
     /// cueing each one's key frame, and a stereo Opus track of 20 ms packets
-    /// as `layout` says. The frames and packets are not real VP8 or Opus;
+    /// from `audio_from` seconds on when it is given. The frames and packets are not real VP8 or Opus;
     /// nothing here decodes them.
-    fn webm(groups: u64, layout: Layout) -> Vec<u8> {
+    fn webm(groups: u64, audio_from: Option<f64>) -> Vec<u8> {
         let limits = Limits::default();
         let mut configs = vec![Mp4TrackConfig {
             encoder: EncoderConfig {
@@ -989,9 +978,6 @@ mod tests {
         let frames = groups * GROUP;
         let mut ordered = Vec::new();
         for frame in 0..frames {
-            if layout.gap_before_key_frames && frame % GROUP == GROUP - 1 {
-                continue;
-            }
             ordered.push((
                 frame as f64 / 30.0,
                 0,
@@ -1009,7 +995,7 @@ mod tests {
                 },
             ));
         }
-        if let Some(from) = layout.audio_from {
+        if let Some(from) = audio_from {
             let head = OpusHead::new(2, 312, 48_000).unwrap();
             configs.push(Mp4TrackConfig {
                 encoder: EncoderConfig {
@@ -1052,8 +1038,8 @@ mod tests {
         .unwrap()
     }
 
-    fn cued(groups: u64, layout: Layout) -> CuedSpans<MemorySource> {
-        match open(webm(groups, layout)) {
+    fn cued(groups: u64) -> CuedSpans<MemorySource> {
+        match open(webm(groups, None)) {
             Opened::Cued(spans) => spans,
             Opened::Whole(_) => panic!("the muxer writes Cues"),
         }
@@ -1085,21 +1071,13 @@ mod tests {
 
     #[test]
     fn an_audio_track_starting_after_the_first_span_plays_from_the_whole_index() {
-        let layout = Layout {
-            audio_from: Some(1.5),
-            ..Layout::default()
-        };
-        assert!(matches!(open(webm(3, layout)), Opened::Whole(_)));
-        let layout = Layout {
-            audio_from: Some(0.0),
-            ..Layout::default()
-        };
-        assert!(matches!(open(webm(3, layout)), Opened::Cued(_)));
+        assert!(matches!(open(webm(3, Some(1.5))), Opened::Whole(_)));
+        assert!(matches!(open(webm(3, Some(0.0))), Opened::Cued(_)));
     }
 
     #[test]
     fn a_timeline_refuses_a_sample_rate_outside_the_limits() {
-        let spans = cued(3, Layout::default());
+        let spans = cued(3);
         let limits = Limits::default();
         for rate in [0, limits.max_sample_rate + 1] {
             let error = CuedTimeline::new(spans.clone(), rate, &limits)
@@ -1112,37 +1090,33 @@ mod tests {
 
     #[test]
     fn a_sample_between_a_span_and_the_next_presents_the_next_key_frame() {
-        let spans = cued(
-            3,
-            Layout {
-                gap_before_key_frames: true,
-                ..Layout::default()
-            },
-        );
+        let spans = cued(3);
+        // A `BlockDuration` can end a span's last frame before the next
+        // span's key frame.
+        replace_span(&spans, 0, |span| {
+            let video = video_track(&spans, span);
+            let track = &mut span.tracks[video];
+            let last = *track.presentation_order.last().unwrap();
+            track.samples[last].duration = 1;
+        });
         let mut timeline = CuedTimeline::new(spans.clone(), 48_000, &Limits::default()).unwrap();
         let next = u64::try_from(spans.index().span_start(1).unwrap()).unwrap();
-        // The left-out frame 9's time, after frame 8 ends.
+        // Frame 9's time, after its block's one tick.
         let gap = 9 * 48_000 / 30 + 100;
         assert_eq!(
             timeline.frame_for_audio_sample(gap).unwrap(),
             FrameIndex(next)
         );
-        // The last span's last frame, past which nothing follows.
+        // Past the last span's last frame, which nothing follows.
         let end = 3 * GROUP * 48_000 / 30;
         assert_eq!(
-            timeline.frame_for_audio_sample(end).err().unwrap().kind(),
+            timeline.frame_for_audio_sample(end).unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
         block_on(timeline.prepare(end)).unwrap();
-        // The last span's last frame: it leaves out frame 29 too.
         let last = spans.indexed(2).unwrap();
-        let last = spans
-            .video(&last)
-            .unwrap()
-            .samples
-            .iter()
-            .map(|sample| sample.pts);
-        let last = last.max().unwrap() as u64;
+        let video = spans.video(&last).unwrap();
+        let last = video.samples[*video.presentation_order.last().unwrap()].pts as u64;
         assert_eq!(
             timeline.frame_for_audio_sample(end).unwrap(),
             FrameIndex(last)
@@ -1151,7 +1125,7 @@ mod tests {
 
     #[test]
     fn a_time_that_is_no_frame_has_no_audio_interval() {
-        let spans = cued(3, Layout::default());
+        let spans = cued(3);
         let timeline = CuedTimeline::new(spans.clone(), 48_000, &Limits::default()).unwrap();
         let first = timeline.frame_for_audio_sample(0).unwrap();
         assert_eq!(timeline.audio_interval_for_frame(first).unwrap().start, 0);
@@ -1163,7 +1137,7 @@ mod tests {
 
     #[test]
     fn a_span_without_its_video_track_is_an_internal_error() {
-        let spans = cued(3, Layout::default());
+        let spans = cued(3);
         replace_span(&spans, 0, |span| {
             let video = video_track(&spans, span);
             span.tracks.remove(video);
@@ -1217,7 +1191,7 @@ mod tests {
 
     #[test]
     fn a_video_source_reads_only_frames_of_spans_it_holds() {
-        let spans = cued(3, Layout::default());
+        let spans = cued(3);
         let (mut source, asked) = video_source(&spans);
         let cancellation = CancellationToken::default();
         let first = FrameIndex(0);
@@ -1245,7 +1219,7 @@ mod tests {
 
     #[test]
     fn a_video_source_refuses_a_span_with_a_negative_pts() {
-        let spans = cued(3, Layout::default());
+        let spans = cued(3);
         replace_span(&spans, 0, |span| {
             let video = video_track(&spans, span);
             span.tracks[video].samples[0].pts = -1;
@@ -1267,13 +1241,7 @@ mod tests {
 
     #[test]
     fn an_audio_window_needs_a_packet_in_the_first_span() {
-        let bytes = webm(
-            3,
-            Layout {
-                audio_from: Some(0.0),
-                ..Layout::default()
-            },
-        );
+        let bytes = webm(3, Some(0.0));
         let Opened::Cued(spans) = open(bytes.clone()) else {
             panic!("the muxer writes Cues");
         };
@@ -1292,13 +1260,7 @@ mod tests {
 
     #[test]
     fn an_audio_window_refuses_a_span_that_lost_its_track() {
-        let bytes = webm(
-            3,
-            Layout {
-                audio_from: Some(0.0),
-                ..Layout::default()
-            },
-        );
+        let bytes = webm(3, Some(0.0));
         let Opened::Cued(spans) = open(bytes.clone()) else {
             panic!("the muxer writes Cues");
         };
