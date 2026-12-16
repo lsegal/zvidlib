@@ -427,17 +427,18 @@ fn mp3_tracks_are_trimmed_by_an_in_stream_lame_info_frame() {
     }
 }
 
-/// An MPEG-1 frame at 48 kHz and 32 kbit/s whose side information and data
-/// are all zero, which decodes to silence: Layer I (32 bytes) or Layer III
-/// (96 bytes), mono or stereo.
+/// An MPEG-1 frame at 48 kHz whose side information and data are all zero,
+/// which decodes to silence: Layer I at 64 kbit/s (64 bytes, room for
+/// Symphonia's read of both channels' bit allocations) or Layer III at
+/// 32 kbit/s (96 bytes), mono or stereo.
 fn silent_frame(layer: u8, channels: u16) -> Vec<u8> {
-    let (layer_bits, size) = match layer {
-        1 => (0xff, 32),
-        _ => (0xfb, 96),
+    let (layer_bits, bit_rate_and_sample_rate, size) = match layer {
+        1 => (0xff, 0x24, 64),
+        _ => (0xfb, 0x14, 96),
     };
     let mode = if channels == 1 { 0xc0 } else { 0x00 };
     let mut frame = vec![0; size];
-    frame[..4].copy_from_slice(&[0xff, layer_bits, 0x14, mode]);
+    frame[..4].copy_from_slice(&[0xff, layer_bits, bit_rate_and_sample_rate, mode]);
     frame
 }
 
@@ -453,7 +454,10 @@ fn decoder(sample_rate: u32, channels: u16) -> NativeMp3Decoder {
 }
 
 fn fixture_track(name: &str) -> (zvidlib::Track, Vec<zvidlib::EncodedAudioSample>) {
-    let fixture = FIXTURES.iter().find(|fixture| fixture.name == name).unwrap();
+    let fixture = FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == name)
+        .unwrap();
     let limits = Limits::default();
     let source = MemorySource::new(fixture.bytes.to_vec());
     let (track, _) = block_on(zvidlib::container::open_audio_track(&source, 0, &limits)).unwrap();
@@ -476,12 +480,18 @@ fn mp3_decoders_reject_unsupported_shapes_and_limits() {
         max_sample_rate: 44_100,
         ..limits
     };
-    assert_eq!(error_kind(48_000, 2, low_rate), Some(ErrorKind::ResourceLimit));
+    assert_eq!(
+        error_kind(48_000, 2, low_rate),
+        Some(ErrorKind::ResourceLimit)
+    );
     let mono_only = Limits {
         max_audio_channels: 1,
         ..limits
     };
-    assert_eq!(error_kind(48_000, 2, mono_only), Some(ErrorKind::ResourceLimit));
+    assert_eq!(
+        error_kind(48_000, 2, mono_only),
+        Some(ErrorKind::ResourceLimit)
+    );
 
     let decoder = decoder(22_050, 1);
     assert_eq!((decoder.sample_rate(), decoder.channels()), (22_050, 1));
