@@ -552,58 +552,39 @@ mod tests {
         }
     }
 
+    /// `IMFTransform` methods the fake does not model, each failing with
+    /// `E_NOTIMPL`. A macro keeps them to one line of the file.
+    macro_rules! not_implemented {
+        ($($name:ident($($argument:ty),*) -> $output:ty;)*) => {$(
+            fn $name(&self, $(_: $argument),*) -> windows::core::Result<$output> { Err(E_NOTIMPL.into()) }
+        )*};
+    }
+
     impl IMFTransform_Impl for FakeTransform_Impl {
-        fn GetStreamLimits(
-            &self,
-            _: *mut u32,
-            _: *mut u32,
-            _: *mut u32,
-            _: *mut u32,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetStreamIDs(
-            &self,
-            _: u32,
-            _: *mut u32,
-            _: u32,
-            _: *mut u32,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStreamInfo(
-            &self,
-            _: u32,
-            _: *mut MFT_INPUT_STREAM_INFO,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
+        // The calls the decoder never makes.
+        not_implemented! {
+            GetStreamLimits(*mut u32, *mut u32, *mut u32, *mut u32) -> ();
+            GetStreamCount(*mut u32, *mut u32) -> ();
+            GetStreamIDs(u32, *mut u32, u32, *mut u32) -> ();
+            GetInputStreamInfo(u32, *mut MFT_INPUT_STREAM_INFO) -> ();
+            GetAttributes() -> IMFAttributes;
+            GetInputStreamAttributes(u32) -> IMFAttributes;
+            GetOutputStreamAttributes(u32) -> IMFAttributes;
+            DeleteInputStream(u32) -> ();
+            AddInputStreams(u32, *const u32) -> ();
+            GetInputAvailableType(u32, u32) -> IMFMediaType;
+            GetInputCurrentType(u32) -> IMFMediaType;
+            GetOutputCurrentType(u32) -> IMFMediaType;
+            GetInputStatus(u32) -> u32;
+            GetOutputStatus() -> u32;
+            SetOutputBounds(i64, i64) -> ();
+            ProcessEvent(u32, Ref<IMFMediaEvent>) -> ();
         }
         fn GetOutputStreamInfo(&self, _: u32) -> windows::core::Result<MFT_OUTPUT_STREAM_INFO> {
             if self.behavior.no_output_stream {
                 return Err(E_FAIL.into());
             }
             Ok(MFT_OUTPUT_STREAM_INFO::default())
-        }
-        fn GetAttributes(&self) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn DeleteInputStream(&self, _: u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn AddInputStreams(&self, _: u32, _: *const u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputAvailableType(&self, _: u32, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
         }
         fn GetOutputAvailableType(
             &self,
@@ -644,24 +625,6 @@ mod tests {
             self.output
                 .set(format_of(subtype, bits).map(|format| (format, channels as usize)));
             Ok(())
-        }
-        fn GetInputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStatus(&self, _: u32) -> windows::core::Result<u32> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputStatus(&self) -> windows::core::Result<u32> {
-            Err(E_NOTIMPL.into())
-        }
-        fn SetOutputBounds(&self, _: i64, _: i64) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn ProcessEvent(&self, _: u32, _: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
         }
         fn ProcessMessage(&self, message: MFT_MESSAGE_TYPE, _: usize) -> windows::core::Result<()> {
             match message {
@@ -801,10 +764,10 @@ mod tests {
     }
 
     fn error_of(behavior: Behavior) -> Error {
-        match fake_decoder(behavior).0 {
-            Ok(_) => panic!("the fake MFT should be refused"),
-            Err(error) => error,
-        }
+        fake_decoder(behavior)
+            .0
+            .err()
+            .expect("the fake MFT should be refused")
     }
 
     /// Decodes units starting with each of `bytes` and checks each comes back
@@ -866,6 +829,15 @@ mod tests {
         assert_eq!(decoder.mft.output_format, PcmFormat::Int32);
         assert_eq!(decoder.mft.output_size, MIN_OUTPUT_BYTES);
         assert_decodes(&mut decoder, &[16, 96]);
+
+        let (decoder, _) = fake_decoder(Behavior {
+            offered: vec![pcm(MFAudioFormat_PCM, 16), pcm(MFAudioFormat_PCM, 24)],
+            accepted: vec![(MFAudioFormat_PCM, 24)],
+            ..Behavior::default()
+        });
+        let mut decoder = decoder.expect("a decoder");
+        assert_eq!(decoder.mft.output_format, PcmFormat::Int24);
+        assert_decodes(&mut decoder, &[16, 112]);
 
         let (decoder, _) = fake_decoder(Behavior {
             offered: vec![
@@ -1013,10 +985,8 @@ mod tests {
     fn a_missing_decoder_is_unsupported() {
         ensure_media_foundation().expect("Media Foundation");
         let nothing = GUID::from_u128(0x5a76_6964_6c69_6227_7320_6e6f_6e65_0000);
-        let error = match find_transform(nothing, "test", &nothing) {
-            Ok(_) => panic!("no MFT decodes {nothing:?}"),
-            Err(error) => error,
-        };
+        let error = find_transform(nothing, "test", &nothing)
+            .expect_err("no MFT decodes the made-up subtype");
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(
             error
@@ -1029,9 +999,13 @@ mod tests {
     #[test]
     fn the_system_decoder_is_created_or_unsupported() {
         for enhanced in [false, true] {
-            if let Err(error) = Decoder::new(enhanced, RATE, CHANNELS) {
-                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-            }
+            let error = Decoder::new(enhanced, RATE, CHANNELS).err();
+            assert!(
+                error
+                    .as_ref()
+                    .is_none_or(|error| error.kind() == ErrorKind::Unsupported),
+                "{error:?}"
+            );
         }
     }
 
