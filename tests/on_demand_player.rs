@@ -543,10 +543,16 @@ fn plays_seeks_and_switches_the_audio_of_a_webm() {
     assert_eq!(presentation.time, at(45));
     assert_gray(&presentation.frame.unwrap(), 45);
 
+    // The cued video's span holds the samples the seek read.
+    assert!(player.video_resident_bytes() > 0);
+    assert!(player.video_resident_bytes() <= OnDemandOptions::default().video_budget_bytes);
+
     player.select_audio_track(1).unwrap();
     assert_eq!(player.audio_track(), Some(1));
     assert_eq!(player.current_time(), at(45));
     player.present().unwrap();
+    // Selecting the track that plays already opens nothing.
+    player.select_audio_track(1).unwrap();
     let opened = opened.lock().unwrap();
     assert_eq!(opened.len(), 2);
     let scheduled = &opened[1].lock().unwrap().scheduled;
@@ -783,4 +789,112 @@ fn plays_and_seeks_the_bundled_sample_within_its_byte_budgets() {
     }
     let scheduled = opened.lock().unwrap()[0].lock().unwrap().scheduled.len();
     assert!(scheduled > 0);
+}
+
+/// `OnDemandPlayer::open` reads a file at a path and plays its audio on the
+/// default audio device, which a CI host may not have; an input with no audio
+/// opens no device and plays on its own clock.
+#[test]
+fn opens_a_path_on_the_default_audio_output() {
+    let path = |name: &str| {
+        std::env::temp_dir().join(format!(
+            "zvidlib-on-demand-open-{name}-{}.mp4",
+            std::process::id()
+        ))
+    };
+    let error = OnDemandPlayer::open(path("missing"), OnDemandOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Io);
+
+    let options = OnDemandOptions {
+        max_cached_frames: 4,
+        ..OnDemandOptions::default()
+    };
+    let video_only = path("video");
+    std::fs::write(&video_only, movie(0)).unwrap();
+    let mut player = OnDemandPlayer::open(&video_only, options).unwrap();
+    assert_eq!(player.options(), options);
+    assert_eq!(
+        player.dimensions(),
+        VideoDimensions::new(32, 18, &Limits::default()).unwrap()
+    );
+    assert_eq!(player.frame_count(), Some(FRAMES));
+    assert_eq!(player.audio_track(), None);
+    assert_gray(&player.current_frame().unwrap(), 0);
+    drop(player);
+    std::fs::remove_file(&video_only).unwrap();
+
+    let with_audio = path("audio");
+    std::fs::write(&with_audio, movie(1)).unwrap();
+    match OnDemandPlayer::open(&with_audio, options) {
+        Ok(player) => {
+            assert_eq!(player.audio_track(), Some(0));
+            assert_eq!(player.sample_rate(), Some(48_000));
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::Unsupported),
+    }
+    std::fs::remove_file(&with_audio).unwrap();
+}
+
+/// An input with no video track is refused when it opens.
+#[test]
+fn refuses_an_input_without_a_video_track() {
+    let (config, packets, gapless) = audio_track(Codec::Opus, 48_000, 440.0);
+    let mut muxer = block_on(Mp4Muxer::new(MemorySink::new(), vec![config], 100_000)).unwrap();
+    for packet in packets {
+        block_on(muxer.write_sample(0, packet)).unwrap();
+    }
+    muxer.set_audio_gapless(0, gapless).unwrap();
+    let bytes = block_on(muxer.finish()).unwrap().into_inner();
+    let clock = Clock::default();
+    let (opener, opened) = outputs(&clock);
+    let error =
+        OnDemandPlayer::with_output(MemorySource::new(bytes), OnDemandOptions::default(), opener)
+            .err()
+            .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(opened.lock().unwrap().is_empty());
+}
+
+/// A video-only input holds no audio, and its clock seeks and pauses like an
+/// audio output's.
+#[test]
+fn a_video_only_input_seeks_and_pauses_on_its_own_clock() {
+    let clock = Clock::default();
+    let (opener, _) = outputs(&clock);
+    let mut player = OnDemandPlayer::with_output(
+        MemorySource::new(movie(0)),
+        OnDemandOptions::default(),
+        opener,
+    )
+    .unwrap();
+    player.play().unwrap();
+    player.seek(at(20)).unwrap();
+    assert!(player.is_playing());
+    let presentation = player.present().unwrap();
+    assert!(presentation.time >= at(20));
+    assert_eq!(player.audio_resident_bytes(), 0);
+    player.pause().unwrap();
+    assert!(!player.is_playing());
+    let paused_at = player.current_time();
+    assert!(paused_at >= at(20));
+    assert_eq!(player.current_time(), paused_at);
+}
+
+/// An async caller can load what the next call reads ahead of it, so that
+/// the call reads nothing more.
+#[test]
+fn prefetches_what_the_next_call_reads() {
+    let clock = Clock::default();
+    let (opener, _) = outputs(&clock);
+    let source = SuspendingSource::new(movie(1));
+    let mut player =
+        OnDemandPlayer::with_output(source.clone(), OnDemandOptions::default(), opener).unwrap();
+    player.seek(at(30)).unwrap();
+    block_on(player.prefetch()).unwrap();
+    assert!(player.video_resident_bytes() > 0);
+    let reads = source.reads();
+    assert_gray(&player.current_frame().unwrap(), 30);
+    assert_eq!(source.reads(), reads);
 }
