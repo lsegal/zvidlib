@@ -334,7 +334,10 @@ mod tests {
             .decode(&unit(2, FRAMES), &cancellation)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Codec);
-        assert!(error.to_string().contains("corrupt access unit 2"), "{error}");
+        assert!(
+            error.to_string().contains("corrupt access unit 2"),
+            "{error}"
+        );
 
         // In the trailing path the failing unit is the previous one, replayed
         // for its overlap before the current unit.
@@ -347,7 +350,10 @@ mod tests {
         let error = trailing
             .decode(&unit(2, FRAMES), &cancellation)
             .unwrap_err();
-        assert!(error.to_string().contains("corrupt access unit 1"), "{error}");
+        assert!(
+            error.to_string().contains("corrupt access unit 1"),
+            "{error}"
+        );
         assert_eq!(
             trailing.backend.calls.last(),
             Some(&Call::Decode(1, 0)),
