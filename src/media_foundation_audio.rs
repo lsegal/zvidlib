@@ -55,11 +55,35 @@ fn access_unit_length(length: usize, codec: &str) -> Result<u32> {
     })
 }
 
+/// The one call [`drain_output`] makes on a transform: `IMFTransform`'s
+/// `ProcessOutput` for a single output stream, which the tests stand in for.
+pub(crate) trait OutputTransform {
+    /// Offers `buffers` to the transform to fill.
+    ///
+    /// # Safety
+    ///
+    /// Each buffer's sample must be one the transform may write to or replace.
+    unsafe fn process_output(
+        &self,
+        buffers: &mut [MFT_OUTPUT_DATA_BUFFER],
+    ) -> windows::core::Result<()>;
+}
+
+impl OutputTransform for IMFTransform {
+    unsafe fn process_output(
+        &self,
+        buffers: &mut [MFT_OUTPUT_DATA_BUFFER],
+    ) -> windows::core::Result<()> {
+        let mut status = 0;
+        unsafe { self.ProcessOutput(0, buffers, &mut status) }
+    }
+}
+
 /// Hands every PCM buffer `transform` has ready to `append`, offering it
 /// output buffers of `output_size` bytes, and stops when it asks for more
 /// input. `decoder` names the transform and `codec` its input in errors.
 pub(crate) fn drain_output(
-    transform: &IMFTransform,
+    transform: &impl OutputTransform,
     output_size: u32,
     decoder: &str,
     codec: &str,
@@ -79,8 +103,7 @@ pub(crate) fn drain_output(
                 dwStatus: 0,
                 pEvents: ManuallyDrop::new(None),
             }];
-            let mut status = 0;
-            let result = transform.ProcessOutput(0, &mut buffers, &mut status);
+            let result = transform.process_output(&mut buffers);
             let sample = ManuallyDrop::take(&mut buffers[0].pSample);
             drop(ManuallyDrop::take(&mut buffers[0].pEvents));
             match result {
@@ -147,15 +170,11 @@ fn sample_error<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
 
-    use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
-    use windows::Win32::Media::MediaFoundation::{
-        IMFAttributes, IMFMediaEvent, IMFMediaType, IMFTransform_Impl, MFT_INPUT_STREAM_INFO,
-        MFT_MESSAGE_TYPE, MFT_OUTPUT_STREAM_INFO,
-    };
-    use windows::core::{HRESULT, Ref, implement};
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::core::HRESULT;
 
     use super::*;
     use crate::aac_encoder::windows_mf::ensure_media_foundation;
@@ -172,39 +191,17 @@ mod tests {
 
     /// A transform that plays back a script of `ProcessOutput` results, then
     /// asks for more input.
-    #[implement(IMFTransform)]
     struct FakeTransform {
-        outputs: Mutex<VecDeque<Output>>,
+        outputs: RefCell<VecDeque<Output>>,
     }
 
-    fn transform(outputs: impl IntoIterator<Item = Output>) -> IMFTransform {
-        ensure_media_foundation().unwrap();
-        FakeTransform {
-            outputs: Mutex::new(outputs.into_iter().collect()),
-        }
-        .into()
-    }
-
-    fn drain(transform: &IMFTransform, decoder: &str, codec: &str) -> Result<Vec<u8>> {
-        let mut pcm = Vec::new();
-        drain_output(transform, 64, decoder, codec, |bytes| {
-            pcm.extend_from_slice(bytes);
-        })?;
-        Ok(pcm)
-    }
-
-    #[allow(non_snake_case)]
-    impl IMFTransform_Impl for FakeTransform_Impl {
-        fn ProcessOutput(
+    impl OutputTransform for FakeTransform {
+        unsafe fn process_output(
             &self,
-            _flags: u32,
-            _count: u32,
-            samples: *mut MFT_OUTPUT_DATA_BUFFER,
-            _status: *mut u32,
+            buffers: &mut [MFT_OUTPUT_DATA_BUFFER],
         ) -> windows::core::Result<()> {
-            let next = self.outputs.lock().unwrap().pop_front();
-            let output = unsafe { &mut *samples };
-            match next {
+            let output = &mut buffers[0];
+            match self.outputs.borrow_mut().pop_front() {
                 None => Err(MF_E_TRANSFORM_NEED_MORE_INPUT.into()),
                 Some(Output::Fail(code)) => Err(code.into()),
                 Some(Output::NoSample) => {
@@ -222,89 +219,21 @@ mod tests {
                 },
             }
         }
+    }
 
-        fn GetStreamLimits(
-            &self,
-            _: *mut u32,
-            _: *mut u32,
-            _: *mut u32,
-            _: *mut u32,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
+    fn transform(outputs: impl IntoIterator<Item = Output>) -> FakeTransform {
+        ensure_media_foundation().unwrap();
+        FakeTransform {
+            outputs: RefCell::new(outputs.into_iter().collect()),
         }
-        fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetStreamIDs(
-            &self,
-            _: u32,
-            _: *mut u32,
-            _: u32,
-            _: *mut u32,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStreamInfo(
-            &self,
-            _: u32,
-            _: *mut MFT_INPUT_STREAM_INFO,
-        ) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputStreamInfo(&self, _: u32) -> windows::core::Result<MFT_OUTPUT_STREAM_INFO> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetAttributes(&self) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
-            Err(E_NOTIMPL.into())
-        }
-        fn DeleteInputStream(&self, _: u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn AddInputStreams(&self, _: u32, _: *const u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputAvailableType(&self, _: u32, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputAvailableType(&self, _: u32, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn SetInputType(&self, _: u32, _: Ref<IMFMediaType>, _: u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn SetOutputType(&self, _: u32, _: Ref<IMFMediaType>, _: u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetInputStatus(&self, _: u32) -> windows::core::Result<u32> {
-            Err(E_NOTIMPL.into())
-        }
-        fn GetOutputStatus(&self) -> windows::core::Result<u32> {
-            Err(E_NOTIMPL.into())
-        }
-        fn SetOutputBounds(&self, _: i64, _: i64) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn ProcessEvent(&self, _: u32, _: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn ProcessMessage(&self, _: MFT_MESSAGE_TYPE, _: usize) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
-        fn ProcessInput(&self, _: u32, _: Ref<IMFSample>, _: u32) -> windows::core::Result<()> {
-            Err(E_NOTIMPL.into())
-        }
+    }
+
+    fn drain(transform: &FakeTransform, decoder: &str, codec: &str) -> Result<Vec<u8>> {
+        let mut pcm = Vec::new();
+        drain_output(transform, 64, decoder, codec, |bytes| {
+            pcm.extend_from_slice(bytes);
+        })?;
+        Ok(pcm)
     }
 
     #[test]
