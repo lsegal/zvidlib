@@ -166,12 +166,16 @@ impl<I: ByteSource> CuedSpans<I> {
 
 /// A presented frame's identity: its presentation time in track ticks.
 fn frame_identity(pts: i64) -> Result<FrameIndex> {
-    u64::try_from(pts).map(FrameIndex).map_err(|_| {
-        Error::new(
-            ErrorKind::MalformedMedia,
-            "negative video PTS is unsupported for indexed playback",
-        )
-    })
+    u64::try_from(pts)
+        .map(FrameIndex)
+        .map_err(|_| negative_pts())
+}
+
+fn negative_pts() -> Error {
+    Error::new(
+        ErrorKind::MalformedMedia,
+        "negative video PTS is unsupported for indexed playback",
+    )
 }
 
 /// Each presented frame of a span's video track, in presentation order: its
@@ -185,19 +189,11 @@ fn frame_intervals(
     video.presentation_order.iter().map(move |&index| {
         let sample = &video.samples[index];
         let pts = frame_identity(sample.pts)?.0;
-        let end = pts.checked_add(u64::from(sample.duration)).ok_or_else(|| {
-            Error::new(
-                ErrorKind::ResourceLimit,
-                "video presentation timing overflow",
-            )
-        })?;
-        Ok((
-            FrameIndex(pts),
-            SampleRange::new(
-                scale_to_audio_samples(pts, video.timescale, sample_rate)?,
-                scale_to_audio_samples(end, video.timescale, sample_rate)?,
-            )?,
-        ))
+        // A PTS that fits an `i64` leaves room for any `u32` duration.
+        let end = pts + u64::from(sample.duration);
+        let start = scale_to_audio_samples(pts, video.timescale, sample_rate)?;
+        let end = scale_to_audio_samples(end, video.timescale, sample_rate)?;
+        Ok((FrameIndex(pts), SampleRange::new(start, end)?))
     })
 }
 
@@ -226,20 +222,15 @@ impl<I: ByteSource> CuedTimeline<I> {
             ));
         }
         let index = spans.index();
-        let starts = (1..index.span_count())
-            .map(|span| {
-                let ticks = index
-                    .span_start(span)
-                    .and_then(|ticks| u64::try_from(ticks).ok())
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::MalformedMedia,
-                            "negative video PTS is unsupported for indexed playback",
-                        )
-                    })?;
-                scale_to_audio_samples(ticks, index.timescale(), sample_rate)
-            })
-            .collect::<Result<_>>()?;
+        let mut starts = Vec::with_capacity(index.span_count() - 1);
+        for span in 1..index.span_count() {
+            let ticks = index
+                .span_start(span)
+                .and_then(|ticks| u64::try_from(ticks).ok());
+            let ticks = ticks.ok_or_else(negative_pts)?;
+            let start = scale_to_audio_samples(ticks, index.timescale(), sample_rate)?;
+            starts.push(start);
+        }
         Ok(Self {
             spans,
             sample_rate,
@@ -938,5 +929,380 @@ impl<D: AudioDecoder, I: ByteSource, S: ByteSource + Clone> PrefetchAudioSource
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::io::{MemorySink, MemorySource};
+    use crate::media::VideoDimensions;
+    use crate::mp4::{Mp4TrackConfig, Mp4TrackFormat};
+    use crate::{EncodedSample, EncoderConfig, OpusHead, SampleDependency, WebmMuxer};
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    /// Video frames a group of pictures holds, each opening on a cued key
+    /// frame.
+    const GROUP: u64 = 10;
+    /// An Opus packet's samples: 20 ms at 48 kHz.
+    const PACKET: u64 = 960;
+
+    /// How [`webm`] lays out its tracks.
+    #[derive(Clone, Copy, Default)]
+    struct Layout {
+        /// Leaves out each group's last frame, so a span's last frame ends
+        /// before the next span starts.
+        gap_before_key_frames: bool,
+        /// Where the Opus track's first packet is, in seconds, or no Opus
+        /// track.
+        audio_from: Option<f64>,
+    }
+
+    /// A WebM of `groups` groups of pictures of VP8 at 30 fps, the muxer
+    /// cueing each one's key frame, and a stereo Opus track of 20 ms packets
+    /// as `layout` says. The frames and packets are not real VP8 or Opus;
+    /// nothing here decodes them.
+    fn webm(groups: u64, layout: Layout) -> Vec<u8> {
+        let limits = Limits::default();
+        let mut configs = vec![Mp4TrackConfig {
+            encoder: EncoderConfig {
+                codec: Codec::Vp8,
+                timescale: 30,
+                decoder_config: Vec::new(),
+            },
+            format: Mp4TrackFormat::Video(VideoDimensions::new(64, 48, &limits).unwrap()),
+        }];
+        let frames = groups * GROUP;
+        let mut ordered = Vec::new();
+        for frame in 0..frames {
+            if layout.gap_before_key_frames && frame % GROUP == GROUP - 1 {
+                continue;
+            }
+            ordered.push((
+                frame as f64 / 30.0,
+                0,
+                EncodedSample {
+                    data: vec![0x10, frame as u8, 7, 7],
+                    dts: frame as i64,
+                    pts: frame as i64,
+                    duration: 1,
+                    is_sync: frame % GROUP == 0,
+                    dependency: if frame % GROUP == 0 {
+                        SampleDependency::INDEPENDENT
+                    } else {
+                        SampleDependency::DEPENDENT
+                    },
+                },
+            ));
+        }
+        if let Some(from) = layout.audio_from {
+            let head = OpusHead::new(2, 312, 48_000).unwrap();
+            configs.push(Mp4TrackConfig {
+                encoder: EncoderConfig {
+                    codec: Codec::Opus,
+                    timescale: 48_000,
+                    decoder_config: head.to_dops(),
+                },
+                format: Mp4TrackFormat::Audio { channels: 2 },
+            });
+            let first = (from * 48_000.0) as u64 / PACKET;
+            for packet in first..frames * 48_000 / 30 / PACKET {
+                let start = (packet * PACKET) as i64;
+                ordered.push((
+                    start as f64 / 48_000.0,
+                    1,
+                    EncodedSample {
+                        data: vec![0xFC, packet as u8, 1, 2, 3],
+                        dts: start,
+                        pts: start,
+                        duration: PACKET as u32,
+                        is_sync: true,
+                        dependency: SampleDependency::INDEPENDENT,
+                    },
+                ));
+            }
+        }
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut muxer = block_on(WebmMuxer::new(MemorySink::new(), configs, 1_000_000)).unwrap();
+        for (_, track, sample) in ordered {
+            block_on(muxer.write_sample(track, sample)).unwrap();
+        }
+        block_on(muxer.finish()).unwrap().into_inner()
+    }
+
+    fn open(bytes: Vec<u8>) -> Opened<MemorySource> {
+        block_on(CuedSpans::open(
+            MemorySource::new(bytes),
+            &Limits::default(),
+        ))
+        .unwrap()
+    }
+
+    fn cued(groups: u64, layout: Layout) -> CuedSpans<MemorySource> {
+        match open(webm(groups, layout)) {
+            Opened::Cued(spans) => spans,
+            Opened::Whole(_) => panic!("the muxer writes Cues"),
+        }
+    }
+
+    /// `spans` with `span` indexed, then replaced by what `change` makes of
+    /// it.
+    fn replace_span(
+        spans: &CuedSpans<MemorySource>,
+        span: usize,
+        change: impl FnOnce(&mut WebmCueSpan),
+    ) {
+        let mut indexed = (*block_on(spans.span(span)).unwrap()).clone();
+        change(&mut indexed);
+        spans.spans.borrow_mut().insert(span, Rc::new(indexed));
+    }
+
+    fn video_track(spans: &CuedSpans<MemorySource>, span: &mut WebmCueSpan) -> usize {
+        let id = spans.index().video_track;
+        span.tracks.iter().position(|track| track.id == id).unwrap()
+    }
+
+    #[test]
+    fn frame_identity_refuses_a_negative_pts() {
+        assert_eq!(frame_identity(7).unwrap(), FrameIndex(7));
+        let error = frame_identity(-1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn an_audio_track_starting_after_the_first_span_plays_from_the_whole_index() {
+        let layout = Layout {
+            audio_from: Some(1.5),
+            ..Layout::default()
+        };
+        assert!(matches!(open(webm(3, layout)), Opened::Whole(_)));
+        let layout = Layout {
+            audio_from: Some(0.0),
+            ..Layout::default()
+        };
+        assert!(matches!(open(webm(3, layout)), Opened::Cued(_)));
+    }
+
+    #[test]
+    fn a_timeline_refuses_a_sample_rate_outside_the_limits() {
+        let spans = cued(3, Layout::default());
+        let limits = Limits::default();
+        for rate in [0, limits.max_sample_rate + 1] {
+            let error = CuedTimeline::new(spans.clone(), rate, &limits)
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        }
+        assert!(CuedTimeline::new(spans, 48_000, &limits).is_ok());
+    }
+
+    #[test]
+    fn a_sample_between_a_span_and_the_next_presents_the_next_key_frame() {
+        let spans = cued(
+            3,
+            Layout {
+                gap_before_key_frames: true,
+                ..Layout::default()
+            },
+        );
+        let mut timeline = CuedTimeline::new(spans.clone(), 48_000, &Limits::default()).unwrap();
+        let next = u64::try_from(spans.index().span_start(1).unwrap()).unwrap();
+        // The left-out frame 9's time, after frame 8 ends.
+        let gap = 9 * 48_000 / 30 + 100;
+        assert_eq!(
+            timeline.frame_for_audio_sample(gap).unwrap(),
+            FrameIndex(next)
+        );
+        // The last span's last frame, past which nothing follows.
+        let end = 3 * GROUP * 48_000 / 30;
+        assert_eq!(
+            timeline.frame_for_audio_sample(end).err().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
+        block_on(timeline.prepare(end)).unwrap();
+        // Frame 28: the last span leaves out frame 29 too.
+        let last = u64::try_from(spans.index().span_start(2).unwrap()).unwrap() + 8 * 1000 / 30 + 1;
+        assert_eq!(timeline.frame_for_audio_sample(end).unwrap(), FrameIndex(last));
+    }
+
+    #[test]
+    fn a_time_that_is_no_frame_has_no_audio_interval() {
+        let spans = cued(3, Layout::default());
+        let timeline = CuedTimeline::new(spans.clone(), 48_000, &Limits::default()).unwrap();
+        let first = timeline.frame_for_audio_sample(0).unwrap();
+        assert_eq!(timeline.audio_interval_for_frame(first).unwrap().start, 0);
+        let error = timeline
+            .audio_interval_for_frame(FrameIndex(first.0 + 1))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_span_without_its_video_track_is_an_internal_error() {
+        let spans = cued(3, Layout::default());
+        replace_span(&spans, 0, |span| {
+            let video = video_track(&spans, span);
+            span.tracks.remove(video);
+        });
+        let timeline = CuedTimeline::new(spans, 48_000, &Limits::default()).unwrap();
+        let error = timeline.frame_for_audio_sample(0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+
+    /// A span's video source that records the local frames asked of it.
+    struct FakeVideo {
+        asked: Rc<RefCell<Vec<FrameIndex>>>,
+    }
+
+    impl PlaybackVideoSource for FakeVideo {
+        fn get_exact(&mut self, frame: FrameIndex, _: &CancellationToken) -> Result<VideoFrame> {
+            self.asked.borrow_mut().push(frame);
+            Err(Error::new(ErrorKind::Unsupported, "a fake decodes nothing"))
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PrefetchVideoSource for FakeVideo {
+        fn prefetch(&mut self, _: FrameIndex) -> IoFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn video_source(
+        spans: &CuedSpans<MemorySource>,
+    ) -> (
+        CuedVideoSource<MemorySource, FakeVideo>,
+        Rc<RefCell<Vec<FrameIndex>>>,
+    ) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let shared = Rc::clone(&asked);
+        let source = CuedVideoSource::new(
+            spans.clone(),
+            64 * 1024,
+            Box::new(move |_, _, _| {
+                Ok(FakeVideo {
+                    asked: Rc::clone(&shared),
+                })
+            }),
+        );
+        (source, asked)
+    }
+
+    #[test]
+    fn a_video_source_reads_only_frames_of_spans_it_holds() {
+        let spans = cued(3, Layout::default());
+        let (mut source, asked) = video_source(&spans);
+        let cancellation = CancellationToken::default();
+        let first = FrameIndex(0);
+        assert_eq!(
+            source.get_exact(first, &cancellation).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        block_on(source.prefetch(first)).unwrap();
+        assert_eq!(source.resident_bytes(), 0);
+        assert_eq!(
+            source.get_exact(first, &cancellation).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(*asked.borrow(), [FrameIndex(0)]);
+        // A time in the span that is no frame's.
+        assert_eq!(
+            source
+                .get_exact(FrameIndex(1), &cancellation)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_video_source_refuses_a_span_with_a_negative_pts() {
+        let spans = cued(3, Layout::default());
+        replace_span(&spans, 0, |span| {
+            let video = video_track(&spans, span);
+            span.tracks[video].samples[0].pts = -1;
+        });
+        let (mut source, _) = video_source(&spans);
+        let error = block_on(source.prefetch(FrameIndex(0))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    fn audio_track(spans: &CuedSpans<MemorySource>) -> Track {
+        spans
+            .index()
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn an_audio_window_needs_a_packet_in_the_first_span() {
+        let bytes = webm(
+            3,
+            Layout {
+                audio_from: Some(0.0),
+                ..Layout::default()
+            },
+        );
+        let Opened::Cued(spans) = open(bytes.clone()) else {
+            panic!("the muxer writes Cues");
+        };
+        let mut track = audio_track(&spans);
+        track.id = 99;
+        let error = block_on(AudioWindow::open(
+            spans,
+            &track,
+            MemorySource::new(bytes),
+            64 * 1024,
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn an_audio_window_refuses_a_span_that_lost_its_track() {
+        let bytes = webm(
+            3,
+            Layout {
+                audio_from: Some(0.0),
+                ..Layout::default()
+            },
+        );
+        let Opened::Cued(spans) = open(bytes.clone()) else {
+            panic!("the muxer writes Cues");
+        };
+        let track = audio_track(&spans);
+        let (mut window, _, _) = block_on(AudioWindow::open(
+            spans,
+            &track,
+            MemorySource::new(bytes),
+            64 * 1024,
+        ))
+        .unwrap();
+        block_on(window.span_packets(1)).unwrap();
+        window.track.id = 99;
+        let error = block_on(window.span_packets(1)).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Internal);
     }
 }
