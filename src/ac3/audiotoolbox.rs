@@ -549,8 +549,7 @@ mod tests {
                     buffer.data_byte_size as usize / 4,
                 )
             };
-            for frame in samples[..count as usize * self.channels].chunks_exact_mut(self.channels)
-            {
+            for frame in samples[..count as usize * self.channels].chunks_exact_mut(self.channels) {
                 for (channel, sample) in frame.iter_mut().enumerate() {
                     *sample = channel as f32;
                 }
@@ -640,7 +639,10 @@ mod tests {
         let mut converter = FakeConverter::new(2);
         converter.reset_status = -1;
         let mut decoder = decoder(converter);
-        for error in [decode(&mut decoder).err().unwrap(), decoder.reset().err().unwrap()] {
+        for error in [
+            decode(&mut decoder).err().unwrap(),
+            decoder.reset().err().unwrap(),
+        ] {
             assert_eq!(error.kind(), ErrorKind::Codec);
             assert!(error.to_string().contains("AudioConverterReset"));
         }
@@ -815,9 +817,11 @@ mod tests {
     }
 
     #[test]
-    fn audiotoolbox_refuses_a_stream_without_a_sample_rate() {
-        let error = Decoder::new(false, 0, 2).err().unwrap();
+    fn audiotoolbox_refuses_an_ac3_sample_rate_it_cannot_decode() {
+        // AC-3 runs at 32, 44.1 or 48 kHz; AudioToolbox refuses 22.05 kHz
+        // with `kAudioConverterErr_FormatNotSupported` ('fmt?').
+        let error = Decoder::new(false, 22_050, 2).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
-        assert!(error.to_string().contains("OSStatus"));
+        assert!(error.to_string().contains("OSStatus 1718449215"));
     }
 }
