@@ -361,14 +361,8 @@ impl IndexedPresentationTimeline {
             }
             let start =
                 scale_to_audio_samples(sample.pts as u64, track.timescale, audio_sample_rate)?;
-            let end_ticks = (sample.pts as u64)
-                .checked_add(u64::from(sample.duration))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::ResourceLimit,
-                        "video presentation timing overflow",
-                    )
-                })?;
+            // A nonnegative `i64` plus a `u32` cannot overflow a `u64`.
+            let end_ticks = sample.pts as u64 + u64::from(sample.duration);
             let end = scale_to_audio_samples(end_ticks, track.timescale, audio_sample_rate)?;
             ranges.push(SampleRange::new(start, end)?);
         }
@@ -376,8 +370,8 @@ impl IndexedPresentationTimeline {
     }
 
     pub fn audio_interval_for_frame(&self, frame: FrameIndex) -> Result<SampleRange> {
-        let index = usize::try_from(frame.0)
-            .map_err(|_| Error::new(ErrorKind::InvalidInput, "frame index is out of range"))?;
+        // A frame past `usize::MAX` is past the last indexed one as well.
+        let index = usize::try_from(frame.0).unwrap_or(usize::MAX);
         self.frame_audio_ranges
             .get(index)
             .copied()
@@ -562,10 +556,7 @@ impl<V: PlaybackVideoSource, A: PlaybackAudioSource, O: PlaybackAudioOutput>
             // clock has run to by then (issue #695).
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 if self.queued_until != queued_from {
-                    self.generation = self
-                        .generation
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("playback generation overflow"))?;
+                    self.next_generation()?;
                     self.output.cancel_queued(self.generation)?;
                 }
                 self.output.stop()?;
@@ -635,10 +626,7 @@ impl<V: PlaybackVideoSource, A: PlaybackAudioSource, O: PlaybackAudioOutput>
             ));
         }
         self.cancellation.cancel();
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("playback generation overflow"))?;
+        self.next_generation()?;
         self.output.cancel_queued(self.generation)?;
         self.video.reset()?;
         self.audio.reset()?;
@@ -700,10 +688,7 @@ impl<V: PlaybackVideoSource, A: PlaybackAudioSource, O: PlaybackAudioOutput>
         }
         self.cancellation.cancel();
         self.cancellation = CancellationToken::new();
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("playback generation overflow"))?;
+        self.next_generation()?;
         let old_audio = std::mem::replace(&mut self.audio, audio);
         let old_output = std::mem::replace(&mut self.output, output);
         self.timeline = timeline;
@@ -806,6 +791,16 @@ impl<V: PlaybackVideoSource, A: PlaybackAudioSource, O: PlaybackAudioOutput>
         &self.audio
     }
 
+    /// Moves on to a new scheduling generation, so the output can drop what
+    /// was queued under the old one.
+    fn next_generation(&mut self) -> Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("playback generation overflow"))?;
+        Ok(())
+    }
+
     fn current_sample(&self) -> u64 {
         if !self.playing {
             return self.media_anchor;
@@ -831,15 +826,6 @@ impl<V: PlaybackVideoSource, A: PlaybackAudioSource, O: PlaybackAudioOutput>
         if self.queued_until < now {
             // Do not enqueue audio whose clock deadline has already passed.
             self.queued_until = now;
-        }
-        if self.queued_until
-            < self
-                .media_anchor
-                .saturating_sub(self.options.preroll_samples)
-        {
-            self.queued_until = self
-                .media_anchor
-                .saturating_sub(self.options.preroll_samples);
         }
         while self.queued_until < target {
             let end = self
@@ -903,10 +889,8 @@ pub(crate) fn scale_to_audio_samples(
             "video track timescale must be nonzero",
         ));
     }
-    let scaled = u128::from(value)
-        .checked_mul(u128::from(audio_sample_rate))
-        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "video timing scale overflow"))?
-        / u128::from(source_timescale);
+    // A `u64` times a `u32` cannot overflow a `u128`.
+    let scaled = u128::from(value) * u128::from(audio_sample_rate) / u128::from(source_timescale);
     u64::try_from(scaled)
         .map_err(|_| Error::new(ErrorKind::ResourceLimit, "scaled video time overflows"))
 }
@@ -1334,6 +1318,563 @@ mod tests {
 
         assert_eq!(presentation.requested_frame, FrameIndex(1));
         assert_eq!(&*requested.lock().unwrap(), &[FrameIndex(1)]);
+        assert_eq!(
+            playback.audio_interval_for_frame(FrameIndex(2)).unwrap(),
+            SampleRange::new(250, 300).unwrap()
+        );
+    }
+
+    /// Audio of `length` samples at `rate` whose reads fail with `fail` once it
+    /// is set.
+    struct ScriptedAudio {
+        rate: u32,
+        length: u64,
+        fail: Arc<Mutex<Option<ErrorKind>>>,
+        reads: Arc<Mutex<Vec<SampleRange>>>,
+    }
+
+    impl ScriptedAudio {
+        fn new(rate: u32, length: u64) -> Self {
+            Self {
+                rate,
+                length,
+                fail: Arc::default(),
+                reads: Arc::default(),
+            }
+        }
+    }
+
+    impl PlaybackAudioSource for ScriptedAudio {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn presentation_length(&self) -> u64 {
+            self.length
+        }
+        fn read(&mut self, range: SampleRange, _: &CancellationToken) -> Result<AudioBuffer> {
+            if let Some(kind) = *self.fail.lock().unwrap() {
+                return Err(Error::new(kind, "scripted audio read failure"));
+            }
+            self.reads.lock().unwrap().push(range);
+            let samples = vec![0.0; range.len() as usize];
+            AudioBuffer::new(range, self.rate, 1, samples, &Limits::default())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A [`FixtureBackend`] whose clock runs on by `lag` samples while it
+    /// starts, as a device's does between being asked to start and starting.
+    struct LaggingBackend {
+        inner: FixtureBackend,
+        lag: u64,
+    }
+
+    impl AudioOutputBackend for LaggingBackend {
+        fn clock_samples(&self) -> u64 {
+            self.inner.clock_samples()
+        }
+        fn start(&mut self, media_sample: u64) -> Result<()> {
+            *self.inner.clock.lock().unwrap() += self.lag;
+            self.inner.start(media_sample)
+        }
+        fn schedule(&mut self, buffer: AudioBuffer, generation: u64) -> Result<()> {
+            self.inner.schedule(buffer, generation)
+        }
+        fn cancel_queued(&mut self, generation: u64) -> Result<()> {
+            self.inner.cancel_queued(generation)
+        }
+        fn stop(&mut self) -> Result<()> {
+            self.inner.stop()
+        }
+    }
+
+    fn backend(clock: &Arc<Mutex<u64>>) -> FixtureBackend {
+        FixtureBackend {
+            clock: clock.clone(),
+            scheduled: Arc::default(),
+            canceled: Arc::default(),
+        }
+    }
+
+    fn timeline_30fps(audio_sample_rate: u32) -> Timeline {
+        Timeline::new(crate::FrameRate::new(30, 1).unwrap(), audio_sample_rate).unwrap()
+    }
+
+    const OPTIONS: PlaybackOptions = PlaybackOptions {
+        schedule_ahead_samples: 3_200,
+        preroll_samples: 800,
+    };
+
+    fn controller<A: PlaybackAudioSource, O: PlaybackAudioOutput>(
+        audio: A,
+        output: O,
+    ) -> PlaybackController<FixtureVideo, A, O> {
+        let timeline = timeline_30fps(48_000);
+        PlaybackController::new(FixtureVideo::default(), audio, output, timeline, OPTIONS).unwrap()
+    }
+
+    #[test]
+    fn output_kind_names_the_adapter_behind_the_controller() {
+        let clock = Arc::new(Mutex::new(0));
+        let native = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+        );
+        assert_eq!(native.output_kind(), AudioOutputKind::Native);
+        let web = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            WebAudioOutput(backend(&clock)),
+        );
+        assert_eq!(web.output_kind(), AudioOutputKind::WebAudio);
+
+        // A boxed output, chosen at run time, reports the kind of the one it holds.
+        let boxed: Box<dyn PlaybackAudioOutput> = Box::new(WebAudioOutput(backend(&clock)));
+        let boxed = controller(ScriptedAudio::new(48_000, 48_000), boxed);
+        assert_eq!(boxed.output_kind(), AudioOutputKind::WebAudio);
+    }
+
+    #[test]
+    fn a_boxed_output_passes_every_call_through() {
+        let clock = Arc::new(Mutex::new(0));
+        let inner = backend(&clock);
+        let (scheduled, canceled) = (inner.scheduled.clone(), inner.canceled.clone());
+        let boxed: Box<dyn PlaybackAudioOutput> = Box::new(NativeAudioOutput(inner));
+        let mut playback = controller(ScriptedAudio::new(48_000, 48_000), boxed);
+
+        playback.play().unwrap();
+        *clock.lock().unwrap() = 1_000;
+        assert_eq!(playback.current_audio_sample(), 1_000);
+        playback.seek(FrameIndex(10)).unwrap();
+        playback.stop().unwrap();
+        assert_eq!(&*canceled.lock().unwrap(), &[1]);
+        let starts: Vec<_> = scheduled
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, _)| r.start)
+            .collect();
+        assert_eq!(starts, [0, 16_000]);
+    }
+
+    #[test]
+    fn options_for_a_sample_rate_schedule_a_fifth_and_preroll_a_twentieth_of_a_second() {
+        assert_eq!(
+            PlaybackOptions::for_sample_rate(48_000),
+            PlaybackOptions {
+                schedule_ahead_samples: 9_600,
+                preroll_samples: 2_400,
+            }
+        );
+    }
+
+    #[test]
+    fn indexed_timeline_rejects_missing_empty_and_overlapping_frames() {
+        let error = IndexedPresentationTimeline::new(Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        for ranges in [
+            vec![
+                SampleRange::new(0, 100).unwrap(),
+                SampleRange::new(100, 100).unwrap(),
+            ],
+            vec![
+                SampleRange::new(0, 100).unwrap(),
+                SampleRange::new(50, 150).unwrap(),
+            ],
+        ] {
+            let error = IndexedPresentationTimeline::new(ranges).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+
+        let timeline =
+            IndexedPresentationTimeline::new(vec![SampleRange::new(0, 100).unwrap()]).unwrap();
+        assert_eq!(timeline.end_sample(), 100);
+        for frame in [FrameIndex(1), FrameIndex(u64::MAX)] {
+            let error = timeline.audio_interval_for_frame(frame).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    fn video_track(timescale: u32, timing: &[(i64, u32)]) -> crate::Track {
+        crate::Track {
+            id: 1,
+            kind: crate::TrackKind::Video,
+            codec: crate::Codec::UncompressedVideo,
+            timescale,
+            duration: 0,
+            dimensions: None,
+            channels: None,
+            sample_rate: None,
+            language: None,
+            decoder_config: Vec::new(),
+            edits: Vec::new(),
+            // Stored in decode order, presented in reverse.
+            presentation_order: (0..timing.len()).rev().collect(),
+            samples: timing
+                .iter()
+                .rev()
+                .map(|&(pts, duration)| crate::TrackSample {
+                    offset: 0,
+                    size: 0,
+                    dts: 0,
+                    pts,
+                    duration,
+                    dependency: crate::SampleDependency::INDEPENDENT,
+                    is_sync: true,
+                })
+                .collect(),
+            vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
+            mp3_info_frame: None,
+            mpeg_audio_layer: None,
+            aac_frame_length: None,
+        }
+    }
+
+    #[test]
+    fn indexed_timeline_from_a_track_scales_presentation_times_to_audio_samples() {
+        let limits = Limits::default();
+        let track = video_track(1_000, &[(0, 40), (40, 20), (60, 40)]);
+        let timeline = IndexedPresentationTimeline::from_track(&track, 48_000, &limits).unwrap();
+        let frames: Vec<_> = (0..3)
+            .map(|frame| {
+                timeline
+                    .audio_interval_for_frame(FrameIndex(frame))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                SampleRange::new(0, 1_920).unwrap(),
+                SampleRange::new(1_920, 2_880).unwrap(),
+                SampleRange::new(2_880, 4_800).unwrap(),
+            ]
+        );
+        assert_eq!(timeline.end_sample(), 4_800);
+    }
+
+    #[test]
+    fn indexed_timeline_from_a_track_rejects_what_it_cannot_time() {
+        let limits = Limits::default();
+        let kind = |track: &crate::Track, rate| {
+            IndexedPresentationTimeline::from_track(track, rate, &limits)
+                .unwrap_err()
+                .kind()
+        };
+        let mut audio = video_track(1_000, &[(0, 40)]);
+        audio.kind = crate::TrackKind::Audio;
+        assert_eq!(kind(&audio, 48_000), ErrorKind::InvalidInput);
+
+        let track = video_track(1_000, &[(0, 40)]);
+        assert_eq!(kind(&track, 0), ErrorKind::ResourceLimit);
+        assert_eq!(
+            kind(&track, limits.max_sample_rate + 1),
+            ErrorKind::ResourceLimit
+        );
+        assert_eq!(
+            kind(&video_track(1_000, &[(-1, 40)]), 48_000),
+            ErrorKind::MalformedMedia
+        );
+        assert_eq!(
+            kind(&video_track(0, &[(0, 40)]), 48_000),
+            ErrorKind::MalformedMedia
+        );
+        // A start time that does not fit a `u64` once it is counted in audio samples.
+        let late = video_track(1, &[(i64::MAX, 1)]);
+        assert_eq!(kind(&late, 48_000), ErrorKind::ResourceLimit);
+        // Or an end time that does not, though the start does.
+        let long = video_track(48_000, &[(i64::MAX, u32::MAX)]);
+        assert_eq!(kind(&long, 96_000), ErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn scaling_to_audio_samples_floors_and_rejects_a_zero_timescale() {
+        assert_eq!(scale_to_audio_samples(1, 3, 48_000).unwrap(), 16_000);
+        assert_eq!(scale_to_audio_samples(1, 7, 10).unwrap(), 1);
+        assert_eq!(
+            scale_to_audio_samples(u64::MAX, u32::MAX, u32::MAX).unwrap(),
+            u64::MAX
+        );
+        let error = scale_to_audio_samples(1, 0, 48_000).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        let error = scale_to_audio_samples(u64::MAX, 1, 2).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    }
+
+    /// Frames of 100 samples each, indexed up to `indexed` until a prepare
+    /// indexes the rest.
+    struct HundredSampleFrames {
+        indexed: u64,
+    }
+
+    impl LazyPresentationTimeline for HundredSampleFrames {
+        fn frame_for_audio_sample(&self, sample: u64) -> Result<FrameIndex> {
+            if sample >= self.indexed {
+                return Err(Error::new(ErrorKind::WouldBlock, "not indexed yet"));
+            }
+            Ok(FrameIndex(sample / 100))
+        }
+        fn audio_interval_for_frame(&self, frame: FrameIndex) -> Result<SampleRange> {
+            SampleRange::new(frame.0 * 100, frame.0 * 100 + 100)
+        }
+        fn prepare(&mut self, _: u64) -> IoFuture<'_, ()> {
+            self.indexed = u64::MAX;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn a_lazy_timeline_answers_through_the_presentation_timeline() {
+        let lazy: Box<dyn LazyPresentationTimeline> =
+            Box::new(HundredSampleFrames { indexed: 250 });
+        let mut timeline = PresentationTimeline::from(lazy);
+        assert_eq!(timeline.frame_for_audio_sample(249).unwrap(), FrameIndex(2));
+        assert_eq!(
+            timeline.frame_for_audio_sample(250).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let prepared = std::pin::pin!(timeline.prepare(250)).poll(&mut context);
+        assert!(matches!(prepared, std::task::Poll::Ready(Ok(()))));
+        assert_eq!(timeline.frame_for_audio_sample(250).unwrap(), FrameIndex(2));
+        assert_eq!(
+            timeline.audio_interval_for_frame(FrameIndex(3)).unwrap(),
+            SampleRange::new(300, 400).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_controller_needs_matching_sample_rates_and_a_scheduling_window() {
+        let clock = Arc::new(Mutex::new(0));
+        let error = PlaybackController::new(
+            FixtureVideo::default(),
+            ScriptedAudio::new(44_100, 44_100),
+            NativeAudioOutput(backend(&clock)),
+            timeline_30fps(48_000),
+            OPTIONS,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+        let error = PlaybackController::new(
+            FixtureVideo::default(),
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+            timeline_30fps(48_000),
+            PlaybackOptions {
+                schedule_ahead_samples: 0,
+                preroll_samples: 0,
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn play_pause_and_stop_leave_the_state_they_ask_for_alone() {
+        let clock = Arc::new(Mutex::new(0));
+        let output = backend(&clock);
+        let scheduled = output.scheduled.clone();
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(output),
+        );
+
+        // Pausing or stopping what is not playing changes nothing.
+        playback.pause().unwrap();
+        playback.stop().unwrap();
+        assert!(!playback.is_playing());
+
+        playback.play().unwrap();
+        let queued = scheduled.lock().unwrap().len();
+        // A second play neither restarts the output nor schedules again.
+        playback.play().unwrap();
+        assert!(playback.is_playing());
+        assert_eq!(scheduled.lock().unwrap().len(), queued);
+
+        *clock.lock().unwrap() = 1_000;
+        playback.stop().unwrap();
+        assert!(!playback.is_playing());
+        let error = playback.present().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidState);
+        playback.stop().unwrap();
+    }
+
+    #[test]
+    fn a_blocked_play_drops_the_audio_it_had_queued_and_stays_paused() {
+        let clock = Arc::new(Mutex::new(0));
+        let inner = backend(&clock);
+        let canceled = inner.canceled.clone();
+        let scheduled = inner.scheduled.clone();
+        let audio = ScriptedAudio::new(48_000, 48_000);
+        let fail = audio.fail.clone();
+        let mut playback = controller(audio, NativeAudioOutput(LaggingBackend { inner, lag: 500 }));
+        *fail.lock().unwrap() = Some(ErrorKind::WouldBlock);
+
+        // The clock ran on while the output started, so the queue moved past
+        // the play position before the read blocked.
+        let error = playback.play().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(!playback.is_playing());
+        assert_eq!(&*canceled.lock().unwrap(), &[1]);
+        assert_eq!(playback.current_audio_sample(), 0);
+
+        // Its retry, once the audio is there, plays.
+        *fail.lock().unwrap() = None;
+        playback.play().unwrap();
+        assert!(playback.is_playing());
+        assert!(!scheduled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_play_that_fails_to_read_reports_the_error() {
+        let clock = Arc::new(Mutex::new(0));
+        let audio = ScriptedAudio::new(48_000, 48_000);
+        let fail = audio.fail.clone();
+        let mut playback = controller(audio, NativeAudioOutput(backend(&clock)));
+        *fail.lock().unwrap() = Some(ErrorKind::MalformedMedia);
+        let error = playback.play().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn seeking_rejects_targets_past_the_audio_and_reports_preroll_failures() {
+        let clock = Arc::new(Mutex::new(0));
+        let audio = ScriptedAudio::new(48_000, 48_000);
+        let fail = audio.fail.clone();
+        let mut playback = controller(audio, NativeAudioOutput(backend(&clock)));
+
+        let error = playback.seek_to_sample(48_001).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        playback.seek_to_sample(48_000).unwrap();
+        assert_eq!(playback.current_audio_sample(), 48_000);
+
+        // A preroll that blocks does not hold the seek up; one that fails does.
+        *fail.lock().unwrap() = Some(ErrorKind::WouldBlock);
+        playback.seek_to_sample(1_000).unwrap();
+        assert_eq!(playback.current_audio_sample(), 1_000);
+        *fail.lock().unwrap() = Some(ErrorKind::MalformedMedia);
+        let error = playback.seek_to_sample(2_000).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn a_seek_while_playing_reports_a_failed_refill() {
+        let clock = Arc::new(Mutex::new(0));
+        let audio = ScriptedAudio::new(48_000, 48_000);
+        let fail = audio.fail.clone();
+        let mut playback = controller(audio, NativeAudioOutput(backend(&clock)));
+        playback.play().unwrap();
+        // Seeking to the start reads no preroll, so only the refill fails.
+        *fail.lock().unwrap() = Some(ErrorKind::MalformedMedia);
+        let error = playback.seek_to_sample(0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn running_out_of_generations_is_an_error() {
+        let clock = Arc::new(Mutex::new(0));
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+        );
+        playback.generation = u64::MAX;
+        let error = playback.seek(FrameIndex(1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn replacing_audio_while_playing_resumes_the_new_track_at_the_current_frame() {
+        let clock = Arc::new(Mutex::new(0));
+        let old_output = backend(&clock);
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(old_output),
+        );
+        playback.play().unwrap();
+        *clock.lock().unwrap() = 3_300;
+
+        // Frame 2 starts at sample 2 * 44_100 / 30 on the new track's clock.
+        let new_output = backend(&clock);
+        let scheduled = new_output.scheduled.clone();
+        let (old_audio, _) = playback
+            .replace_audio(
+                ScriptedAudio::new(44_100, 44_100),
+                NativeAudioOutput(new_output),
+                timeline_30fps(44_100),
+            )
+            .unwrap();
+        assert_eq!(old_audio.rate, 48_000);
+        assert!(playback.is_playing());
+        assert_eq!(playback.audio().rate, 44_100);
+        assert_eq!(playback.current_audio_sample(), 2_940);
+        let first = scheduled
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(range, _)| range.start);
+        assert_eq!(first, Some(2_940));
+
+        // Audio that ends before the frame on screen cannot replace it.
+        let error = playback
+            .replace_audio(
+                ScriptedAudio::new(44_100, 1_000),
+                NativeAudioOutput(backend(&clock)),
+                timeline_30fps(44_100),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn replacing_audio_while_paused_stays_paused_at_the_current_frame() {
+        let clock = Arc::new(Mutex::new(0));
+        let new_output = backend(&clock);
+        let scheduled = new_output.scheduled.clone();
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+        );
+        playback.seek(FrameIndex(5)).unwrap();
+
+        let (old_audio, _) = playback
+            .replace_audio(
+                ScriptedAudio::new(44_100, 44_100),
+                NativeAudioOutput(new_output),
+                timeline_30fps(44_100),
+            )
+            .unwrap();
+        assert_eq!(old_audio.rate, 48_000);
+        assert!(!playback.is_playing());
+        assert_eq!(playback.current_audio_sample(), 7_350);
+        assert!(scheduled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_audio_while_playing_reports_a_failed_read_of_the_new_track() {
+        let clock = Arc::new(Mutex::new(0));
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+        );
+        playback.play().unwrap();
+        let audio = ScriptedAudio::new(48_000, 48_000);
+        *audio.fail.lock().unwrap() = Some(ErrorKind::MalformedMedia);
+        let error = playback
+            .replace_audio(
+                audio,
+                NativeAudioOutput(backend(&clock)),
+                timeline_30fps(48_000),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     }
 
     /// Issue #672: `PlaybackController` plays and seeks through on-demand
@@ -1345,8 +1886,8 @@ mod tests {
         use crate::playback::suspending_source::SuspendingSource;
         use crate::{
             AudioSampleReader, AudioTrackTiming, Codec, CodecProfile, ColorRange,
-            EncodedAudioSample, ExactFrameReader, HardwarePreference, PixelFormat,
-            SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
+            EncodedAudioSample, EncodedVideoSample, ExactFrameReader, HardwarePreference,
+            PixelFormat, SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
             uncompressed_video_decoder_factory,
         };
 
@@ -1447,15 +1988,20 @@ mod tests {
             A: PrefetchAudioSource,
             O: PlaybackAudioOutput,
         {
-            for _ in 0..64 {
+            let mut attempts = 0;
+            loop {
                 match step(playback) {
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        attempts += 1;
+                        assert!(
+                            attempts < 64,
+                            "playback still had not loaded what it needed"
+                        );
                         playback.prefetch().await.unwrap();
                     }
                     result => return result.unwrap(),
                 }
             }
-            panic!("playback still had not loaded what it needed");
         }
 
         type OnDemandPlayback = PlaybackController<
@@ -1464,13 +2010,27 @@ mod tests {
             WebAudioOutput<FixtureBackend>,
         >;
 
-        /// A controller over [`media`], timed by `clock` and scheduling into
-        /// `scheduled`, and the [`SuspendingSource`] its reads go through and
-        /// are counted by.
-        fn playback(
-            clock: &Arc<Mutex<u64>>,
-            scheduled: &Arc<Mutex<Vec<(SampleRange, u64)>>>,
-        ) -> (OnDemandPlayback, SuspendingSource) {
+        fn gray_1x1() -> VideoDecoderConfig {
+            VideoDecoderConfig {
+                codec: Codec::UncompressedVideo,
+                profile: CodecProfile::UncompressedGray8,
+                coded_dimensions: VideoDimensions::new(1, 1, &Limits::default()).unwrap(),
+                output_format: PixelFormat::Gray8,
+                color_range: ColorRange::Full,
+                hardware: HardwarePreference::Avoid,
+                configuration: Vec::new(),
+            }
+        }
+
+        type OnDemandSources = (
+            OnDemandVideoSource<SuspendingSource>,
+            OnDemandAudioSource<PacketIndexAudio, SuspendingSource>,
+            SuspendingSource,
+        );
+
+        /// On-demand video and audio sources over [`media`], and the
+        /// [`SuspendingSource`] their reads go through and are counted by.
+        fn sources() -> OnDemandSources {
             let (bytes, video_track, audio_track) = media();
             let shared = SuspendingSource::new(bytes);
             let source = || shared.clone();
@@ -1479,15 +2039,7 @@ mod tests {
             let video_loader = TrackSampleLoader::new(video_track, source(), 4).unwrap();
             let video_reader = ExactFrameReader::from_provider(
                 &uncompressed_video_decoder_factory(),
-                VideoDecoderConfig {
-                    codec: Codec::UncompressedVideo,
-                    profile: CodecProfile::UncompressedGray8,
-                    coded_dimensions: VideoDimensions::new(1, 1, &Limits::default()).unwrap(),
-                    output_format: PixelFormat::Gray8,
-                    color_range: ColorRange::Full,
-                    hardware: HardwarePreference::Avoid,
-                    configuration: Vec::new(),
-                },
+                gray_1x1(),
                 Box::new(video_loader.sample_provider().unwrap()),
                 Limits::default(),
             )
@@ -1512,6 +2064,20 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
+            (
+                OnDemandVideoSource::new(video_reader, video_loader, 2),
+                OnDemandAudioSource::new(audio_reader, audio_loader, 2),
+                shared,
+            )
+        }
+
+        /// A controller over [`sources`], timed by `clock` and scheduling into
+        /// `scheduled`, and the [`SuspendingSource`] its reads go through.
+        fn playback(
+            clock: &Arc<Mutex<u64>>,
+            scheduled: &Arc<Mutex<Vec<(SampleRange, u64)>>>,
+        ) -> (OnDemandPlayback, SuspendingSource) {
+            let (video, audio, shared) = sources();
             let backend = FixtureBackend {
                 clock: clock.clone(),
                 scheduled: scheduled.clone(),
@@ -1520,8 +2086,8 @@ mod tests {
             let timeline =
                 Timeline::new(crate::FrameRate::new(24, 1).unwrap(), SAMPLE_RATE).unwrap();
             let playback = PlaybackController::new(
-                OnDemandVideoSource::new(video_reader, video_loader, 2),
-                OnDemandAudioSource::new(audio_reader, audio_loader, 2),
+                video,
+                audio,
                 WebAudioOutput(backend),
                 timeline,
                 PlaybackOptions {
@@ -1597,12 +2163,116 @@ mod tests {
 
                 let scheduled = scheduled.lock().unwrap();
                 assert_eq!(scheduled.first().map(|(range, _)| range.start), Some(start));
-                assert!(
-                    scheduled
-                        .windows(2)
-                        .all(|pair| pair[0].0.end == pair[1].0.start)
-                );
+                assert!(scheduled.windows(2).all(|p| p[0].0.end == p[1].0.start));
             }
+        }
+
+        #[test]
+        fn sources_lend_out_their_readers() {
+            let (mut video, mut audio, source) = sources();
+            assert_eq!(
+                video.reader().decode_positions_for(FrameIndex(9)).unwrap(),
+                8..10
+            );
+            video.reader_mut().reset().unwrap();
+            assert_eq!(
+                audio.reader().presentation_length(),
+                FRAMES as u64 * SAMPLES_PER_FRAME
+            );
+            audio.reader_mut().reset().unwrap();
+            assert_eq!(video.loader().track().kind, TrackKind::Video);
+            assert_eq!(audio.loader().track().samples.len(), FRAMES * 2);
+            assert_eq!(source.reads(), 0);
+        }
+
+        /// The synchronous readers natively play through a controller of
+        /// their own, with all of their samples in memory.
+        #[test]
+        fn in_memory_readers_play_through_a_controller() {
+            let packets = (0..FRAMES as u64 * 2)
+                .map(|packet| EncodedAudioSample {
+                    decoded_range: SampleRange::new(
+                        packet * SAMPLES_PER_PACKET,
+                        (packet + 1) * SAMPLES_PER_PACKET,
+                    )
+                    .unwrap(),
+                    data: vec![packet as u8],
+                })
+                .collect();
+            let audio = AudioSampleReader::new(
+                PacketIndexAudio,
+                packets,
+                SAMPLE_RATE,
+                1,
+                AudioTrackTiming::default(),
+                1,
+                Limits::default(),
+            )
+            .unwrap();
+            let clock = Arc::new(Mutex::new(0));
+            let backend = FixtureBackend {
+                clock: clock.clone(),
+                scheduled: Arc::default(),
+                canceled: Arc::default(),
+            };
+            let timeline =
+                Timeline::new(crate::FrameRate::new(24, 1).unwrap(), SAMPLE_RATE).unwrap();
+            let frames = (0..FRAMES as u64)
+                .map(|frame| EncodedVideoSample {
+                    presentation_index: FrameIndex(frame),
+                    random_access: frame % GROUP as u64 == 0,
+                    data: vec![frame as u8],
+                })
+                .collect();
+            let video = ExactFrameReader::new(
+                &uncompressed_video_decoder_factory(),
+                gray_1x1(),
+                frames,
+                Limits::default(),
+            )
+            .unwrap();
+            let mut playback = PlaybackController::new(
+                video,
+                audio,
+                NativeAudioOutput(backend),
+                timeline,
+                PlaybackOptions::for_sample_rate(SAMPLE_RATE),
+            )
+            .unwrap();
+            playback.play().unwrap();
+            playback.seek(FrameIndex(3)).unwrap();
+            *clock.lock().unwrap() = SAMPLES_PER_FRAME;
+            let (presentation, picture) = playback.present().unwrap();
+            assert_eq!(presentation.frame, Some(FrameIndex(4)));
+            assert_eq!(picture.unwrap().planes[0].data, [4]);
+
+            // The same frame again is not decoded again.
+            let (presentation, picture) = playback.present().unwrap();
+            assert_eq!(presentation.requested_frame, FrameIndex(4));
+            assert_eq!((presentation.frame, picture), (None, None));
+
+            // Past the end of the audio, the presentation is finished.
+            let end = FRAMES as u64 * SAMPLES_PER_FRAME;
+            assert_eq!(
+                playback
+                    .audio_interval_for_frame(FrameIndex(23))
+                    .unwrap()
+                    .end,
+                end
+            );
+            // The clock started at the seek to frame 3.
+            *clock.lock().unwrap() = end - 3 * SAMPLES_PER_FRAME;
+            let (presentation, picture) = playback.present().unwrap();
+            assert!(presentation.finished);
+            assert_eq!(presentation.requested_frame, FrameIndex(FRAMES as u64));
+            assert_eq!((presentation.frame, picture), (None, None));
+            assert_eq!(
+                playback
+                    .video()
+                    .decode_positions_for(FrameIndex(23))
+                    .unwrap(),
+                16..24
+            );
         }
 
         #[cfg(not(target_arch = "wasm32"))]
