@@ -341,11 +341,11 @@ mod encoder {
             .unwrap();
             let mut future = encoder.encode(FrameIndex(0), buffer);
             let mut context = Context::from_waker(Waker::noop());
-            let Poll::Ready(result) = future.as_mut().poll(&mut context) else {
-                panic!("the PCM encoder never suspends");
-            };
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            // The encoder never suspends, so one poll finishes it.
+            assert!(matches!(
+                future.as_mut().poll(&mut context),
+                Poll::Ready(Err(error)) if error.kind() == ErrorKind::ResourceLimit
+            ));
         }
     }
 }
