@@ -495,6 +495,11 @@ rusty_aac = { version = "2.3.0", default-features = false, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true }
 
+# `#[implement]` expands to `::windows_core` paths, so the tests that fake a
+# Media Foundation transform need the crate by that name.
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = "0.62.2"
+
 # The native HEVC/AV1 decoders are pure-Rust software codecs with no fast path at opt-level 0,
 # so an unoptimized debug build is unusably slow. opt-level 2 keeps debug assertions and fast
 # incremental compiles while getting decode throughput much closer to `--release` (which is still
