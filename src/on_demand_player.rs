@@ -968,7 +968,7 @@ mod tests {
         clock.stop().unwrap();
     }
 
-    /// A future that wakes its task by value once, then is ready.
+    /// A future that has its task woken by value once, then is ready.
     struct WakeOnce(bool);
 
     impl Future for WakeOnce {
@@ -979,7 +979,9 @@ mod tests {
                 return Poll::Ready("woken");
             }
             self.0 = true;
-            context.waker().clone().wake();
+            // Woken from another thread, as an I/O completion would.
+            let waker = context.waker().clone();
+            std::thread::spawn(move || waker.wake());
             Poll::Pending
         }
     }
