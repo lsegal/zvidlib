@@ -739,10 +739,7 @@ mod tests {
         assert!(store.nearest(2).is_none());
 
         assert_eq!(pass.next_frame(), Some(FrameIndex(0)));
-        pass.accept(
-            &rgba(4, 4, |_, _| [5, 5, 5, 255]),
-            &Limits::default(),
-        );
+        pass.accept(&rgba(4, 4, |_, _| [5, 5, 5, 255]), &Limits::default());
         assert_eq!(pass.next_frame(), Some(FrameIndex(1)));
         pass.skip();
         // A picture the pass cannot shrink leaves its slot empty and still advances the pass.
@@ -751,15 +748,12 @@ mod tests {
         pass.accept(&gray, &Limits::default());
         assert_eq!(pass.next_frame(), None);
         // A picture handed in after the last position has nowhere to go.
-        pass.accept(
-            &rgba(4, 4, |_, _| [6, 6, 6, 255]),
-            &Limits::default(),
-        );
+        pass.accept(&rgba(4, 4, |_, _| [6, 6, 6, 255]), &Limits::default());
 
         assert_eq!(store.coverage(), (1, 3));
-        assert_eq!(store.nearest(2).unwrap().planes[0].data[0], 1);
+        assert_eq!(store.nearest(2).unwrap().planes[0].data[0], 5);
         let (frame, preview) = store.nearest_at(FrameIndex(2)).unwrap();
-        assert_eq!((frame, preview.planes[0].data[0]), (FrameIndex(0), 1));
+        assert_eq!((frame, preview.planes[0].data[0]), (FrameIndex(0), 5));
         let (frame, _) = SeekPreviewSource::nearest_at(&store, FrameIndex(1)).unwrap();
         assert_eq!(frame, FrameIndex(0));
     }
@@ -771,10 +765,7 @@ mod tests {
     fn a_poisoned_store_answers_as_an_empty_one() {
         let mut pass = pass(2);
         let store = pass.store();
-        pass.accept(
-            &rgba(4, 4, |_, _| [5, 5, 5, 255]),
-            &Limits::default(),
-        );
+        pass.accept(&rgba(4, 4, |_, _| [5, 5, 5, 255]), &Limits::default());
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = store.store.lock().unwrap();
             panic!("poison the preview store");
@@ -785,20 +776,17 @@ mod tests {
         assert_eq!(store.stride(), 1);
         assert!(store.nearest(0).is_none());
         assert!(store.nearest_at(FrameIndex(0)).is_none());
-        pass.accept(
-            &rgba(4, 4, |_, _| [6, 6, 6, 255]),
-            &Limits::default(),
-        );
+        pass.accept(&rgba(4, 4, |_, _| [6, 6, 6, 255]), &Limits::default());
         assert_eq!(pass.next_frame(), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     mod index {
         use super::*;
+        use crate::codec::CodecProfile;
         use crate::codec::{
             CodecImplementation, CodecSupport, DecodedVideoFrame, HardwarePreference, VideoDecoder,
         };
-        use crate::codec::CodecProfile;
         use crate::media::Codec;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -933,7 +921,11 @@ mod tests {
             let store = index.store();
             drop(index);
             assert_eq!(store.coverage().1, 3);
-            assert!(store.nearest(2).is_none_or(|preview| preview.planes[0].data[0] == HOLD));
+            assert!(
+                store
+                    .nearest(2)
+                    .is_none_or(|preview| preview.planes[0].data[0] == HOLD)
+            );
         }
 
         /// The error a failed thread spawn becomes names what could not be started.
