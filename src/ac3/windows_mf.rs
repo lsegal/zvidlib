@@ -553,16 +553,32 @@ mod tests {
     }
 
     impl IMFTransform_Impl for FakeTransform_Impl {
-        fn GetStreamLimits(&self, _: *mut u32, _: *mut u32, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+        fn GetStreamLimits(
+            &self,
+            _: *mut u32,
+            _: *mut u32,
+            _: *mut u32,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
             Err(E_NOTIMPL.into())
         }
         fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
             Err(E_NOTIMPL.into())
         }
-        fn GetStreamIDs(&self, _: u32, _: *mut u32, _: u32, _: *mut u32) -> windows::core::Result<()> {
+        fn GetStreamIDs(
+            &self,
+            _: u32,
+            _: *mut u32,
+            _: u32,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
             Err(E_NOTIMPL.into())
         }
-        fn GetInputStreamInfo(&self, _: u32, _: *mut MFT_INPUT_STREAM_INFO) -> windows::core::Result<()> {
+        fn GetInputStreamInfo(
+            &self,
+            _: u32,
+            _: *mut MFT_INPUT_STREAM_INFO,
+        ) -> windows::core::Result<()> {
             Err(E_NOTIMPL.into())
         }
         fn GetOutputStreamInfo(&self, _: u32) -> windows::core::Result<MFT_OUTPUT_STREAM_INFO> {
@@ -589,7 +605,11 @@ mod tests {
         fn GetInputAvailableType(&self, _: u32, _: u32) -> windows::core::Result<IMFMediaType> {
             Err(E_NOTIMPL.into())
         }
-        fn GetOutputAvailableType(&self, _: u32, index: u32) -> windows::core::Result<IMFMediaType> {
+        fn GetOutputAvailableType(
+            &self,
+            _: u32,
+            index: u32,
+        ) -> windows::core::Result<IMFMediaType> {
             self.behavior
                 .offered
                 .get(index as usize)
@@ -602,12 +622,19 @@ mod tests {
             }
             Ok(())
         }
-        fn SetOutputType(&self, _: u32, media_type: Ref<IMFMediaType>, _: u32) -> windows::core::Result<()> {
+        fn SetOutputType(
+            &self,
+            _: u32,
+            media_type: Ref<IMFMediaType>,
+            _: u32,
+        ) -> windows::core::Result<()> {
             let media_type = media_type.ok()?;
             let (subtype, bits, channels) = unsafe {
                 (
                     media_type.GetGUID(&MF_MT_SUBTYPE)?,
-                    media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0),
+                    media_type
+                        .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+                        .unwrap_or(0),
                     media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
                 )
             };
@@ -638,7 +665,9 @@ mod tests {
         }
         fn ProcessMessage(&self, message: MFT_MESSAGE_TYPE, _: usize) -> windows::core::Result<()> {
             match message {
-                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING if self.behavior.fail_start => Err(E_FAIL.into()),
+                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING if self.behavior.fail_start => {
+                    Err(E_FAIL.into())
+                }
                 MFT_MESSAGE_COMMAND_FLUSH if self.behavior.fail_flush => Err(E_FAIL.into()),
                 MFT_MESSAGE_COMMAND_FLUSH => {
                     self.pending.borrow_mut().clear();
@@ -651,7 +680,12 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn ProcessInput(&self, _: u32, sample: Ref<IMFSample>, _: u32) -> windows::core::Result<()> {
+        fn ProcessInput(
+            &self,
+            _: u32,
+            sample: Ref<IMFSample>,
+            _: u32,
+        ) -> windows::core::Result<()> {
             if self.behavior.fail_input {
                 return Err(E_FAIL.into());
             }
@@ -760,14 +794,9 @@ mod tests {
             ended: Rc::clone(&ended),
         }
         .into();
-        let decoder = Mft::with_transform(
-            transform,
-            "AC-3",
-            MFAudioFormat_Dolby_AC3,
-            RATE,
-            CHANNELS,
-        )
-        .map(|mft| Decoder::with_mft(mft, CHANNELS));
+        let decoder =
+            Mft::with_transform(transform, "AC-3", MFAudioFormat_Dolby_AC3, RATE, CHANNELS)
+                .map(|mft| Decoder::with_mft(mft, CHANNELS));
         (decoder, ended)
     }
 
@@ -912,7 +941,11 @@ mod tests {
             ..int16()
         });
         assert_eq!(error.kind(), ErrorKind::Unsupported);
-        assert!(error.message().contains("rejected the track's configuration"));
+        assert!(
+            error
+                .message()
+                .contains("rejected the track's configuration")
+        );
 
         let error = error_of(Behavior {
             accepted: Vec::new(),
@@ -954,7 +987,10 @@ mod tests {
             .expect("a decoder")
             .decode(&[16], FRAMES, &mut Vec::new())
             .unwrap_err();
-        assert!(error.message().contains("refused an access unit"), "{error}");
+        assert!(
+            error.message().contains("refused an access unit"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -966,7 +1002,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Codec);
         assert!(
-            error.message().contains("produced 4 frames for a 5-frame unit"),
+            error
+                .message()
+                .contains("produced 4 frames for a 5-frame unit"),
             "{error}"
         );
     }
