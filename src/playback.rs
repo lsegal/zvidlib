@@ -1318,6 +1318,10 @@ mod tests {
 
         assert_eq!(presentation.requested_frame, FrameIndex(1));
         assert_eq!(&*requested.lock().unwrap(), &[FrameIndex(1)]);
+        assert_eq!(
+            playback.audio_interval_for_frame(FrameIndex(2)).unwrap(),
+            SampleRange::new(250, 300).unwrap()
+        );
     }
 
     /// Audio of `length` samples at `rate` whose reads fail with `fail` once it
@@ -1429,6 +1433,29 @@ mod tests {
         let boxed: Box<dyn PlaybackAudioOutput> = Box::new(WebAudioOutput(backend(&clock)));
         let boxed = controller(ScriptedAudio::new(48_000, 48_000), boxed);
         assert_eq!(boxed.output_kind(), AudioOutputKind::WebAudio);
+    }
+
+    #[test]
+    fn a_boxed_output_passes_every_call_through() {
+        let clock = Arc::new(Mutex::new(0));
+        let inner = backend(&clock);
+        let (scheduled, canceled) = (inner.scheduled.clone(), inner.canceled.clone());
+        let boxed: Box<dyn PlaybackAudioOutput> = Box::new(NativeAudioOutput(inner));
+        let mut playback = controller(ScriptedAudio::new(48_000, 48_000), boxed);
+
+        playback.play().unwrap();
+        *clock.lock().unwrap() = 1_000;
+        assert_eq!(playback.current_audio_sample(), 1_000);
+        playback.seek(FrameIndex(10)).unwrap();
+        playback.stop().unwrap();
+        assert_eq!(&*canceled.lock().unwrap(), &[1]);
+        let starts: Vec<_> = scheduled
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, _)| r.start)
+            .collect();
+        assert_eq!(starts, [0, 16_000]);
     }
 
     #[test]
@@ -1609,9 +1636,8 @@ mod tests {
             timeline.frame_for_audio_sample(250).unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
-        let mut prepare = std::pin::pin!(timeline.prepare(250));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let prepared = prepare.as_mut().poll(&mut context);
+        let prepared = std::pin::pin!(timeline.prepare(250)).poll(&mut context);
         assert!(matches!(prepared, std::task::Poll::Ready(Ok(()))));
         assert_eq!(timeline.frame_for_audio_sample(250).unwrap(), FrameIndex(2));
         assert_eq!(
@@ -1807,6 +1833,30 @@ mod tests {
     }
 
     #[test]
+    fn replacing_audio_while_paused_stays_paused_at_the_current_frame() {
+        let clock = Arc::new(Mutex::new(0));
+        let new_output = backend(&clock);
+        let scheduled = new_output.scheduled.clone();
+        let mut playback = controller(
+            ScriptedAudio::new(48_000, 48_000),
+            NativeAudioOutput(backend(&clock)),
+        );
+        playback.seek(FrameIndex(5)).unwrap();
+
+        let (old_audio, _) = playback
+            .replace_audio(
+                ScriptedAudio::new(44_100, 44_100),
+                NativeAudioOutput(new_output),
+                timeline_30fps(44_100),
+            )
+            .unwrap();
+        assert_eq!(old_audio.rate, 48_000);
+        assert!(!playback.is_playing());
+        assert_eq!(playback.current_audio_sample(), 7_350);
+        assert!(scheduled.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn replacing_audio_while_playing_reports_a_failed_read_of_the_new_track() {
         let clock = Arc::new(Mutex::new(0));
         let mut playback = controller(
@@ -1836,8 +1886,8 @@ mod tests {
         use crate::playback::suspending_source::SuspendingSource;
         use crate::{
             AudioSampleReader, AudioTrackTiming, Codec, CodecProfile, ColorRange,
-            EncodedAudioSample, ExactFrameReader, HardwarePreference, PixelFormat,
-            SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
+            EncodedAudioSample, EncodedVideoSample, ExactFrameReader, HardwarePreference,
+            PixelFormat, SampleDependency, Track, TrackKind, TrackSample, VideoDecoderConfig,
             uncompressed_video_decoder_factory,
         };
 
@@ -1960,6 +2010,18 @@ mod tests {
             WebAudioOutput<FixtureBackend>,
         >;
 
+        fn gray_1x1() -> VideoDecoderConfig {
+            VideoDecoderConfig {
+                codec: Codec::UncompressedVideo,
+                profile: CodecProfile::UncompressedGray8,
+                coded_dimensions: VideoDimensions::new(1, 1, &Limits::default()).unwrap(),
+                output_format: PixelFormat::Gray8,
+                color_range: ColorRange::Full,
+                hardware: HardwarePreference::Avoid,
+                configuration: Vec::new(),
+            }
+        }
+
         type OnDemandSources = (
             OnDemandVideoSource<SuspendingSource>,
             OnDemandAudioSource<PacketIndexAudio, SuspendingSource>,
@@ -1977,15 +2039,7 @@ mod tests {
             let video_loader = TrackSampleLoader::new(video_track, source(), 4).unwrap();
             let video_reader = ExactFrameReader::from_provider(
                 &uncompressed_video_decoder_factory(),
-                VideoDecoderConfig {
-                    codec: Codec::UncompressedVideo,
-                    profile: CodecProfile::UncompressedGray8,
-                    coded_dimensions: VideoDimensions::new(1, 1, &Limits::default()).unwrap(),
-                    output_format: PixelFormat::Gray8,
-                    color_range: ColorRange::Full,
-                    hardware: HardwarePreference::Avoid,
-                    configuration: Vec::new(),
-                },
+                gray_1x1(),
                 Box::new(video_loader.sample_provider().unwrap()),
                 Limits::default(),
             )
@@ -2126,6 +2180,8 @@ mod tests {
                 FRAMES as u64 * SAMPLES_PER_FRAME
             );
             audio.reader_mut().reset().unwrap();
+            assert_eq!(video.loader().track().kind, TrackKind::Video);
+            assert_eq!(audio.loader().track().samples.len(), FRAMES * 2);
             assert_eq!(source.reads(), 0);
         }
 
@@ -2161,8 +2217,22 @@ mod tests {
             };
             let timeline =
                 Timeline::new(crate::FrameRate::new(24, 1).unwrap(), SAMPLE_RATE).unwrap();
+            let frames = (0..FRAMES as u64)
+                .map(|frame| EncodedVideoSample {
+                    presentation_index: FrameIndex(frame),
+                    random_access: frame % GROUP as u64 == 0,
+                    data: vec![frame as u8],
+                })
+                .collect();
+            let video = ExactFrameReader::new(
+                &uncompressed_video_decoder_factory(),
+                gray_1x1(),
+                frames,
+                Limits::default(),
+            )
+            .unwrap();
             let mut playback = PlaybackController::new(
-                FixtureVideo::default(),
+                video,
                 audio,
                 NativeAudioOutput(backend),
                 timeline,
@@ -2172,8 +2242,37 @@ mod tests {
             playback.play().unwrap();
             playback.seek(FrameIndex(3)).unwrap();
             *clock.lock().unwrap() = SAMPLES_PER_FRAME;
-            let (presentation, _) = playback.present().unwrap();
+            let (presentation, picture) = playback.present().unwrap();
             assert_eq!(presentation.frame, Some(FrameIndex(4)));
+            assert_eq!(picture.unwrap().planes[0].data, [4]);
+
+            // The same frame again is not decoded again.
+            let (presentation, picture) = playback.present().unwrap();
+            assert_eq!(presentation.requested_frame, FrameIndex(4));
+            assert_eq!((presentation.frame, picture), (None, None));
+
+            // Past the end of the audio, the presentation is finished.
+            let end = FRAMES as u64 * SAMPLES_PER_FRAME;
+            assert_eq!(
+                playback
+                    .audio_interval_for_frame(FrameIndex(23))
+                    .unwrap()
+                    .end,
+                end
+            );
+            // The clock started at the seek to frame 3.
+            *clock.lock().unwrap() = end - 3 * SAMPLES_PER_FRAME;
+            let (presentation, picture) = playback.present().unwrap();
+            assert!(presentation.finished);
+            assert_eq!(presentation.requested_frame, FrameIndex(FRAMES as u64));
+            assert_eq!((presentation.frame, picture), (None, None));
+            assert_eq!(
+                playback
+                    .video()
+                    .decode_positions_for(FrameIndex(23))
+                    .unwrap(),
+                16..24
+            );
         }
 
         #[cfg(not(target_arch = "wasm32"))]
