@@ -152,10 +152,7 @@ mod tests {
     }
 
     fn error_of<T>(result: Result<T>) -> Error {
-        match result {
-            Ok(_) => panic!("expected an error"),
-            Err(error) => error,
-        }
+        result.err().expect("expected an error")
     }
 
     #[test]
