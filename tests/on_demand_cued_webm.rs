@@ -398,34 +398,33 @@ fn a_seek_past_the_end_of_a_short_last_span_finishes_at_the_real_end() {
         (video_config, frames),
         Some((audio_config, packets, gapless)),
     );
-    let seek_past_the_end = |bytes: Vec<u8>| {
-        let output = Output::default();
-        let mut player = OnDemandPlayer::with_output(
-            SuspendingSource::new(bytes),
-            OnDemandOptions::default(),
-            opener(&output),
-        )
-        .unwrap();
-        player.seek(Duration::from_millis(4_700)).unwrap();
-        player.play().unwrap();
-        let mut finished = false;
-        for _ in 0..40 {
-            *output.clock.lock().unwrap() += 1_600;
-            if player.present().unwrap().finished {
-                finished = true;
-                break;
-            }
+    let output = Output::default();
+    let mut player = OnDemandPlayer::with_output(
+        SuspendingSource::new(bytes.clone()),
+        OnDemandOptions::default(),
+        opener(&output),
+    )
+    .unwrap();
+    assert_eq!(player.duration(), Duration::from_secs(5));
+    player.seek(Duration::from_millis(4_700)).unwrap();
+    player.play().unwrap();
+    let mut finished = false;
+    for _ in 0..40 {
+        *output.clock.lock().unwrap() += 1_600;
+        if player.present().unwrap().finished {
+            finished = true;
+            break;
         }
-        assert!(finished, "playback never reached the end");
-        player.duration()
-    };
-    let cued = seek_past_the_end(bytes.clone());
-    let whole = seek_past_the_end(without_cues(bytes));
-    assert_eq!(cued, whole);
-    assert!(
-        cued < Duration::from_millis(4_400),
-        "the end is at {cued:?}"
-    );
+    }
+    assert!(finished, "playback never reached the end");
+    let whole = OnDemandPlayer::with_output(
+        SuspendingSource::new(without_cues(bytes)),
+        OnDemandOptions::default(),
+        opener(&Output::default()),
+    )
+    .unwrap();
+    assert!(whole.duration() < Duration::from_millis(4_400));
+    assert_eq!(player.duration(), whole.duration());
 }
 
 // The VP8 frames and Opus packets of one second, repeated `seconds` times
