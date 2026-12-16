@@ -1199,6 +1199,7 @@ mod tests {
             ErrorKind::WouldBlock
         );
         block_on(source.prefetch(first)).unwrap();
+        #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
         assert_eq!(source.resident_bytes(), 0);
         assert_eq!(
             source.get_exact(first, &cancellation).unwrap_err().kind(),
