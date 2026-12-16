@@ -40,21 +40,11 @@ enum Backend {
 /// Foundation's. A trait so the unit tests can stand in for it on a host
 /// whose platform refuses the stream, such as Windows Server.
 #[cfg(any(target_os = "macos", windows))]
-trait PlatformDecoder {
-    /// Decodes one packet's `frames` frames, interleaved, onto `out`.
+pub(super) trait PlatformDecoder {
+    /// Decodes one access unit of `frames` frames, appending its interleaved
+    /// PCM, in WAVE channel order, to `out`.
     fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
-}
-
-#[cfg(any(target_os = "macos", windows))]
-impl PlatformDecoder for backend::Decoder {
-    fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
-        backend::Decoder::decode(self, data, frames, out)
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        backend::Decoder::reset(self)
-    }
 }
 
 /// Creates the platform's decoder for a stream, or reports why it refuses it.
@@ -243,34 +233,20 @@ impl AudioDecoder for NativeAc3Decoder {
 #[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
-    use crate::io::MemorySource;
-    use crate::{Mp4Demuxer, Mp4DemuxerOptions, TrackKind};
-    use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+    use crate::SampleRange;
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = std::pin::pin!(future);
-        let mut context = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                return value;
-            }
+    /// The `index`th packet of a stereo 48 kHz AC-3 stream: one 32 kb/s sync
+    /// frame, whose header alone gives its 1536 frames. The stand-in decoders
+    /// never read the rest.
+    fn packet(index: u64) -> EncodedAudioSample {
+        let mut data = vec![0; 128];
+        // Sync word, CRC, 48 kHz at frmsizecod 0, bsid 8, and acmod 2.
+        data[..7].copy_from_slice(&[0x0b, 0x77, 0, 0, 0x00, 0x40, 0x40]);
+        let start = index * 1536;
+        EncodedAudioSample {
+            decoded_range: SampleRange::new(start, start + 1536).unwrap(),
+            data,
         }
-    }
-
-    /// The stereo 48 kHz AC-3 fixture's packets.
-    fn packets() -> Vec<EncodedAudioSample> {
-        let bytes = include_bytes!(
-            "../../crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4"
-        );
-        let source = MemorySource::new(bytes.to_vec());
-        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
-        let track = movie
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Audio)
-            .expect("an audio track");
-        block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap()
     }
 
     /// Writes each frame's index since the last reset on every channel, or
@@ -338,17 +314,16 @@ mod tests {
         let mut decoder =
             NativeAc3Decoder::create_with(fake, false, 48_000, 2, Limits::default()).unwrap();
         assert!(!decoder.is_software());
-        let packets = packets();
         let token = CancellationToken::new();
-        let first = decoder.decode(&packets[0], &token).unwrap();
-        assert_eq!(first.range, packets[0].decoded_range);
+        let first = decoder.decode(&packet(0), &token).unwrap();
+        assert_eq!(first.range, packet(0).decoded_range);
         assert_eq!((first.sample_rate, first.channels), (48_000, 2));
         assert_eq!(first.samples.len(), 2 * 1536);
         assert_eq!(&first.samples[..4], &[0.0, 0.0, 1.0, 1.0]);
-        let second = decoder.decode(&packets[1], &token).unwrap();
+        let second = decoder.decode(&packet(1), &token).unwrap();
         assert_eq!(second.samples[0], 1536.0);
         decoder.reset().unwrap();
-        let again = decoder.decode(&packets[1], &token).unwrap();
+        let again = decoder.decode(&packet(1), &token).unwrap();
         assert_eq!(again.samples[0], 0.0);
     }
 
@@ -358,7 +333,7 @@ mod tests {
         let mut decoder =
             NativeAc3Decoder::create_with(failing, false, 48_000, 2, Limits::default()).unwrap();
         let error = decoder
-            .decode(&packets()[0], &CancellationToken::new())
+            .decode(&packet(0), &CancellationToken::new())
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MalformedMedia, "{error}");
     }
@@ -372,23 +347,30 @@ mod tests {
         };
         let mut decoder = NativeAc3Decoder::create_with(fake, false, 48_000, 2, limits).unwrap();
         let error = decoder
-            .decode(&packets()[0], &CancellationToken::new())
+            .decode(&packet(0), &CancellationToken::new())
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{error}");
     }
 
     /// When the platform refuses a stream, AC-3 falls back to the pure-Rust
-    /// decoder and E-AC-3 reports the platform's refusal.
+    /// decoder, which then decodes and resets, and E-AC-3 reports the
+    /// platform's refusal.
     #[test]
     fn platform_refusal_falls_back_for_ac3_only() {
-        let decoder =
+        let mut decoder =
             NativeAc3Decoder::create_with(refusing, false, 48_000, 2, Limits::default()).unwrap();
         assert!(decoder.is_software());
-        let Err(error) =
-            NativeAc3Decoder::create_with(refusing, true, 48_000, 6, Limits::default())
-        else {
-            panic!("an E-AC-3 decoder the platform refused");
-        };
+        // The synthetic packet carries no audio blocks, so the pure-Rust
+        // decoder refuses it; what matters is that it, not the platform, did.
+        let refused = decoder.decode(&packet(0), &CancellationToken::new());
+        assert!(
+            refused.is_err_and(|error| !error.to_string().contains("stand-in")),
+            "the pure-Rust decoder handles the packet"
+        );
+        decoder.reset().unwrap();
+        let error = NativeAc3Decoder::create_with(refusing, true, 48_000, 6, Limits::default())
+            .err()
+            .expect("an E-AC-3 decoder the platform refused");
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
         assert!(error.to_string().contains("stand-in refusal"), "{error}");
     }
