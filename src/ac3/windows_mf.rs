@@ -126,13 +126,17 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn new(enhanced: bool, sample_rate: u32, channels: u16) -> Result<Self> {
-        Ok(Self {
-            mft: Mft::new(enhanced, sample_rate, channels)?,
+        Mft::new(enhanced, sample_rate, channels).map(|mft| Self::with_mft(mft, channels))
+    }
+
+    fn with_mft(mft: Mft, channels: u16) -> Self {
+        Self {
+            mft,
             channels: usize::from(channels),
             trailing: false,
             previous: None,
             position: 0,
-        })
+        }
     }
 
     /// Decodes one access unit of `frames` frames, appending its interleaved
@@ -196,13 +200,25 @@ impl Mft {
     /// `channels` channels at `sample_rate`, outputting the same channels.
     fn new(enhanced: bool, sample_rate: u32, channels: u16) -> Result<Self> {
         ensure_media_foundation()?;
-        let output_channels = channels;
         let (name, subtype) = if enhanced {
             ("E-AC-3", MFAudioFormat_Dolby_DDPlus)
         } else {
             ("AC-3", MFAudioFormat_Dolby_AC3)
         };
-        let transform = find_transform(subtype, name)?;
+        let transform = find_transform(subtype, name, &CLSID_MSDDPlusDecMFT)?;
+        Self::with_transform(transform, name, subtype, sample_rate, channels)
+    }
+
+    /// Configures `transform`, the `name` decoder MFT for input `subtype`, and
+    /// starts it streaming.
+    fn with_transform(
+        transform: IMFTransform,
+        name: &str,
+        subtype: GUID,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Self> {
+        let output_channels = channels;
         let input = input_type(subtype, sample_rate, channels)?;
         unsafe {
             transform.SetInputType(0, &input, 0).map_err(|error| {
@@ -282,10 +298,11 @@ impl Mft {
 }
 
 /// Finds the Dolby decoder MFT: through the registry's audio decoders that
-/// take `subtype`, whatever output they register, and otherwise by the CLSID
-/// of Microsoft's Dolby Digital Plus decoder, which decodes both AC-3 and
-/// E-AC-3 but is not enumerated on every Windows edition that ships it.
-fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
+/// take `subtype`, whatever output they register, and otherwise by `fallback`,
+/// the CLSID of Microsoft's Dolby Digital Plus decoder, which decodes both
+/// AC-3 and E-AC-3 but is not enumerated on every Windows edition that ships
+/// it.
+fn find_transform(subtype: GUID, name: &str, fallback: &GUID) -> Result<IMFTransform> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Audio,
         guidSubtype: subtype,
@@ -318,7 +335,7 @@ fn find_transform(subtype: GUID, name: &str) -> Result<IMFTransform> {
         {
             return Ok(transform);
         }
-        CoCreateInstance(&CLSID_MSDDPlusDecMFT, None, CLSCTX_INPROC_SERVER).map_err(|error| {
+        CoCreateInstance(fallback, None, CLSCTX_INPROC_SERVER).map_err(|error| {
             unsupported_error(
                 &format!("no Media Foundation {name} decoder is installed"),
                 error,
@@ -468,7 +485,517 @@ fn unsupported_error(context: &str, error: windows::core::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+    use windows::Win32::Media::MediaFoundation::{
+        IMFAttributes, IMFMediaEvent, IMFTransform_Impl, MF_E_INVALIDMEDIATYPE, MF_E_NO_MORE_TYPES,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+    };
+    use windows::core::{Ref, implement};
+
     use super::*;
+
+    const RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+    const FRAMES: usize = 4;
+
+    /// How a [`FakeTransform`] behaves, standing in for the Dolby decoder MFTs
+    /// of the Windows editions CI does not run on.
+    #[derive(Default)]
+    struct Behavior {
+        reject_input: bool,
+        /// The output types it lists.
+        offered: Vec<IMFMediaType>,
+        /// The output types it takes, as subtype and bits per sample.
+        accepted: Vec<(GUID, u32)>,
+        no_output_stream: bool,
+        fail_start: bool,
+        fail_flush: bool,
+        fail_input: bool,
+        /// Emits each unit's PCM only once the next unit arrives.
+        holds_back: bool,
+    }
+
+    /// An MFT that "decodes" each access unit to [`FRAMES`] frames whose
+    /// every sample is the unit's first byte over 128, in the PCM format it
+    /// was given.
+    #[implement(IMFTransform)]
+    struct FakeTransform {
+        behavior: Behavior,
+        output: Cell<Option<(PcmFormat, usize)>>,
+        pending: RefCell<VecDeque<u8>>,
+        ended: Rc<Cell<bool>>,
+    }
+
+    fn format_of(subtype: GUID, bits: u32) -> Option<PcmFormat> {
+        match bits {
+            32 if subtype == MFAudioFormat_Float => Some(PcmFormat::Float),
+            16 if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int16),
+            24 if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int24),
+            32 if subtype == MFAudioFormat_PCM => Some(PcmFormat::Int32),
+            _ => None,
+        }
+    }
+
+    fn encode(format: PcmFormat, value: f32) -> Vec<u8> {
+        match format {
+            PcmFormat::Float => value.to_le_bytes().to_vec(),
+            PcmFormat::Int16 => ((value * 32_768.0) as i16).to_le_bytes().to_vec(),
+            PcmFormat::Int24 => ((value * 8_388_608.0) as i32).to_le_bytes()[..3].to_vec(),
+            PcmFormat::Int32 => ((f64::from(value) * 2_147_483_648.0) as i32)
+                .to_le_bytes()
+                .to_vec(),
+        }
+    }
+
+    impl IMFTransform_Impl for FakeTransform_Impl {
+        fn GetStreamLimits(&self, _: *mut u32, _: *mut u32, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetStreamIDs(&self, _: u32, _: *mut u32, _: u32, _: *mut u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetInputStreamInfo(&self, _: u32, _: *mut MFT_INPUT_STREAM_INFO) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetOutputStreamInfo(&self, _: u32) -> windows::core::Result<MFT_OUTPUT_STREAM_INFO> {
+            if self.behavior.no_output_stream {
+                return Err(E_FAIL.into());
+            }
+            Ok(MFT_OUTPUT_STREAM_INFO::default())
+        }
+        fn GetAttributes(&self) -> windows::core::Result<IMFAttributes> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetInputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetOutputStreamAttributes(&self, _: u32) -> windows::core::Result<IMFAttributes> {
+            Err(E_NOTIMPL.into())
+        }
+        fn DeleteInputStream(&self, _: u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn AddInputStreams(&self, _: u32, _: *const u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetInputAvailableType(&self, _: u32, _: u32) -> windows::core::Result<IMFMediaType> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetOutputAvailableType(&self, _: u32, index: u32) -> windows::core::Result<IMFMediaType> {
+            self.behavior
+                .offered
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| MF_E_NO_MORE_TYPES.into())
+        }
+        fn SetInputType(&self, _: u32, _: Ref<IMFMediaType>, _: u32) -> windows::core::Result<()> {
+            if self.behavior.reject_input {
+                return Err(MF_E_INVALIDMEDIATYPE.into());
+            }
+            Ok(())
+        }
+        fn SetOutputType(&self, _: u32, media_type: Ref<IMFMediaType>, _: u32) -> windows::core::Result<()> {
+            let media_type = media_type.ok()?;
+            let (subtype, bits, channels) = unsafe {
+                (
+                    media_type.GetGUID(&MF_MT_SUBTYPE)?,
+                    media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0),
+                    media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+                )
+            };
+            if !self.behavior.accepted.contains(&(subtype, bits)) {
+                return Err(MF_E_INVALIDMEDIATYPE.into());
+            }
+            self.output
+                .set(format_of(subtype, bits).map(|format| (format, channels as usize)));
+            Ok(())
+        }
+        fn GetInputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetOutputCurrentType(&self, _: u32) -> windows::core::Result<IMFMediaType> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetInputStatus(&self, _: u32) -> windows::core::Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetOutputStatus(&self) -> windows::core::Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetOutputBounds(&self, _: i64, _: i64) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn ProcessEvent(&self, _: u32, _: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn ProcessMessage(&self, message: MFT_MESSAGE_TYPE, _: usize) -> windows::core::Result<()> {
+            match message {
+                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING if self.behavior.fail_start => Err(E_FAIL.into()),
+                MFT_MESSAGE_COMMAND_FLUSH if self.behavior.fail_flush => Err(E_FAIL.into()),
+                MFT_MESSAGE_COMMAND_FLUSH => {
+                    self.pending.borrow_mut().clear();
+                    Ok(())
+                }
+                MFT_MESSAGE_NOTIFY_END_STREAMING => {
+                    self.ended.set(true);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        fn ProcessInput(&self, _: u32, sample: Ref<IMFSample>, _: u32) -> windows::core::Result<()> {
+            if self.behavior.fail_input {
+                return Err(E_FAIL.into());
+            }
+            let buffer = unsafe { sample.ok()?.ConvertToContiguousBuffer()? };
+            let mut data = ptr::null_mut();
+            unsafe {
+                buffer.Lock(&mut data, None, None)?;
+                self.pending.borrow_mut().push_back(*data);
+                buffer.Unlock()
+            }
+        }
+        fn ProcessOutput(
+            &self,
+            _: u32,
+            _: u32,
+            buffers: *mut MFT_OUTPUT_DATA_BUFFER,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
+            let mut pending = self.pending.borrow_mut();
+            let ready = if self.behavior.holds_back { 2 } else { 1 };
+            if pending.len() < ready {
+                return Err(MF_E_TRANSFORM_NEED_MORE_INPUT.into());
+            }
+            let unit = pending.pop_front().expect("a pending unit");
+            let (format, channels) = self.output.get().expect("an output type");
+            let pcm = encode(format, f32::from(unit) / 128.0).repeat(FRAMES * channels);
+            unsafe {
+                let sample = (*buffers).pSample.as_ref().expect("an output sample");
+                let buffer = sample.GetBufferByIndex(0)?;
+                let mut data = ptr::null_mut();
+                buffer.Lock(&mut data, None, None)?;
+                ptr::copy_nonoverlapping(pcm.as_ptr(), data, pcm.len());
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(pcm.len() as u32)
+            }
+        }
+    }
+
+    /// An audio media type with whichever of the attributes are given.
+    fn audio_type(
+        subtype: GUID,
+        rate: Option<u32>,
+        channels: Option<u32>,
+        bits: Option<u32>,
+        block: Option<u32>,
+    ) -> IMFMediaType {
+        ensure_media_foundation().expect("Media Foundation");
+        unsafe {
+            let media_type = MFCreateMediaType().expect("a media type");
+            media_type
+                .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                .expect("a subtype");
+            for (key, value) in [
+                (&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate),
+                (&MF_MT_AUDIO_NUM_CHANNELS, channels),
+                (&MF_MT_AUDIO_BITS_PER_SAMPLE, bits),
+                (&MF_MT_AUDIO_BLOCK_ALIGNMENT, block),
+            ] {
+                if let Some(value) = value {
+                    media_type.SetUINT32(key, value).expect("an attribute");
+                }
+            }
+            media_type
+        }
+    }
+
+    /// PCM of `subtype` and `bits` at the track's rate and channels.
+    fn pcm(subtype: GUID, bits: u32) -> IMFMediaType {
+        audio_type(
+            subtype,
+            Some(RATE),
+            Some(u32::from(CHANNELS)),
+            Some(bits),
+            None,
+        )
+    }
+
+    fn spdif() -> IMFMediaType {
+        audio_type(
+            MFAudioFormat_Dolby_AC3_SPDIF,
+            Some(RATE),
+            Some(2),
+            Some(16),
+            None,
+        )
+    }
+
+    /// Int16 PCM, offered and taken.
+    fn int16() -> Behavior {
+        Behavior {
+            offered: vec![pcm(MFAudioFormat_PCM, 16)],
+            accepted: vec![(MFAudioFormat_PCM, 16)],
+            ..Behavior::default()
+        }
+    }
+
+    /// A decoder over a fake MFT behaving as `behavior`, and whether that MFT
+    /// has been told the stream ended.
+    fn fake_decoder(behavior: Behavior) -> (Result<Decoder>, Rc<Cell<bool>>) {
+        ensure_media_foundation().expect("Media Foundation");
+        let ended = Rc::new(Cell::new(false));
+        let transform: IMFTransform = FakeTransform {
+            behavior,
+            output: Cell::new(None),
+            pending: RefCell::new(VecDeque::new()),
+            ended: Rc::clone(&ended),
+        }
+        .into();
+        let decoder = Mft::with_transform(
+            transform,
+            "AC-3",
+            MFAudioFormat_Dolby_AC3,
+            RATE,
+            CHANNELS,
+        )
+        .map(|mft| Decoder::with_mft(mft, CHANNELS));
+        (decoder, ended)
+    }
+
+    fn error_of(behavior: Behavior) -> Error {
+        match fake_decoder(behavior).0 {
+            Ok(_) => panic!("the fake MFT should be refused"),
+            Err(error) => error,
+        }
+    }
+
+    /// Decodes units starting with each of `bytes` and checks each comes back
+    /// as its own unit's PCM.
+    fn assert_decodes(decoder: &mut Decoder, bytes: &[u8]) {
+        for &byte in bytes {
+            let mut out = Vec::new();
+            decoder
+                .decode(&[byte, 0x77, 0x0b], FRAMES, &mut out)
+                .expect("a decoded unit");
+            let expected = f32::from(byte) / 128.0;
+            assert_eq!(out, vec![expected; FRAMES * usize::from(CHANNELS)]);
+        }
+    }
+
+    #[test]
+    fn decodes_each_unit_from_an_mft_that_emits_at_once() {
+        let (decoder, ended) = fake_decoder(int16());
+        let mut decoder = decoder.expect("a decoder");
+        assert_decodes(&mut decoder, &[16, 32, 48]);
+        assert!(!decoder.trailing);
+        decoder.reset().expect("a reset");
+        assert_decodes(&mut decoder, &[64]);
+        assert!(!ended.get());
+        drop(decoder);
+        assert!(ended.get());
+    }
+
+    #[test]
+    fn decodes_each_unit_from_an_mft_that_holds_pcm_back() {
+        let (decoder, _) = fake_decoder(Behavior {
+            holds_back: true,
+            ..int16()
+        });
+        let mut decoder = decoder.expect("a decoder");
+        assert_decodes(&mut decoder, &[16, 32, 48]);
+        assert!(decoder.trailing);
+        decoder.reset().expect("a reset");
+        assert_decodes(&mut decoder, &[64, 80]);
+    }
+
+    #[test]
+    fn prefers_float_then_the_widest_offered_pcm() {
+        let (decoder, _) = fake_decoder(Behavior {
+            offered: vec![
+                spdif(),
+                audio_type(MFAudioFormat_Float, Some(44_100), Some(2), None, None),
+                pcm(MFAudioFormat_PCM, 16),
+                // A type naming only its block alignment.
+                audio_type(MFAudioFormat_PCM, Some(RATE), Some(2), None, Some(6)),
+                pcm(MFAudioFormat_PCM, 16),
+                pcm(MFAudioFormat_PCM, 32),
+                audio_type(MFAudioFormat_PCM, Some(RATE), Some(6), Some(32), None),
+            ],
+            accepted: vec![(MFAudioFormat_PCM, 32)],
+            ..Behavior::default()
+        });
+        let mut decoder = decoder.expect("a decoder");
+        assert_eq!(decoder.mft.output_format, PcmFormat::Int32);
+        assert_eq!(decoder.mft.output_size, MIN_OUTPUT_BYTES);
+        assert_decodes(&mut decoder, &[16, 96]);
+
+        let (decoder, _) = fake_decoder(Behavior {
+            offered: vec![
+                pcm(MFAudioFormat_PCM, 24),
+                audio_type(MFAudioFormat_Float, Some(RATE), Some(2), None, None),
+            ],
+            accepted: vec![(MFAudioFormat_PCM, 24), (MFAudioFormat_Float, 0)],
+            ..Behavior::default()
+        });
+        assert_eq!(
+            decoder.expect("a decoder").mft.output_format,
+            PcmFormat::Float
+        );
+    }
+
+    #[test]
+    fn falls_back_to_pcm_the_mft_did_not_offer() {
+        let (decoder, _) = fake_decoder(Behavior {
+            offered: vec![spdif()],
+            accepted: vec![(MFAudioFormat_Float, 32)],
+            ..Behavior::default()
+        });
+        let mut decoder = decoder.expect("a decoder");
+        assert_eq!(decoder.mft.output_format, PcmFormat::Float);
+        assert_decodes(&mut decoder, &[16]);
+
+        let (decoder, _) = fake_decoder(Behavior {
+            accepted: vec![(MFAudioFormat_PCM, 16)],
+            ..Behavior::default()
+        });
+        let mut decoder = decoder.expect("a decoder");
+        assert_eq!(decoder.mft.output_format, PcmFormat::Int16);
+        assert_decodes(&mut decoder, &[16]);
+    }
+
+    #[test]
+    fn a_pass_through_only_mft_is_unsupported() {
+        let error = error_of(Behavior {
+            offered: vec![spdif()],
+            ..Behavior::default()
+        });
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.message().contains("S/PDIF"), "{error}");
+    }
+
+    #[test]
+    fn an_mft_without_matching_pcm_lists_what_it_offers() {
+        let error = error_of(Behavior {
+            offered: vec![
+                spdif(),
+                audio_type(MFAudioFormat_Float, Some(44_100), Some(2), Some(32), None),
+                audio_type(MFAudioFormat_PCM, None, None, Some(8), None),
+                audio_type(MFAudioFormat_PCM, Some(RATE), Some(0), None, Some(4)),
+            ],
+            ..Behavior::default()
+        });
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let message = error.message();
+        assert!(
+            message.contains("offers no 48000 Hz 2-channel PCM output"),
+            "{message}"
+        );
+        assert!(message.contains("44100 Hz x 2 Float"), "{message}");
+        assert!(message.contains("0 Hz x 0 Some("), "{message}");
+        assert!(message.contains("at Some(8) bits"), "{message}");
+        assert!(message.contains("48000 Hz x 0 Some("), "{message}");
+    }
+
+    #[test]
+    fn an_mft_refusing_the_track_is_unsupported() {
+        let error = error_of(Behavior {
+            reject_input: true,
+            ..int16()
+        });
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.message().contains("rejected the track's configuration"));
+
+        let error = error_of(Behavior {
+            accepted: Vec::new(),
+            ..int16()
+        });
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.message().contains("cannot output PCM"), "{error}");
+    }
+
+    #[test]
+    fn an_mft_that_will_not_stream_is_an_error() {
+        let error = error_of(Behavior {
+            no_output_stream: true,
+            ..int16()
+        });
+        assert!(error.message().contains("has no output stream"), "{error}");
+
+        let error = error_of(Behavior {
+            fail_start: true,
+            ..int16()
+        });
+        assert!(error.message().contains("would not start"), "{error}");
+    }
+
+    #[test]
+    fn mft_failures_while_decoding_are_errors() {
+        let (decoder, _) = fake_decoder(Behavior {
+            fail_flush: true,
+            ..int16()
+        });
+        let error = decoder.expect("a decoder").reset().unwrap_err();
+        assert!(error.message().contains("would not flush"), "{error}");
+
+        let (decoder, _) = fake_decoder(Behavior {
+            fail_input: true,
+            ..int16()
+        });
+        let error = decoder
+            .expect("a decoder")
+            .decode(&[16], FRAMES, &mut Vec::new())
+            .unwrap_err();
+        assert!(error.message().contains("refused an access unit"), "{error}");
+    }
+
+    #[test]
+    fn a_unit_decoding_to_the_wrong_length_is_a_codec_error() {
+        let (decoder, _) = fake_decoder(int16());
+        let mut decoder = decoder.expect("a decoder");
+        let error = decoder
+            .decode(&[16], FRAMES + 1, &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Codec);
+        assert!(
+            error.message().contains("produced 4 frames for a 5-frame unit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_decoder_is_unsupported() {
+        ensure_media_foundation().expect("Media Foundation");
+        let nothing = GUID::from_u128(0x5a76_6964_6c69_6227_7320_6e6f_6e65_0000);
+        let error = match find_transform(nothing, "test", &nothing) {
+            Ok(_) => panic!("no MFT decodes {nothing:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(
+            error
+                .message()
+                .contains("no Media Foundation test decoder is installed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_system_decoder_is_created_or_unsupported() {
+        for enhanced in [false, true] {
+            if let Err(error) = Decoder::new(enhanced, RATE, CHANNELS) {
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            }
+        }
+    }
 
     #[test]
     fn integer_pcm_converts_to_float() {
