@@ -487,6 +487,19 @@ mod tests {
         assert_eq!(packets, 0);
         assert_eq!(buffers.buffers[0].data_byte_size, 0);
         assert!(buffers.buffers[0].data.is_null());
+
+        // Asked again with a description slot, the callback clears it rather
+        // than leaving the converter a stale description.
+        let mut description: *mut AudioStreamPacketDescription = &raw mut state.description;
+        let status = input_proc(
+            ptr::null_mut(),
+            &mut packets,
+            &mut buffers,
+            &mut description,
+            (&raw mut state).cast(),
+        );
+        assert_eq!(status, NO_MORE_INPUT);
+        assert!(description.is_null());
     }
 
     #[test]
