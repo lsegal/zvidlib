@@ -1,6 +1,8 @@
 //! `MediaOutput`'s MP4 index tables round-trip exactly, an empty output stays
 //! consistent, incompatible audio and unsynchronized finishes are rejected,
-//! and sink backpressure and errors reach the caller.
+//! and sink backpressure and errors reach the caller. Encoder, sink and
+//! ordering failures poison the session, and the constructor rejects encoders
+//! that do not match the timeline.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -9,7 +11,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use zvidlib::io::{ByteSink, IoFuture, MemorySink, MemorySource};
 use zvidlib::{
-    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderFormat, AudioGapless, Codec, ColorRange,
+    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderFormat, AudioGapless, Codec, ColorRange, CoverSource,
     EncodedSample, EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameRate, Limits,
     MediaOutput, Mp4Demuxer, Mp4DemuxerOptions, OutputOptions, PixelFormat, Plane,
     SampleDependency, SampleRange, Timeline, VideoDimensions, VideoEncoder, VideoEncoderFormat,
@@ -46,6 +48,9 @@ struct DelayedVideoEncoder {
     pending: Vec<EncodedSample>,
     config: EncoderConfig,
     format: VideoEncoderFormat,
+    /// Returns every pending sample from each encode instead of holding one
+    /// back, so a single call can exceed the output's batch limit.
+    release_all: bool,
 }
 
 impl DelayedVideoEncoder {
@@ -61,6 +66,7 @@ impl DelayedVideoEncoder {
                 dimensions,
                 pixel_format: PixelFormat::Gray8,
             },
+            release_all: false,
         }
     }
 }
@@ -108,7 +114,11 @@ impl VideoEncoder for DelayedVideoEncoder {
                 is_sync,
                 dependency,
             });
-            if self.pending.len() > 1 {
+            if self.release_all {
+                let mut samples = std::mem::take(&mut self.pending);
+                samples.push(samples[0].clone());
+                Ok(samples)
+            } else if self.pending.len() > 1 {
                 Ok(vec![self.pending.remove(0)])
             } else {
                 Ok(Vec::new())
@@ -126,6 +136,7 @@ struct PcmFixtureEncoder {
     format: AudioEncoderFormat,
     gapless: AudioGapless,
     packets_per_encode: u32,
+    fail_encode: bool,
 }
 
 impl PcmFixtureEncoder {
@@ -145,6 +156,7 @@ impl PcmFixtureEncoder {
                 padding: 128,
             },
             packets_per_encode: 1,
+            fail_encode: false,
         }
     }
 
@@ -178,6 +190,9 @@ impl AudioEncoder for PcmFixtureEncoder {
         buffer: AudioBuffer,
     ) -> EncoderFuture<'a, Vec<EncodedSample>> {
         Box::pin(async move {
+            if self.fail_encode {
+                return Err(Error::new(ErrorKind::Io, "audio encoder failed"));
+            }
             let duration = u32::try_from(buffer.range.len()).unwrap() / self.packets_per_encode;
             Ok((0..self.packets_per_encode)
                 .map(|packet| {
@@ -631,5 +646,315 @@ fn encoder_packet_batches_are_bounded_before_sink_writes() {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResourceLimit);
         assert_eq!(writes.get(), 2, "only the MP4 headers reached the sink");
+    });
+}
+
+fn observed_sink(fail_write: Option<usize>) -> ObservedSink {
+    ObservedSink {
+        inner: MemorySink::new(),
+        writes: Rc::new(Cell::new(0)),
+        fail_write,
+        flushed: Rc::new(Cell::new(false)),
+        fail_flush: false,
+    }
+}
+
+fn assert_poisoned(error: Error, cause: &str) {
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    assert_eq!(
+        error.message(),
+        format!("output session previously failed: {cause}")
+    );
+}
+
+#[test]
+fn default_options_bound_tracks_and_encoder_batches() {
+    let options = OutputOptions::default();
+    assert_eq!(options.max_samples_per_track, 1_000_000);
+    assert_eq!(options.max_samples_per_encode, 64);
+    assert_eq!(options.cover_source, CoverSource::default());
+}
+
+#[test]
+fn constructor_rejects_audio_clocks_and_batch_limits_that_do_not_fit() {
+    block_on(async {
+        let (dimensions, timeline, _, _) = fixture();
+        let open = |audio_encoder: PcmFixtureEncoder, options: OutputOptions| {
+            MediaOutput::new(
+                MemorySink::new(),
+                DelayedVideoEncoder::new(dimensions),
+                audio_encoder,
+                timeline,
+                options,
+            )
+        };
+
+        let mut other_rate = PcmFixtureEncoder::new();
+        other_rate.format.sample_rate = 44_100;
+        other_rate.config.timescale = 44_100;
+        let error = open(other_rate, OutputOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "audio encoder sample rate does not match the output timeline"
+        );
+
+        let mut other_timescale = PcmFixtureEncoder::new();
+        other_timescale.config.timescale = 1_000;
+        let error = open(other_timescale, OutputOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "audio MP4 timescale must preserve the encoder sample clock"
+        );
+
+        let error = open(
+            PcmFixtureEncoder::new(),
+            OutputOptions {
+                max_samples_per_encode: 0,
+                ..OutputOptions::default()
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "the encoder packet batch limit must be nonzero"
+        );
+    });
+}
+
+#[test]
+fn next_indexes_advance_only_on_accepted_writes() {
+    block_on(async {
+        let (dimensions, timeline, video, audio_encoder) = fixture();
+        let mut output = MediaOutput::new(
+            MemorySink::new(),
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.next_video_index(), FrameIndex(0));
+        assert_eq!(output.next_audio_index(), FrameIndex(0));
+
+        output
+            .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+            .await
+            .unwrap();
+        assert_eq!(output.next_video_index(), FrameIndex(1));
+        assert_eq!(output.next_audio_index(), FrameIndex(0));
+
+        let error = output
+            .put_audio(
+                FrameIndex(1),
+                audio(timeline.audio_interval_for_frame(FrameIndex(1)).unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.message(), "audio put expected frame 0, received 1");
+        assert_eq!(output.next_audio_index(), FrameIndex(0));
+
+        output
+            .put_audio(
+                FrameIndex(0),
+                audio(timeline.audio_interval_for_frame(FrameIndex(0)).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.next_audio_index(), FrameIndex(1));
+    });
+}
+
+#[test]
+fn audio_that_misses_the_frame_interval_is_rejected_without_poisoning() {
+    block_on(async {
+        let (_dimensions, timeline, video, audio_encoder) = fixture();
+        let mut output = MediaOutput::new(
+            MemorySink::new(),
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions::default(),
+        )
+        .await
+        .unwrap();
+        let error = output
+            .put_audio(
+                FrameIndex(0),
+                audio(timeline.audio_interval_for_frame(FrameIndex(1)).unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "audio write does not cover the indexed frame interval"
+        );
+
+        output
+            .put_audio(
+                FrameIndex(0),
+                audio(timeline.audio_interval_for_frame(FrameIndex(0)).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.next_audio_index(), FrameIndex(1));
+    });
+}
+
+#[test]
+fn video_encoder_failure_poisons_every_later_call() {
+    block_on(async {
+        let (dimensions, timeline, video, audio_encoder) = fixture();
+        let mut output = MediaOutput::new(
+            MemorySink::new(),
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions::default(),
+        )
+        .await
+        .unwrap();
+        let other = VideoDimensions::new(4, 4, &Limits::default()).unwrap();
+        let error = output
+            .put_video(FrameIndex(0), webgl_source(other))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.message(), "video frame format changed");
+        assert_eq!(output.next_video_index(), FrameIndex(0));
+
+        let cause = "video frame format changed";
+        assert_poisoned(
+            output
+                .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+                .await
+                .unwrap_err(),
+            cause,
+        );
+        assert_poisoned(
+            output
+                .put_audio(
+                    FrameIndex(0),
+                    audio(timeline.audio_interval_for_frame(FrameIndex(0)).unwrap()),
+                )
+                .await
+                .unwrap_err(),
+            cause,
+        );
+        assert_poisoned(output.finish().await.unwrap_err(), cause);
+    });
+}
+
+#[test]
+fn audio_encoder_failure_poisons_the_session() {
+    block_on(async {
+        let (dimensions, timeline, video, _) = fixture();
+        let mut audio_encoder = PcmFixtureEncoder::new();
+        audio_encoder.fail_encode = true;
+        let mut output = MediaOutput::new(
+            MemorySink::new(),
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions::default(),
+        )
+        .await
+        .unwrap();
+        let error = output
+            .put_audio(
+                FrameIndex(0),
+                audio(timeline.audio_interval_for_frame(FrameIndex(0)).unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(output.next_audio_index(), FrameIndex(0));
+        assert_poisoned(
+            output
+                .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+                .await
+                .unwrap_err(),
+            "audio encoder failed",
+        );
+    });
+}
+
+#[test]
+fn video_batch_over_the_limit_poisons_before_sink_writes() {
+    block_on(async {
+        let sink = observed_sink(None);
+        let writes = sink.writes.clone();
+        let (dimensions, timeline, _, audio_encoder) = fixture();
+        let mut video = DelayedVideoEncoder::new(dimensions);
+        video.release_all = true;
+        let mut output = MediaOutput::new(
+            sink,
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions {
+                max_samples_per_encode: 1,
+                ..OutputOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let error = output
+            .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(writes.get(), 2, "only the MP4 headers reached the sink");
+        assert_eq!(output.next_video_index(), FrameIndex(0));
+        assert_poisoned(
+            output
+                .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+                .await
+                .unwrap_err(),
+            "encoder packet batch exceeds the configured output limit",
+        );
+    });
+}
+
+#[test]
+fn video_sink_failure_poisons_the_session() {
+    block_on(async {
+        let sink = observed_sink(Some(3));
+        let (dimensions, timeline, video, audio_encoder) = fixture();
+        let mut output = MediaOutput::new(
+            sink,
+            video,
+            audio_encoder,
+            timeline,
+            OutputOptions::default(),
+        )
+        .await
+        .unwrap();
+        // The fixture holds the first frame back, so the second put is the
+        // first to write a sample.
+        output
+            .put_video(FrameIndex(0), cpu_source(&frame(dimensions, 1)))
+            .await
+            .unwrap();
+        let error = output
+            .put_video(FrameIndex(1), cpu_source(&frame(dimensions, 2)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(output.next_video_index(), FrameIndex(1));
+        assert_poisoned(output.finish().await.unwrap_err(), "sink is full");
     });
 }
