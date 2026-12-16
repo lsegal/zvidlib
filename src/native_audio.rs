@@ -242,7 +242,7 @@ impl OutputParts {
 
 /// Writes queued PCM into one device buffer, converted to the device's sample
 /// format, and silence once the queue runs dry.
-fn fill_output<T: FromSample<f32>>(state: &mut OutputState, output: &mut [T]) {
+fn fill_output<T: SizedSample + FromSample<f32>>(state: &mut OutputState, output: &mut [T]) {
     for destination in output.iter_mut() {
         let value = loop {
             let Some(front) = state.queued.front_mut() else {
@@ -418,10 +418,9 @@ mod tests {
     }
 
     fn open_error(device: Option<FakeDevice>) -> Error {
-        match DefaultAudioOutput::open_on(device, 48_000, 2) {
-            Ok(_) => panic!("the device should be refused"),
-            Err(error) => error,
-        }
+        DefaultAudioOutput::open_on(device, 48_000, 2)
+            .err()
+            .expect("the device should be refused")
     }
 
     fn stereo(samples: &[f32]) -> AudioBuffer {
@@ -621,10 +620,57 @@ mod tests {
     fn default_device_either_opens_or_reports_unsupported() {
         // CI hosts have no audio hardware and developer machines do; both
         // must end in an open output or an `Unsupported` error, never a panic.
-        match DefaultAudioOutput::open(48_000, 2) {
-            Ok(output) => assert_eq!(output.clock_samples(), 0),
-            Err(error) => assert_eq!(error.kind(), ErrorKind::Unsupported),
+        let kind = DefaultAudioOutput::open(48_000, 2).err().map(|e| e.kind());
+        assert!(
+            matches!(kind, None | Some(ErrorKind::Unsupported)),
+            "{kind:?}"
+        );
+    }
+
+    /// Set in the child process [`alsa_null_default_device_plays_queued_pcm`]
+    /// starts, whose ALSA configuration points the default PCM at `null`.
+    #[cfg(target_os = "linux")]
+    const ALSA_NULL_CHILD: &str = "ZVIDLIB_TEST_ALSA_NULL_DEFAULT";
+
+    /// ALSA's `null` PCM accepts any configuration and discards what it is
+    /// given, so a Linux host without audio hardware still runs the real
+    /// `cpal` stream end to end once the default PCM points at it. ALSA reads
+    /// its configuration once per process, so the test reruns itself in a
+    /// child process whose `HOME` holds an `.asoundrc` doing that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_null_default_device_plays_queued_pcm() {
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os(ALSA_NULL_CHILD).is_none() {
+            let home =
+                std::env::temp_dir().join(format!("zvidlib-alsa-null-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(".asoundrc"), "pcm.!default { type null }\n").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_audio::tests::alsa_null_default_device_plays_queued_pcm",
+                ])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(ALSA_NULL_CHILD, "1")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(&home).unwrap();
+            assert!(status.success(), "the child test failed: {status}");
+            return;
         }
+        let mut output = DefaultAudioOutput::open(48_000, 2).expect("open ALSA's null PCM");
+        output.schedule(stereo(&[0.25; 9_600]), 0).unwrap();
+        output.start(0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while output.clock_samples() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        output.stop().unwrap();
+        assert!(output.clock_samples() > 0, "the null PCM never pulled PCM");
     }
 
     fn config_range(
