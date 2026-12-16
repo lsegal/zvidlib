@@ -1030,19 +1030,18 @@ mod tests {
         block_on(muxer.finish()).unwrap().into_inner()
     }
 
-    fn open(bytes: Vec<u8>) -> Opened<MemorySource> {
-        block_on(CuedSpans::open(
-            MemorySource::new(bytes),
-            &Limits::default(),
-        ))
-        .unwrap()
+    /// The spans `bytes` opens to, or `None` when the whole file's index
+    /// plays it.
+    fn open(bytes: Vec<u8>) -> Option<CuedSpans<MemorySource>> {
+        let source = MemorySource::new(bytes);
+        match block_on(CuedSpans::open(source, &Limits::default())).unwrap() {
+            Opened::Cued(spans) => Some(spans),
+            Opened::Whole(_) => None,
+        }
     }
 
     fn cued(groups: u64) -> CuedSpans<MemorySource> {
-        match open(webm(groups, None)) {
-            Opened::Cued(spans) => spans,
-            Opened::Whole(_) => panic!("the muxer writes Cues"),
-        }
+        open(webm(groups, None)).expect("the muxer writes Cues")
     }
 
     /// `spans` with `span` indexed, then replaced by what `change` makes of
@@ -1071,8 +1070,8 @@ mod tests {
 
     #[test]
     fn an_audio_track_starting_after_the_first_span_plays_from_the_whole_index() {
-        assert!(matches!(open(webm(3, Some(1.5))), Opened::Whole(_)));
-        assert!(matches!(open(webm(3, Some(0.0))), Opened::Cued(_)));
+        assert!(open(webm(3, Some(1.5))).is_none());
+        assert!(open(webm(3, Some(0.0))).is_some());
     }
 
     #[test]
@@ -1215,6 +1214,7 @@ mod tests {
             ErrorKind::InvalidInput
         );
         assert_eq!(asked.borrow().len(), 1);
+        source.reset().unwrap();
     }
 
     #[test]
@@ -1242,9 +1242,7 @@ mod tests {
     #[test]
     fn an_audio_window_needs_a_packet_in_the_first_span() {
         let bytes = webm(3, Some(0.0));
-        let Opened::Cued(spans) = open(bytes.clone()) else {
-            panic!("the muxer writes Cues");
-        };
+        let spans = open(bytes.clone()).expect("the muxer writes Cues");
         let mut track = audio_track(&spans);
         track.id = 99;
         let error = block_on(AudioWindow::open(
@@ -1261,9 +1259,7 @@ mod tests {
     #[test]
     fn an_audio_window_refuses_a_span_that_lost_its_track() {
         let bytes = webm(3, Some(0.0));
-        let Opened::Cued(spans) = open(bytes.clone()) else {
-            panic!("the muxer writes Cues");
-        };
+        let spans = open(bytes.clone()).expect("the muxer writes Cues");
         let track = audio_track(&spans);
         let (mut window, _, _) = block_on(AudioWindow::open(
             spans,
