@@ -303,6 +303,37 @@ fn a_track_whose_magic_cookie_exceeds_the_limits_is_refused() {
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
 }
 
+/// A decoder built for a track reports the track's channel count and sample
+/// rate, refuses to decode once canceled, and still decodes the same frame
+/// with a live token afterwards.
+#[test]
+fn a_canceled_decode_is_refused_without_disturbing_the_decoder() {
+    for fixture in fixtures() {
+        let mut decoder = NativeAlacDecoder::for_track(&fixture.track, Limits::default()).unwrap();
+        assert_eq!(
+            decoder.channels(),
+            fixture.source.channels,
+            "{}",
+            fixture.name
+        );
+        assert_eq!(
+            decoder.sample_rate(),
+            fixture.source.sample_rate,
+            "{}",
+            fixture.name
+        );
+        let packets = fixture.eager_packets();
+        let packet = &packets[0];
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        let error = decoder.decode(packet, &canceled).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Canceled, "{}", fixture.name);
+        let decoded = decoder.decode(packet, &CancellationToken::new()).unwrap();
+        assert_eq!(decoded.range, packet.decoded_range, "{}", fixture.name);
+        assert_eq!(decoded.sample_rate, fixture.source.sample_rate);
+    }
+}
+
 /// `OnDemandPlayer` plays a VP9 video's ALAC audio from an MP4 and from a
 /// Matroska file, scheduling exactly the samples the eager reader decodes.
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
