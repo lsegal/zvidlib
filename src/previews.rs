@@ -457,9 +457,7 @@ impl SeekPreviewSource for PreviewIndex {
 impl Drop for PreviewIndex {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.worker.take().map(JoinHandle::join);
     }
 }
 
@@ -793,8 +791,8 @@ mod tests {
         /// A sample this decoder holds on until the pass is canceled.
         const HOLD: u8 = 0;
 
-        /// Decodes a one-byte sample to a 4x4 RGBA picture of that byte, and fails on any
-        /// other sample, so a test can say which frames decode and to what.
+        /// Decodes a sample to a 4x4 RGBA picture of its first byte, and an empty sample to
+        /// nothing, so a test can say which frames decode and to what.
         struct FillFactory {
             holding: Arc<AtomicBool>,
         }
@@ -823,8 +821,9 @@ mod tests {
                 sample: &EncodedVideoSample,
                 cancellation: &CancellationToken,
             ) -> Result<Vec<DecodedVideoFrame>> {
-                let &[value] = sample.data.as_slice() else {
-                    return Err(Error::new(ErrorKind::MalformedMedia, "not a fill sample"));
+                // An empty sample decodes to no picture, as a decode-only sample does.
+                let Some(&value) = sample.data.first() else {
+                    return Ok(Vec::new());
                 };
                 while value == HOLD && !cancellation.is_canceled() {
                     self.holding.store(true, Ordering::SeqCst);
