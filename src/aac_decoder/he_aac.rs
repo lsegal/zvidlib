@@ -182,9 +182,15 @@ mod tests {
     fn an_unparseable_he_aac_configuration_is_unsupported() {
         for audio_specific_config in [Vec::new(), vec![0x2b], vec![0xff, 0xff]] {
             let error = error_of(Decoder::new(&he_config(audio_specific_config.clone())));
-            assert_eq!(error.kind, ErrorKind::Unsupported, "{audio_specific_config:02x?}");
+            assert_eq!(
+                error.kind(),
+                ErrorKind::Unsupported,
+                "{audio_specific_config:02x?}"
+            );
             assert!(
-                error.message.contains("native HE-AAC configuration is unavailable"),
+                error
+                    .message()
+                    .contains("native HE-AAC configuration is unavailable"),
                 "{error}"
             );
         }
@@ -196,9 +202,11 @@ mod tests {
         // AAC-LTP core with 960-sample frames: the configuration parses, but
         // `rusty_aac`'s decoder builds LTP only for 1024-sample frames.
         let error = error_of(Decoder::new(&he_config(vec![0x2b, 0x11, 0x92, 0x00])));
-        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(
-            error.message.contains("native HE-AAC configuration is unavailable"),
+            error
+                .message()
+                .contains("native HE-AAC configuration is unavailable"),
             "{error}"
         );
     }
@@ -206,13 +214,18 @@ mod tests {
     #[test]
     fn a_corrupt_or_truncated_he_aac_access_unit_is_a_codec_error() {
         let (config, units) = he_aac_fixture();
+        // A unit cut short, an empty one, and one of zeros, which reads as a
+        // second single-channel element with the first one's tag.
         let truncated = &units[0][..units[0].len() / 4];
-        for unit in [truncated, &[0xff; 64][..]] {
+        for unit in [truncated, &[][..], &[0; 64][..]] {
             let mut decoder = Decoder::new(&config).unwrap();
             let mut out = Vec::new();
             let error = error_of(decoder.decode(unit, 0, &mut out));
-            assert_eq!(error.kind, ErrorKind::Codec, "{error}");
-            assert!(error.message.contains("malformed AAC access unit"), "{error}");
+            assert_eq!(error.kind(), ErrorKind::Codec, "{error}");
+            assert!(
+                error.message().contains("malformed AAC access unit"),
+                "{error}"
+            );
             assert!(out.is_empty());
         }
     }
@@ -233,9 +246,11 @@ mod tests {
             let mut decoder = Decoder::new(&mismatched).unwrap();
             let mut out = Vec::new();
             let error = error_of(decoder.decode(&units[0], 0, &mut out));
-            assert_eq!(error.kind, ErrorKind::Codec);
+            assert_eq!(error.kind(), ErrorKind::Codec);
             assert!(
-                error.message.contains("output format changed unexpectedly"),
+                error
+                    .message()
+                    .contains("output format changed unexpectedly"),
                 "{error}"
             );
             assert!(out.is_empty());
