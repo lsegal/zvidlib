@@ -14,9 +14,9 @@ use std::ptr;
 use crate::aac_encoder::audiotoolbox::{
     AudioBufferList, AudioBufferStruct, AudioConverterDispose, AudioConverterFillComplexBuffer,
     AudioConverterNew, AudioConverterRef, AudioConverterReset, AudioConverterSetProperty,
-    AudioStreamBasicDescription, AudioStreamPacketDescription, K_AUDIO_FORMAT_FLAG_IS_FLOAT,
-    K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_FORMAT_LINEAR_PCM, K_AUDIO_FORMAT_MPEG4_AAC,
-    NO_MORE_INPUT, OSStatus, fourcc, status_error,
+    AudioStreamBasicDescription, AudioStreamPacketDescription, InputProc,
+    K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED, K_AUDIO_FORMAT_LINEAR_PCM,
+    K_AUDIO_FORMAT_MPEG4_AAC, NO_MORE_INPUT, OSStatus, fourcc, status_error,
 };
 use crate::{AacTrackConfig, Error, ErrorKind, Result};
 
@@ -24,7 +24,37 @@ const K_AUDIO_CONVERTER_DECOMPRESSION_MAGIC_COOKIE: u32 = fourcc(b"dmgc");
 const K_AUDIO_FORMAT_MPEG4_AAC_HE: u32 = fourcc(b"aach");
 const K_AUDIO_FORMAT_MPEG4_AAC_HE_V2: u32 = fourcc(b"aacp");
 
+/// The `AudioConverter` calls the decoder makes. Production code always uses
+/// [`AUDIO_TOOLBOX`]; tests swap single entries for stand-ins to reach the
+/// `OSStatus` failures AudioToolbox never returns for a well-formed stream.
+#[derive(Clone, Copy)]
+struct Toolbox {
+    new: unsafe extern "C" fn(
+        *const AudioStreamBasicDescription,
+        *const AudioStreamBasicDescription,
+        *mut AudioConverterRef,
+    ) -> OSStatus,
+    set_property: unsafe extern "C" fn(AudioConverterRef, u32, u32, *const c_void) -> OSStatus,
+    fill_complex_buffer: unsafe extern "C" fn(
+        AudioConverterRef,
+        InputProc,
+        *mut c_void,
+        *mut u32,
+        *mut AudioBufferList,
+        *mut AudioStreamPacketDescription,
+    ) -> OSStatus,
+    reset: unsafe extern "C" fn(AudioConverterRef) -> OSStatus,
+}
+
+const AUDIO_TOOLBOX: Toolbox = Toolbox {
+    new: AudioConverterNew,
+    set_property: AudioConverterSetProperty,
+    fill_complex_buffer: AudioConverterFillComplexBuffer,
+    reset: AudioConverterReset,
+};
+
 pub(super) struct Decoder {
+    toolbox: Toolbox,
     converter: AudioConverterRef,
     channels: u32,
     /// The frames each access unit decodes to.
@@ -50,6 +80,10 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub(super) fn new(config: &AacTrackConfig) -> Result<Self> {
+        Self::with_toolbox(config, AUDIO_TOOLBOX)
+    }
+
+    fn with_toolbox(config: &AacTrackConfig, toolbox: Toolbox) -> Result<Self> {
         let channels = u32::from(config.channels);
         let frame_length = config.frame_length();
         let format_id = if config.has_ps() {
@@ -83,7 +117,7 @@ impl Decoder {
         };
         let mut converter: AudioConverterRef = ptr::null_mut();
         let status =
-            unsafe { AudioConverterNew(&source_format, &destination_format, &mut converter) };
+            unsafe { (toolbox.new)(&source_format, &destination_format, &mut converter) };
         if status != 0 || converter.is_null() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -92,6 +126,7 @@ impl Decoder {
         }
         // Owned from here, so an error below still disposes of it.
         let decoder = Self {
+            toolbox,
             converter,
             channels,
             frame_length,
@@ -99,7 +134,7 @@ impl Decoder {
         };
         let cookie = magic_cookie(&config.audio_specific_config);
         let status = unsafe {
-            AudioConverterSetProperty(
+            (toolbox.set_property)(
                 decoder.converter,
                 K_AUDIO_CONVERTER_DECOMPRESSION_MAGIC_COOKIE,
                 u32::try_from(cookie.len()).unwrap_or(u32::MAX),
@@ -132,9 +167,7 @@ impl Decoder {
             description: AudioStreamPacketDescription {
                 start_offset: 0,
                 variable_frames_in_packet: 0,
-                data_byte_size: u32::try_from(data.len()).map_err(|_| {
-                    Error::new(ErrorKind::ResourceLimit, "AAC access unit is too large")
-                })?,
+                data_byte_size: access_unit_size(data.len())?,
             },
             channels: self.channels,
             consumed: false,
@@ -153,7 +186,7 @@ impl Decoder {
             }],
         };
         let status = unsafe {
-            AudioConverterFillComplexBuffer(
+            (self.toolbox.fill_complex_buffer)(
                 self.converter,
                 input_proc,
                 (&raw mut input).cast(),
@@ -178,7 +211,7 @@ impl Decoder {
 
     pub(super) fn reset(&mut self) -> Result<()> {
         self.fresh = true;
-        let status: OSStatus = unsafe { AudioConverterReset(self.converter) };
+        let status: OSStatus = unsafe { (self.toolbox.reset)(self.converter) };
         if status == 0 {
             Ok(())
         } else {
@@ -188,6 +221,12 @@ impl Decoder {
             ))
         }
     }
+}
+
+/// An access unit's size as the `u32` its packet description carries.
+fn access_unit_size(len: usize) -> Result<u32> {
+    u32::try_from(len)
+        .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AAC access unit is too large"))
 }
 
 /// The single access unit offered to [`input_proc`] for one
@@ -271,6 +310,188 @@ fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const K_AUDIO_CONVERTER_ERR_UNSPECIFIED: OSStatus = fourcc(b"what") as OSStatus;
+    const K_AUDIO_PARAM_ERR: OSStatus = -50;
+
+    fn lc_config() -> AacTrackConfig {
+        AacTrackConfig {
+            audio_object_type: 2,
+            sample_rate: 48_000,
+            channels: 2,
+            audio_specific_config: vec![0x11, 0x90],
+        }
+    }
+
+    unsafe extern "C" fn new_fails(
+        _source: *const AudioStreamBasicDescription,
+        _destination: *const AudioStreamBasicDescription,
+        _converter: *mut AudioConverterRef,
+    ) -> OSStatus {
+        K_AUDIO_PARAM_ERR
+    }
+
+    unsafe extern "C" fn new_succeeds_without_a_converter(
+        _source: *const AudioStreamBasicDescription,
+        _destination: *const AudioStreamBasicDescription,
+        _converter: *mut AudioConverterRef,
+    ) -> OSStatus {
+        0
+    }
+
+    unsafe extern "C" fn set_property_fails(
+        _converter: AudioConverterRef,
+        _property: u32,
+        _size: u32,
+        _data: *const c_void,
+    ) -> OSStatus {
+        K_AUDIO_CONVERTER_ERR_UNSPECIFIED
+    }
+
+    unsafe extern "C" fn fill_complex_buffer_fails(
+        _converter: AudioConverterRef,
+        _input: InputProc,
+        _user_data: *mut c_void,
+        frames: *mut u32,
+        _output: *mut AudioBufferList,
+        _descriptions: *mut AudioStreamPacketDescription,
+    ) -> OSStatus {
+        unsafe { *frames = 0 };
+        K_AUDIO_CONVERTER_ERR_UNSPECIFIED
+    }
+
+    unsafe extern "C" fn reset_fails(_converter: AudioConverterRef) -> OSStatus {
+        K_AUDIO_CONVERTER_ERR_UNSPECIFIED
+    }
+
+    #[test]
+    fn new_reports_a_converter_audio_toolbox_cannot_create_as_unsupported() {
+        for new in [
+            new_fails as unsafe extern "C" fn(_, _, _) -> _,
+            new_succeeds_without_a_converter,
+        ] {
+            let toolbox = Toolbox {
+                new,
+                ..AUDIO_TOOLBOX
+            };
+            let error = Decoder::with_toolbox(&lc_config(), toolbox)
+                .err()
+                .expect("decoder created without a converter");
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(
+                error.to_string().contains("AudioConverterNew"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_reports_a_rejected_magic_cookie_as_unsupported() {
+        let toolbox = Toolbox {
+            set_property: set_property_fails,
+            ..AUDIO_TOOLBOX
+        };
+        let error = Decoder::with_toolbox(&lc_config(), toolbox)
+            .err()
+            .expect("rejected configuration accepted");
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        let message = error.to_string();
+        assert!(message.contains("rejected the AAC configuration"), "{message}");
+        assert!(
+            message.contains(&K_AUDIO_CONVERTER_ERR_UNSPECIFIED.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn decode_reports_a_converter_failure_and_leaves_the_output_untouched() {
+        let toolbox = Toolbox {
+            fill_complex_buffer: fill_complex_buffer_fails,
+            ..AUDIO_TOOLBOX
+        };
+        let mut decoder = Decoder::with_toolbox(&lc_config(), toolbox).unwrap();
+        let mut out = vec![0.5; 4];
+        let error = decoder.decode(&[0x21, 0x10], 0, &mut out).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Codec, "{error}");
+        assert!(
+            error.to_string().contains("malformed AAC access unit"),
+            "{error}"
+        );
+        assert_eq!(out, [0.5; 4]);
+    }
+
+    #[test]
+    fn reset_reports_a_converter_failure() {
+        let toolbox = Toolbox {
+            reset: reset_fails,
+            ..AUDIO_TOOLBOX
+        };
+        let mut decoder = Decoder::with_toolbox(&lc_config(), toolbox).unwrap();
+        let error = decoder.reset().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Codec, "{error}");
+        assert!(
+            error.to_string().contains("AudioConverterReset"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn access_units_past_the_packet_description_size_limit_are_rejected() {
+        assert_eq!(access_unit_size(0).unwrap(), 0);
+        assert_eq!(access_unit_size(u32::MAX as usize).unwrap(), u32::MAX);
+        let error = access_unit_size(u32::MAX as usize + 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{error}");
+    }
+
+    #[test]
+    fn input_proc_offers_one_access_unit_without_a_description_slot() {
+        let data = [1u8, 2, 3];
+        let mut state = PendingPacket {
+            data: data.as_ptr(),
+            description: AudioStreamPacketDescription {
+                start_offset: 0,
+                variable_frames_in_packet: 0,
+                data_byte_size: 3,
+            },
+            channels: 2,
+            consumed: false,
+        };
+        let mut buffers = AudioBufferList {
+            number_buffers: 0,
+            buffers: [AudioBufferStruct {
+                number_channels: 0,
+                data_byte_size: 0,
+                data: ptr::null_mut(),
+            }],
+        };
+        let mut packets = 0;
+        let status = input_proc(
+            ptr::null_mut(),
+            &mut packets,
+            &mut buffers,
+            ptr::null_mut(),
+            (&raw mut state).cast(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(packets, 1);
+        assert_eq!(buffers.number_buffers, 1);
+        assert_eq!(buffers.buffers[0].number_channels, 2);
+        assert_eq!(buffers.buffers[0].data_byte_size, 3);
+        assert_eq!(buffers.buffers[0].data.cast_const().cast(), data.as_ptr());
+        assert!(state.consumed);
+
+        let status = input_proc(
+            ptr::null_mut(),
+            &mut packets,
+            &mut buffers,
+            ptr::null_mut(),
+            (&raw mut state).cast(),
+        );
+        assert_eq!(status, NO_MORE_INPUT);
+        assert_eq!(packets, 0);
+        assert_eq!(buffers.buffers[0].data_byte_size, 0);
+        assert!(buffers.buffers[0].data.is_null());
+    }
 
     #[test]
     fn magic_cookie_wraps_the_audio_specific_config_in_an_es_descriptor() {
