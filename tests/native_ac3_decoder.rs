@@ -399,13 +399,9 @@ fn ac3_on_demand_provider_matches_the_eager_packets() {
 }
 
 /// A packet whose sync frames decode to a different length than its indexed
-/// interval is refused, not played out of time.
-#[cfg(any(target_os = "macos", windows))]
+/// interval is refused, not played out of time, by every backend.
 #[test]
 fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
-    if !host_decodes() {
-        return;
-    }
     let fixture = &fixtures()[0];
     let (track, _) = open(fixture);
     let source = MemorySource::new(fixture.bytes.to_vec());
@@ -420,4 +416,66 @@ fn ac3_packet_that_disagrees_with_its_interval_is_malformed() {
         panic!("a mismatched interval decoded");
     };
     assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
+}
+
+/// A track that is not AC-3 or E-AC-3 is refused as unsupported, and one whose
+/// `dac3` or `dec3` box is unusable as malformed.
+#[test]
+fn ac3_decoder_refuses_other_codecs_and_unusable_configurations() {
+    let (ac3, _) = open(&fixtures()[0]);
+    let mut other = ac3.clone();
+    other.codec = Codec::Aac;
+    let Err(error) = NativeAc3Decoder::for_track(&other, Limits::default()) else {
+        panic!("an AC-3 decoder for an AAC track");
+    };
+    assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{error}");
+
+    let (eac3, _) = open(&fixtures()[4]);
+    for mut track in [ac3, eac3] {
+        track.decoder_config.truncate(8);
+        let Err(error) = NativeAc3Decoder::for_track(&track, Limits::default()) else {
+            panic!("a {:?} decoder from a truncated configuration", track.codec);
+        };
+        assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia, "{error}");
+    }
+}
+
+/// A stream with more channels or a higher sample rate than the limits allow
+/// is refused before any decoder is created.
+#[test]
+fn ac3_decoder_respects_channel_and_sample_rate_limits() {
+    let (track, _) = open(&fixtures()[2]);
+    let decoder = NativeAc3Decoder::for_track(&track, Limits::default()).unwrap();
+    assert_eq!((decoder.sample_rate(), decoder.channels()), (44_100, 6));
+    for limits in [
+        Limits {
+            max_audio_channels: 5,
+            ..Limits::default()
+        },
+        Limits {
+            max_sample_rate: 32_000,
+            ..Limits::default()
+        },
+    ] {
+        let Err(error) = NativeAc3Decoder::for_track(&track, limits) else {
+            panic!("an AC-3 decoder over the limits");
+        };
+        assert_eq!(error.kind(), zvidlib::ErrorKind::ResourceLimit, "{error}");
+    }
+}
+
+/// A canceled decode reports `Canceled` and decodes nothing.
+#[test]
+fn ac3_decode_honors_cancellation() {
+    let fixture = &fixtures()[0];
+    let (track, _) = open(fixture);
+    let source = MemorySource::new(fixture.bytes.to_vec());
+    let packets = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+    let mut decoder = NativeAc3Decoder::for_track(&track, Limits::default()).unwrap();
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let Err(error) = zvidlib::AudioDecoder::decode(&mut decoder, &packets[0], &cancellation) else {
+        panic!("a canceled decode decoded");
+    };
+    assert_eq!(error.kind(), zvidlib::ErrorKind::Canceled, "{error}");
 }

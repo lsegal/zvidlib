@@ -24,6 +24,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::GUID;
 
+use super::native::PlatformDecoder;
 use crate::aac_encoder::windows_mf::{ensure_media_foundation, windows_error};
 use crate::media_foundation_audio;
 use crate::{Error, ErrorKind, Result};
@@ -135,9 +136,28 @@ impl Decoder {
         })
     }
 
+    /// Decodes `data` through an MFT that emits each unit's PCM only once the
+    /// next unit arrives.
+    ///
+    /// A sync frame's PCM depends only on its own unit and the overlap of the
+    /// one before it, so this starts the MFT clean, feeds that pair, and
+    /// pushes the current frame out by repeating its unit. The repeat's own
+    /// PCM is never emitted: the next call starts clean again.
+    fn decode_trailing(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
+        self.mft.reset()?;
+        let mut discarded = Vec::new();
+        if let Some(previous) = &self.previous {
+            self.mft.decode(previous, position, &mut discarded)?;
+        }
+        self.mft.decode(data, position, &mut discarded)?;
+        self.mft.decode(data, position, out)
+    }
+}
+
+impl PlatformDecoder for Decoder {
     /// Decodes one access unit of `frames` frames, appending its interleaved
     /// PCM to `out`.
-    pub(super) fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
+    fn decode(&mut self, data: &[u8], frames: usize, out: &mut Vec<f32>) -> Result<()> {
         let start = out.len();
         let position = self.position;
         if self.trailing {
@@ -168,24 +188,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decodes `data` through an MFT that emits each unit's PCM only once the
-    /// next unit arrives.
-    ///
-    /// A sync frame's PCM depends only on its own unit and the overlap of the
-    /// one before it, so this starts the MFT clean, feeds that pair, and
-    /// pushes the current frame out by repeating its unit. The repeat's own
-    /// PCM is never emitted: the next call starts clean again.
-    fn decode_trailing(&mut self, data: &[u8], position: u64, out: &mut Vec<f32>) -> Result<()> {
-        self.mft.reset()?;
-        let mut discarded = Vec::new();
-        if let Some(previous) = &self.previous {
-            self.mft.decode(previous, position, &mut discarded)?;
-        }
-        self.mft.decode(data, position, &mut discarded)?;
-        self.mft.decode(data, position, out)
-    }
-
-    pub(super) fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> Result<()> {
         self.previous = None;
         self.mft.reset()
     }
