@@ -109,10 +109,7 @@ mod tests {
     }
 
     fn error_of<T>(result: Result<T>) -> Error {
-        match result {
-            Ok(_) => panic!("expected an error"),
-            Err(error) => error,
-        }
+        result.err().expect("expected an error")
     }
 
     #[test]
@@ -156,7 +153,9 @@ mod tests {
             let error = error_of(Decoder::new(&config(44_100, 1, asc)));
             assert_eq!(error.kind(), ErrorKind::Unsupported, "{asc:02x?}: {error}");
             assert!(
-                error.to_string().contains("native AAC configuration is unavailable"),
+                error
+                    .to_string()
+                    .contains("native AAC configuration is unavailable"),
                 "{error}"
             );
         }
@@ -166,12 +165,14 @@ mod tests {
     fn rejects_corrupt_access_units() {
         let mut decoder = Decoder::new(&config(44_100, 1, &MONO_44K)).unwrap();
         for unit in [
-            // No syntax element at all.
-            &[][..],
+            // A data stream element longer than the access unit.
+            &[0x80, 0x7F, 0x80][..],
             // A single channel element cut off inside its header.
             &[0x00, 0x00][..],
             // A coupling channel element, which Symphonia does not decode.
             &[0x40, 0x00, 0x00, 0x00][..],
+            // A program config element, which Symphonia does not decode.
+            &[0xA0, 0x00, 0x00, 0x00][..],
         ] {
             let mut out = Vec::new();
             let error = error_of(decoder.decode(unit, 0, &mut out));
@@ -193,7 +194,10 @@ mod tests {
             let mut out = Vec::new();
             let error = error_of(decoder.decode(&SILENT_SCE, 0, &mut out));
             assert_eq!(error.kind(), ErrorKind::Codec, "{error}");
-            assert!(error.to_string().contains("changed unexpectedly"), "{error}");
+            assert!(
+                error.to_string().contains("changed unexpectedly"),
+                "{error}"
+            );
             assert!(out.is_empty());
         }
     }
