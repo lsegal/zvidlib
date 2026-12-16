@@ -10,13 +10,12 @@ use std::ptr;
 
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
-    MFT_MESSAGE_TYPE,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_Float,
     MFCreateMediaType, MFMediaType_Audio, MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_REGISTER_TYPE_INFO,
-    MFTEnumEx,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_TYPE,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -111,9 +110,9 @@ impl<T: Transform> Decoder<T> {
         transform.set_output_type(&output).map_err(|error| {
             unsupported_error("the AAC decoder MFT cannot output float PCM", error)
         })?;
-        let output_size = transform.output_size().map_err(|error| {
-            windows_error("the AAC decoder MFT has no output stream", error)
-        })?;
+        let output_size = transform
+            .output_size()
+            .map_err(|error| windows_error("the AAC decoder MFT has no output stream", error))?;
         transform
             .process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)
             .and_then(|()| transform.process_message(MFT_MESSAGE_NOTIFY_START_OF_STREAM))
@@ -212,7 +211,7 @@ impl Activate for IMFActivate {
 }
 
 /// Activates the first of the enumerated AAC decoder MFTs `found`.
-fn activate_first(found: &[impl Activate]) -> Result<IMFTransform> {
+fn activate_first<A: Activate>(found: &[A]) -> Result<IMFTransform> {
     let Some(activate) = found.first() else {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -488,10 +487,18 @@ mod tests {
         ensure_media_foundation().unwrap();
         let media_type = aac_type(&config()).unwrap();
         unsafe {
-            assert_eq!(media_type.GetGUID(&MF_MT_MAJOR_TYPE).unwrap(), MFMediaType_Audio);
-            assert_eq!(media_type.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFAudioFormat_AAC);
             assert_eq!(
-                media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap(),
+                media_type.GetGUID(&MF_MT_MAJOR_TYPE).unwrap(),
+                MFMediaType_Audio
+            );
+            assert_eq!(
+                media_type.GetGUID(&MF_MT_SUBTYPE).unwrap(),
+                MFAudioFormat_AAC
+            );
+            assert_eq!(
+                media_type
+                    .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                    .unwrap(),
                 RATE
             );
             assert_eq!(media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap(), 2);
@@ -609,7 +616,9 @@ mod tests {
     #[test]
     fn an_mft_refusing_an_access_unit_is_an_error() {
         let mut decoder = start(Some(Step::Input)).unwrap();
-        let error = decoder.decode(&[0x21, 0x10], 0, &mut Vec::new()).unwrap_err();
+        let error = decoder
+            .decode(&[0x21, 0x10], 0, &mut Vec::new())
+            .unwrap_err();
         assert_error(
             &error,
             ErrorKind::Codec,
