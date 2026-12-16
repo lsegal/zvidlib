@@ -116,8 +116,7 @@ impl Decoder {
             reserved: 0,
         };
         let mut converter: AudioConverterRef = ptr::null_mut();
-        let status =
-            unsafe { (toolbox.new)(&source_format, &destination_format, &mut converter) };
+        let status = unsafe { (toolbox.new)(&source_format, &destination_format, &mut converter) };
         if status != 0 || converter.is_null() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -378,10 +377,7 @@ mod tests {
                 .err()
                 .expect("decoder created without a converter");
             assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-            assert!(
-                error.to_string().contains("AudioConverterNew"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("AudioConverterNew"), "{error}");
         }
     }
 
@@ -396,7 +392,10 @@ mod tests {
             .expect("rejected configuration accepted");
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
         let message = error.to_string();
-        assert!(message.contains("rejected the AAC configuration"), "{message}");
+        assert!(
+            message.contains("rejected the AAC configuration"),
+            "{message}"
+        );
         assert!(
             message.contains(&K_AUDIO_CONVERTER_ERR_UNSPECIFIED.to_string()),
             "{message}"
@@ -429,10 +428,7 @@ mod tests {
         let mut decoder = Decoder::with_toolbox(&lc_config(), toolbox).unwrap();
         let error = decoder.reset().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Codec, "{error}");
-        assert!(
-            error.to_string().contains("AudioConverterReset"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("AudioConverterReset"), "{error}");
     }
 
     #[test]
