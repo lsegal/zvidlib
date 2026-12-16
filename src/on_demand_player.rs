@@ -417,13 +417,8 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
                 Opened::Cued(spans) => Self::open_cued(spans, &source, options, limits)?,
                 Opened::Whole(_) => Self::open_whole(&source, options, limits)?,
             };
-        let audio_track = if audio_tracks.is_empty() {
-            None
-        } else if options.audio_track < audio_tracks.len() {
-            Some(options.audio_track)
-        } else {
-            return Err(no_audio_track(options.audio_track, audio_tracks.len()));
-        };
+        // `Input::audio` refuses a track the input lacks.
+        let audio_track = (!audio_tracks.is_empty()).then_some(options.audio_track);
         let input = Input {
             dimensions,
             source,
@@ -507,10 +502,10 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
             .collect();
         let first = spans
             .indexed(0)
-            .ok_or_else(|| Error::new(ErrorKind::Internal, "the first cue span is not indexed"))?;
+            .expect("CuedSpans::open indexes the first span");
         let video = first
             .track(index.video_track)
-            .ok_or_else(|| Error::new(ErrorKind::Internal, "a cue span lost its video track"))?;
+            .expect("a cue span indexes every track, the video track among them");
         let dimensions = video_dimensions(video)?;
         // The decoder is chosen from the stream's first sample, as it is for a
         // whole track, and every span decodes on one like it.
@@ -542,22 +537,10 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
     }
 
     /// Runs `step`, loading whatever it reports missing and trying again.
-    fn with_loads<T>(
-        &mut self,
-        mut step: impl FnMut(&mut Controller<S>) -> Result<T>,
-    ) -> Result<T> {
-        for _ in 0..MAX_LOAD_PASSES {
-            match step(&mut self.controller) {
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    block_on(self.controller.prefetch())?;
-                }
-                result => return result,
-            }
-        }
-        Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "the byte budgets cannot hold the samples one frame of playback reads",
-        ))
+    fn with_loads<T>(&mut self, step: impl FnMut(&mut Controller<S>) -> Result<T>) -> Result<T> {
+        load_until_ready(&mut self.controller, step, |controller| {
+            block_on(controller.prefetch())
+        })
     }
 
     /// The playback clock's rate: the selected audio track's sample rate, or
@@ -644,9 +627,6 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
     /// The old track's loaded packets are released, so only the selected
     /// track's ever count against the audio budget.
     pub fn select_audio_track(&mut self, index: usize) -> Result<()> {
-        if index >= self.input.audio_tracks.len() {
-            return Err(no_audio_track(index, self.input.audio_tracks.len()));
-        }
         if self.audio_track == Some(index) {
             return Ok(());
         }
@@ -719,6 +699,25 @@ impl<S: ByteSource + Clone + 'static> OnDemandPlayer<S> {
     pub fn audio_resident_bytes(&self) -> u64 {
         self.controller.audio().resident_bytes()
     }
+}
+
+/// Runs `step` on `target`, and while it reports a sample missing, `load`s
+/// what it needs and tries again, up to [`MAX_LOAD_PASSES`] times.
+fn load_until_ready<C, T>(
+    target: &mut C,
+    mut step: impl FnMut(&mut C) -> Result<T>,
+    mut load: impl FnMut(&mut C) -> Result<()>,
+) -> Result<T> {
+    for _ in 0..MAX_LOAD_PASSES {
+        match step(target) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => load(target)?,
+            result => return result,
+        }
+    }
+    Err(Error::new(
+        ErrorKind::ResourceLimit,
+        "the byte budgets cannot hold the samples one frame of playback reads",
+    ))
 }
 
 fn video_dimensions(video: &Track) -> Result<VideoDimensions> {
@@ -845,5 +844,148 @@ fn block_on<F: Future>(future: F) -> F::Output {
             return value;
         }
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Codec;
+    use std::pin::Pin;
+
+    fn track(kind: TrackKind, codec: Codec, dimensions: Option<VideoDimensions>) -> Track {
+        Track {
+            id: 1,
+            kind,
+            codec,
+            timescale: 48_000,
+            duration: 0,
+            dimensions,
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            language: None,
+            decoder_config: Vec::new(),
+            edits: Vec::new(),
+            samples: Vec::new(),
+            presentation_order: Vec::new(),
+            vorbis_packet_heads: Vec::new(),
+            flac_block_sizes: Vec::new(),
+            alac_frame_lengths: Vec::new(),
+            mp3_info_frame: None,
+            mpeg_audio_layer: None,
+            aac_frame_length: None,
+        }
+    }
+
+    #[test]
+    fn gives_up_when_loading_never_supplies_what_a_step_reads() {
+        let (mut steps, mut loads) = (0, 0);
+        let error = load_until_ready(
+            &mut steps,
+            |steps| -> Result<()> {
+                *steps += 1;
+                Err(Error::new(ErrorKind::WouldBlock, "not loaded"))
+            },
+            |_| {
+                loads += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!((steps, loads), (MAX_LOAD_PASSES, MAX_LOAD_PASSES));
+    }
+
+    #[test]
+    fn loads_until_a_step_succeeds_and_passes_on_other_failures() {
+        let mut missing = 2;
+        let value = load_until_ready(
+            &mut missing,
+            |missing| {
+                if *missing == 0 {
+                    Ok("ready")
+                } else {
+                    Err(Error::new(ErrorKind::WouldBlock, "not loaded"))
+                }
+            },
+            |missing| {
+                *missing -= 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((value, missing), ("ready", 0));
+
+        let load_error = load_until_ready(
+            &mut (),
+            |_| -> Result<()> { Err(Error::new(ErrorKind::WouldBlock, "not loaded")) },
+            |_| Err(Error::new(ErrorKind::Io, "read failed")),
+        )
+        .unwrap_err();
+        assert_eq!(load_error.kind(), ErrorKind::Io);
+    }
+
+    #[test]
+    fn refuses_a_video_track_without_dimensions() {
+        let error = video_dimensions(&track(TrackKind::Video, Codec::Av1, None)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+
+        let dimensions = VideoDimensions::new(32, 18, &Limits::default()).unwrap();
+        let video = track(TrackKind::Video, Codec::Av1, Some(dimensions));
+        assert_eq!(video_dimensions(&video).unwrap(), dimensions);
+    }
+
+    #[test]
+    fn refuses_audio_no_decoder_plays() {
+        let audio = track(TrackKind::Audio, Codec::Av1, None);
+        let error = audio_decoder(&audio, Limits::default()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn converts_clock_samples_to_times_and_back() {
+        assert_eq!(samples_to_duration(48_000, 48_000), Duration::from_secs(1));
+        assert_eq!(duration_to_samples(Duration::from_secs(1), 48_000), 48_000);
+        // A clock with no rate counts as one sample a second, and a time too
+        // long for a `Duration` of nanoseconds saturates.
+        assert_eq!(samples_to_duration(3, 0), Duration::from_secs(3));
+        assert_eq!(
+            samples_to_duration(u64::MAX, 1),
+            Duration::from_nanos(u64::MAX)
+        );
+        assert_eq!(duration_to_samples(Duration::MAX, u32::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_wall_clock_plays_nothing_and_counts_elapsed_time() {
+        let mut clock = WallClock {
+            started: Instant::now() - Duration::from_secs(1),
+            rate: 1_000,
+        };
+        assert!(clock.clock_samples() >= 1_000);
+        clock.start(0).unwrap();
+        clock.cancel_queued(0).unwrap();
+        clock.stop().unwrap();
+    }
+
+    /// A future that wakes its task by value once, then is ready.
+    struct WakeOnce(bool);
+
+    impl Future for WakeOnce {
+        type Output = &'static str;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.0 {
+                return Poll::Ready("woken");
+            }
+            self.0 = true;
+            context.waker().clone().wake();
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn blocks_on_a_future_its_waker_wakes_by_value() {
+        assert_eq!(block_on(WakeOnce(false)), "woken");
     }
 }
