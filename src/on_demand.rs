@@ -387,10 +387,12 @@ mod tests {
     /// nothing they await ever suspends.
     fn ready<F: std::future::Future>(future: F) -> F::Output {
         let mut context = Context::from_waker(Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("an in-memory read suspended"),
+        let poll = std::pin::pin!(future).poll(&mut context);
+        let mut value = None;
+        if let Poll::Ready(output) = poll {
+            value = Some(output);
         }
+        value.expect("an in-memory read suspended")
     }
 
     /// A one-sample `codec` track configured by `decoder_config`, its sample
@@ -402,7 +404,8 @@ mod tests {
             codec,
             timescale: 1000,
             duration: 40,
-            dimensions: (kind == TrackKind::Video).then(|| VideoDimensions::new(16, 16, &Limits::default()).unwrap()),
+            dimensions: (kind == TrackKind::Video)
+                .then(|| VideoDimensions::new(16, 16, &Limits::default()).unwrap()),
             channels: None,
             sample_rate: None,
             language: None,
@@ -448,14 +451,24 @@ mod tests {
     /// A reduced still-picture sequence header for a 1x1 8-bit monochrome
     /// Main profile stream in `full_range` or studio range.
     fn av1_sequence_header(full_range: bool) -> Vec<u8> {
-        // seq_profile 0, still_picture, reduced_still_picture_header, level
-        // 2.0, one width and one height bit, 1x1, no coding tools, 8-bit,
-        // monochrome, no color description, then color_range, no film grain
-        // and the trailing one bit.
-        let bits = format!(
-            "000110010000000000000000000001{}01",
-            u8::from(full_range)
-        );
+        let fields = [
+            "000",                              // seq_profile
+            "1",                                // still_picture
+            "1",                                // reduced_still_picture_header
+            "00100",                            // seq_level_idx[0]
+            "0000",                             // frame_width_bits_minus_1
+            "0000",                             // frame_height_bits_minus_1
+            "0",                                // max_frame_width_minus_1
+            "0",                                // max_frame_height_minus_1
+            "000000", // superblock size, filter intra, edge filter, superres, CDEF, restoration
+            "0",      // high_bitdepth
+            "1",      // mono_chrome
+            "0",      // color_description_present_flag
+            if full_range { "1" } else { "0" }, // color_range
+            "0",      // film_grain_params_present
+            "1",      // trailing one bit
+        ];
+        let bits = fields.concat();
         let mut bytes = Vec::new();
         for chunk in bits.as_bytes().chunks(8) {
             let mut byte = 0_u8;
@@ -614,10 +627,7 @@ mod tests {
         let mut config_obus = metadata.clone();
         config_obus.extend_from_slice(&av1_sequence_header(true));
         let configured = track(TrackKind::Video, Codec::Av1, av1c(&config_obus), 1);
-        assert_eq!(
-            av1_color_range(&configured, &[], &limits),
-            ColorRange::Full
-        );
+        assert_eq!(av1_color_range(&configured, &[], &limits), ColorRange::Full);
 
         let metadata_only = track(TrackKind::Video, Codec::Av1, av1c(&metadata), 1);
         let full_frame = [sample(av1_sequence_header(true))];
@@ -684,9 +694,7 @@ mod tests {
         assert_eq!(silence.sample_rate(), VIDEO_ONLY_CLOCK_RATE);
         assert_eq!(silence.presentation_length(), 96_000);
         let range = SampleRange::new(10, 20).unwrap();
-        let buffer = silence
-            .read(range, &CancellationToken::default())
-            .unwrap();
+        let buffer = silence.read(range, &CancellationToken::default()).unwrap();
         assert_eq!(buffer.range, range);
         assert!(buffer.samples.iter().all(|&sample| sample == 0.0));
         ready(silence.prefetch(range)).unwrap();
