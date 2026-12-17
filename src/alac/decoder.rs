@@ -497,6 +497,13 @@ mod tests {
             }
         }
 
+        /// Writes `count` copies of `byte`.
+        fn fill(&mut self, byte: u64, count: usize) {
+            for _ in 0..count {
+                self.put(byte, 8);
+            }
+        }
+
         /// Pads to the next byte boundary.
         fn align(&mut self) {
             self.used = 8 * self.bytes.len() as u32;
@@ -641,7 +648,7 @@ mod tests {
         bits.put(255, 8);
         bits.put(1, 8);
         bits.align();
-        bits.put(0xaa, 8 * 256);
+        bits.fill(0xaa, 256);
         // An unaligned data stream element of one byte.
         bits.put(4, 3);
         bits.put(0, 4);
@@ -652,10 +659,10 @@ mod tests {
         bits.put(6, 3);
         bits.put(15, 4);
         bits.put(2, 8);
-        bits.put(0x55, 8 * 16);
+        bits.fill(0x55, 16);
         bits.put(6, 3);
         bits.put(3, 4);
-        bits.put(0x55, 8 * 3);
+        bits.fill(0x55, 3);
         bits.header(0, Some(2), 0, true);
         bits.put(7, 16);
         bits.put(0xfff9, 16);
@@ -688,7 +695,10 @@ mod tests {
         bits.put(7, 3);
         let mut decoder = AlacFrameDecoder::new(config(16, 2));
         let error = decoder.decode(&bits.bytes).unwrap_err();
-        assert!(error.to_string().contains("different sample counts"), "{error}");
+        assert!(
+            error.to_string().contains("different sample counts"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -712,7 +722,10 @@ mod tests {
         bits.header(1, None, 0, false);
         let mut decoder = AlacFrameDecoder::new(config(32, 2));
         let error = decoder.decode(&bits.bytes).unwrap_err();
-        assert!(error.to_string().contains("prediction bit width"), "{error}");
+        assert!(
+            error.to_string().contains("prediction bit width"),
+            "{error}"
+        );
     }
 
     /// A compressed two-sample single channel element with no prediction
@@ -748,6 +761,11 @@ mod tests {
         assert_eq!(decoder.decode(&frame).unwrap(), 2);
         // Without prediction the residuals are the samples.
         assert_eq!(&decoder.channel(0)[..2], [2, -2]);
+        // An escaped zero run of 0xffff samples leaves the sign alone and
+        // zeroes the rest of the element.
+        let frame = compressed_without_prediction(&[(0b11110, 5), (0x1ff, 9), (0xffff, 16)]);
+        assert_eq!(decoder.decode(&frame).unwrap(), 2);
+        assert_eq!(&decoder.channel(0)[..2], [2, 0]);
     }
 
     #[test]
