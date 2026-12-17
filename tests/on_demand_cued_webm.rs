@@ -381,6 +381,52 @@ fn seeks_a_cued_webm_with_no_audio_as_its_whole_index_does() {
     assert_eq!(duration, Duration::from_secs(4));
 }
 
+/// A cued WebM whose last span is shorter than a second: until that span is
+/// indexed its length is only estimated, as a second past where the span
+/// starts. A seek past the real end, into that estimate, finds the end where
+/// the whole file's index puts it and finishes there.
+#[test]
+fn a_seek_past_the_end_of_a_short_last_span_finishes_at_the_real_end() {
+    /// 4 1/3 seconds: the last span, from the key frame at 4 seconds, holds
+    /// 10 frames.
+    const FRAMES: i64 = 130;
+    let (video_config, mut frames) = video(5);
+    frames.retain(|frame| frame.pts < FRAMES);
+    let (audio_config, mut packets, gapless) = audio(5);
+    packets.retain(|packet| packet.pts < FRAMES * 48_000 / RATE as i64);
+    let bytes = webm(
+        (video_config, frames),
+        Some((audio_config, packets, gapless)),
+    );
+    let output = Output::default();
+    let mut player = OnDemandPlayer::with_output(
+        SuspendingSource::new(bytes.clone()),
+        OnDemandOptions::default(),
+        opener(&output),
+    )
+    .unwrap();
+    assert_eq!(player.duration(), Duration::from_secs(5));
+    player.seek(Duration::from_millis(4_700)).unwrap();
+    player.play().unwrap();
+    let mut finished = false;
+    for _ in 0..40 {
+        *output.clock.lock().unwrap() += 1_600;
+        if player.present().unwrap().finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "playback never reached the end");
+    let whole = OnDemandPlayer::with_output(
+        SuspendingSource::new(without_cues(bytes)),
+        OnDemandOptions::default(),
+        opener(&Output::default()),
+    )
+    .unwrap();
+    assert!(whole.duration() < Duration::from_millis(4_400));
+    assert_eq!(player.duration(), whole.duration());
+}
+
 // The VP8 frames and Opus packets of one second, repeated `seconds` times
 /// one after another: a long file made without encoding all of it, whose
 /// packets need not decode for the file to open.
