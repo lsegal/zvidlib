@@ -394,12 +394,7 @@ impl PreviewIndex {
             .spawn(move || {
                 build(reader, pass, &worker_cancellation);
             })
-            .map_err(|error| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("could not start the preview index thread: {error}"),
-                )
-            })?;
+            .map_err(thread_error)?;
         Ok(Self {
             store,
             cancellation,
@@ -462,10 +457,21 @@ impl SeekPreviewSource for PreviewIndex {
 impl Drop for PreviewIndex {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.worker.take().map(JoinHandle::join);
     }
+}
+
+/// What [`PreviewIndex::new`] reports when the OS will not start its thread.
+///
+/// A function of its own rather than a closure at the call site, because a
+/// thread spawn only fails when the process is out of threads or memory, which
+/// no test can arrange; this way the message is still exercised.
+#[cfg(not(target_arch = "wasm32"))]
+fn thread_error(error: std::io::Error) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!("could not start the preview index thread: {error}"),
+    )
 }
 
 /// Walks the track once, forwards, keeping a shrunk copy of every `stride`-th
@@ -687,5 +693,246 @@ mod tests {
         let mut frame = rgba(4, 4, |_, _| [0, 0, 0, 0]);
         frame.pixel_format = PixelFormat::Yuv420p8;
         assert!(shrink(&frame, SCALE, &Limits::default()).is_err());
+    }
+
+    /// A store with no positions has nothing to draw, and a lookup at a position whose own slot
+    /// and every slot behind it are empty draws the nearest picture ahead of it instead.
+    #[test]
+    fn the_nearest_preview_looks_ahead_when_nothing_is_behind() {
+        let picture = |value: u8| rgba(4, 4, move |_, _| [value, value, value, 255]);
+        let empty = Store {
+            stride: 10,
+            slots: Vec::new(),
+        };
+        assert!(empty.nearest_at(0).is_none());
+        let store = Store {
+            stride: 10,
+            slots: vec![None, None, Some(picture(9))],
+        };
+        let (frame, preview) = store.nearest_at(3).unwrap();
+        assert_eq!(frame, FrameIndex(20));
+        assert_eq!(preview.planes[0].data[0], 9);
+    }
+
+    /// A one-second pass over `frames` frames of a 4x4 source: one preview per frame.
+    fn pass(frames: u64) -> PreviewPass {
+        let options = PreviewOptions {
+            frames_per_second: 1,
+            previews_per_second: 1,
+            ..options()
+        };
+        let dimensions = VideoDimensions::new(4, 4, &Limits::default()).unwrap();
+        PreviewPass::new(options, &dimensions, frames)
+    }
+
+    /// The pass fills the store a seek reads from, through every way a seek reads it: the store's
+    /// own lookups, the trait the exact reader answers seeks through, and its progress counters.
+    #[test]
+    fn a_pass_fills_the_store_a_seek_reads() {
+        let mut pass = pass(3);
+        let store = pass.store();
+        assert_eq!(pass.stride(), 1);
+        assert_eq!(store.stride(), 1);
+        assert_eq!(store.coverage(), (0, 3));
+        assert!(store.nearest(2).is_none());
+
+        assert_eq!(pass.next_frame(), Some(FrameIndex(0)));
+        pass.accept(&rgba(4, 4, |_, _| [5, 5, 5, 255]), &Limits::default());
+        assert_eq!(pass.next_frame(), Some(FrameIndex(1)));
+        pass.skip();
+        // A picture the pass cannot shrink leaves its slot empty and still advances the pass.
+        let mut gray = rgba(4, 4, |_, _| [0, 0, 0, 0]);
+        gray.pixel_format = PixelFormat::Gray8;
+        pass.accept(&gray, &Limits::default());
+        assert_eq!(pass.next_frame(), None);
+        // A picture handed in after the last position has nowhere to go.
+        pass.accept(&rgba(4, 4, |_, _| [6, 6, 6, 255]), &Limits::default());
+
+        assert_eq!(store.coverage(), (1, 3));
+        assert_eq!(store.nearest(2).unwrap().planes[0].data[0], 5);
+        let (frame, preview) = store.nearest_at(FrameIndex(2)).unwrap();
+        assert_eq!((frame, preview.planes[0].data[0]), (FrameIndex(0), 5));
+        let (frame, _) = SeekPreviewSource::nearest_at(&store, FrameIndex(1)).unwrap();
+        assert_eq!(frame, FrameIndex(0));
+    }
+
+    /// A store whose lock was poisoned by a panicking holder answers as an empty one rather than
+    /// passing the panic on to the event loop asking it for a picture, and a pass over it carries
+    /// on without filling anything.
+    #[test]
+    fn a_poisoned_store_answers_as_an_empty_one() {
+        let mut pass = pass(2);
+        let store = pass.store();
+        pass.accept(&rgba(4, 4, |_, _| [5, 5, 5, 255]), &Limits::default());
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = store.store.lock().unwrap();
+            panic!("poison the preview store");
+        }));
+        assert!(poisoned.is_err());
+
+        assert_eq!(store.coverage(), (0, 0));
+        assert_eq!(store.stride(), 1);
+        assert!(store.nearest(0).is_none());
+        assert!(store.nearest_at(FrameIndex(0)).is_none());
+        pass.accept(&rgba(4, 4, |_, _| [6, 6, 6, 255]), &Limits::default());
+        assert_eq!(pass.next_frame(), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod index {
+        use super::*;
+        use crate::codec::CodecProfile;
+        use crate::codec::{
+            CodecImplementation, CodecSupport, DecodedVideoFrame, HardwarePreference, VideoDecoder,
+        };
+        use crate::media::Codec;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A sample this decoder holds on until the pass is canceled.
+        const HOLD: u8 = 0;
+
+        /// Decodes a sample to a 4x4 RGBA picture of its first byte, and an empty sample to
+        /// nothing, so a test can say which frames decode and to what.
+        struct FillFactory {
+            holding: Arc<AtomicBool>,
+        }
+
+        struct FillDecoder {
+            holding: Arc<AtomicBool>,
+        }
+
+        impl VideoDecoderFactory for FillFactory {
+            fn capability(&self, _: &VideoDecoderConfig) -> CodecSupport {
+                CodecSupport::Supported {
+                    implementation: CodecImplementation::Software,
+                }
+            }
+
+            fn create(&self, _: &VideoDecoderConfig, _: &Limits) -> Result<Box<dyn VideoDecoder>> {
+                Ok(Box::new(FillDecoder {
+                    holding: Arc::clone(&self.holding),
+                }))
+            }
+        }
+
+        impl VideoDecoder for FillDecoder {
+            fn submit(
+                &mut self,
+                sample: &EncodedVideoSample,
+                cancellation: &CancellationToken,
+            ) -> Result<Vec<DecodedVideoFrame>> {
+                // An empty sample decodes to no picture, as a decode-only sample does.
+                let Some(&value) = sample.data.first() else {
+                    return Ok(Vec::new());
+                };
+                while value == HOLD && !cancellation.is_canceled() {
+                    self.holding.store(true, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(vec![DecodedVideoFrame {
+                    presentation_index: sample.presentation_index,
+                    frame: rgba(4, 4, |_, _| [value, value, value, 255]),
+                }])
+            }
+
+            fn drain(&mut self, _: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
+                Ok(Vec::new())
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn configuration() -> VideoDecoderConfig {
+            VideoDecoderConfig {
+                codec: Codec::UncompressedVideo,
+                profile: CodecProfile::UncompressedGray8,
+                coded_dimensions: VideoDimensions::new(4, 4, &Limits::default()).unwrap(),
+                output_format: PixelFormat::Rgba8,
+                color_range: ColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: Vec::new(),
+            }
+        }
+
+        fn samples(data: &[&[u8]]) -> Vec<EncodedVideoSample> {
+            data.iter()
+                .enumerate()
+                .map(|(index, data)| EncodedVideoSample {
+                    presentation_index: FrameIndex(index as u64),
+                    random_access: true,
+                    data: data.to_vec(),
+                })
+                .collect()
+        }
+
+        fn one_per_frame() -> PreviewOptions {
+            PreviewOptions {
+                frames_per_second: 1,
+                previews_per_second: 1,
+                ..PreviewOptions::for_frame_rate(1)
+            }
+        }
+
+        /// The background pass decodes every position it can, leaves the one that will not
+        /// decode empty, and answers lookups there from its neighbors.
+        #[test]
+        fn the_index_leaves_an_undecodable_frame_to_its_neighbors() {
+            let factory = FillFactory {
+                holding: Arc::default(),
+            };
+            let index = PreviewIndex::new(
+                &factory,
+                configuration(),
+                samples(&[&[10], &[], &[30]]),
+                Limits::default(),
+                one_per_frame(),
+            )
+            .unwrap();
+            index.wait_for_coverage();
+            assert_eq!(index.coverage(), (2, 3));
+            assert_eq!(index.nearest(1).unwrap().planes[0].data[0], 10);
+            let (frame, preview) = SeekPreviewSource::nearest_at(&index, FrameIndex(2)).unwrap();
+            assert_eq!((frame, preview.planes[0].data[0]), (FrameIndex(2), 30));
+            assert_eq!(index.store().stride(), 1);
+        }
+
+        /// Dropping the index while its pass is in the middle of a decode cancels that decode
+        /// and stops the pass before the next position, rather than walking the rest of the
+        /// track for nobody.
+        #[test]
+        fn dropping_the_index_stops_its_pass() {
+            let factory = FillFactory {
+                holding: Arc::default(),
+            };
+            let index = PreviewIndex::new(
+                &factory,
+                configuration(),
+                samples(&[&[HOLD], &[20], &[30]]),
+                Limits::default(),
+                one_per_frame(),
+            )
+            .unwrap();
+            while !factory.holding.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let store = index.store();
+            drop(index);
+            assert_eq!(store.coverage().1, 3);
+            assert!(
+                store
+                    .nearest(2)
+                    .is_none_or(|preview| preview.planes[0].data[0] == HOLD)
+            );
+        }
+
+        /// The error a failed thread spawn becomes names what could not be started.
+        #[test]
+        fn a_failed_thread_spawn_is_reported() {
+            let error = thread_error(std::io::Error::other("out of threads"));
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.message().contains("out of threads"));
+        }
     }
 }
