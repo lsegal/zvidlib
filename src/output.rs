@@ -262,6 +262,17 @@ fn check_batch_limit(limit: usize, actual: usize) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn default_options_use_the_documented_limits_and_cover_frame() {
+        let options = OutputOptions::default();
+        assert_eq!(options.max_samples_per_track, 1_000_000);
+        assert_eq!(options.max_samples_per_encode, 64);
+        assert_eq!(
+            options.cover_source,
+            CoverSource::Frame(crate::DEFAULT_COVER_FRAME)
+        );
+    }
+
     // Reaching the last frame index through `put_video` would take 2^64
     // writes, so the overflow guard is checked directly.
     #[test]
