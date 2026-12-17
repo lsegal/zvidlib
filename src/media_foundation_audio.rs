@@ -146,9 +146,9 @@ pub(crate) fn drain_output(
 }
 
 /// Maps a failed Media Foundation call to a codec error that says what
-/// `context` was being attempted. Only the system's own allocators and
-/// buffers fail these calls, so one mapping serves them all.
-fn failure(context: &str) -> impl FnOnce(windows::core::Error) -> Error + '_ {
+/// `context` was being attempted. Only the system's own allocators, buffers
+/// and MFT registry fail these calls, so one mapping serves them all.
+pub(crate) fn failure(context: &str) -> impl FnOnce(windows::core::Error) -> Error + '_ {
     move |error| windows_error(context, error)
 }
 
