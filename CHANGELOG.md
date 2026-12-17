@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.984 - 2026-12-17
 - On Windows, the error for an AAC decoder that offers no float output matching the track no longer has a long run of spaces before its list of offered formats (issue #848).
 
 ## 0.5.983 - 2026-12-17
