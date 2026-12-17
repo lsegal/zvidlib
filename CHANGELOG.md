@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The zvid links on the zvidlib website and in the README now open the public app at https://zvid.app instead of zvid.lsegal.workers.dev (issue #874).
 
 ## 0.5.985 - 2026-12-17
 
