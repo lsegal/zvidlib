@@ -705,42 +705,16 @@ mod tests {
         }
     }
 
-    /// The input side of [`DeviceTrait`], which an output never touches.
+    /// The input side of [`DeviceTrait`], which an output never touches. One
+    /// stub per line, as each is a line coverage counts.
+    #[rustfmt::skip]
     macro_rules! no_input {
         () => {
-            fn name(&self) -> std::result::Result<String, cpal::DeviceNameError> {
-                unreachable!()
-            }
-            fn supported_input_configs(
-                &self,
-            ) -> std::result::Result<Self::SupportedInputConfigs, cpal::SupportedStreamConfigsError>
-            {
-                unreachable!()
-            }
-            fn default_input_config(
-                &self,
-            ) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> {
-                unreachable!()
-            }
-            fn default_output_config(
-                &self,
-            ) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> {
-                unreachable!()
-            }
-            fn build_input_stream_raw<D, E>(
-                &self,
-                _: &StreamConfig,
-                _: SampleFormat,
-                _: D,
-                _: E,
-                _: Option<std::time::Duration>,
-            ) -> std::result::Result<Self::Stream, cpal::BuildStreamError>
-            where
-                D: FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static,
-                E: FnMut(cpal::StreamError) + Send + 'static,
-            {
-                unreachable!()
-            }
+            fn name(&self) -> std::result::Result<String, cpal::DeviceNameError> { unreachable!() }
+            fn supported_input_configs(&self) -> std::result::Result<Self::SupportedInputConfigs, cpal::SupportedStreamConfigsError> { unreachable!() }
+            fn default_input_config(&self) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> { unreachable!() }
+            fn default_output_config(&self) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> { unreachable!() }
+            fn build_input_stream_raw<D, E>(&self, _: &StreamConfig, _: SampleFormat, _: D, _: E, _: Option<std::time::Duration>) -> std::result::Result<Self::Stream, cpal::BuildStreamError> where D: FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static, E: FnMut(cpal::StreamError) + Send + 'static { unreachable!() }
         };
     }
 
