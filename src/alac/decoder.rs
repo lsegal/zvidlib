@@ -31,7 +31,6 @@ const ELEMENT_LFE: u32 = 3;
 const ELEMENT_DSE: u32 = 4;
 const ELEMENT_PCE: u32 = 5;
 const ELEMENT_FIL: u32 = 6;
-const ELEMENT_END: u32 = 7;
 
 /// Where each coded channel, in element order, goes in the output: FFmpeg's
 /// `ff_alac_channel_layout_offsets`.
@@ -128,8 +127,8 @@ impl AlacFrameDecoder {
                         "ALAC coupling and program elements are unsupported",
                     ));
                 }
-                ELEMENT_END => break,
-                _ => unreachable!("a three-bit tag"),
+                // The only three-bit tag left is the end element.
+                _ => break,
             }
             if next_channel >= channel_count {
                 break;
@@ -497,13 +496,35 @@ mod tests {
                 self.used += 1;
             }
         }
+
+        /// Pads to the next byte boundary.
+        fn align(&mut self) {
+            self.used = 8 * self.bytes.len() as u32;
+        }
+
+        /// An element header with tag `tag`, `samples` samples (a full frame
+        /// when `None`), shift code `shift` and the uncompressed flag.
+        fn header(&mut self, tag: u64, samples: Option<u32>, shift: u64, uncompressed: bool) {
+            self.put(tag, 3);
+            self.put(0, 4 + 12);
+            self.put(u64::from(samples.is_some()), 1);
+            self.put(shift, 2);
+            self.put(u64::from(uncompressed), 1);
+            if let Some(samples) = samples {
+                self.put(u64::from(samples), 32);
+            }
+        }
     }
 
     fn config(bit_depth: u8, channels: u8) -> AlacConfig {
+        config_with_kb(bit_depth, channels, 14)
+    }
+
+    fn config_with_kb(bit_depth: u8, channels: u8, kb: u8) -> AlacConfig {
         let mut cookie = [0_u8; 24];
         cookie[..4].copy_from_slice(&4096_u32.to_be_bytes());
         cookie[5] = bit_depth;
-        cookie[6..9].copy_from_slice(&[40, 10, 14]);
+        cookie[6..9].copy_from_slice(&[40, 10, kb]);
         cookie[9] = channels;
         cookie[20..].copy_from_slice(&48_000_u32.to_be_bytes());
         AlacConfig::from_magic_cookie(&cookie).unwrap()
@@ -600,5 +621,142 @@ mod tests {
         assert!(decoder.decode(&[0x40, 0, 0, 0]).is_err());
         // Nothing at all.
         assert!(decoder.decode(&[]).is_err());
+    }
+
+    #[test]
+    fn channel_pair_beyond_the_configuration_is_an_error() {
+        let mut decoder = AlacFrameDecoder::new(config(16, 1));
+        let pair = uncompressed(16, &[vec![1], vec![2]]);
+        let error = decoder.decode(&pair).unwrap_err();
+        assert!(error.to_string().contains("more channels"), "{error}");
+    }
+
+    #[test]
+    fn skips_data_stream_and_fill_elements() {
+        let mut bits = Bits::default();
+        // A byte-aligned data stream element of 255 + 1 bytes.
+        bits.put(4, 3);
+        bits.put(0, 4);
+        bits.put(1, 1);
+        bits.put(255, 8);
+        bits.put(1, 8);
+        bits.align();
+        bits.put(0xaa, 8 * 256);
+        // An unaligned data stream element of one byte.
+        bits.put(4, 3);
+        bits.put(0, 4);
+        bits.put(0, 1);
+        bits.put(1, 8);
+        bits.put(0xff, 8);
+        // A fill element of 15 + 2 - 1 bytes, then one of three bytes.
+        bits.put(6, 3);
+        bits.put(15, 4);
+        bits.put(2, 8);
+        bits.put(0x55, 8 * 16);
+        bits.put(6, 3);
+        bits.put(3, 4);
+        bits.put(0x55, 8 * 3);
+        bits.header(0, Some(2), 0, true);
+        bits.put(7, 16);
+        bits.put(0xfff9, 16);
+        bits.put(7, 3);
+        let mut decoder = AlacFrameDecoder::new(config(16, 1));
+        assert_eq!(decoder.decode(&bits.bytes).unwrap(), 2);
+        assert_eq!(&decoder.channel(0)[..2], [7, -7]);
+        // A data stream element cut off in its extended length.
+        let mut bits = Bits::default();
+        bits.put(4, 3);
+        bits.put(0, 5);
+        bits.put(255, 8);
+        assert!(decoder.decode(&bits.bytes).is_err());
+        // A fill element cut off in its extended count.
+        let mut bits = Bits::default();
+        bits.put(6, 3);
+        bits.put(15, 4);
+        bits.align();
+        assert!(decoder.decode(&bits.bytes).is_err());
+    }
+
+    #[test]
+    fn elements_with_different_sample_counts_are_errors() {
+        let mut bits = Bits::default();
+        bits.header(0, Some(2), 0, true);
+        bits.put(1, 16);
+        bits.put(2, 16);
+        bits.header(0, Some(1), 0, true);
+        bits.put(3, 16);
+        bits.put(7, 3);
+        let mut decoder = AlacFrameDecoder::new(config(16, 2));
+        let error = decoder.decode(&bits.bytes).unwrap_err();
+        assert!(error.to_string().contains("different sample counts"), "{error}");
+    }
+
+    #[test]
+    fn invalid_shift_and_prediction_width_are_errors() {
+        // A shift of 24 bits, invalid at every bit depth.
+        for bit_depth in [16_u8, 20, 24, 32] {
+            let mut bits = Bits::default();
+            bits.header(0, None, 3, false);
+            let mut decoder = AlacFrameDecoder::new(config(bit_depth, 1));
+            let error = decoder.decode(&bits.bytes).unwrap_err();
+            assert!(error.to_string().contains("shift is invalid"), "{error}");
+        }
+        // A 16-bit shift of 16-bit samples.
+        let mut bits = Bits::default();
+        bits.header(0, None, 2, false);
+        let mut decoder = AlacFrameDecoder::new(config(16, 1));
+        let error = decoder.decode(&bits.bytes).unwrap_err();
+        assert!(error.to_string().contains("shift is invalid"), "{error}");
+        // A compressed 32-bit channel pair needs a 33-bit prediction.
+        let mut bits = Bits::default();
+        bits.header(1, None, 0, false);
+        let mut decoder = AlacFrameDecoder::new(config(32, 2));
+        let error = decoder.decode(&bits.bytes).unwrap_err();
+        assert!(error.to_string().contains("prediction bit width"), "{error}");
+    }
+
+    /// A compressed two-sample single channel element with no prediction
+    /// (`lpc_order` 0) and a prediction-mode factor of 0, so the coding
+    /// stays in its zero-run mode, followed by `residuals` and the end tag.
+    fn compressed_without_prediction(residuals: &[(u64, u32)]) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.header(0, Some(2), 0, false);
+        bits.put(0, 8 + 8); // no mid/side mixing
+        bits.put(0, 4); // mode
+        bits.put(0, 4); // shift
+        bits.put(0, 3); // prediction factor
+        bits.put(0, 5); // LPC order
+        for &(value, width) in residuals {
+            bits.put(value, width);
+        }
+        bits.put(7, 3);
+        bits.bytes
+    }
+
+    #[test]
+    fn decodes_a_short_zero_run_without_prediction() {
+        let frame = compressed_without_prediction(&[
+            // 4 with k = 1: the sample 2.
+            (0b11110, 5),
+            // A zero run of 0 samples with k = 4, which toggles the next
+            // sample's sign bit.
+            (0b0000, 4),
+            // 2 with k = 1, plus the toggle: 3, the sample -2.
+            (0b110, 3),
+        ]);
+        let mut decoder = AlacFrameDecoder::new(config(16, 1));
+        assert_eq!(decoder.decode(&frame).unwrap(), 2);
+        // Without prediction the residuals are the samples.
+        assert_eq!(&decoder.channel(0)[..2], [2, -2]);
+    }
+
+    #[test]
+    fn a_zero_rice_parameter_limit_codes_only_zeros() {
+        // With `kb` 0 every rice code is 0, the zero run included, so the
+        // second sample is the toggled sign bit alone.
+        let frame = compressed_without_prediction(&[(0, 1), (0, 1), (0, 1)]);
+        let mut decoder = AlacFrameDecoder::new(config_with_kb(16, 1, 0));
+        assert_eq!(decoder.decode(&frame).unwrap(), 2);
+        assert_eq!(&decoder.channel(0)[..2], [0, -1]);
     }
 }
