@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The browser package is published to npm as `zvidlib`, so `npm install zvidlib` installs it; each release publishes it with a provenance attestation (issue #875).
 
 ## 0.5.985 - 2026-12-17
 

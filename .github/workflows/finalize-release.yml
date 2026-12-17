@@ -5,7 +5,8 @@ name: Finalize release
 # a tag pushed with `GITHUB_TOKEN` starts no other workflow; a tag pushed by
 # hand starts it directly. It creates the GitHub release and then starts
 # Publish crates (`publish-crates.yml`) to upload the crates to crates.io,
-# without waiting for crates.io's rate limits (#649).
+# without waiting for crates.io's rate limits (#649), and publishes the
+# browser package to npm through trusted publishing (#875).
 on:
   push:
     tags: ['v*']
@@ -19,6 +20,11 @@ on:
 permissions:
   actions: write
   contents: write
+  # npm trusted publishing: npm exchanges this workflow's OIDC token for a
+  # short-lived publish credential and signs the provenance attestation with
+  # it, so no npm token is stored (#875). npmjs.com trusts exactly this
+  # workflow file name, with no environment.
+  id-token: write
 
 jobs:
   package:
@@ -45,6 +51,18 @@ jobs:
       # `target/`, so a poisoned cache entry cannot reach them (#699).
       - name: Install Rust toolchain
         run: rustup show
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Ensure npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          if ! node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)"; then
+            npm install -g npm@11
+          fi
+          npm --version
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Install native audio dependencies
@@ -120,3 +138,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run publish-crates.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+      # The npm package is the same `pkg/` the release's
+      # `zvidlib-web-vX.Y.Z.tgz` asset was packed from. It is published last,
+      # so an npm failure never holds back the GitHub release or the crates.
+      # A re-run skips a version npm already has, since npm never accepts the
+      # same version twice.
+      - name: Publish the browser package to npm
+        working-directory: pkg
+        run: |
+          set -euo pipefail
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          [ "$version" = "${TAG#v}" ] || { echo "pkg/package.json is at $version, not ${TAG#v}" >&2; exit 1; }
+          # Read without setup-node's `.npmrc`, whose placeholder token the
+          # registry would reject.
+          if [ -n "$(npm view "${name}@${version}" version --userconfig "$(mktemp)" 2> /dev/null)" ]; then
+            echo "${name}@${version} is already on npm"
+            exit 0
+          fi
+          npm publish --provenance --access public
