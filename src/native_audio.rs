@@ -20,9 +20,9 @@ struct OutputState {
 /// The device side of [`DefaultAudioOutput`]: the configurations an output
 /// device offers and the stream it opens.
 ///
-/// `cpal::Device` is the only implementation outside tests; the seam lets
-/// the format negotiation, stream setup, and error reporting run without
-/// audio hardware.
+/// Every `cpal` device implements it (`cpal::Device` is the only one outside
+/// tests); the seam lets the format negotiation, stream setup, and error
+/// reporting run without audio hardware.
 trait OutputDevice {
     fn output_configs(&self) -> std::result::Result<Vec<SupportedStreamConfigRange>, String>;
 
@@ -42,7 +42,13 @@ trait OutputStream {
     fn pause(&self) -> std::result::Result<(), String>;
 }
 
-impl OutputDevice for cpal::Device {
+/// Implemented for every `cpal` device rather than only `cpal::Device`, so a
+/// fake `cpal` device drives this adapter on hosts without audio hardware.
+impl<D> OutputDevice for D
+where
+    D: DeviceTrait,
+    D::Stream: 'static,
+{
     fn output_configs(&self) -> std::result::Result<Vec<SupportedStreamConfigRange>, String> {
         Ok(self
             .supported_output_configs()
@@ -66,7 +72,7 @@ impl OutputDevice for cpal::Device {
     }
 }
 
-impl OutputStream for cpal::Stream {
+impl<S: StreamTrait> OutputStream for S {
     fn play(&self) -> std::result::Result<(), String> {
         StreamTrait::play(self).map_err(|e| e.to_string())
     }
@@ -671,6 +677,156 @@ mod tests {
         }
         output.stop().unwrap();
         assert!(output.clock_samples() > 0, "the null PCM never pulled PCM");
+    }
+
+    /// A `cpal` device without hardware behind it, so the `cpal` adapters run
+    /// on hosts with no audio output (Windows CI has none). Its stream reports
+    /// a stream error as soon as it is built when `stream_error` is set.
+    struct CpalDevice {
+        configs: bool,
+        builds: bool,
+        stream_error: bool,
+        stream: CpalStream,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CpalStream {
+        works: bool,
+    }
+
+    impl CpalDevice {
+        fn new(stream: CpalStream) -> Self {
+            Self {
+                configs: true,
+                builds: true,
+                stream_error: false,
+                stream,
+            }
+        }
+    }
+
+    /// The input side of [`DeviceTrait`], which an output never touches. One
+    /// stub per line, as each is a line coverage counts.
+    #[rustfmt::skip]
+    macro_rules! no_input {
+        () => {
+            fn name(&self) -> std::result::Result<String, cpal::DeviceNameError> { unreachable!() }
+            fn supported_input_configs(&self) -> std::result::Result<Self::SupportedInputConfigs, cpal::SupportedStreamConfigsError> { unreachable!() }
+            fn default_input_config(&self) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> { unreachable!() }
+            fn default_output_config(&self) -> std::result::Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> { unreachable!() }
+            fn build_input_stream_raw<D, E>(&self, _: &StreamConfig, _: SampleFormat, _: D, _: E, _: Option<std::time::Duration>) -> std::result::Result<Self::Stream, cpal::BuildStreamError> where D: FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static, E: FnMut(cpal::StreamError) + Send + 'static { unreachable!() }
+        };
+    }
+
+    impl DeviceTrait for CpalDevice {
+        type SupportedInputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
+        type SupportedOutputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
+        type Stream = CpalStream;
+
+        no_input!();
+
+        fn supported_output_configs(
+            &self,
+        ) -> std::result::Result<Self::SupportedOutputConfigs, cpal::SupportedStreamConfigsError>
+        {
+            self.configs
+                .then(|| vec![config_range(2, 8_000, 192_000, SampleFormat::F32)].into_iter())
+                .ok_or(cpal::SupportedStreamConfigsError::DeviceNotAvailable)
+        }
+
+        fn build_output_stream_raw<D, E>(
+            &self,
+            _: &StreamConfig,
+            _: SampleFormat,
+            _: D,
+            mut error_callback: E,
+            _: Option<std::time::Duration>,
+        ) -> std::result::Result<Self::Stream, cpal::BuildStreamError>
+        where
+            D: FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static,
+            E: FnMut(cpal::StreamError) + Send + 'static,
+        {
+            if self.stream_error {
+                error_callback(cpal::StreamError::DeviceNotAvailable);
+            }
+            self.builds
+                .then_some(self.stream)
+                .ok_or(cpal::BuildStreamError::DeviceNotAvailable)
+        }
+    }
+
+    impl StreamTrait for CpalStream {
+        fn play(&self) -> std::result::Result<(), cpal::PlayStreamError> {
+            self.works
+                .then_some(())
+                .ok_or(cpal::PlayStreamError::DeviceNotAvailable)
+        }
+
+        fn pause(&self) -> std::result::Result<(), cpal::PauseStreamError> {
+            self.works
+                .then_some(())
+                .ok_or(cpal::PauseStreamError::DeviceNotAvailable)
+        }
+    }
+
+    fn open_cpal(device: CpalDevice) -> Result<DefaultAudioOutput> {
+        DefaultAudioOutput::open_on(Some(device), 48_000, 2)
+    }
+
+    #[test]
+    fn cpal_device_adapter_reports_query_and_build_failures() {
+        let refused = |device| {
+            open_cpal(device)
+                .err()
+                .expect("the device should be refused")
+        };
+        let unqueryable = CpalDevice {
+            configs: false,
+            ..CpalDevice::new(CpalStream { works: true })
+        };
+        assert_error(
+            refused(unqueryable),
+            ErrorKind::Unsupported,
+            "cannot query native audio output",
+        );
+        let unbuildable = CpalDevice {
+            builds: false,
+            ..CpalDevice::new(CpalStream { works: true })
+        };
+        assert_error(
+            refused(unbuildable),
+            ErrorKind::Unsupported,
+            "cannot open native audio output",
+        );
+    }
+
+    #[test]
+    fn cpal_stream_adapter_plays_pauses_and_reports_failures() {
+        let mut output = open_cpal(CpalDevice::new(CpalStream { works: true })).unwrap();
+        output.start(0).unwrap();
+        output.stop().unwrap();
+
+        let mut output = open_cpal(CpalDevice::new(CpalStream { works: false })).unwrap();
+        assert_error(
+            output.start(0).unwrap_err(),
+            ErrorKind::Io,
+            "cannot start native audio output",
+        );
+        assert_error(
+            output.stop().unwrap_err(),
+            ErrorKind::Io,
+            "cannot stop native audio output",
+        );
+
+        let failing = CpalDevice {
+            stream_error: true,
+            ..CpalDevice::new(CpalStream { works: true })
+        };
+        assert_error(
+            open_cpal(failing).unwrap().start(0).unwrap_err(),
+            ErrorKind::Io,
+            "native audio output failed",
+        );
     }
 
     fn config_range(

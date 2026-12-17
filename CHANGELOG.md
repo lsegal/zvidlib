@@ -4,6 +4,9 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The browser package is published to npm as `zvidlib`, so `npm install zvidlib` installs it; each release publishes it with a provenance attestation (issue #875).
+- The zvid links on the zvidlib website and in the README now open the public app at https://zvid.app instead of zvid.lsegal.workers.dev (issue #874).
+
+## 0.5.986 - 2026-12-17
 
 ## 0.5.985 - 2026-12-17
 

@@ -23,11 +23,11 @@ It's built for apps that treat video as data: editors, compositors, recorders, t
 
 ## Built with zvidlib
 
-### [zvid](https://zvid.lsegal.workers.dev)
+### [zvid](https://zvid.app)
 
 [zvid](https://github.com/lsegal/zvid) is a collaborative, canvas-based video editor for the browser and desktop (Tauri). Its MP4 export runs on zvidlib: the editor draws each frame onto a canvas, and zvidlib encodes HEVC or AV1 with AAC audio and writes the file, in the browser and in the native app. Its DAW capture plugin, ZVID Capture, records cameras from inside Ableton Live through zvidlib's encoders and muxer.
 
-[Open zvid](https://zvid.lsegal.workers.dev) · [Source](https://github.com/lsegal/zvid)
+[Open zvid](https://zvid.app) · [Source](https://github.com/lsegal/zvid)
 
 Building something with zvidlib? Open a pull request to add it here.
 
