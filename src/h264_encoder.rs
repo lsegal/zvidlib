@@ -363,6 +363,10 @@ mod tests {
             factory.capability(&profile),
             CodecSupport::UnsupportedProfile
         );
+        for c in [&other, &profile] {
+            let error = factory.create(c, &Limits::default()).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
         for configuration in [vec![], vec![30], vec![0, 0, 0, 0], vec![0; 5]] {
             let c = config(HardwarePreference::Prefer, configuration);
             assert!(matches!(
@@ -394,9 +398,7 @@ mod tests {
             } | CodecSupport::HardwareUnavailable
         ));
         let prefer = factory.capability(&config(HardwarePreference::Prefer, bitrate.clone()));
-        if require.is_supported() {
-            assert_eq!(prefer, require);
-        }
+        assert!(!require.is_supported() || prefer == require);
         let avoid = factory.capability(&config(HardwarePreference::Avoid, bitrate.clone()));
         assert!(matches!(
             avoid,
@@ -457,5 +459,49 @@ mod tests {
         assert!(!factory.capability(&require).is_supported());
         let high = config(HardwarePreference::Prefer, vec![30]);
         assert!(!factory.capability(&high).is_supported());
+    }
+
+    /// A target-bitrate configuration no encoder takes is reported as invalid
+    /// on every host: by the platform encoder where one exists, and by the
+    /// pure-Rust encoder where none does.
+    #[test]
+    fn the_h264_factory_reports_why_no_encoder_takes_a_configuration() {
+        let factory = native_h264_video_encoder_factory();
+        let baseline = |hardware| {
+            let mut c = config(hardware, 1_000_000_u32.to_be_bytes().to_vec());
+            c.profile = CodecProfile::H264Baseline;
+            c
+        };
+        let mut full_range = baseline(HardwarePreference::Prefer);
+        full_range.color_range = ColorRange::Full;
+        let mut odd = baseline(HardwarePreference::Prefer);
+        odd.coded_dimensions = VideoDimensions::new(321, 241, &Limits::default()).unwrap();
+        for c in [&full_range, &odd] {
+            let support = factory.capability(c);
+            assert!(
+                matches!(support, CodecSupport::InvalidConfiguration { .. }),
+                "{support:?}"
+            );
+            let error = factory.create(c, &Limits::default()).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        // Under `Avoid`, VideoToolbox stands aside and Media Foundation's
+        // software encoder may not take the size, so the pure-Rust encoder's
+        // reason for refusing YUV input is reported unless Media Foundation
+        // takes it.
+        let mut yuv = baseline(HardwarePreference::Avoid);
+        yuv.input_format = PixelFormat::Yuv420p8;
+        yuv.coded_dimensions = VideoDimensions::new(8_192, 8_192, &Limits::default()).unwrap();
+        let support = factory.capability(&yuv);
+        assert!(
+            matches!(
+                support,
+                CodecSupport::InvalidConfiguration { .. }
+                    | CodecSupport::Supported {
+                        implementation: CodecImplementation::Software
+                    }
+            ),
+            "{support:?}"
+        );
     }
 }
