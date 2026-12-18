@@ -130,4 +130,36 @@ mod native {
             Ok(())
         }
     }
+
+    // Nothing in the library calls `sample_rate()`, and the integration test
+    // that does never reached the uploaded coverage report (#878), so these
+    // accessors are asserted here, against the library's own copy of them.
+    #[cfg(test)]
+    mod tests {
+        use super::NativeAlacDecoder;
+        use crate::{AlacConfig, Limits};
+
+        /// A magic cookie for a 4096-sample, 24-bit stream of `channels`
+        /// channels at `sample_rate` Hz.
+        fn config(channels: u8, sample_rate: u32) -> AlacConfig {
+            let mut cookie = [0_u8; 24];
+            cookie[..4].copy_from_slice(&4096_u32.to_be_bytes());
+            cookie[5] = 24;
+            cookie[6..9].copy_from_slice(&[40, 10, 14]);
+            cookie[9] = channels;
+            cookie[20..].copy_from_slice(&sample_rate.to_be_bytes());
+            AlacConfig::from_magic_cookie(&cookie).unwrap()
+        }
+
+        #[test]
+        fn the_decoder_reports_its_configured_channels_and_sample_rate() {
+            for (channels, sample_rate) in [(1, 8_000), (2, 44_100), (6, 48_000), (8, 96_000)] {
+                let decoder =
+                    NativeAlacDecoder::new(&config(channels, sample_rate), Limits::default())
+                        .unwrap();
+                assert_eq!(decoder.channels(), u16::from(channels));
+                assert_eq!(decoder.sample_rate(), sample_rate);
+            }
+        }
+    }
 }
