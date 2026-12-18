@@ -214,4 +214,21 @@ mod decoder {
     fn malformed(message: impl Into<String>) -> Error {
         Error::new(ErrorKind::MalformedMedia, message)
     }
+
+    // The integration tests call these accessors too, but a call from another
+    // crate can run a copy of a trivial `const fn` that the Windows coverage
+    // report does not attribute to this file, so assert them here as well.
+    #[cfg(test)]
+    mod tests {
+        use super::NativeMp3Decoder;
+        use crate::Limits;
+
+        #[test]
+        fn accessors_report_the_declared_track_shape() {
+            let mono = NativeMp3Decoder::new(22_050, 1, Limits::default()).unwrap();
+            assert_eq!((mono.sample_rate(), mono.channels()), (22_050, 1));
+            let stereo = NativeMp3Decoder::new(48_000, 2, Limits::default()).unwrap();
+            assert_eq!((stereo.sample_rate(), stereo.channels()), (48_000, 2));
+        }
+    }
 }
