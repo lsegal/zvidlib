@@ -38,7 +38,7 @@ Building something with zvidlib? Open a pull request to add it here.
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
 | **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0, frame-coded and interlaced (field pictures and MBAFF) | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
-| **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I, P and B pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I, P and B pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs (Main and Main 10), with Main 10 falling back to pure Rust |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | Main, 8- and 10-bit 4:2:0: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
@@ -238,7 +238,7 @@ import init, { AudioBuffer, CreateOptions, MediaOutput, SampleRange, VideoFrame 
 await init();
 
 const options = new CreateOptions("webm");
-options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "h264", "hevc" or "vp9" for MP4
+options.videoCodec = "vp9"; // "av1", "vp8" or "vp9" for WebM; "av1", "h264", "hevc", "hevc-main10" or "vp9" for MP4
 options.setTimeline(30, 1, 48_000); // 30 fps video, 48 kHz audio
 const output = await MediaOutput.create(options);
 

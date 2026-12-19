@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The browser build encodes HEVC Main 10: set `CreateOptions.videoCodec` to `"hevc-main10"` and put RGBA, BGRA or the new 10-bit `VideoFrame.yuv420p10` frames. It encodes through WebCodecs (`hvc1.2.4.*`) where the browser can, and through zvidlib's own HEVC encoder where it cannot; `videoEncodeSupport(undefined, "hevc-main10")` reports it (issue #897).
 
 ## 0.5.990 - 2026-12-18
 

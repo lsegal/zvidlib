@@ -3759,6 +3759,259 @@ mod tests {
         );
     }
 
+    const MAIN10_WIDTH: u32 = 64;
+    const MAIN10_HEIGHT: u32 = 64;
+    const MAIN10_FRAMES: u64 = 10;
+
+    /// A 10-bit limited-range frame for the HEVC Main 10 tests: luma ramps
+    /// from black (64) at the left edge to white (940) at the right, with
+    /// neutral chroma, so a decode that kept the picture is darker on the left.
+    fn main10_test_frame() -> WasmVideoFrame {
+        let luma = (0..MAIN10_HEIGHT)
+            .flat_map(|_| (0..MAIN10_WIDTH).map(|x| (64 + x * 876 / (MAIN10_WIDTH - 1)) as u16));
+        let chroma_len = (MAIN10_WIDTH / 2 * MAIN10_HEIGHT / 2) as usize;
+        let samples: Vec<u16> = luma
+            .chain(std::iter::repeat_n(512, chroma_len * 2))
+            .collect();
+        WasmVideoFrame::yuv420p10(
+            MAIN10_WIDTH,
+            MAIN10_HEIGHT,
+            js_sys::Uint16Array::from(samples.as_slice()),
+        )
+        .unwrap()
+    }
+
+    /// Whether this browser's `WebCodecs` can encode HEVC Main 10 at the
+    /// tests' size, logging why not when it cannot.
+    async fn browser_encodes_main10() -> bool {
+        if !Reflect::has(&js_sys::global(), &JsValue::from_str("VideoEncoder")).unwrap() {
+            console_log!("HEVC Main 10 WebCodecs path skipped: this browser has no VideoEncoder");
+            return false;
+        }
+        let codec_string = crate::hevc_web::main10_codec_string(93);
+        let config = web_sys::VideoEncoderConfig::new(&codec_string, MAIN10_HEIGHT, MAIN10_WIDTH);
+        let support: web_sys::VideoEncoderSupport =
+            JsFuture::from(web_sys::VideoEncoder::is_config_supported(&config))
+                .await
+                .unwrap()
+                .unchecked_into();
+        let supported = support.get_supported().unwrap_or(false);
+        if !supported {
+            console_log!(
+                "HEVC Main 10 WebCodecs path skipped: VideoEncoder.isConfigSupported refuses \
+                 {codec_string}; the software fallback encodes instead"
+            );
+        }
+        supported
+    }
+
+    /// Checks that `bytes` is an MP4 whose one HEVC track carries
+    /// `MAIN10_FRAMES` samples under an `hvcC` reporting Main 10, and that
+    /// frame 5 decodes (through `WebCodecs` or zvidlib's software decoder) to
+    /// the left-to-right ramp `main10_test_frame` drew.
+    async fn assert_decodable_main10_mp4(bytes: Vec<u8>) {
+        let source = MemorySource::new(bytes.clone());
+        let demuxer = crate::Mp4Demuxer::open(&source, crate::Mp4DemuxerOptions::default())
+            .await
+            .expect("the HEVC Main 10 output must be a parseable MP4");
+        assert_eq!(demuxer.tracks.len(), 1);
+        let track = &demuxer.tracks[0];
+        assert_eq!(track.codec, Codec::Hevc);
+        assert_eq!(track.samples.len(), MAIN10_FRAMES as usize);
+        assert!(
+            crate::hevc_web::hvcc_reports_main10(&track.decoder_config),
+            "the muxed hvcC must report 10-bit Main 10"
+        );
+        let record = zvidlib_hevc_syntax::parse_hvcc(&track.decoder_config[8..]).unwrap();
+        assert_eq!(record.general_profile_idc, 2);
+
+        let input = WasmMediaInput::open_inner(
+            Uint8Array::from(bytes.as_slice()).into(),
+            Limits::default().max_allocation_bytes,
+            None,
+        )
+        .await
+        .unwrap();
+        let video = input.video(0).unwrap();
+        let frame = JsFuture::from(video.get(BigInt::from(5_u64).into(), None))
+            .await
+            .expect("HEVC Main 10 decodes through WebCodecs or the software fallback");
+        let pixels = Reflect::get(&frame, &JsValue::from_str("pixels"))
+            .unwrap()
+            .unchecked_into::<Uint8Array>()
+            .to_vec();
+        assert_eq!(pixels.len(), (MAIN10_WIDTH * MAIN10_HEIGHT * 4) as usize);
+        let row = MAIN10_HEIGHT / 2;
+        let red = |x: u32| pixels[((row * MAIN10_WIDTH + x) * 4) as usize];
+        assert!(
+            red(2) < 40,
+            "the left edge decodes near black, not {}",
+            red(2)
+        );
+        assert!(
+            red(MAIN10_WIDTH - 3) > 215,
+            "the right edge decodes near white, not {}",
+            red(MAIN10_WIDTH - 3)
+        );
+    }
+
+    /// Issue #897: `"hevc-main10"` is an MP4-only video codec that reads back
+    /// as itself.
+    #[wasm_bindgen_test]
+    fn create_options_take_hevc_main10_for_mp4_only() {
+        let mut options = WasmCreateOptions::new(Some("mp4".to_owned())).unwrap();
+        options.set_video_codec("hevc-main10".to_owned()).unwrap();
+        assert_eq!(options.video_codec(), "hevc-main10");
+        assert_eq!(options.video_profile, CodecProfile::HevcMain10);
+        options.set_video_codec("hevc".to_owned()).unwrap();
+        assert_eq!(options.video_codec(), "hevc");
+        assert_eq!(options.video_profile, CodecProfile::HevcMain);
+        let mut webm = WasmCreateOptions::new(Some("webm".to_owned())).unwrap();
+        assert_error_code(
+            &webm.set_video_codec("hevc-main10".to_owned()).unwrap_err(),
+            "UNSUPPORTED",
+        );
+    }
+
+    /// Issue #897: the software fallback makes HEVC Main 10 encodable in any
+    /// browser, but never on required hardware.
+    #[wasm_bindgen_test]
+    fn video_encode_support_reports_hevc_main10() {
+        assert!(video_encode_support(None, Some("hevc-main10".to_owned())).unwrap());
+        assert!(
+            video_encode_support(Some("avoid".to_owned()), Some("hevc-main10".to_owned())).unwrap()
+        );
+        assert!(
+            !video_encode_support(Some("require".to_owned()), Some("hevc-main10".to_owned()))
+                .unwrap()
+        );
+    }
+
+    /// Issue #897: `VideoFrame.yuv420p10` takes one 10-bit sample per element
+    /// and stores each as a little-endian 16-bit word.
+    #[wasm_bindgen_test]
+    fn yuv420p10_frames_hold_10_bit_samples() {
+        let frame = main10_test_frame().0;
+        assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10);
+        assert_eq!(frame.color_range, ColorRange::Limited);
+        assert_eq!(frame.planes[0].stride, (MAIN10_WIDTH * 2) as usize);
+        assert_eq!(&frame.planes[0].data[..2], &64_u16.to_le_bytes());
+        assert_eq!(&frame.planes[1].data[..2], &512_u16.to_le_bytes());
+
+        let short = js_sys::Uint16Array::from(&[0_u16; 5][..]);
+        assert_error_code(
+            &WasmVideoFrame::yuv420p10(2, 2, short).err().unwrap(),
+            "INVALID_INPUT",
+        );
+        let too_bright = js_sys::Uint16Array::from(&[1024_u16; 6][..]);
+        assert_error_code(
+            &WasmVideoFrame::yuv420p10(2, 2, too_bright).err().unwrap(),
+            "INVALID_INPUT",
+        );
+    }
+
+    /// Issue #897: 10-bit frames need a 10-bit profile; an 8-bit codec
+    /// refuses them instead of dropping their low bits.
+    #[wasm_bindgen_test(async)]
+    async fn an_8_bit_codec_refuses_10_bit_frames() {
+        let mut options = WasmCreateOptions::new(Some("mp4".to_owned())).unwrap();
+        options.set_video_codec("av1".to_owned()).unwrap();
+        let output = browser_output(&options);
+        let video = output.video(0).unwrap();
+        let error =
+            JsFuture::from(video.put(BigInt::from(0_u64).into(), &main10_test_frame(), None))
+                .await
+                .unwrap_err();
+        assert_error_code(&error, "UNSUPPORTED");
+    }
+
+    /// Issue #897: `"hevc-main10"` output put as 10-bit frames is an MP4 whose
+    /// `hvcC` reports Main 10 and which decodes, through `WebCodecs` where the
+    /// browser encodes Main 10 and through zvidlib's own encoder elsewhere.
+    #[wasm_bindgen_test(async)]
+    async fn put_encodes_hevc_main10_into_a_decodable_mp4() {
+        let through_webcodecs = browser_encodes_main10().await;
+        console_log!(
+            "encoding HEVC Main 10 through {}",
+            if through_webcodecs {
+                "WebCodecs"
+            } else {
+                "the software fallback"
+            }
+        );
+        let mut options = WasmCreateOptions::new(Some("mp4".to_owned())).unwrap();
+        options.set_video_codec("hevc-main10".to_owned()).unwrap();
+        let mut output = browser_output(&options);
+        let video = output.video(0).unwrap();
+        for frame_index in 0..MAIN10_FRAMES {
+            JsFuture::from(video.put(BigInt::from(frame_index).into(), &main10_test_frame(), None))
+                .await
+                .expect("HEVC Main 10 encodes through WebCodecs or the software fallback");
+        }
+        let blob: Blob = JsFuture::from(output.finish())
+            .await
+            .expect("an HEVC Main 10 output finishes")
+            .unchecked_into();
+        let bytes = Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
+        assert_decodable_main10_mp4(bytes).await;
+    }
+
+    /// Issue #897: the software fallback itself, whichever path `put` takes in
+    /// this browser, encodes RGBA frames to HEVC Main 10 with B-picture
+    /// timestamps the muxer keeps.
+    #[wasm_bindgen_test(async)]
+    async fn the_software_fallback_encodes_rgba_to_hevc_main10() {
+        let track = Rc::new(RefCell::new(BrowserVideoTrack::new(
+            30,
+            1,
+            Codec::Hevc,
+            CodecProfile::HevcMain10,
+            CoverSource::default(),
+        )));
+        let gray_ramp = || {
+            let mut pixels = Vec::with_capacity((MAIN10_WIDTH * MAIN10_HEIGHT * 4) as usize);
+            for _ in 0..MAIN10_HEIGHT {
+                for x in 0..MAIN10_WIDTH {
+                    let value = (x * 255 / (MAIN10_WIDTH - 1)) as u8;
+                    pixels.extend_from_slice(&[value, value, value, 255]);
+                }
+            }
+            WasmVideoFrame::rgba(MAIN10_WIDTH, MAIN10_HEIGHT, owned_u8_array(&pixels))
+                .unwrap()
+                .0
+        };
+        for index in 0..MAIN10_FRAMES {
+            let frame = gray_ramp();
+            let existing = track.borrow_mut().software.take();
+            let encoder = match existing {
+                Some(encoder) => encoder,
+                None => {
+                    let encoder = software_video_encoder(
+                        Codec::Hevc,
+                        CodecProfile::HevcMain10,
+                        &frame,
+                        30,
+                        1,
+                    )
+                    .expect("the software encoder takes RGBA input for Main 10");
+                    let mut state = track.borrow_mut();
+                    state.dimensions = Some((MAIN10_WIDTH, MAIN10_HEIGHT));
+                    state.decoder_config = Some(encoder.config().decoder_config.clone());
+                    encoder
+                }
+            };
+            encode_software_video_frame(&track, index, encoder, frame)
+                .await
+                .unwrap();
+        }
+        let tracks = Rc::new(RefCell::new(BTreeMap::from([(0, track)])));
+        let audio = Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Aac)));
+        let bytes = finalize_browser_output(Container::Mp4, &tracks, &audio, Vec::new(), None)
+            .await
+            .unwrap();
+        assert_decodable_main10_mp4(bytes).await;
+    }
+
     /// The luma of frame `frame` at (`x`, `y`) in the H.264 tests: a diagonal
     /// gradient with a bright bar eight pixels further right each frame, so the
     /// bar names the frame. `tests/browser_h264_ffmpeg.rs` regenerates the same
