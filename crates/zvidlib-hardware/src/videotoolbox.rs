@@ -3,6 +3,10 @@
 //! Both codecs are handed over as the length-prefixed access units MP4 stores, under a format
 //! description built from the configuration record's parameter sets; everything after that -
 //! the session, its asynchronous submission, the NV12 readback and conversion - is shared.
+//!
+//! H.264 High 10 and High 4:2:2 streams decode here only where this Mac creates a hardware
+//! session for their format, read back from 10-bit or 4:2:2 biplanar pixel buffers and converted
+//! by the pure-Rust decoder's own conversion.
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +18,7 @@ use apple_cf::raw;
 use videotoolbox::{Codec as VtCodec, DecompressionSession};
 
 use super::engine::hvcc::HvccRecord;
+use super::h264::{H264Converter, H264Format, RowReader};
 use super::nv12::nv12_row_to_rgba;
 use super::readback;
 use crate::{
@@ -45,8 +50,14 @@ pub fn create(
         ));
     }
     let format = create_format_description(record)?;
-    VideoToolboxDecoder::new(configuration.clone(), *limits, format, "HEVC")
-        .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+    VideoToolboxDecoder::new(
+        configuration.clone(),
+        *limits,
+        format,
+        "HEVC",
+        Readback::Nv12Rgba,
+    )
+    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
 
 /// Whether this Mac advertises a hardware H.264 decoder.
@@ -55,21 +66,107 @@ pub fn is_h264_available(_dimensions: VideoDimensions) -> bool {
     DecompressionSession::is_hardware_decode_supported(VtCodec::H264)
 }
 
+/// Whether this Mac decodes the stream `record` describes in hardware, for `configuration`.
+///
+/// VideoToolbox advertises H.264 as one codec, so for a High 10 or High 4:2:2 format the only way
+/// to find out is to create a session for it: one VideoToolbox would decode in software does not
+/// count.
+#[doc(hidden)]
+pub fn is_h264_format_available(
+    configuration: &VideoDecoderConfig,
+    record: &AvcConfigurationRecord,
+) -> bool {
+    let Some(format) = H264Format::of(record) else {
+        return false;
+    };
+    if !is_h264_available(configuration.coded_dimensions) {
+        return false;
+    }
+    if format.is_8bit_420() {
+        return true;
+    }
+    let Ok(description) = create_h264_format_description(record) else {
+        return false;
+    };
+    create_session(
+        &description,
+        configuration,
+        Limits::default(),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicBool::new(false)),
+        "H.264",
+        Readback::H264 {
+            format,
+            convert: |_, _, _| Err(codec("a probe session returns no pictures")),
+        },
+    )
+    .is_ok()
+}
+
 /// Creates a VideoToolbox H.264 decoder configured from `record`'s parameter sets.
+///
+/// 8-bit 4:2:0 pictures are read back as NV12 and converted to RGBA here. High 10 and High 4:2:2
+/// pictures are read back from the matching biplanar format and converted by `convert`, the
+/// pure-Rust decoder's own conversion; a Mac without a hardware decoder for that format refuses
+/// the stream rather than decoding it in software.
 #[doc(hidden)]
 pub fn create_h264(
     configuration: &VideoDecoderConfig,
     limits: &Limits,
     record: &AvcConfigurationRecord,
+    convert: H264Converter,
 ) -> Result<Box<dyn VideoDecoder>> {
     if !is_h264_available(configuration.coded_dimensions) {
         return Err(unsupported(
             "VideoToolbox does not advertise hardware H.264 decoding",
         ));
     }
+    let readback = match H264Format::of(record) {
+        Some(format) if format.is_8bit_420() => Readback::Nv12Rgba,
+        Some(format) => Readback::H264 { format, convert },
+        None => {
+            return Err(unsupported(
+                "VideoToolbox decodes only 8- and 10-bit 4:2:0 and 4:2:2 H.264",
+            ));
+        }
+    };
     let format = create_h264_format_description(record)?;
-    VideoToolboxDecoder::new(configuration.clone(), *limits, format, "H.264")
+    VideoToolboxDecoder::new(configuration.clone(), *limits, format, "H.264", readback)
         .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
+/// How a session's pictures are read back and converted.
+#[derive(Clone, Copy)]
+enum Readback {
+    /// 8-bit 4:2:0, read back as NV12 and converted to RGBA here.
+    Nv12Rgba,
+    /// An H.264 High 10 or High 4:2:2 format, read back from its biplanar pixel format and
+    /// converted by `convert`.
+    H264 {
+        format: H264Format,
+        convert: H264Converter,
+    },
+}
+
+impl Readback {
+    /// The CoreVideo pixel format the session decodes into: biplanar, of the format's bit depth
+    /// and chroma, and of the configured range so VideoToolbox returns the samples unchanged.
+    fn pixel_format(self, configuration: &VideoDecoderConfig) -> u32 {
+        let Self::H264 { format, .. } = self else {
+            return raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        };
+        let full = configuration.color_range == crate::ColorRange::Full;
+        match (format.bit_depth > 8, format.chroma_format_idc == 2, full) {
+            (false, false, false) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            (false, false, true) => raw::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            (false, true, false) => raw::kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
+            (false, true, true) => raw::kCVPixelFormatType_422YpCbCr8BiPlanarFullRange,
+            (true, false, false) => raw::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            (true, false, true) => raw::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            (true, true, false) => raw::kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+            (true, true, true) => raw::kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+        }
+    }
 }
 
 struct VideoToolboxDecoder {
@@ -78,6 +175,7 @@ struct VideoToolboxDecoder {
     name: &'static str,
     limits: Limits,
     format: CMFormatDescription,
+    readback: Readback,
     output: OutputQueue,
     output_wanted: OutputWanted,
     session: Option<DecompressionSession>,
@@ -96,6 +194,7 @@ impl VideoToolboxDecoder {
         limits: Limits,
         format: CMFormatDescription,
         name: &'static str,
+        readback: Readback,
     ) -> Result<Self> {
         let output = Arc::new(Mutex::new(Vec::new()));
         let output_wanted = Arc::new(AtomicBool::new(true));
@@ -106,12 +205,14 @@ impl VideoToolboxDecoder {
             Arc::clone(&output),
             Arc::clone(&output_wanted),
             name,
+            readback,
         )?;
         Ok(Self {
             configuration,
             name,
             limits,
             format,
+            readback,
             output,
             output_wanted,
             session: Some(session),
@@ -232,6 +333,7 @@ impl VideoDecoder for VideoToolboxDecoder {
             Arc::clone(&self.output),
             Arc::clone(&self.output_wanted),
             self.name,
+            self.readback,
         )?);
         Ok(())
     }
@@ -267,10 +369,9 @@ fn create_session(
     output: OutputQueue,
     output_wanted: OutputWanted,
     name: &'static str,
+    readback: Readback,
 ) -> Result<DecompressionSession> {
-    let pixel_format = CFNumber::from_u64(u64::from(
-        raw::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-    ));
+    let pixel_format = CFNumber::from_u64(u64::from(readback.pixel_format(configuration)));
     let pixel_format_key = unsafe {
         CFType::from_raw_retained(raw::kCVPixelBufferPixelFormatTypeKey.cast_mut().cast())
     }
@@ -289,7 +390,14 @@ fn create_session(
             if !output_wanted.load(Ordering::Acquire) {
                 return;
             }
-            let result = decoded_frame(decoded, &callback_configuration, &limits, name);
+            let result = match readback {
+                Readback::Nv12Rgba => {
+                    decoded_frame(decoded, &callback_configuration, &limits, name)
+                }
+                Readback::H264 { format, convert } => {
+                    decoded_h264_frame(decoded, &callback_configuration, &limits, format, convert)
+                }
+            };
             if let Ok(mut queue) = output.lock() {
                 queue.push(result);
             }
@@ -534,6 +642,85 @@ fn decoded_frame(
             vec![Plane { data: rgba, stride }],
             limits,
         )?,
+    })
+}
+
+/// Reads back a High 10 or High 4:2:2 picture from its biplanar pixel buffer, cropped to the
+/// configured dimensions, and converts it with `convert`.
+fn decoded_h264_frame(
+    decoded: videotoolbox::DecodedFrame,
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    format: H264Format,
+    convert: H264Converter,
+) -> Result<DecodedVideoFrame> {
+    if decoded.status != 0 {
+        return Err(codec(format!(
+            "VideoToolbox H.264 decode failed with OSStatus {}",
+            decoded.status
+        )));
+    }
+    let buffer = decoded
+        .image_buffer
+        .ok_or_else(|| codec("VideoToolbox completed H.264 decode without an image"))?;
+    let (presentation, timescale) = decoded.presentation_time;
+    if presentation < 0 || timescale != 1 {
+        return Err(codec("VideoToolbox returned an unexpected H.264 timestamp"));
+    }
+    let expected = Readback::H264 { format, convert }.pixel_format(configuration);
+    if buffer.pixel_format() != expected || buffer.plane_count() != 2 {
+        return Err(codec(format!(
+            "VideoToolbox returned pixel format 0x{:08x} for {} H.264, not 0x{expected:08x}",
+            buffer.pixel_format(),
+            format.name()
+        )));
+    }
+    let width = configuration.coded_dimensions.width as usize;
+    let height = configuration.coded_dimensions.height as usize;
+    // The buffer may be the coded size, a whole number of macroblocks, with the frame at its
+    // top left; anything smaller is not the configured frame.
+    if buffer.width() < width || buffer.height() < height {
+        return Err(codec("VideoToolbox returned unexpected H.264 dimensions"));
+    }
+    let chroma_height = format.chroma_height(height);
+    let bytes = width
+        .checked_mul(height)
+        .and_then(|luma| luma.checked_add(2 * width.div_ceil(2) * chroma_height))
+        .and_then(|samples| samples.checked_mul(format.bytes_per_sample()))
+        .ok_or_else(|| limit("VideoToolbox H.264 picture size overflows"))?;
+    if bytes as u64 > limits.max_allocation_bytes {
+        return Err(limit(
+            "VideoToolbox H.264 picture exceeds the allocation limit",
+        ));
+    }
+    let surface_copy = readback::Timer::start();
+    let guard = buffer
+        .lock_read_only()
+        .map_err(|status| codec(format!("could not lock VideoToolbox output ({status})")))?;
+    surface_copy.record(readback::Phase::SurfaceCopy);
+    let color_convert = readback::Timer::start();
+    let mut rows = RowReader::new(format, width, height);
+    for y in 0..height {
+        let row = guard
+            .plane_row(0, y)
+            .filter(|row| row.len() >= rows.luma_bytes())
+            .ok_or_else(|| codec("VideoToolbox luma row is unavailable"))?;
+        rows.luma_row(row);
+    }
+    for y in 0..chroma_height {
+        let row = guard
+            .plane_row(1, y)
+            .filter(|row| row.len() >= rows.chroma_bytes())
+            .ok_or_else(|| codec("VideoToolbox chroma row is unavailable"))?;
+        rows.chroma_row(row);
+    }
+    drop(guard);
+    let frame = convert(rows.finish(), configuration, limits)?;
+    color_convert.record(readback::Phase::ColorConvert);
+    readback::count_frame();
+    Ok(DecodedVideoFrame {
+        presentation_index: FrameIndex(presentation as u64),
+        frame,
     })
 }
 

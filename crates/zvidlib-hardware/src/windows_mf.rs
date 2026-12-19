@@ -126,6 +126,14 @@ pub fn create_h264(
     limits: &Limits,
     record: &AvcConfigurationRecord,
 ) -> Result<Box<dyn VideoDecoder>> {
+    // The H.264 decoder MFT outputs 8-bit 4:2:0 only: a High 10 or High 4:2:2 stream is left to
+    // the next backend rather than handed to a transform that cannot represent it.
+    if !record.is_8bit_420() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "Media Foundation decodes only 8-bit 4:2:0 H.264",
+        ));
+    }
     spawn(
         configuration,
         limits,

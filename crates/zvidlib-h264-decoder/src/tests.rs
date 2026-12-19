@@ -246,14 +246,23 @@ fn each_hardware_backend_matches_ffmpeg_and_seeks_exactly() {
             any(windows, target_os = "linux"),
             target_pointer_width = "64"
         ))]
-        ("NVDEC", zvidlib_hardware::nvdec::create_h264),
+        ("NVDEC", |configuration, limits, record| {
+            zvidlib_hardware::nvdec::create_h264(configuration, limits, record, convert_picture)
+        }),
         #[cfg(all(feature = "hardware", windows))]
         (
             "Media Foundation",
             zvidlib_hardware::windows_mf::create_h264,
         ),
         #[cfg(all(feature = "hardware", target_os = "macos"))]
-        ("VideoToolbox", zvidlib_hardware::videotoolbox::create_h264),
+        ("VideoToolbox", |configuration, limits, record| {
+            zvidlib_hardware::videotoolbox::create_h264(
+                configuration,
+                limits,
+                record,
+                convert_picture,
+            )
+        }),
     ];
 
     let limits = Limits::default();
@@ -359,32 +368,49 @@ fn high10_configuration(hardware: HardwarePreference) -> VideoDecoderConfig {
     }
 }
 
-/// High 10 decodes in pure Rust only: the hardware backends output 8-bit NV12.
+/// High 10 decodes in hardware only where a backend reports the format, and in pure Rust
+/// everywhere else; `Require` follows what the host reports.
 #[test]
-fn high10_streams_decode_in_pure_rust_only() {
+fn high10_streams_decode_where_the_host_reports_them() {
     let factory = native_h264_video_decoder_factory();
     let limits = Limits::default();
-    let software = CodecSupport::Supported {
-        implementation: CodecImplementation::Software,
+    let record = AvcConfigurationRecord::parse(
+        &high10_configuration(HardwarePreference::Avoid).configuration,
+    )
+    .unwrap();
+    let hardware = hardware_available(&high10_configuration(HardwarePreference::Prefer), &record);
+    let expected = |preference| {
+        if hardware && preference != HardwarePreference::Avoid {
+            CodecImplementation::Hardware
+        } else {
+            CodecImplementation::Software
+        }
     };
-    for hardware in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
-        let configuration = high10_configuration(hardware);
-        assert_eq!(factory.capability(&configuration), software);
+    for preference in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+        let configuration = high10_configuration(preference);
+        let supported = CodecSupport::Supported {
+            implementation: expected(preference),
+        };
+        assert_eq!(factory.capability(&configuration), supported);
         assert!(factory.create(&configuration, &limits).is_ok());
         let mut yuv = configuration.clone();
         yuv.output_format = PixelFormat::Yuv420p10;
-        assert_eq!(factory.capability(&yuv), software);
+        assert_eq!(factory.capability(&yuv), supported);
         assert!(factory.create(&yuv, &limits).is_ok());
     }
     let require = high10_configuration(HardwarePreference::Require);
-    assert_eq!(
-        factory.capability(&require),
-        CodecSupport::HardwareUnavailable
-    );
-    assert_eq!(
-        factory.create(&require, &limits).err().unwrap().kind(),
-        ErrorKind::Unsupported
-    );
+    if hardware {
+        assert!(factory.create(&require, &limits).is_ok());
+    } else {
+        assert_eq!(
+            factory.capability(&require),
+            CodecSupport::HardwareUnavailable
+        );
+        assert_eq!(
+            factory.create(&require, &limits).err().unwrap().kind(),
+            ErrorKind::Unsupported
+        );
+    }
 }
 
 #[test]
@@ -440,24 +466,32 @@ fn software_decoder_decodes_high_4_2_2_streams_like_ffmpeg() {
         CodecProfile::H264High422,
         HardwarePreference::Prefer,
     );
-    // No hardware backend outputs 4:2:2, so `Prefer` decodes in software
-    // and `Require` has nothing to use.
+    // `Prefer` decodes on a backend that reports 8-bit 4:2:2 and in software
+    // elsewhere; `Require` follows what the host reports.
+    let record = AvcConfigurationRecord::parse(&vector.configuration.configuration).unwrap();
+    let hardware = hardware_available(&vector.configuration, &record);
     assert_eq!(
         factory.capability(&vector.configuration),
         CodecSupport::Supported {
-            implementation: CodecImplementation::Software
+            implementation: if hardware {
+                CodecImplementation::Hardware
+            } else {
+                CodecImplementation::Software
+            }
         }
     );
     let mut require = vector.configuration.clone();
     require.hardware = HardwarePreference::Require;
-    assert_eq!(
-        factory.capability(&require),
-        CodecSupport::HardwareUnavailable
-    );
-    assert_eq!(
-        factory.create(&require, &limits).err().unwrap().kind(),
-        ErrorKind::Unsupported
-    );
+    if !hardware {
+        assert_eq!(
+            factory.capability(&require),
+            CodecSupport::HardwareUnavailable
+        );
+        assert_eq!(
+            factory.create(&require, &limits).err().unwrap().kind(),
+            ErrorKind::Unsupported
+        );
+    }
     // Decoders opened for High or High 10 do not take a 4:2:2 stream.
     for profile in [CodecProfile::H264High, CodecProfile::H264High10] {
         let mut other = vector.configuration.clone();
