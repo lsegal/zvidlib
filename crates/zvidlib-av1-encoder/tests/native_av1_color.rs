@@ -144,6 +144,7 @@ fn configuration(
         } else {
             vec![base_q_idx]
         },
+        color_description: None,
     }
 }
 

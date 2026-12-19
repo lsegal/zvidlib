@@ -68,6 +68,7 @@ async fn encode(opus: bool) -> Vec<u8> {
                 timescale: WEBM_RATE,
                 frame_duration: 1,
                 configuration: Vec::new(),
+                color_description: None,
             },
             &limits,
         )

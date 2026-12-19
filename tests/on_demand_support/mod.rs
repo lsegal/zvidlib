@@ -28,5 +28,6 @@ pub fn video_encoder_config(
         timescale: rate,
         frame_duration: 1,
         configuration: Vec::new(),
+        color_description: None,
     }
 }

@@ -130,9 +130,56 @@ pub enum PixelFormat {
     /// Each plane's row is two bytes per sample, and `Plane::stride` is in
     /// bytes.
     Yuv420p10,
-    /// Planar 4:2:2 Y, U and V with 10-bit samples: [`Self::Yuv420p10`]'s
-    /// layout with full-height chroma planes (FFmpeg's `yuv422p10le`).
+    /// Planar 4:2:2 Y, U and V with 10-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv422p10le`): chroma is half width, full height.
     Yuv422p10,
+    /// Planar 4:4:4 Y, U and V with 10-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv444p10le`): chroma is full resolution.
+    Yuv444p10,
+    /// Planar 4:2:0 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv420p12le`).
+    Yuv420p12,
+    /// Planar 4:2:2 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv422p12le`).
+    Yuv422p12,
+    /// Planar 4:4:4 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv444p12le`).
+    Yuv444p12,
+}
+
+impl PixelFormat {
+    /// For a planar YUV format whose samples are stored in little-endian
+    /// 16-bit words, its bit depth and whether its chroma is subsampled
+    /// horizontally and vertically; `None` for every other format.
+    pub fn high_bit_depth_yuv(self) -> Option<(u8, bool, bool)> {
+        match self {
+            Self::Yuv420p10 => Some((10, true, true)),
+            Self::Yuv422p10 => Some((10, true, false)),
+            Self::Yuv444p10 => Some((10, false, false)),
+            Self::Yuv420p12 => Some((12, true, true)),
+            Self::Yuv422p12 => Some((12, true, false)),
+            Self::Yuv444p12 => Some((12, false, false)),
+            _ => None,
+        }
+    }
+
+    /// The planar 16-bit-word YUV format with `bit_depth` (10 or 12) and the
+    /// given chroma subsampling, if there is one.
+    pub fn from_high_bit_depth_yuv(
+        bit_depth: u8,
+        subsampling_x: bool,
+        subsampling_y: bool,
+    ) -> Option<Self> {
+        Some(match (bit_depth, subsampling_x, subsampling_y) {
+            (10, true, true) => Self::Yuv420p10,
+            (10, true, false) => Self::Yuv422p10,
+            (10, false, false) => Self::Yuv444p10,
+            (12, true, true) => Self::Yuv420p12,
+            (12, true, false) => Self::Yuv422p12,
+            (12, false, false) => Self::Yuv444p12,
+            _ => return None,
+        })
+    }
 }
 
 /// Whether component values use the full numeric range or video range.
@@ -141,6 +188,61 @@ pub enum PixelFormat {
 pub enum ColorRange {
     Full,
     Limited,
+}
+
+/// The color description an encoder signals for its output: ITU-T H.273
+/// (ISO/IEC 23091-2) code points for the color primaries, the transfer
+/// characteristics and the matrix coefficients.
+///
+/// An encoder that takes one writes it into the bitstream (the HEVC SPS VUI,
+/// for example) and a muxer copies it into the container (an MP4 `colr`
+/// box of type `nclx`). Whether samples use full or limited range is the
+/// configuration's [`ColorRange`], which completes the description.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ColorDescription {
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+}
+
+impl ColorDescription {
+    /// `color_primaries` 1: ITU-R BT.709.
+    pub const PRIMARIES_BT709: u8 = 1;
+    /// `color_primaries` 9: ITU-R BT.2020 and BT.2100.
+    pub const PRIMARIES_BT2020: u8 = 9;
+    /// `transfer_characteristics` 1: ITU-R BT.709.
+    pub const TRANSFER_BT709: u8 = 1;
+    /// `transfer_characteristics` 16: SMPTE ST 2084 perceptual quantizer
+    /// (PQ), as HDR10 uses.
+    pub const TRANSFER_PQ: u8 = 16;
+    /// `transfer_characteristics` 18: ARIB STD-B67 hybrid log-gamma (HLG).
+    pub const TRANSFER_HLG: u8 = 18;
+    /// `matrix_coefficients` 1: ITU-R BT.709.
+    pub const MATRIX_BT709: u8 = 1;
+    /// `matrix_coefficients` 9: ITU-R BT.2020 non-constant luminance.
+    pub const MATRIX_BT2020_NCL: u8 = 9;
+
+    /// ITU-R BT.709 primaries, transfer and matrix: standard-dynamic-range
+    /// HD video.
+    pub const BT709: Self = Self {
+        color_primaries: Self::PRIMARIES_BT709,
+        transfer_characteristics: Self::TRANSFER_BT709,
+        matrix_coefficients: Self::MATRIX_BT709,
+    };
+    /// HDR10: BT.2020 primaries, the PQ transfer and the BT.2020
+    /// non-constant-luminance matrix.
+    pub const HDR10: Self = Self {
+        color_primaries: Self::PRIMARIES_BT2020,
+        transfer_characteristics: Self::TRANSFER_PQ,
+        matrix_coefficients: Self::MATRIX_BT2020_NCL,
+    };
+    /// HLG: BT.2020 primaries, the hybrid log-gamma transfer and the
+    /// BT.2020 non-constant-luminance matrix.
+    pub const HLG: Self = Self {
+        color_primaries: Self::PRIMARIES_BT2020,
+        transfer_characteristics: Self::TRANSFER_HLG,
+        matrix_coefficients: Self::MATRIX_BT2020_NCL,
+    };
 }
 
 /// Validated coded dimensions for a video frame.
@@ -302,26 +404,35 @@ pub fn required_plane_layouts(
             (width.div_ceil(2), height.div_ceil(2)),
             (width.div_ceil(2), height.div_ceil(2)),
         ]),
-        PixelFormat::Yuv420p10 => {
+        PixelFormat::Yuv420p10
+        | PixelFormat::Yuv422p10
+        | PixelFormat::Yuv444p10
+        | PixelFormat::Yuv420p12
+        | PixelFormat::Yuv422p12
+        | PixelFormat::Yuv444p12 => {
+            let (_, subsampling_x, subsampling_y) = pixel_format
+                .high_bit_depth_yuv()
+                .expect("a 16-bit planar YUV format");
             let luma_row = width
                 .checked_mul(2)
                 .ok_or_else(|| resource_limit("video row size overflow"))?;
-            let chroma_row = width.div_ceil(2) * 2;
-            Ok(vec![
-                (luma_row, height),
-                (chroma_row, height.div_ceil(2)),
-                (chroma_row, height.div_ceil(2)),
-            ])
-        }
-        PixelFormat::Yuv422p10 => {
-            let luma_row = width
+            let chroma_width = if subsampling_x {
+                width.div_ceil(2)
+            } else {
+                width
+            };
+            let chroma_height = if subsampling_y {
+                height.div_ceil(2)
+            } else {
+                height
+            };
+            let chroma_row = chroma_width
                 .checked_mul(2)
                 .ok_or_else(|| resource_limit("video row size overflow"))?;
-            let chroma_row = width.div_ceil(2) * 2;
             Ok(vec![
                 (luma_row, height),
-                (chroma_row, height),
-                (chroma_row, height),
+                (chroma_row, chroma_height),
+                (chroma_row, chroma_height),
             ])
         }
     }

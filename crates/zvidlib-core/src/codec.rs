@@ -1,6 +1,6 @@
 use crate::{
-    AudioBuffer, Codec, ColorRange, Error, ErrorKind, FrameIndex, FrameSource, Limits, PixelFormat,
-    Plane, Result, VideoDimensions, VideoFrame,
+    AudioBuffer, Codec, ColorDescription, ColorRange, Error, ErrorKind, FrameIndex, FrameSource,
+    Limits, PixelFormat, Plane, Result, VideoDimensions, VideoFrame,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -394,6 +394,10 @@ pub struct VideoEncoderConfig {
     /// Exact duration, in `timescale` ticks, of every submitted frame.
     pub frame_duration: u32,
     pub configuration: Vec<u8>,
+    /// The color description to signal in the output, or `None` to leave it
+    /// unsignaled, as before this field existed. An encoder that cannot
+    /// signal one ignores it; see each encoder factory for which do.
+    pub color_description: Option<ColorDescription>,
 }
 
 /// One owned compressed sample in decode order with its presentation identity.

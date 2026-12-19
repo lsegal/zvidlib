@@ -17,4 +17,5 @@ pub mod rdo;
 pub mod recon;
 pub mod recon_simd;
 pub mod residual;
+pub mod sample;
 pub mod transform;

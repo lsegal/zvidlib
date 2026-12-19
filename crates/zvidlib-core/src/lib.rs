@@ -35,7 +35,8 @@ pub use codec::{
 };
 pub use codec_config::Vp9CodecConfig;
 pub use media::{
-    AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
+    AudioBuffer, Codec, ColorDescription, ColorRange, Container, PixelFormat, Plane,
+    VideoDimensions, VideoFrame,
 };
 pub use simd::SimdIsa;
 pub use timeline::{FrameIndex, FrameRate, Rational, SampleRange, Timeline};

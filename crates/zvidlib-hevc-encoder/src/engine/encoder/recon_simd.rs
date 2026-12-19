@@ -48,6 +48,7 @@ use super::rdcost::isa_code;
 #[cfg(target_arch = "x86_64")]
 use super::rdcost::{ISA_AVX2, ISA_SSE41};
 pub use super::rdcost::{Isa, isa};
+use super::sample::Sample;
 
 /// One row kernel per instruction set [`dispatch_row`] can route a row to: each writes
 /// `dst` from two operand rows of the same length.
@@ -180,7 +181,7 @@ pub(crate) fn add_clip_row_scalar(dst: &mut [i32], pred: &[i32], coded: &[i32]) 
 /// Index 0 is unused and always zero, matching the `SaoOffsetVal` layout the
 /// caller signals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EdgeStats {
+pub struct EdgeStats {
     /// Summed `source − reconstruction` error per category.
     pub sums: [i64; 5],
     /// Number of samples per category.
@@ -247,18 +248,18 @@ fn category(here: i32, a: i32, b: i32) -> Option<usize> {
 }
 
 /// The portable reference for [`edge_offset_row`].
-pub(crate) fn edge_offset_row_scalar(
+pub(crate) fn edge_offset_row_scalar<S: Sample>(
     here: &[i32],
     a: &[i32],
     b: &[i32],
-    src: &[u8],
+    src: &[S],
     stats: &mut EdgeStats,
 ) {
     for i in 0..here.len() {
         let Some(category) = category(here[i], a[i], b[i]) else {
             continue;
         };
-        stats.sums[category] += i64::from(src[i]) - i64::from(here[i]);
+        stats.sums[category] += i64::from(src[i].to_i32()) - i64::from(here[i]);
         stats.counts[category] += 1;
     }
 }
@@ -267,7 +268,7 @@ pub(crate) fn edge_offset_row_scalar(
 /// band-offset classification, indexed by the band index
 /// `sample >> (bitDepth − 5)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BandStats {
+pub struct BandStats {
     /// Summed `source − reconstruction` error per band.
     pub sums: [i64; 32],
     /// Number of samples per band.
@@ -634,11 +635,14 @@ fn for_each_rect_row<'a>(
 
 /// The portable reference for [`band_offset_row`], and the implementation it
 /// dispatches to on every instruction set without a kernel of its own.
-pub(crate) fn band_offset_row_scalar(here: &[i32], src: &[u8], stats: &mut BandStats) {
+pub(crate) fn band_offset_row_scalar<S: Sample>(here: &[i32], src: &[S], stats: &mut BandStats) {
+    // §8.7.3.2 `bandShift`, `bitDepth - 5`: the top five bits of a sample
+    // index its band at any depth.
+    let band_shift = i32::from(S::BIT_DEPTH) - 5;
     for i in 0..here.len() {
         let recon = here[i];
-        let band = (recon.clamp(0, BIT_DEPTH_MAX) >> BAND_SHIFT) as usize;
-        stats.sums[band] += i64::from(src[i]) - i64::from(recon);
+        let band = (recon.clamp(0, S::MAX_VALUE) >> band_shift) as usize;
+        stats.sums[band] += i64::from(src[i].to_i32()) - i64::from(recon);
         stats.counts[band] += 1;
     }
 }

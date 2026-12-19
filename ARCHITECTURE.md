@@ -233,7 +233,7 @@ crates/
   zvidlib-av1-syntax/      AV1 OBU and configuration record parsing
   zvidlib-av1/             AV1 coding tools and SIMD kernels shared by the encoder and the
                            reference decoders
-  zvidlib-av1-decoder/     the AV1 Main-profile software decoder
+  zvidlib-av1-decoder/     the AV1 Main, High and Professional profile software decoder
   zvidlib-av1-encoder/     the AV1 encoder
   zvidlib-vp8/             the VP8 decoder and encoder, which share reconstruction
   zvidlib-vp9-syntax/      VP9 frame inspection, picture output and level selection

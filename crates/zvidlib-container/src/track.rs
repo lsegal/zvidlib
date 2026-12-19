@@ -13,7 +13,7 @@ use crate::audio::{AudioEdit, AudioPacketProvider, AudioTrackTiming, EncodedAudi
 use crate::codec::{EncodedVideoSample, SampleDependency, SampleProvider, TrackKind};
 use crate::flac::FlacConfig;
 use crate::io::ByteSource;
-use crate::media::{Codec, VideoDimensions};
+use crate::media::{Codec, ColorDescription, ColorRange, VideoDimensions};
 use crate::mp4_demux::{AacTrackConfig, parse_aac_config};
 use crate::opus::{OPUS_SAMPLE_RATE, OpusHead};
 use crate::pcm::PcmConfig;
@@ -63,6 +63,13 @@ pub struct Track {
     /// Complete codec configuration box, including its header, in the form an
     /// MP4 sample entry carries it whichever container the track came from.
     pub decoder_config: Vec<u8>,
+    /// The color description of an MP4 video track's `colr` box (`nclx`, or
+    /// QuickTime's `nclc`), or `None` when it has none. A WebM track's is
+    /// always `None`.
+    pub color_description: Option<ColorDescription>,
+    /// Whether an MP4 video track's `nclx` `colr` box marks its samples
+    /// full or limited range, or `None` when it has no such box.
+    pub color_range: Option<ColorRange>,
     pub edits: Vec<EditMapping>,
     /// Samples in decode order.
     pub samples: Vec<TrackSample>,

@@ -22,6 +22,8 @@ pub mod engine {
     pub mod encoder;
 }
 
+mod video_signal;
+
 pub use encoder::native_hevc_video_encoder_factory;
 
 #[allow(unused_imports)]

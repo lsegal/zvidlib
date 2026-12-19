@@ -10,17 +10,21 @@ use super::engine::{
         ratecontrol::{PictureKind, RateController},
         rdo::{DecisionConfig, decide_picture},
         recon::{ReconConfig, ReconstructedPicture, SourcePlanes, reconstruct_picture},
+        sample::Sample,
     },
     nal::collect_nal_units,
+    sps::SeqParameterSet,
 };
+use crate::video_signal::{VideoSignal, matrix_weights, rgba_to_yuv420_with, with_video_signal};
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
     Limits, PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderConfig,
     VideoEncoderFactory, VideoEncoderFormat,
 };
+use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 
-/// Returns the HEVC Main encoder factory.
+/// Returns the HEVC Main and Main 10 encoder factory.
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point: empty
 /// for lossless PCM, one `SliceQpY` byte in `0..=51` for a fixed quantizer, or
@@ -53,6 +57,23 @@ use crate::{
 /// encoder yet, so there `Prefer` is the native encoder and `Require` is
 /// unavailable. [`VideoEncoder::implementation`] and
 /// [`VideoEncoder::backend_name`] report which one a created encoder is.
+///
+/// [`CodecProfile::HevcMain10`] codes 10-bit samples through the same
+/// software encoder at every operating point, from
+/// [`PixelFormat::Yuv420p10`] input or from limited-range `Rgba8` or `Bgra8`
+/// input converted to 10-bit 4:2:0. Its streams signal Main 10 and 10-bit
+/// depth in their parameter sets and `hvcC`, the lossless PCM point keeps
+/// all ten bits, and the target-bitrate point may pick a `SliceQpY` as fine
+/// as -12. There is no platform Main 10 encoder yet, so `Prefer` is the
+/// software encoder and `Require` is unavailable.
+///
+/// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
+/// with the configuration's range, and RGB input is converted with its
+/// matrix: BT.601 (or unspecified), BT.709 or BT.2020 non-constant
+/// luminance, any other being an invalid configuration. VideoToolbox signals
+/// BT.709 or BT.2020 primaries and the BT.709, PQ or HLG transfer; Media
+/// Foundation signals none, so a configuration with one falls back from it
+/// to the native encoder. `None` leaves the stream unsignaled.
 pub fn native_hevc_video_encoder_factory() -> impl VideoEncoderFactory {
     HevcEncoderFactory
 }
@@ -63,8 +84,10 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         if c.codec != Codec::Hevc {
             return CodecSupport::UnsupportedCodec;
         }
-        if c.profile != CodecProfile::HevcMain {
-            return CodecSupport::UnsupportedProfile;
+        match c.profile {
+            CodecProfile::HevcMain => {}
+            CodecProfile::HevcMain10 => return main10_capability(c),
+            _ => return CodecSupport::UnsupportedProfile,
         }
         if c.hardware != HardwarePreference::Avoid {
             if let Some(implementation) = platform::capability(c) {
@@ -77,8 +100,17 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         native_capability(c)
     }
     fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
-        if c.codec != Codec::Hevc || c.profile != CodecProfile::HevcMain {
+        if c.codec != Codec::Hevc
+            || !matches!(c.profile, CodecProfile::HevcMain | CodecProfile::HevcMain10)
+        {
             return Err(support_error(self.capability(c)));
+        }
+        if c.profile == CodecProfile::HevcMain10 {
+            let support = main10_capability(c);
+            if !support.is_supported() {
+                return Err(support_error(support));
+            }
+            return create_native::<u16>(c, limits);
         }
         if c.hardware != HardwarePreference::Avoid {
             match platform::create(c, limits) {
@@ -87,20 +119,52 @@ impl VideoEncoderFactory for HevcEncoderFactory {
                 Err(_) => {}
             }
         }
-        create_native(c, limits)
+        create_native::<u8>(c, limits)
     }
+}
+
+/// What the factory can do with a Main 10 `c`. No platform encoder takes
+/// Main 10 yet, so `Require` is unavailable and anything else is the software
+/// encoder.
+fn main10_capability(c: &VideoEncoderConfig) -> CodecSupport {
+    if c.hardware == HardwarePreference::Require {
+        return CodecSupport::HardwareUnavailable;
+    }
+    native_capability(c)
 }
 
 /// What the dependency-free software encoder can do with `c`.
 fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
-    if c.input_format != PixelFormat::Rgba8 {
-        return invalid("native HEVC Main encoding requires RGBA8 input");
-    }
-    if c.color_range != ColorRange::Limited {
-        return invalid("native HEVC Main encoding requires limited-range input");
+    if c.profile == CodecProfile::HevcMain10 {
+        if !matches!(
+            c.input_format,
+            PixelFormat::Yuv420p10 | PixelFormat::Rgba8 | PixelFormat::Bgra8
+        ) {
+            return invalid(
+                "native HEVC Main 10 encoding requires Yuv420p10, RGBA8 or BGRA8 input",
+            );
+        }
+        if c.color_range != ColorRange::Limited {
+            return invalid("native HEVC Main 10 encoding requires limited-range input");
+        }
+    } else {
+        if c.input_format != PixelFormat::Rgba8 {
+            return invalid("native HEVC Main encoding requires RGBA8 input");
+        }
+        if c.color_range != ColorRange::Limited {
+            return invalid("native HEVC Main encoding requires limited-range input");
+        }
     }
     if parse_operating_point(&c.configuration).is_none() {
         return invalid(OPERATING_POINT_HELP);
+    }
+    if let Some(color) = c.color_description
+        && matrix_weights(color.matrix_coefficients).is_none()
+    {
+        return invalid(
+            "native HEVC encoding converts RGBA8 input only with the BT.601, BT.709 or BT.2020 \
+             non-constant-luminance matrix coefficients",
+        );
     }
     if c.timescale == 0 || c.frame_duration == 0 {
         return invalid("native HEVC encoding requires nonzero timescale and frame duration");
@@ -113,7 +177,10 @@ fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
     }
 }
 
-fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+fn create_native<S: EncoderSample>(
+    c: &VideoEncoderConfig,
+    limits: &Limits,
+) -> Result<Box<dyn VideoEncoder>> {
     let support = native_capability(c);
     if !support.is_supported() {
         return Err(support_error(support));
@@ -125,7 +192,7 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
     if d.width > limits.max_width
         || d.height > limits.max_height
         || pixels
-            .checked_mul(6)
+            .checked_mul(6 * size_of::<S>() as u64)
             .ok_or_else(|| limit("HEVC frame allocation overflows"))?
             > limits.max_allocation_bytes
     {
@@ -148,14 +215,15 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         pixels,
         keyframe_interval,
         b_pictures,
+        S::MIN_QP,
     );
-    let (y, cb, cr) = blank_planes(d.width as usize, d.height as usize);
+    let (y, cb, cr) = S::blank_planes(d.width as usize, d.height as usize);
     // The declared `hvcC` has to carry the parameter sets the samples
     // actually reference, so probe with the writer this encoder will use
     // rather than always the PCM one. The two writers agree on every
     // parameter set at this fixed geometry today, but that is their
     // coincidence to keep, not something the factory should assume.
-    let au = encode_picture(
+    let au = encode_picture::<S>(
         mode.writer(),
         &y,
         &cb,
@@ -167,13 +235,19 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         },
     )?
     .0;
-    Ok(Box::new(HevcEncoder {
+    Ok(Box::new(HevcEncoder::<S> {
         configuration: c.clone(),
         mode,
         config: EncoderConfig {
             codec: Codec::Hevc,
             timescale: c.timescale,
-            decoder_config: hvcc_box(&au)?,
+            decoder_config: hvcc_box_signaling(
+                &au,
+                c.color_description.map(|color| VideoSignal {
+                    color,
+                    range: c.color_range,
+                }),
+            )?,
         },
         next_index: 0,
         next_decode: 0,
@@ -241,6 +315,12 @@ mod platform {
         };
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
+        }
+        // The input is converted with BT.601 and the encoders are not asked
+        // to write a VUI, so a stream that has to signal its color is left to
+        // the native encoder, which `Prefer` falls back to.
+        if c.color_description.is_some() {
+            return Err("Media Foundation HEVC encoding cannot signal a color description".into());
         }
         let settings = Settings {
             format: OutputFormat::Hevc,
@@ -334,6 +414,14 @@ mod platform {
         if c.coded_dimensions.width % 2 != 0 || c.coded_dimensions.height % 2 != 0 {
             return Err("VideoToolbox HEVC encoding requires even dimensions");
         }
+        if let Some(color) = c.color_description
+            && !videotoolbox_encoder::supports_color_description(color)
+        {
+            return Err(
+                "VideoToolbox HEVC encoding signals only BT.709 or BT.2020 primaries, the \
+                 BT.709, PQ or HLG transfer, and the BT.601, BT.709 or BT.2020 matrix",
+            );
+        }
         let keyframe_interval = match keyframe_interval {
             // One second, rounded up to a whole frame.
             0 => c.timescale.div_ceil(c.frame_duration).max(1),
@@ -402,7 +490,7 @@ mod platform {
         ))
     }
 }
-struct HevcEncoder {
+struct HevcEncoder<S: EncoderSample> {
     configuration: VideoEncoderConfig,
     /// Which writer every sample goes through and, at the target-bitrate
     /// operating point, the rate control that keeps choosing its QP. Decided
@@ -420,13 +508,13 @@ struct HevcEncoder {
     /// from this, never from the source picture it was handed — see
     /// [`super::engine::encoder::recon`] — and the next anchor and the B
     /// pictures before it read it.
-    anchor: Option<(ReconstructedPicture, i32)>,
+    anchor: Option<(ReconstructedPicture<S>, i32)>,
     /// The anchor before [`Self::anchor`], which the B pictures between the
     /// two predict from as their list-0 reference.
-    previous_anchor: Option<(ReconstructedPicture, i32)>,
+    previous_anchor: Option<(ReconstructedPicture<S>, i32)>,
     /// Converted input frames waiting for the anchor after them, with their
     /// indexes.
-    pending: Vec<(u64, Planes)>,
+    pending: Vec<(u64, Planes<S>)>,
     /// Pictures from one IDR picture to the next: each picture whose index is
     /// a multiple of this is an IDR picture, and the rest are P and B
     /// pictures.
@@ -436,8 +524,8 @@ struct HevcEncoder {
     b_pictures: u64,
 }
 
-/// One frame's planar 8-bit 4:2:0 samples: Y, Cb, Cr.
-type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
+/// One frame's planar 4:2:0 samples at the stream's depth: Y, Cb, Cr.
+type Planes<S> = (Vec<S>, Vec<S>, Vec<S>);
 
 /// How a frame is coded once its turn in decoding order comes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,14 +535,14 @@ enum FrameKind {
     B,
 }
 
-impl VideoEncoder for HevcEncoder {
+impl<S: EncoderSample> VideoEncoder for HevcEncoder<S> {
     fn config(&self) -> &EncoderConfig {
         &self.config
     }
     fn format(&self) -> VideoEncoderFormat {
         VideoEncoderFormat {
             dimensions: self.configuration.coded_dimensions,
-            pixel_format: PixelFormat::Rgba8,
+            pixel_format: self.configuration.input_format,
         }
     }
     fn encode<'a>(
@@ -485,14 +573,19 @@ impl VideoEncoder for HevcEncoder {
             };
             let frame = source.frame;
             if frame.dimensions != self.configuration.coded_dimensions
-                || frame.pixel_format != PixelFormat::Rgba8
+                || frame.pixel_format != self.configuration.input_format
                 || frame.color_range != ColorRange::Limited
             {
                 return Err(invalid_input(
-                    "HEVC input frame does not match the configured RGBA8 limited format",
+                    "HEVC input frame does not match the configured limited-range format",
                 ));
             }
-            let planes = rgba_to_yuv420(frame, source.orientation)?;
+            // The configured matrix, for RGB input; `None` is BT.601.
+            let weights = self
+                .configuration
+                .color_description
+                .and_then(|color| matrix_weights(color.matrix_coefficients).flatten());
+            let planes = S::planes(frame, source.orientation, weights)?;
             self.next_index += 1;
             let mut order = Vec::new();
             if index.0 % self.keyframe_interval == 0 {
@@ -523,10 +616,10 @@ impl VideoEncoder for HevcEncoder {
     }
 }
 
-impl HevcEncoder {
+impl<S: EncoderSample> HevcEncoder<S> {
     /// The waiting frames in coding order: the last as a P anchor, then the
     /// others as the B pictures shown before it.
-    fn flush(&mut self) -> Vec<(u64, Planes, FrameKind)> {
+    fn flush(&mut self) -> Vec<(u64, Planes<S>, FrameKind)> {
         let mut pending = std::mem::take(&mut self.pending);
         let Some((index, anchor)) = pending.pop() else {
             return Vec::new();
@@ -540,7 +633,7 @@ impl HevcEncoder {
         order
     }
 
-    fn code_all(&mut self, order: Vec<(u64, Planes, FrameKind)>) -> Result<Vec<EncodedSample>> {
+    fn code_all(&mut self, order: Vec<(u64, Planes<S>, FrameKind)>) -> Result<Vec<EncodedSample>> {
         order
             .into_iter()
             .map(|(index, planes, kind)| self.code(index, &planes, kind))
@@ -548,13 +641,15 @@ impl HevcEncoder {
     }
 
     /// Code input frame `index` as the next sample in decoding order.
-    fn code(&mut self, index: u64, planes: &Planes, kind: FrameKind) -> Result<EncodedSample> {
+    fn code(&mut self, index: u64, planes: &Planes<S>, kind: FrameKind) -> Result<EncodedSample> {
         let (y, cb, cr) = planes;
         let d = self.configuration.coded_dimensions;
         // `PicOrderCntVal`, counted from the keyframe interval's IDR picture.
         // `keyframe_frames` holds the interval below 2^31.
         let poc = (index % self.keyframe_interval) as i32;
-        fn reference((picture, poc): &(ReconstructedPicture, i32)) -> ReferencePicture<'_> {
+        fn reference<S: Sample>(
+            (picture, poc): &(ReconstructedPicture<S>, i32),
+        ) -> ReferencePicture<'_, S> {
             ReferencePicture { picture, poc: *poc }
         }
         let picture = match (kind, &self.anchor, &self.previous_anchor) {
@@ -628,29 +723,16 @@ impl HevcEncoder {
         if kind != FrameKind::B {
             let reconstruction = match reconstruction {
                 Some(reconstruction) => reconstruction,
-                None => {
-                    let previous = self.anchor.as_ref().map(|(picture, _)| picture);
-                    let decision = decide_picture(
+                None => S::pcm_reconstruction(
+                    SourcePlanes {
                         y,
-                        d.width as usize,
-                        d.width as usize,
-                        d.height as usize,
-                        previous.map(|r| r.y.as_slice()),
-                        DecisionConfig::default(),
-                    );
-                    reconstruct_picture(
-                        SourcePlanes {
-                            y,
-                            cb,
-                            cr,
-                            width: d.width as usize,
-                            height: d.height as usize,
-                        },
-                        previous,
-                        &decision,
-                        ReconConfig::default(),
-                    )
-                }
+                        cb,
+                        cr,
+                        width: d.width as usize,
+                        height: d.height as usize,
+                    },
+                    self.anchor.as_ref().map(|(picture, _)| picture),
+                ),
             };
             self.previous_anchor = match kind {
                 FrameKind::Idr => None,
@@ -761,6 +843,7 @@ impl EncoderMode {
         pixels: u64,
         keyframe_interval: u64,
         b_pictures: u64,
+        min_qp: i32,
     ) -> Self {
         match point {
             OperatingPoint::LosslessPcm => Self::Pcm,
@@ -770,7 +853,8 @@ impl EncoderMode {
             } => Self::RateControlled(
                 RateController::new(bits_per_second, timescale, frame_duration, pixels)
                     .with_keyframe_interval(keyframe_interval)
-                    .with_b_pictures(b_pictures),
+                    .with_b_pictures(b_pictures)
+                    .with_min_qp(min_qp),
             ),
         }
     }
@@ -807,8 +891,9 @@ enum PictureWriter {
     RateConstrained(i32),
 }
 
-/// The `SliceQpY` range this encoder accepts, at 8-bit depth
-/// (`QpBdOffsetY == 0`).
+/// The `SliceQpY` range this encoder's configuration names, at either depth.
+/// Main 10's own range reaches -12 (`QpBdOffsetY == 12`), which the
+/// target-bitrate operating point's rate control may use.
 const QP_RANGE: core::ops::RangeInclusive<u8> = 0..=51;
 
 const OPERATING_POINT_HELP: &str = "the native HEVC encoder's configuration is either empty \
@@ -891,29 +976,29 @@ fn target_bitrate(bits_per_second: [u8; 4], keyframe_interval: u32) -> Option<Op
 
 /// Which picture [`encode_picture`] codes.
 #[derive(Clone, Copy)]
-enum CodedPicture<'a> {
+enum CodedPicture<'a, S = u8> {
     /// An IDR picture opening a stream with up to `b_pictures` B pictures
     /// between anchors, whose parameter sets it carries.
     Idr { b_pictures: u32 },
     /// A P or B picture at `PicOrderCntVal` `poc`.
     Inter {
         poc: i32,
-        prediction: Prediction<'a>,
+        prediction: Prediction<'a, S>,
     },
 }
 
 /// Encode one access unit through `writer`, with the reconstruction that
 /// writer produced when it produces one. The PCM writer only codes IDR
 /// pictures and is never handed an inter picture.
-fn encode_picture(
+fn encode_picture<S: Sample>(
     writer: PictureWriter,
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
-    picture: CodedPicture<'_>,
-) -> Result<(Vec<u8>, Option<ReconstructedPicture>)> {
+    picture: CodedPicture<'_, S>,
+) -> Result<(Vec<u8>, Option<ReconstructedPicture<S>>)> {
     let (qp, rate_constrained) = match writer {
         PictureWriter::Pcm => {
             return encode_idr_pcm_au(y, cb, cr, width, height)
@@ -953,6 +1038,266 @@ fn encode_picture(
 
 fn blank_planes(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (vec![16; w * h], vec![128; w * h / 4], vec![128; w * h / 4])
+}
+
+/// The sample type of a stream the software encoder codes, with what differs
+/// between its depths outside the writers: how an input frame becomes planes,
+/// and how a PCM picture's reconstruction is rebuilt.
+trait EncoderSample: Sample {
+    /// A black limited-range picture, which the factory probes the writer's
+    /// parameter sets with.
+    fn blank_planes(w: usize, h: usize) -> Planes<Self>;
+
+    /// `frame` as planar 4:2:0 samples at this depth, RGB input converted
+    /// with the luma weights `weights` (`kr`, `kb`), or BT.601 for `None`.
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<Self>>;
+
+    /// The picture a decoder holds after a PCM access unit coded from `src`.
+    fn pcm_reconstruction(
+        src: SourcePlanes<'_, Self>,
+        previous: Option<&ReconstructedPicture<Self>>,
+    ) -> ReconstructedPicture<Self>;
+}
+
+impl EncoderSample for u8 {
+    fn blank_planes(w: usize, h: usize) -> Planes<u8> {
+        blank_planes(w, h)
+    }
+
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<u8>> {
+        match weights {
+            Some(weights) => Ok(rgba_to_yuv420_with(frame, orientation, weights)),
+            None => rgba_to_yuv420(frame, orientation),
+        }
+    }
+
+    fn pcm_reconstruction(
+        src: SourcePlanes<'_, u8>,
+        previous: Option<&ReconstructedPicture<u8>>,
+    ) -> ReconstructedPicture<u8> {
+        let decision = decide_picture(
+            src.y,
+            src.width,
+            src.width,
+            src.height,
+            previous.map(|r| r.y.as_slice()),
+            DecisionConfig::default(),
+        );
+        reconstruct_picture(src, previous, &decision, ReconConfig::default())
+    }
+}
+
+impl EncoderSample for u16 {
+    fn blank_planes(w: usize, h: usize) -> Planes<u16> {
+        (vec![64; w * h], vec![512; w * h / 4], vec![512; w * h / 4])
+    }
+
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<u16>> {
+        let rgb = |order| match weights {
+            Some(weights) => rgba_to_yuv420_10_with(frame, orientation, order, weights),
+            None => rgba_to_yuv420_10(frame, orientation, order),
+        };
+        match frame.pixel_format {
+            PixelFormat::Yuv420p10 => yuv420p10_planes(frame, orientation),
+            PixelFormat::Rgba8 => Ok(rgb([0, 1, 2])),
+            PixelFormat::Bgra8 => Ok(rgb([2, 1, 0])),
+            _ => Err(invalid_input(
+                "native HEVC Main 10 encoding requires Yuv420p10, RGBA8 or BGRA8 input",
+            )),
+        }
+    }
+
+    fn pcm_reconstruction(
+        src: SourcePlanes<'_, u16>,
+        _previous: Option<&ReconstructedPicture<u16>>,
+    ) -> ReconstructedPicture<u16> {
+        // Every coding unit is a PCM block at the full ten bits with the loop
+        // filters off for it, so what a decoder holds is the source exactly.
+        ReconstructedPicture {
+            y: src.y.to_vec(),
+            cb: src.cb.to_vec(),
+            cr: src.cr.to_vec(),
+            width: src.width,
+            height: src.height,
+        }
+    }
+}
+
+/// The rows of a `Yuv420p10` frame's planes in coding order: 10-bit samples
+/// in the low bits of little-endian 16-bit words, with anything above 1023
+/// clipped to it.
+fn yuv420p10_planes(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+) -> Result<Planes<u16>> {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let [y, cb, cr] = &frame.planes[..] else {
+        return Err(invalid_input("Yuv420p10 frames carry three planes"));
+    };
+    let read = |plane: &crate::Plane, pw: usize, ph: usize| -> Vec<u16> {
+        let mut out = Vec::with_capacity(pw * ph);
+        for row in 0..ph {
+            let row = match orientation {
+                crate::Orientation::TopLeft => row,
+                crate::Orientation::BottomLeft => ph - 1 - row,
+            };
+            out.extend(
+                plane.data[row * plane.stride..][..pw * 2]
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]).min(1023)),
+            );
+        }
+        out
+    };
+    Ok((
+        read(y, w, h),
+        read(cb, w / 2, h / 2),
+        read(cr, w / 2, h / 2),
+    ))
+}
+
+/// Converts an interleaved 8-bit RGBA or BGRA frame to planar 10-bit 4:2:0,
+/// with `order` the byte offsets of R, G and B in a pixel.
+///
+/// The BT.601 studio-swing coefficients [`rgba_to_yuv420`] uses, kept two
+/// more bits of: luma spans 64 through 940 and chroma 64 through 960, so a
+/// converted frame lands on exactly the codes the 8-bit conversion's would
+/// once shifted left by two, give or take the rounding the extra bits
+/// resolve.
+fn rgba_to_yuv420_10(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+    order: [usize; 3],
+) -> Planes<u16> {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let p = &frame.planes[0];
+    let row = |y: usize| {
+        let y = match orientation {
+            crate::Orientation::TopLeft => y,
+            crate::Orientation::BottomLeft => h - 1 - y,
+        };
+        &p.data[y * p.stride..][..w * 4]
+    };
+    let rgb = |px: &[u8]| {
+        (
+            i32::from(px[order[0]]),
+            i32::from(px[order[1]]),
+            i32::from(px[order[2]]),
+        )
+    };
+    let mut y = Vec::with_capacity(w * h);
+    for py in 0..h {
+        y.extend(row(py).chunks_exact(4).map(|px| {
+            let (r, g, b) = rgb(px);
+            (((66 * r + 129 * g + 25 * b + 32) >> 6) + 64).clamp(64, 940) as u16
+        }));
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    let mut cb = Vec::with_capacity(cw * ch);
+    let mut cr = Vec::with_capacity(cw * ch);
+    for cy in 0..ch {
+        let (top, bottom) = (row(cy * 2), row(cy * 2 + 1));
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for line in [top, bottom] {
+                for dx in 0..2 {
+                    let (pr, pg, pb) = rgb(&line[(cx * 2 + dx) * 4..]);
+                    r += pr;
+                    g += pg;
+                    b += pb;
+                }
+            }
+            // The 2x2 sums carry four pixels, so `>> 8` is the per-pixel
+            // `>> 6` of the luma path; `512 << 8` centers it.
+            cb.push(((-38 * r - 74 * g + 112 * b + (512 << 8) + 128) >> 8).clamp(64, 960) as u16);
+            cr.push(((112 * r - 94 * g - 18 * b + (512 << 8) + 128) >> 8).clamp(64, 960) as u16);
+        }
+    }
+    (y, cb, cr)
+}
+
+/// [`rgba_to_yuv420_10`] with the luma weights `kr` and `kb` of a configured
+/// matrix: the 10-bit form of the 8-bit `rgba_to_yuv420_with`, luma on 64
+/// through 940 and chroma on 64 through 960 around 512.
+fn rgba_to_yuv420_10_with(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+    order: [usize; 3],
+    (kr, kb): (f32, f32),
+) -> Planes<u16> {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let p = &frame.planes[0];
+    let row = |y: usize| {
+        let y = match orientation {
+            crate::Orientation::TopLeft => y,
+            crate::Orientation::BottomLeft => h - 1 - y,
+        };
+        &p.data[y * p.stride..][..w * 4]
+    };
+    let rgb = |px: &[u8]| {
+        (
+            f32::from(px[order[0]]),
+            f32::from(px[order[1]]),
+            f32::from(px[order[2]]),
+        )
+    };
+    let kg = 1.0 - kr - kb;
+    let luma = |r: f32, g: f32, b: f32| kr * r + kg * g + kb * b;
+    let mut y = Vec::with_capacity(w * h);
+    for py in 0..h {
+        y.extend(row(py).chunks_exact(4).map(|px| {
+            let (r, g, b) = rgb(px);
+            (64.0 + luma(r, g, b) * 876.0 / 255.0)
+                .round()
+                .clamp(64.0, 940.0) as u16
+        }));
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    let mut cb = Vec::with_capacity(cw * ch);
+    let mut cr = Vec::with_capacity(cw * ch);
+    let scale = 896.0 / 255.0;
+    for cy in 0..ch {
+        let (top, bottom) = (row(cy * 2), row(cy * 2 + 1));
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for line in [top, bottom] {
+                for px in line[cx * 8..cx * 8 + 8].chunks_exact(4) {
+                    let (pr, pg, pb) = rgb(px);
+                    r += pr;
+                    g += pg;
+                    b += pb;
+                }
+            }
+            let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
+            let value = luma(r, g, b);
+            cb.push(
+                (512.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
+                    .round()
+                    .clamp(64.0, 960.0) as u16,
+            );
+            cr.push(
+                (512.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
+                    .round()
+                    .clamp(64.0, 960.0) as u16,
+            );
+        }
+    }
+    (y, cb, cr)
 }
 /// Converts an interleaved RGBA8 frame to planar 8-bit YUV 4:2:0.
 ///
@@ -1003,17 +1348,64 @@ fn coded(unit: &super::engine::nal::NalUnit) -> Vec<u8> {
 /// bitstream with the encoder's own writer rather than a fixture.
 #[doc(hidden)]
 pub fn hvcc_box(annexb: &[u8]) -> Result<Vec<u8>> {
+    hvcc_box_signaling(annexb, None)
+}
+
+/// [`hvcc_box`] with its SPS carrying `signal` in a VUI, when there is one.
+fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<u8>> {
     let units = collect_nal_units(annexb)
         .map_err(|e| invalid_input(format!("invalid generated HEVC parameter sets: {e}")))?;
+    // The SPS's own depth: Main at 8 bits, Main 10 at 10, as the parameter
+    // sets' `profile_tier_level( )` declares.
+    let depth_minus8 = units
+        .iter()
+        .find(|u| u.header.nal_unit_type == 33)
+        .and_then(|u| SeqParameterSet::parse(&u.rbsp).ok())
+        .map_or(0, |sps| sps.bit_depth_luma_minus8);
+    let (profile_idc, compatibility) = if depth_minus8 == 0 {
+        (1, 0x60) // Main, also decodable as Main 10
+    } else {
+        (2, 0x20) // Main 10 only
+    };
     let mut p = vec![
-        1, 1, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 30, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 3, 3,
+        1,
+        profile_idc,
+        compatibility,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        30,
+        0xf0,
+        0,
+        0xfc,
+        0xfd,
+        0xf8 | depth_minus8,
+        0xf8 | depth_minus8,
+        0,
+        0,
+        3,
+        3,
     ];
     for kind in [32_u8, 33, 34] {
         let u = units
             .iter()
             .find(|u| u.header.nal_unit_type == kind)
             .ok_or_else(|| invalid_input("generated HEVC access unit omitted a parameter set"))?;
-        let n = coded(u);
+        let n = match signal {
+            Some(signal) if kind == 33 => {
+                let rbsp = with_video_signal(&u.rbsp, signal).ok_or_else(|| {
+                    invalid_input("generated HEVC SPS cannot carry a color description")
+                })?;
+                nal_unit(kind, 0, 0, &rbsp)
+            }
+            _ => coded(u),
+        };
         p.push(0x80 | kind);
         p.extend_from_slice(&1_u16.to_be_bytes());
         p.extend_from_slice(&(n.len() as u16).to_be_bytes());
@@ -1149,6 +1541,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
         let vector = VideoEncoderConformanceVector {
             name: "native hevc pcm idr".into(),
@@ -1207,6 +1600,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
 
         let scalar =
@@ -1262,6 +1656,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration,
+            color_description: None,
         }
     }
 

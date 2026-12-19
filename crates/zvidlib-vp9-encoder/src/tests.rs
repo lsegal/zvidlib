@@ -25,6 +25,7 @@ fn configuration(width: u32, height: u32, input_format: PixelFormat) -> VideoEnc
         timescale: 30_000,
         frame_duration: 1_001,
         configuration: Vec::new(),
+        color_description: None,
     }
 }
 
