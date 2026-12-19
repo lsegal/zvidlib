@@ -420,11 +420,23 @@ mod tests {
         // names, or from none. No hardware backend decodes them, so
         // `Require` is refused.
         for (profile, configuration) in [
-            (CodecProfile::Vp9Profile1, vpcc(&[1, 10, 0x86, 2, 2, 2, 0, 0])),
-            (CodecProfile::Vp9Profile1, vpcc(&[1, 10, 0x84, 2, 2, 2, 0, 0])),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0x84, 2, 2, 2, 0, 0]),
+            ),
             (CodecProfile::Vp9Profile1, Vec::new()),
-            (CodecProfile::Vp9Profile3, vpcc(&[3, 10, 0xa4, 2, 2, 2, 0, 0])),
-            (CodecProfile::Vp9Profile3, vpcc(&[3, 10, 0xc6, 2, 2, 2, 0, 0])),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0xa4, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0xc6, 2, 2, 2, 0, 0]),
+            ),
             (CodecProfile::Vp9Profile3, Vec::new()),
         ] {
             candidate = config();
@@ -465,10 +477,22 @@ mod tests {
         // A profile 1 track configured as 10-bit or as profile 3, and a
         // profile 3 track configured as 8-bit or as profile 1, are refused.
         for (profile, configuration) in [
-            (CodecProfile::Vp9Profile1, vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0])),
-            (CodecProfile::Vp9Profile1, vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0])),
-            (CodecProfile::Vp9Profile3, vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0])),
-            (CodecProfile::Vp9Profile3, vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0])),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0]),
+            ),
         ] {
             candidate = config();
             candidate.profile = profile;

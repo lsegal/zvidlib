@@ -104,12 +104,12 @@ pub fn webm_frames(data: &[u8]) -> Vec<&[u8]> {
     frames
 }
 
-/// The libvpx VP9 profile 0 test vectors, listed in
-/// `crates/zvidlib-vp9-decoder/tests/fixtures/libvpx_vp9_test_vectors.txt` (the profile 0 part of
+/// The libvpx VP9 test vectors of profiles 0 to 3, listed in
+/// `crates/zvidlib-vp9-decoder/tests/fixtures/libvpx_vp9_test_vectors.txt` (the VP9 part of
 /// `test/test_vectors.cc`).
 const LIBVPX_VECTORS: &str = include_str!("../../tests/fixtures/libvpx_vp9_test_vectors.txt");
 
-/// Decodes every libvpx VP9 profile 0 test vector in the directory named by
+/// Decodes every libvpx VP9 test vector in the directory named by
 /// `ZVIDLIB_VP9_VECTORS` and compares each shown frame with the per-frame
 /// MD5 libvpx's own test harness checks (`<vector>.md5` beside the vector).
 /// CI downloads the vectors from the WebM project and runs this with
@@ -809,10 +809,7 @@ fn profile_1_and_3_fixtures_decode_bit_exactly_against_libvpx() {
             assert_eq!(shape, Some(shape_of(&picture)), "{name} frame {index}");
             assert_eq!((picture.width, picture.height), (160, 90));
             assert_eq!(picture.bit_depth, bit_depth);
-            assert_eq!(
-                (picture.subsampling_x, picture.subsampling_y),
-                subsampling
-            );
+            assert_eq!((picture.subsampling_x, picture.subsampling_y), subsampling);
             assert_eq!(picture.color_space, color_space);
             let bytes = usize::from(bit_depth > 8) + 1;
             let chroma_width = if subsampling.0 { 80 } else { 160 };

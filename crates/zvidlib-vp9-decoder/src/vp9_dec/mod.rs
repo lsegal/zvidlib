@@ -53,8 +53,8 @@ use pixel::Pixel;
 use probs::{FrameContext, FrameCounts};
 use zvidlib_vp9_syntax::bits::{BitReader, BoolDecoder};
 pub use zvidlib_vp9_syntax::{
-    ColorConfig, DecodedPicture, limit, malformed, read_render_size, read_sync_code, superframe_index,
-    unsupported,
+    ColorConfig, DecodedPicture, limit, malformed, read_render_size, read_sync_code,
+    superframe_index, unsupported,
 };
 
 use crate::{Limits, Result};

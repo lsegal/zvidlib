@@ -41,7 +41,7 @@ Building something with zvidlib? Open a pull request to add it here.
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I, P and B pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | Main, 8- and 10-bit 4:2:0: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
-| **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
+| **VP9** | Profile 0 (8-bit 4:2:0), profile 1 (8-bit 4:2:2, 4:4:0, 4:4:4 and RGB), profile 2 (10- and 12-bit 4:2:0) and profile 3 (10- and 12-bit 4:2:2, 4:4:0, 4:4:4 and RGB) | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
 Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite, frame-coded and interlaced. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
 
@@ -287,7 +287,7 @@ The native HEVC Main backends each factory can select, in the order it tries the
 | Decode (`native_hevc_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | Encode (`native_hevc_video_encoder_factory`) | Media Foundation hardware (NVENC, Quick Sync, AMF), then Media Foundation software, then pure Rust | VideoToolbox hardware, then pure Rust | pure Rust |
 
-The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-bit 4:2:0) on every platform, always in pure Rust, and the VP9 decoder takes VP9 profile 2 (`CodecProfile::Vp9Profile2`, 10- and 12-bit 4:2:0) the same way.
+The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-bit 4:2:0) on every platform, always in pure Rust, and the VP9 decoder takes VP9 profile 2 (`CodecProfile::Vp9Profile2`, 10- and 12-bit 4:2:0) the same way. VP9 profiles 1 and 3 (`CodecProfile::Vp9Profile1` and `CodecProfile::Vp9Profile3`: 8-, 10- and 12-bit 4:2:2, 4:4:0 and 4:4:4, and RGB) always decode in pure Rust.
 
 Decoders return `Rgba8` frames by default. For 10-bit AV1 or HEVC Main 10, set `output_format: PixelFormat::Yuv420p10` and `native_av1_video_decoder_factory()` or `native_hevc_video_decoder_factory()` returns the decoded Y, U and V samples unchanged, each in a little-endian 16-bit word (FFmpeg's `yuv420p10le` layout), so HDR and other 10-bit video keeps its full precision. Only 10-bit AV1 and 10-bit HEVC Main 10 tracks accept that format, and HEVC decodes them in software.
 
@@ -458,8 +458,8 @@ cargo command at the root covers the root package only; `cargo test -p
 zvidlib-vp8` runs one crate's tests, `cargo test --workspace --features native`
 every package's.
 
-The VP9 decoder is additionally checked against every VP9 profile 0 and
-profile 2 test vector libvpx's own test suite decodes, which CI downloads from the WebM project. To
+The VP9 decoder is additionally checked against every VP9 test vector
+of profiles 0 to 3 libvpx's own test suite decodes, which CI downloads from the WebM project. To
 run that check locally, download the vectors named in
 `crates/zvidlib-vp9-decoder/tests/fixtures/libvpx_vp9_test_vectors.txt`, each with its `.md5` file,
 from `https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/`

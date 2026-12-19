@@ -122,7 +122,10 @@ impl ColorConfig {
     /// The chroma subsampling as shifts, 1 or 0 for each direction:
     /// (`subsampling_x`, `subsampling_y`).
     pub fn subsampling(&self) -> (usize, usize) {
-        (usize::from(self.subsampling_x), usize::from(self.subsampling_y))
+        (
+            usize::from(self.subsampling_x),
+            usize::from(self.subsampling_y),
+        )
     }
 }
 
