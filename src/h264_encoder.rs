@@ -276,6 +276,7 @@ mod platform {
             bits_per_second,
             quality: None,
             keyframe_interval: keyframe_interval(c, frames),
+            color_description: None,
         };
         match settings.unsupported_reason() {
             Some(reason) => Err(reason),

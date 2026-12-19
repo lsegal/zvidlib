@@ -218,6 +218,7 @@ mod platform {
             bits_per_second: request.nominal_bits_per_second,
             quality: Some((request.quality * 100.0).round() as u32),
             keyframe_interval: request.keyframe_interval,
+            color_description: None,
         };
         match settings.unsupported_reason() {
             Some(reason) => Err(reason),

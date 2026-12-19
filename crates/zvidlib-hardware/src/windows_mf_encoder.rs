@@ -31,6 +31,14 @@
 //! do are used. Its YUV input is P010: `Yuv420p10` keeps its ten bits, moved to
 //! the high bits of each word, and RGBA or BGRA the hardware does not convert
 //! itself goes through the same 8-bit kernels and is widened.
+//!
+//! An HEVC stream configured with a [`ColorDescription`] converts RGB input
+//! with its matrix instead (BT.709 and BT.2020 non-constant luminance on the
+//! CPU, so the samples never depend on which matrix an MFT honors), declares
+//! the color on both media types, and rewrites every SPS in the `hvcC` to
+//! signal it in the VUI, keeping whatever else the MFT's own VUI carries.
+//! Samples carry no parameter sets, so the `hvcC` is the only place a
+//! decoder reads the color from.
 
 use std::ffi::c_void;
 use std::future::Future;
@@ -53,18 +61,21 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT470_2_SysBG, MFVideoPrimaries_BT709,
+    MFVideoPrimaries_BT2020, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
+    MFVideoTransFunc_2020, MFVideoTransFunc_2084, MFVideoTransFunc_HLG,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
     eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
     eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncVP9VProfile_420_8,
@@ -77,9 +88,9 @@ use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 use super::annexb::{self, NalCodec, ParameterSets};
 use crate::{
-    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig,
-    EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat,
-    Result, SampleDependency, VideoEncoder, VideoEncoderFormat,
+    Codec, CodecImplementation, CodecProfile, ColorDescription, ColorRange, EncodedSample,
+    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation,
+    PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderFormat,
 };
 use zvidlib_color::colorconv;
 
@@ -201,6 +212,10 @@ pub struct Settings {
     pub quality: Option<u32>,
     /// Frames from one keyframe to the next. Nonzero.
     pub keyframe_interval: u32,
+    /// The color an HEVC stream signals in its SPS VUI, whose matrix RGB
+    /// input is converted with; `None` leaves the stream as the MFT writes
+    /// it, converted with BT.601.
+    pub color_description: Option<ColorDescription>,
 }
 
 impl Settings {
@@ -228,6 +243,20 @@ impl Settings {
                 "{name} encoding requires a nonzero timescale and frame duration"
             ));
         }
+        if let Some(color) = self.color_description {
+            if !matches!(self.format, OutputFormat::Hevc | OutputFormat::HevcMain10) {
+                return Some(format!(
+                    "Media Foundation {name} encoding cannot signal a color description"
+                ));
+            }
+            if colorconv::matrix_weights(color.matrix_coefficients).is_none() {
+                return Some(
+                    "Media Foundation HEVC encoding converts RGB input only with the BT.601, \
+                     BT.709 or BT.2020 non-constant-luminance matrix coefficients"
+                        .into(),
+                );
+            }
+        }
         // A frame shorter than two 100 ns ticks cannot be told apart from its
         // neighbor once Media Foundation rounds its timestamp.
         if i128::from(self.frame_duration) * HNS_PER_SECOND < 2 * i128::from(self.timescale) {
@@ -252,6 +281,13 @@ impl Settings {
     fn sample_time(&self, index: u64) -> i64 {
         let ticks = i128::from(index) * i128::from(self.frame_duration) * HNS_PER_SECOND;
         i64::try_from(ticks / i128::from(self.timescale)).unwrap_or(i64::MAX)
+    }
+
+    /// The luma weights RGB input is converted with when they are not
+    /// BT.601's: those of a color description's BT.709 or BT.2020 matrix.
+    fn matrix_weights(&self) -> Option<(f32, f32)> {
+        self.color_description
+            .and_then(|color| colorconv::matrix_weights(color.matrix_coefficients).flatten())
     }
 
     /// The frame a Media Foundation time belongs to, rounding to the nearest.
@@ -330,13 +366,16 @@ impl Feed {
 
 /// The input layouts to offer an MFT of `class` for `settings`, in order: ARGB32
 /// first where a hardware encoder may convert RGB itself, then the 4:2:0 layout
-/// of the output's bit depth.
+/// of the output's bit depth. Only a BT.601 conversion is left to the MFT: the
+/// CPU converts with any other matrix, so the samples match what the stream
+/// signals whichever matrix an MFT honors.
 fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
     let rgb = matches!(
         settings.input_format,
         PixelFormat::Rgba8 | PixelFormat::Bgra8
     );
-    match (settings.format, rgb && class == MftClass::Hardware) {
+    let gpu_rgb = rgb && class == MftClass::Hardware && settings.matrix_weights().is_none();
+    match (settings.format, gpu_rgb) {
         (OutputFormat::HevcMain10, true) => &[Feed::Argb32, Feed::P010],
         (OutputFormat::HevcMain10, false) => &[Feed::P010],
         (_, true) => &[Feed::Argb32, Feed::Nv12],
@@ -359,6 +398,9 @@ fn negotiate(transform: &IMFTransform, class: MftClass, settings: &Settings) -> 
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, settings.format.profile()),
             "profile",
         )?;
+        if settings.color_description.is_some() {
+            set_color(&output, settings)?;
+        }
         transform
             .SetOutputType(0, &output, 0)
             .map_err(|error| windows_error("encoder rejected the output format", error))?;
@@ -375,15 +417,9 @@ fn negotiate(transform: &IMFTransform, class: MftClass, settings: &Settings) -> 
             )?;
             // The crate's decoder, like its encoder, is BT.601 studio
             // swing throughout, so an encoder converting RGB itself has
-            // to be asked for the same matrix.
-            set(
-                input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32),
-                "color matrix",
-            )?;
-            set(
-                input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
-                "nominal range",
-            )?;
+            // to be asked for the same matrix. A color description's
+            // matrix replaces it.
+            set_color(&input, settings)?;
             transform.SetInputType(0, &input, 0)
         };
         match result {
@@ -992,6 +1028,59 @@ fn video_type(settings: &Settings, subtype: GUID) -> Result<IMFMediaType> {
     }
 }
 
+/// Declares the YUV matrix and nominal range on `kind`, plus, for a stream
+/// with a color description, its primaries and transfer function. A code
+/// point Media Foundation has no constant for is left unset: the SPS VUI
+/// the `hvcC` carries signals it either way.
+fn set_color(kind: &IMFMediaType, settings: &Settings) -> Result<()> {
+    let color = settings.color_description;
+    let matrix = match color.map(|color| color.matrix_coefficients) {
+        Some(1) => Some(MFVideoTransferMatrix_BT709),
+        Some(9) => Some(MFVideoTransferMatrix_BT2020_10),
+        None | Some(5 | 6) => Some(MFVideoTransferMatrix_BT601),
+        Some(_) => None,
+    };
+    let primaries = color.and_then(|color| match color.color_primaries {
+        1 => Some(MFVideoPrimaries_BT709),
+        5 => Some(MFVideoPrimaries_BT470_2_SysBG),
+        6 => Some(MFVideoPrimaries_SMPTE170M),
+        9 => Some(MFVideoPrimaries_BT2020),
+        _ => None,
+    });
+    let transfer = color.and_then(|color| match color.transfer_characteristics {
+        1 | 6 => Some(MFVideoTransFunc_709),
+        14 | 15 => Some(MFVideoTransFunc_2020),
+        16 => Some(MFVideoTransFunc_2084),
+        18 => Some(MFVideoTransFunc_HLG),
+        _ => None,
+    });
+    // SAFETY: plain Media Foundation calls on a type this thread owns.
+    unsafe {
+        if let Some(matrix) = matrix {
+            set(
+                kind.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32),
+                "color matrix",
+            )?;
+        }
+        if let Some(primaries) = primaries {
+            set(
+                kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32),
+                "color primaries",
+            )?;
+        }
+        if let Some(transfer) = transfer {
+            set(
+                kind.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32),
+                "transfer function",
+            )?;
+        }
+        set(
+            kind.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+            "nominal range",
+        )
+    }
+}
+
 fn set(result: windows::core::Result<()>, what: &str) -> Result<()> {
     result.map_err(|error| windows_error(&format!("could not set the {what}"), error))
 }
@@ -1008,10 +1097,16 @@ enum Declared {
 }
 
 impl Declared {
-    fn decoder_config(&self) -> Option<Vec<u8>> {
-        match self {
-            Self::Nal(sets) => sets.decoder_config(),
-            Self::Vp9 { vpcc, .. } => Some(vpcc.clone()),
+    /// The track's decoder configuration. An HEVC stream with a color
+    /// description declares its parameter sets with every SPS rewritten to
+    /// signal it, while samples are still held to the sets the MFT wrote.
+    fn decoder_config(&self, settings: &Settings) -> Option<Vec<u8>> {
+        match (self, settings.color_description) {
+            (Self::Nal(sets), Some(color)) => sets
+                .with_hevc_color(color, ColorRange::Limited)?
+                .decoder_config(),
+            (Self::Nal(sets), None) => sets.decoder_config(),
+            (Self::Vp9 { vpcc, .. }, _) => Some(vpcc.clone()),
         }
     }
 }
@@ -1078,13 +1173,19 @@ impl Core {
                     sets = probe_parameter_sets(activate.clone(), class, &settings, nal)?;
                     mft = Mft::open(activate, class, &settings)?;
                 }
-                if sets.decoder_config().is_none() {
+                let declared = Declared::Nal(sets);
+                if declared.decoder_config(&settings).is_none() {
                     return Err(codec(format!(
-                        "encoder parameter sets do not describe an {} stream",
-                        settings.format.name()
+                        "encoder parameter sets do not describe an {} stream{}",
+                        settings.format.name(),
+                        if settings.color_description.is_some() {
+                            " whose SPS can signal a color description"
+                        } else {
+                            ""
+                        }
                     )));
                 }
-                Declared::Nal(sets)
+                declared
             }
             None => {
                 // VP9 carries everything in band, so the color space the
@@ -1458,7 +1559,7 @@ impl MfVideoEncoder {
             .spawn(move || match Core::open(settings, class, limits) {
                 Ok(core) => {
                     let ready = (
-                        core.declared.decoder_config(),
+                        core.declared.decoder_config(&core.settings),
                         core.mft.feed,
                         core.mft.name.clone(),
                     );
@@ -1624,6 +1725,7 @@ impl MfVideoEncoder {
             }
             (Feed::Nv12, format @ (PixelFormat::Rgba8 | PixelFormat::Bgra8)) => {
                 let bgra = format == PixelFormat::Bgra8;
+                let weights = settings.matrix_weights();
                 let mut top = vec![0; if bgra { width * 4 } else { 0 }];
                 let mut bottom = top.clone();
                 let mut cb = vec![0; width / 2];
@@ -1637,9 +1739,23 @@ impl MfVideoEncoder {
                     } else {
                         (row(0, pair * 2, width * 4), row(0, pair * 2 + 1, width * 4))
                     };
-                    colorconv::luma_row(upper, &mut luma[pair * 2 * width..][..width]);
-                    colorconv::luma_row(lower, &mut luma[(pair * 2 + 1) * width..][..width]);
-                    colorconv::chroma_row_pair(upper, lower, &mut cb, &mut cr);
+                    let upper_luma = &mut luma[pair * 2 * width..][..width];
+                    match weights {
+                        Some(weights) => {
+                            colorconv::luma_row_weighted(upper, upper_luma, weights);
+                            let lower_luma = &mut luma[(pair * 2 + 1) * width..][..width];
+                            colorconv::luma_row_weighted(lower, lower_luma, weights);
+                            colorconv::chroma_row_pair_weighted(
+                                upper, lower, &mut cb, &mut cr, weights,
+                            );
+                        }
+                        None => {
+                            colorconv::luma_row(upper, upper_luma);
+                            let lower_luma = &mut luma[(pair * 2 + 1) * width..][..width];
+                            colorconv::luma_row(lower, lower_luma);
+                            colorconv::chroma_row_pair(upper, lower, &mut cb, &mut cr);
+                        }
+                    }
                     for ((pair, &cb), &cr) in dst.chunks_exact_mut(2).zip(&cb).zip(&cr) {
                         pair[0] = cb;
                         pair[1] = cr;
@@ -1950,6 +2066,7 @@ mod tests {
             bits_per_second: 4_000_000,
             quality: None,
             keyframe_interval: 5,
+            color_description: None,
         }
     }
 
@@ -2403,6 +2520,7 @@ mod tests {
             bits_per_second: 1_000_000,
             quality: None,
             keyframe_interval: 30,
+            color_description: None,
         }
     }
 
@@ -2432,6 +2550,88 @@ mod tests {
         gray.input_format = PixelFormat::Gray8;
         assert!(gray.unsupported_reason().is_some());
         assert!(settings(10_000_000, 1).unsupported_reason().is_some());
+
+        let mut hdr10 = settings(30, 1);
+        hdr10.color_description = Some(ColorDescription::HDR10);
+        assert_eq!(hdr10.unsupported_reason(), None);
+        // BT.2020 constant luminance is not a matrix the input is converted with.
+        let mut constant_luminance = hdr10;
+        constant_luminance.color_description = Some(ColorDescription {
+            matrix_coefficients: 10,
+            ..ColorDescription::HDR10
+        });
+        assert!(constant_luminance.unsupported_reason().is_some());
+        // Only HEVC rewrites its SPS to signal one.
+        for format in [
+            OutputFormat::H264(CodecProfile::H264High),
+            OutputFormat::Vp9,
+        ] {
+            let other = Settings { format, ..hdr10 };
+            assert!(other.unsupported_reason().is_some(), "{format:?}");
+        }
+    }
+
+    /// A color description's BT.709 or BT.2020 matrix converts RGB input on
+    /// the CPU with that matrix; a BT.601 one converts as no description
+    /// does.
+    #[test]
+    fn rgb_input_is_converted_with_the_signaled_matrix() {
+        let (width, height) = (320, 240);
+        let convert = |format, color| {
+            let settings = Settings {
+                color_description: color,
+                ..round_trip_settings(format)
+            };
+            let source = frame(width, height, 3, format);
+            MfVideoEncoder::payload(
+                Feed::Nv12,
+                &settings,
+                FrameSource::Cpu(CpuFrameSource {
+                    frame: &source,
+                    orientation: Orientation::TopLeft,
+                }),
+            )
+            .unwrap()
+        };
+        let plain = convert(PixelFormat::Rgba8, None);
+        let smpte170m = ColorDescription {
+            color_primaries: 6,
+            transfer_characteristics: 6,
+            matrix_coefficients: 6,
+        };
+        assert!(convert(PixelFormat::Rgba8, Some(smpte170m)) == plain);
+
+        let rgba = frame(width, height, 3, PixelFormat::Rgba8);
+        let (w, h) = (width as usize, height as usize);
+        for (color, weights) in [
+            (ColorDescription::BT709, (0.2126, 0.0722)),
+            (ColorDescription::HDR10, (0.2627, 0.0593)),
+        ] {
+            let mut expected = vec![0; w * h * 3 / 2];
+            let (luma, chroma) = expected.split_at_mut(w * h);
+            let row = |y: usize| &rgba.planes[0].data[y * w * 4..][..w * 4];
+            for (y, out) in luma.chunks_exact_mut(w).enumerate() {
+                colorconv::luma_row_weighted(row(y), out, weights);
+            }
+            let (mut cb, mut cr) = (vec![0; w / 2], vec![0; w / 2]);
+            for (pair, out) in chroma.chunks_exact_mut(w).enumerate() {
+                colorconv::chroma_row_pair_weighted(
+                    row(pair * 2),
+                    row(pair * 2 + 1),
+                    &mut cb,
+                    &mut cr,
+                    weights,
+                );
+                for ((out, &cb), &cr) in out.chunks_exact_mut(2).zip(&cb).zip(&cr) {
+                    out.copy_from_slice(&[cb, cr]);
+                }
+            }
+            for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+                let converted = convert(format, Some(color));
+                assert!(converted == expected, "{color:?} from {format:?}");
+                assert!(converted != plain, "{color:?} from {format:?}");
+            }
+        }
     }
 
     #[test]
@@ -2627,6 +2827,26 @@ mod tests {
                 inputs: vec![MFVideoFormat_NV12],
             }
         );
+    }
+
+    /// HDR10 is Main 10 with BT.2020: RGB input is converted with that matrix
+    /// on the CPU, so it reaches the MFT as P010 rather than as ARGB32 the MFT
+    /// might convert with another matrix, and the settings are accepted.
+    #[test]
+    fn hdr10_main10_converts_rgb_on_the_cpu_and_feeds_p010() {
+        let hdr10 = Settings {
+            color_description: Some(ColorDescription::HDR10),
+            ..main10_settings(PixelFormat::Rgba8)
+        };
+        assert_eq!(hdr10.unsupported_reason(), None);
+        let (chosen, seen) = negotiate_with(
+            hdr10,
+            MftClass::Hardware,
+            &[eAVEncH265VProfile_Main_420_10],
+            &[MFVideoFormat_ARGB32, MFVideoFormat_P010],
+        );
+        assert_eq!(chosen, Ok(Feed::P010));
+        assert_eq!(seen.inputs, [MFVideoFormat_P010]);
     }
 
     #[test]
