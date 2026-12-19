@@ -1,7 +1,8 @@
 //! A pure-Rust H.264/AVC software decoder.
 //!
 //! It decodes 8-bit 4:2:0 streams of the Constrained Baseline,
-//! Main and High profiles: CAVLC and CABAC entropy coding, I, P and B slices
+//! Main and High profiles, and 8-bit monochrome (4:0:0) High streams as
+//! gray: CAVLC and CABAC entropy coding, I, P and B slices
 //! with multiple references, B-frame reordering, spatial and temporal direct
 //! prediction, explicit and implicit weighted prediction, the 8x8 transform
 //! and scaling matrices, long-term references and memory management

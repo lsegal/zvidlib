@@ -174,7 +174,7 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
-    pub(crate) fn read_pcm(&mut self, out: &mut [u8; 384]) -> Res<()> {
+    pub(crate) fn read_pcm(&mut self, out: &mut [u8]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
         let end = byte + out.len();
         if end > self.data.len() {
@@ -292,18 +292,20 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// `coded_block_pattern`: `luma_inc(b8, cbp_so_far)` gives each luma
-    /// bin's increment and `chroma_inc(bin)` each chroma prefix bin's.
+    /// bin's increment and `chroma_inc(bin)` each chroma prefix bin's. A
+    /// 4:0:0 stream (`chroma` false) codes no chroma prefix.
     pub(crate) fn coded_block_pattern(
         &mut self,
         mut luma_inc: impl FnMut(usize, u8) -> usize,
         chroma_inc: impl Fn(usize) -> usize,
+        chroma: bool,
     ) -> u8 {
         let mut cbp = 0u8;
         for b8 in 0..4 {
             let inc = luma_inc(b8, cbp);
             cbp |= (self.decision(73 + inc) as u8) << b8;
         }
-        if self.decision(77 + chroma_inc(0)) == 1 {
+        if chroma && self.decision(77 + chroma_inc(0)) == 1 {
             let chroma = 1 + self.decision(77 + 4 + chroma_inc(1)) as u8;
             cbp |= chroma << 4;
         }

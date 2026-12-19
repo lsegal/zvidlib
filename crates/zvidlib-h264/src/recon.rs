@@ -482,6 +482,8 @@ impl SliceDecoder<'_> {
         let mut chroma = [[[0i32; 64]; 2]; 2];
         let mut used = [false; 2];
         let parity = self.parity();
+        // A 4:0:0 picture keeps its neutral chroma planes untouched.
+        let chroma_planes = if self.sps.monochrome { 0 } else { 2 };
         for list in 0..2 {
             if ref_idx[list] < 0 {
                 continue;
@@ -541,7 +543,7 @@ impl SliceDecoder<'_> {
             } else {
                 mv
             };
-            for c in 0..2 {
+            for c in 0..chroma_planes {
                 inter::chroma(
                     plane(1 + c),
                     (cx0 + x4 * 2) as isize,
@@ -568,7 +570,7 @@ impl SliceDecoder<'_> {
             stride,
         );
         let (cpx, cpy) = (cx0 + x4 * 2, cy0 + y4 * 2);
-        for c in 0..2 {
+        for c in 0..chroma_planes {
             let weighting = self.weighting(ref_idx, 1 + c);
             inter::combine(
                 used[0].then_some(&chroma[0][c][..]),
@@ -817,6 +819,9 @@ impl SliceDecoder<'_> {
                     }
                 }
             }
+        }
+        if self.sps.monochrome {
+            return Ok(());
         }
         let mode = self.mbs[self.mb_addr].chroma_pred_mode;
         // Chroma DC predicts each 4x4 block from its own rows, so an MBAFF
