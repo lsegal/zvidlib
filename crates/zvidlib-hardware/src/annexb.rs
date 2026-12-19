@@ -588,6 +588,14 @@ mod tests {
 
     /// Parameter sets and the matching `hvcC` from zvidlib's own encoder.
     fn zvidlib_hvcc(width: u32, height: u32) -> Vec<u8> {
+        zvidlib_hvcc_signaling(width, height, None)
+    }
+
+    fn zvidlib_hvcc_signaling(
+        width: u32,
+        height: u32,
+        color_description: Option<crate::ColorDescription>,
+    ) -> Vec<u8> {
         let limits = Limits::default();
         let config = VideoEncoderConfig {
             codec: Codec::Hevc,
@@ -599,7 +607,7 @@ mod tests {
             timescale: 30,
             frame_duration: 1,
             configuration: vec![30],
-            color_description: None,
+            color_description,
         };
         crate::native_hevc_video_encoder_factory()
             .create(&config, &limits)
@@ -685,6 +693,41 @@ mod tests {
         crate::native_hevc_video_decoder_factory()
             .create(&config, &limits)
             .unwrap();
+    }
+
+    #[test]
+    fn hevc_color_rewrites_only_the_sps_as_zvidlibs_encoder_writes_it() {
+        let mut sets = ParameterSets::new(NalCodec::Hevc);
+        for (_, unit) in hvcc_units(&zvidlib_hvcc(64, 48)) {
+            sets.collect(&unit);
+        }
+        for color in [crate::ColorDescription::HDR10, crate::ColorDescription::HLG] {
+            let signaled = sets.with_hevc_color(color, ColorRange::Limited).unwrap();
+            assert_eq!((&signaled.vps, &signaled.pps), (&sets.vps, &sets.pps));
+            assert_ne!(signaled.sps, sets.sps);
+            // The rewrite is the native encoder's own SPS for that color,
+            // emulation prevention included.
+            assert_eq!(
+                hvcc_units(&signaled.hvcc().unwrap()),
+                hvcc_units(&zvidlib_hvcc_signaling(64, 48, Some(color)))
+            );
+            // Rewriting an SPS that already signals a color replaces it.
+            assert_eq!(
+                signaled.with_hevc_color(color, ColorRange::Limited),
+                Some(signaled.clone())
+            );
+        }
+        assert_eq!(
+            ParameterSets::new(NalCodec::H264)
+                .with_hevc_color(crate::ColorDescription::HDR10, ColorRange::Limited),
+            None
+        );
+        let mut broken = sets.clone();
+        broken.sps = vec![vec![0x42, 0x01, 0xff]];
+        assert_eq!(
+            broken.with_hevc_color(crate::ColorDescription::HDR10, ColorRange::Limited),
+            None
+        );
     }
 
     #[test]

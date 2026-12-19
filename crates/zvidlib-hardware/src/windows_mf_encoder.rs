@@ -2469,6 +2469,88 @@ mod tests {
         gray.input_format = PixelFormat::Gray8;
         assert!(gray.unsupported_reason().is_some());
         assert!(settings(10_000_000, 1).unsupported_reason().is_some());
+
+        let mut hdr10 = settings(30, 1);
+        hdr10.color_description = Some(ColorDescription::HDR10);
+        assert_eq!(hdr10.unsupported_reason(), None);
+        // BT.2020 constant luminance is not a matrix the input is converted with.
+        let mut constant_luminance = hdr10;
+        constant_luminance.color_description = Some(ColorDescription {
+            matrix_coefficients: 10,
+            ..ColorDescription::HDR10
+        });
+        assert!(constant_luminance.unsupported_reason().is_some());
+        // Only HEVC rewrites its SPS to signal one.
+        for format in [
+            OutputFormat::H264(CodecProfile::H264High),
+            OutputFormat::Vp9,
+        ] {
+            let other = Settings { format, ..hdr10 };
+            assert!(other.unsupported_reason().is_some(), "{format:?}");
+        }
+    }
+
+    /// A color description's BT.709 or BT.2020 matrix converts RGB input on
+    /// the CPU with that matrix; a BT.601 one converts as no description
+    /// does.
+    #[test]
+    fn rgb_input_is_converted_with_the_signaled_matrix() {
+        let (width, height) = (320, 240);
+        let convert = |format, color| {
+            let settings = Settings {
+                color_description: color,
+                ..round_trip_settings(format)
+            };
+            let source = frame(width, height, 3, format);
+            MfVideoEncoder::payload(
+                Feed::Nv12,
+                &settings,
+                FrameSource::Cpu(CpuFrameSource {
+                    frame: &source,
+                    orientation: Orientation::TopLeft,
+                }),
+            )
+            .unwrap()
+        };
+        let plain = convert(PixelFormat::Rgba8, None);
+        let smpte170m = ColorDescription {
+            color_primaries: 6,
+            transfer_characteristics: 6,
+            matrix_coefficients: 6,
+        };
+        assert!(convert(PixelFormat::Rgba8, Some(smpte170m)) == plain);
+
+        let rgba = frame(width, height, 3, PixelFormat::Rgba8);
+        let (w, h) = (width as usize, height as usize);
+        for (color, weights) in [
+            (ColorDescription::BT709, (0.2126, 0.0722)),
+            (ColorDescription::HDR10, (0.2627, 0.0593)),
+        ] {
+            let mut expected = vec![0; w * h * 3 / 2];
+            let (luma, chroma) = expected.split_at_mut(w * h);
+            let row = |y: usize| &rgba.planes[0].data[y * w * 4..][..w * 4];
+            for (y, out) in luma.chunks_exact_mut(w).enumerate() {
+                colorconv::luma_row_weighted(row(y), out, weights);
+            }
+            let (mut cb, mut cr) = (vec![0; w / 2], vec![0; w / 2]);
+            for (pair, out) in chroma.chunks_exact_mut(w).enumerate() {
+                colorconv::chroma_row_pair_weighted(
+                    row(pair * 2),
+                    row(pair * 2 + 1),
+                    &mut cb,
+                    &mut cr,
+                    weights,
+                );
+                for ((out, &cb), &cr) in out.chunks_exact_mut(2).zip(&cb).zip(&cr) {
+                    out.copy_from_slice(&[cb, cr]);
+                }
+            }
+            for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+                let converted = convert(format, Some(color));
+                assert!(converted == expected, "{color:?} from {format:?}");
+                assert!(converted != plain, "{color:?} from {format:?}");
+            }
+        }
     }
 
     #[test]
