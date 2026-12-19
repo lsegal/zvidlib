@@ -102,6 +102,8 @@ pub fn vp9_frame(planes: [Vec<u8>; 3], shape: FrameShape, limits: &Limits) -> Re
         color_space: shape.color_space,
         full_range: shape.full_range,
         bit_depth: shape.bit_depth,
+        subsampling_x: shape.subsampling_x,
+        subsampling_y: shape.subsampling_y,
     };
     zvidlib_vp9_syntax::picture_to_rgba(&picture, limits)
 }
