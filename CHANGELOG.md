@@ -5,6 +5,9 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - The HEVC decoder now decodes the Range Extensions profiles in pure Rust: Main 4:2:2 10 and 12, Main 4:4:4 at 8, 10 and 12 bits, Main 12 and Monochrome, so 10-bit 4:2:2 camera recordings and 4:4:4 HEVC files open. These tracks report the new `CodecProfile::HevcRext` and always decode in software (issue #887).
 
+## 0.5.991 - 2026-12-19
+- The pure-Rust H.264 decoder decodes monochrome (4:0:0) High-profile streams, such as `x264 --output-csp i400` output, as gray frames instead of refusing them (issue #901).
+
 ## 0.5.990 - 2026-12-18
 
 ## 0.5.989 - 2026-12-18
