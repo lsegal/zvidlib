@@ -158,7 +158,7 @@ pub use ac3::{
 };
 #[cfg(feature = "ac3-decoder")]
 #[doc(no_inline)]
-pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder};
+pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder, SoftwareEac3Decoder};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;

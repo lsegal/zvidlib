@@ -62,17 +62,19 @@ use engine::sps::SeqParameterSet;
 
 const DEFAULT_REORDER_DEPTH: usize = 8;
 
-/// Returns the native HEVC Main and Main 10 decoder backend.
+/// Returns the native HEVC Main, Main 10 and Format Range Extensions decoder backend.
 ///
-/// For 8-bit Main, `Prefer` and `Require` select NVIDIA NVDEC on supported 64-bit Windows/Linux
-/// hosts, D3D11-aware Media Foundation on Windows, or VideoToolbox on macOS. `Prefer` falls back to
-/// the dependency-free software decoder when acceleration is unavailable; `Avoid` always selects
-/// software. Main 10 tracks with more than 8 bits per sample are always decoded in software, since
-/// none of the accelerated backends is wired for them, so `Require` reports them unavailable.
+/// For 8-bit 4:2:0 Main, `Prefer` and `Require` select NVIDIA NVDEC on supported 64-bit
+/// Windows/Linux hosts, D3D11-aware Media Foundation on Windows, or VideoToolbox on macOS.
+/// `Prefer` falls back to the dependency-free software decoder when acceleration is unavailable;
+/// `Avoid` always selects software. Tracks with more than 8 bits per sample, and Range Extensions
+/// tracks (`CodecProfile::HevcRext`: 4:0:0, 4:2:2 and 4:4:4 chroma, and up to 12 bits per sample),
+/// are always decoded in software, since none of the accelerated backends is wired for them, so
+/// `Require` reports them unavailable.
 ///
-/// Frames are `Rgba8` by default. A 10-bit Main 10 track can instead request
+/// Frames are `Rgba8` by default. A 10-bit 4:2:0 track can instead request
 /// `PixelFormat::Yuv420p10` output, which returns the decoded Y, U and V samples unchanged in
-/// FFmpeg's `yuv420p10le` layout; 8- and 9-bit tracks refuse that format.
+/// FFmpeg's `yuv420p10le` layout; other bit depths and chroma formats refuse that format.
 pub fn native_hevc_video_decoder_factory() -> impl VideoDecoderFactory {
     HevcDecoderFactory
 }
@@ -94,7 +96,7 @@ impl VideoDecoderFactory for HevcDecoderFactory {
             Err(error) => return invalid_configuration(error.message()),
         };
         if configuration.hardware != HardwarePreference::Avoid
-            && !parsed.high_bit_depth
+            && !parsed.software_only
             && hardware_available(configuration)
         {
             return CodecSupport::Supported {
@@ -117,15 +119,15 @@ impl VideoDecoderFactory for HevcDecoderFactory {
         self.capability_without_hardware(configuration)
             .into_result(&DECODER_SUPPORT_MESSAGES)?;
         let parsed = ParsedConfiguration::parse(configuration, limits)?;
-        if configuration.hardware == HardwarePreference::Require && parsed.high_bit_depth {
-            // Every accelerated backend below is 8-bit Main only, and would only notice a 10-bit
-            // sequence once decoding had started.
+        if configuration.hardware == HardwarePreference::Require && parsed.software_only {
+            // Every accelerated backend below is 8-bit 4:2:0 Main only, and would only notice a
+            // 10-bit or Range Extensions sequence once decoding had started.
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "hardware HEVC decoding is unavailable (no accelerated backend decodes more than 8 bits per sample)",
+                "hardware HEVC decoding is unavailable (no accelerated backend decodes more than 8 bits per sample or chroma other than 4:2:0)",
             ));
         }
-        if configuration.hardware != HardwarePreference::Avoid && !parsed.high_bit_depth {
+        if configuration.hardware != HardwarePreference::Avoid && !parsed.software_only {
             #[cfg_attr(
                 any(target_arch = "wasm32", not(feature = "hardware")),
                 allow(unused_mut)
@@ -181,7 +183,7 @@ impl HevcDecoderFactory {
         }
         if !matches!(
             configuration.profile,
-            CodecProfile::HevcMain | CodecProfile::HevcMain10
+            CodecProfile::HevcMain | CodecProfile::HevcMain10 | CodecProfile::HevcRext
         ) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -190,7 +192,7 @@ impl HevcDecoderFactory {
             PixelFormat::Rgba8 | PixelFormat::Yuv420p10
         ) {
             return invalid_configuration(
-                "native HEVC decoding outputs Rgba8, or Yuv420p10 for 10-bit Main 10 streams",
+                "native HEVC decoding outputs Rgba8, or Yuv420p10 for 10-bit 4:2:0 streams",
             );
         }
         // `Yuv420p10` returns the samples unchanged, so only the RGBA conversion depends on the
@@ -234,9 +236,10 @@ fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
 #[derive(Debug)]
 struct ParsedConfiguration {
     record: HvccRecord,
-    /// Whether either component carries more than 8 bits per sample, which only the software
-    /// decoder handles.
-    high_bit_depth: bool,
+    /// Whether the track needs more than the accelerated backends' 8-bit 4:2:0: more than 8 bits
+    /// per sample in either component, or any other chroma format. Only the software decoder
+    /// handles those.
+    software_only: bool,
 }
 
 impl ParsedConfiguration {
@@ -255,18 +258,23 @@ impl ParsedConfiguration {
         let profile_idc_allowed = match configuration.profile {
             // A Main 10 decoder also decodes Main.
             CodecProfile::HevcMain10 => matches!(record.general_profile_idc, 1 | 2),
+            // The Range Extensions profiles' decoders also decode Main and Main 10 (§A.3.5).
+            CodecProfile::HevcRext => matches!(record.general_profile_idc, 1 | 2 | 4),
             _ => record.general_profile_idc == 1,
         };
         if !profile_idc_allowed
             || record.bit_depth_luma_minus8 > max_bit_depth_minus8
             || record.bit_depth_chroma_minus8 > max_bit_depth_minus8
-            || record.chroma_format_idc != 1
+            || !chroma_format_allowed(configuration.profile, record.chroma_format_idc)
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 match configuration.profile {
                     CodecProfile::HevcMain10 => {
                         "native HEVC decoder requires an 8- to 10-bit 4:2:0 Main or Main 10 hvcC configuration"
+                    }
+                    CodecProfile::HevcRext => {
+                        "native HEVC decoder requires an 8- to 12-bit Main, Main 10 or Range Extensions hvcC configuration"
                     }
                     _ => {
                         "native HEVC decoder requires an 8-bit 4:2:0 Main-profile hvcC configuration"
@@ -282,23 +290,28 @@ impl ParsedConfiguration {
         let sps = SeqParameterSet::parse(&sps_unit.rbsp)
             .map_err(|error| malformed(format!("invalid HEVC SPS: {error}")))?;
         validate_sps(&sps, configuration, limits)?;
-        let high_bit_depth = record.bit_depth_luma_minus8 != 0
+        let software_only = record.bit_depth_luma_minus8 != 0
             || record.bit_depth_chroma_minus8 != 0
+            || record.chroma_format_idc != 1
             || sps.bit_depth_luma_minus8 != 0
-            || sps.bit_depth_chroma_minus8 != 0;
+            || sps.bit_depth_chroma_minus8 != 0
+            || sps.chroma_format_idc != 1;
         if configuration.output_format == PixelFormat::Yuv420p10
-            && (sps.bit_depth_luma_minus8 != 2 || sps.bit_depth_chroma_minus8 != 2)
+            && (sps.bit_depth_luma_minus8 != 2
+                || sps.bit_depth_chroma_minus8 != 2
+                || sps.chroma_format_idc != 1)
         {
             // Issue #756: the format carries 10-bit samples unchanged; widening 8- or 9-bit
-            // samples would misrepresent them.
+            // samples, or narrowing 12-bit ones, would misrepresent them, and it has no layout for
+            // any chroma format but 4:2:0 (#887).
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "Yuv420p10 output requires a 10-bit HEVC Main 10 stream",
+                "Yuv420p10 output requires a 10-bit 4:2:0 HEVC stream",
             ));
         }
         Ok(Self {
             record,
-            high_bit_depth,
+            software_only,
         })
     }
 }
@@ -308,16 +321,27 @@ impl ParsedConfiguration {
 /// `hardware_unavailable` is only a fallback.
 const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     unsupported_codec: "native HEVC decoder requires HEVC",
-    unsupported_profile: "native HEVC decoder supports the Main and Main 10 profiles",
+    unsupported_profile: "native HEVC decoder supports the Main, Main 10 and Range Extensions profiles",
     hardware_unavailable: "native HEVC decoder does not support this configuration",
 };
 
 /// The deepest samples `profile` allows, as `bit_depth_*_minus8`: 8 bits for Main, 10 for
-/// Main 10.
+/// Main 10, and 12 for the Range Extensions profiles zvidlib decodes (Main 12, Main 4:2:2 12,
+/// Main 4:4:4 12 and Monochrome 12; the 16-bit ones are out of scope).
 fn max_bit_depth_minus8(profile: CodecProfile) -> u8 {
     match profile {
         CodecProfile::HevcMain10 => 2,
+        CodecProfile::HevcRext => 4,
         _ => 0,
+    }
+}
+
+/// Whether `profile` allows `chroma_format_idc`: 4:2:0 for Main and Main 10, and monochrome,
+/// 4:2:0, 4:2:2 or 4:4:4 for the Range Extensions profiles (#887).
+fn chroma_format_allowed(profile: CodecProfile, chroma_format_idc: u8) -> bool {
+    match profile {
+        CodecProfile::HevcRext => chroma_format_idc <= 3,
+        _ => chroma_format_idc == 1,
     }
 }
 
@@ -327,7 +351,9 @@ fn validate_sps(
     limits: &Limits,
 ) -> Result<()> {
     let max_bit_depth_minus8 = max_bit_depth_minus8(configuration.profile);
-    if sps.chroma_format_idc != 1
+    // `separate_color_plane_flag` codes 4:4:4 as three monochrome pictures, which no profile
+    // zvidlib decodes allows.
+    if !chroma_format_allowed(configuration.profile, sps.chroma_format_idc)
         || sps.separate_color_plane_flag
         || sps.bit_depth_luma_minus8 > max_bit_depth_minus8
         || sps.bit_depth_chroma_minus8 > max_bit_depth_minus8
@@ -337,6 +363,9 @@ fn validate_sps(
             match configuration.profile {
                 CodecProfile::HevcMain10 => {
                     "native HEVC decoder requires SPS 8- to 10-bit 4:2:0 syntax"
+                }
+                CodecProfile::HevcRext => {
+                    "native HEVC decoder requires SPS 8- to 12-bit syntax without separate color planes"
                 }
                 _ => "native HEVC decoder requires SPS Main-profile 8-bit 4:2:0 syntax",
             },
@@ -380,8 +409,16 @@ fn validate_sps(
     let pixels = u64::from(sps.pic_width_in_luma_samples)
         .checked_mul(u64::from(sps.pic_height_in_luma_samples))
         .ok_or_else(|| limit("HEVC picture dimensions overflow"))?;
+    // Each sample is an `i32`: four bytes of luma per pixel, plus the two chroma planes'
+    // share of it.
+    let bytes_per_pixel = match sps.chroma_format_idc {
+        0 => 4,
+        1 => 6,
+        2 => 8,
+        _ => 12,
+    };
     let picture_bytes = pixels
-        .checked_mul(6)
+        .checked_mul(bytes_per_pixel)
         .ok_or_else(|| limit("HEVC picture allocation overflows"))?;
     let output_bytes = u64::from(configuration.coded_dimensions.width)
         .checked_mul(u64::from(configuration.coded_dimensions.height))
@@ -689,13 +726,14 @@ fn picture_to_rgba(
 ) -> Result<VideoFrame> {
     let _profile = engine::profile::scope(engine::profile::Stage::ColorConvert);
     let max_bit_depth = 8 + max_bit_depth_minus8(configuration.profile);
-    if picture.chroma_array_type() != 1
+    let chroma_array_type = picture.chroma_array_type();
+    if !chroma_format_allowed(configuration.profile, chroma_array_type)
         || !(8..=max_bit_depth).contains(&picture.bit_depth_luma())
-        || !(8..=max_bit_depth).contains(&picture.bit_depth_chroma())
+        || (chroma_array_type != 0 && !(8..=max_bit_depth).contains(&picture.bit_depth_chroma()))
     {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "decoded HEVC picture is not 4:2:0 at a bit depth its profile allows",
+            "decoded HEVC picture is not in a chroma format and bit depth its profile allows",
         ));
     }
     let width = configuration.coded_dimensions.width as usize;
@@ -719,7 +757,7 @@ fn picture_to_rgba(
     let cr = picture.plane(HevcPlane::Cr);
     let chroma_width = picture.plane_dims(HevcPlane::Cb).0;
     let mut rgba = vec![0_u8; length];
-    if picture.bit_depth_luma() == 8 && picture.bit_depth_chroma() == 8 {
+    if chroma_array_type == 1 && picture.bit_depth_luma() == 8 && picture.bit_depth_chroma() == 8 {
         color_convert::convert_yuv420_to_rgba(
             luma,
             picture.width_luma(),
@@ -732,14 +770,21 @@ fn picture_to_rgba(
             stride,
         );
     } else {
-        color_convert::convert_high_bit_depth_yuv420_to_rgba(
+        // Main 10 (#508) and the Range Extensions chroma formats and bit depths (#887).
+        let (sub_width, sub_height) = sub_wh_c(chroma_array_type);
+        let chroma = (chroma_array_type != 0).then_some(color_convert::ChromaPlanes {
+            cb,
+            cr,
+            stride: chroma_width,
+            bit_depth: picture.bit_depth_chroma(),
+            subsampled_x: sub_width == 2,
+            subsampled_y: sub_height == 2,
+        });
+        color_convert::convert_high_bit_depth_yuv_to_rgba(
             luma,
             picture.width_luma(),
             picture.bit_depth_luma(),
-            cb,
-            cr,
-            chroma_width,
-            picture.bit_depth_chroma(),
+            chroma,
             width,
             height,
             &mut rgba,
@@ -881,7 +926,7 @@ mod tests {
         let (configuration, samples) =
             main10_fixture(CodecProfile::HevcMain10, HardwarePreference::Avoid);
         let parsed = ParsedConfiguration::parse(&configuration, &limits).unwrap();
-        assert!(parsed.high_bit_depth);
+        assert!(parsed.software_only);
         let mut decoder = HevcDecoder::new(configuration.clone(), limits, parsed).unwrap();
         let cancellation = CancellationToken::new();
         let mut pictures = Vec::new();
@@ -906,6 +951,91 @@ mod tests {
             let rgba = picture_to_rgba(picture, &configuration, &limits).unwrap();
             let digest = crate::conformance::FrameDigest::from_frame(&rgba).unwrap();
             assert_eq!(&digest.to_hex(), expected_rgba, "frame {} RGBA", index.0);
+        }
+    }
+
+    /// Issue #887: the samples of every Range Extensions fixture (4:2:2 10-bit, 4:4:4 8- and
+    /// 12-bit, monochrome) are FFmpeg's decode of it exactly, frame for frame in presentation
+    /// order, before any color conversion.
+    #[test]
+    fn range_extensions_pictures_match_an_independent_reference_decode() {
+        use crate::Mp4DemuxerOptions;
+        use crate::io::MemorySource;
+        use crate::mp4_demux::Mp4Demuxer;
+
+        let fixtures: [(&[u8], &str, u8, u8); 4] = [
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main422_10_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main422_10_128x72_yuv422p10le.sha256"),
+                2,
+                10,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main444_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main444_128x72_yuv444p.sha256"),
+                3,
+                8,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main444_12_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main444_12_128x72_yuv444p12le.sha256"),
+                3,
+                12,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_monochrome_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_monochrome_128x72_gray.sha256"),
+                0,
+                8,
+            ),
+        ];
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        for (mp4, expected, chroma_array_type, bit_depth) in fixtures {
+            let expected = expected
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().1.to_owned())
+                .collect::<Vec<_>>();
+            let source = MemorySource::new(mp4.to_vec());
+            let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+            let track = &movie.tracks[0];
+            let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+            let configuration = VideoDecoderConfig {
+                codec: Codec::Hevc,
+                profile: CodecProfile::HevcRext,
+                coded_dimensions: track.dimensions.unwrap(),
+                output_format: PixelFormat::Rgba8,
+                color_range: ColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: track.decoder_config.clone(),
+            };
+            let parsed = ParsedConfiguration::parse(&configuration, &limits).unwrap();
+            assert!(parsed.software_only);
+            let mut decoder = HevcDecoder::new(configuration, limits, parsed).unwrap();
+            let mut pictures = Vec::new();
+            for sample in &samples {
+                decoder.push_sample(sample, &cancellation).unwrap();
+                pictures.extend(decoder.collect_pictures(false).unwrap());
+            }
+            decoder.sequence.flush().unwrap();
+            pictures.extend(decoder.collect_pictures(true).unwrap());
+            pictures.sort_by_key(|(index, _)| *index);
+
+            assert_eq!(pictures.len(), expected.len());
+            for ((index, picture), expected) in pictures.iter().zip(&expected) {
+                assert_eq!(picture.chroma_array_type(), chroma_array_type);
+                assert_eq!(picture.bit_depth_luma(), bit_depth);
+                let samples = picture
+                    .to_planar_u8()
+                    .unwrap_or_else(|| picture.to_planar_le16());
+                let digest = crate::conformance::FrameDigest(crate::conformance::sha256(&samples));
+                assert_eq!(
+                    &digest.to_hex(),
+                    expected,
+                    "chroma {chroma_array_type}, {bit_depth}-bit, frame {}",
+                    index.0
+                );
+            }
         }
     }
 

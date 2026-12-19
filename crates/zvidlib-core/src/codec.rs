@@ -178,6 +178,11 @@ pub enum CodecProfile {
     H264High,
     HevcMain,
     HevcMain10,
+    /// HEVC Format Range Extensions (`general_profile_idc` 4): Main 12,
+    /// Main 4:2:2 10 and 12, Main 4:4:4 at 8, 10 and 12 bits, and the
+    /// Monochrome profiles. zvidlib's HEVC decoder takes up to 12-bit
+    /// samples in 4:0:0, 4:2:0, 4:2:2 and 4:4:4 under it.
+    HevcRext,
     Av1Main,
     Av1High,
     Av1Professional,

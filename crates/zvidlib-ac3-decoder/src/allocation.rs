@@ -2,6 +2,7 @@
 //! exponents and the frame's allocation parameters to a bit allocation
 //! pointer per transform coefficient.
 
+use crate::eac3_tables::HEBAP;
 use crate::tables::{BAND_START, BAP, BIN_TO_BAND, HEARING_THRESHOLD, LOG_ADD};
 use crate::{Error, ErrorKind, Result};
 
@@ -40,9 +41,13 @@ pub(crate) struct ChannelAllocation<'a> {
     pub(crate) snr_offset: i32,
     pub(crate) lfe: bool,
     pub(crate) delta: &'a DeltaAllocation,
+    /// Whether the channel uses the adaptive hybrid transform, whose
+    /// pointers come from the high-efficiency table (Annex E Table E.2.1).
+    pub(crate) high_efficiency: bool,
 }
 
-/// Computes the bit allocation pointers for one channel's `start..end`.
+/// Computes the bit allocation pointers, or for an AHT channel the
+/// high-efficiency ones, for one channel's `start..end`.
 pub(crate) fn allocate(
     parameters: &AllocationParameters,
     channel: &ChannelAllocation<'_>,
@@ -81,6 +86,11 @@ pub(crate) fn allocate(
     let mask = masking_curve(parameters, channel, &band_psd)?;
 
     // Bit allocation pointers.
+    let table = if channel.high_efficiency {
+        &HEBAP
+    } else {
+        &BAP
+    };
     let floor = parameters.floor;
     let mut bin = start;
     let mut band = usize::from(BIN_TO_BAND[start]);
@@ -89,7 +99,7 @@ pub(crate) fn allocate(
         let band_end = usize::from(BAND_START[band + 1]).min(end);
         while bin < band_end {
             let address = ((psd[bin] - threshold) >> 5).clamp(0, 63);
-            bap[bin] = BAP[address as usize];
+            bap[bin] = table[address as usize];
             bin += 1;
         }
         band += 1;
