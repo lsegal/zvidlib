@@ -94,6 +94,7 @@ fn vp8_encode_frames(criterion: &mut Criterion, (width, height): (u32, u32), suf
             timescale: 30,
             frame_duration: 1,
             configuration: vec![q],
+            color_description: None,
         };
         let name = format!("vp8_encode_frame_{width}x{height}_q{q}{suffix}");
         let workload = IsaWorkload {

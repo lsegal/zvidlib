@@ -1508,6 +1508,8 @@ mod tests {
             sample_rate: None,
             language: None,
             decoder_config: Vec::new(),
+            color_description: None,
+            color_range: None,
             edits: Vec::new(),
             // Stored in decode order, presented in reverse.
             presentation_order: (0..timing.len()).rev().collect(),
@@ -1933,6 +1935,8 @@ mod tests {
                 sample_rate: Some(SAMPLE_RATE),
                 language: None,
                 decoder_config: Vec::new(),
+                color_description: None,
+                color_range: None,
                 edits: Vec::new(),
                 presentation_order: (0..samples.len()).collect(),
                 samples,

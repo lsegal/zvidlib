@@ -3,7 +3,7 @@
 use crate::aac_config::AudioSpecificConfig;
 use crate::codec::{SampleDependency, TrackKind};
 use crate::io::ByteSource;
-use crate::media::{Codec, VideoDimensions};
+use crate::media::{Codec, ColorDescription, ColorRange, VideoDimensions};
 use crate::mp4::{CoverArt, CoverArtFormat};
 use crate::pcm::PcmConfig;
 use crate::track::{EditMapping, Track, TrackSample, read_exact};
@@ -333,6 +333,8 @@ struct TrackBuilder {
     sample_rate: Option<u32>,
     language: Option<String>,
     decoder_config: Vec<u8>,
+    color_description: Option<ColorDescription>,
+    color_range: Option<ColorRange>,
     edits: Vec<EditMapping>,
     stts: Vec<(u32, u32)>,
     ctts: Vec<(u32, i64)>,
@@ -815,6 +817,15 @@ fn parse_stsd(
         _ => return Err(unsupported("unsupported MP4 sample entry codec")),
     };
     let nested = children(&entry.payload[prefix..], 7, budget, options)?;
+    if kind == TrackKind::Video
+        && let Some((color, range)) = nested
+            .iter()
+            .filter(|child| &child.kind == b"colr")
+            .find_map(|child| crate::colr::parse_colr(child.payload))
+    {
+        track.color_description = Some(color);
+        track.color_range = range;
+    }
     let config = nested
         .into_iter()
         .find(|child| &child.kind == config_kind)
@@ -1299,6 +1310,8 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         sample_rate: b.sample_rate,
         language: b.language,
         decoder_config: b.decoder_config,
+        color_description: b.color_description,
+        color_range: b.color_range,
         edits: b.edits,
         samples: b.samples,
         presentation_order: Vec::new(),
@@ -2697,6 +2710,8 @@ mod tests {
             sample_rate: Some(OPUS_SAMPLE_RATE),
             language: None,
             decoder_config: OpusHead::new(2, 312, 48_000).unwrap().to_dops(),
+            color_description: None,
+            color_range: None,
             edits: Vec::new(),
             presentation_order: (0..packets.len()).collect(),
             samples,

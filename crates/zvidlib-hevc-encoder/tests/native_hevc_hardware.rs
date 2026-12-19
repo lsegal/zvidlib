@@ -350,6 +350,7 @@ fn encoder_configuration(
         timescale: TIMESCALE,
         frame_duration: FRAME_DURATION,
         configuration,
+        color_description: None,
     }
 }
 

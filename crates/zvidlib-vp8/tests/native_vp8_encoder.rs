@@ -58,6 +58,7 @@ fn encoder_configuration(
         timescale: 25,
         frame_duration: 1,
         configuration,
+        color_description: None,
     }
 }
 

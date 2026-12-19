@@ -149,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timescale: 30,
             frame_duration: 1, // 30 fps
             configuration: Vec::new(),
+            color_description: None,
         },
         &limits,
     )?;
@@ -286,6 +287,8 @@ The native HEVC Main backends each factory can select, in the order it tries the
 | --- | --- | --- | --- |
 | Decode (`native_hevc_video_decoder_factory`) | NVDEC (64-bit), Media Foundation (D3D11), then pure Rust | VideoToolbox, then pure Rust | NVDEC (64-bit), then pure Rust |
 | Encode (`native_hevc_video_encoder_factory`) | Media Foundation hardware (NVENC, Quick Sync, AMF), then Media Foundation software, then pure Rust | VideoToolbox hardware, then pure Rust | pure Rust |
+
+To tag HEVC output as HDR10 or HLG, set `VideoEncoderConfig::color_description` to `ColorDescription::HDR10`, `ColorDescription::HLG`, or any other ITU-T H.273 primaries, transfer and matrix. The pure-Rust and VideoToolbox HEVC encoders write it into the SPS VUI and convert RGB input with its matrix (BT.601, BT.709 or BT.2020), and `Mp4Muxer` copies it into an `nclx` `colr` box, which `Mp4Demuxer` reports as `Track::color_description` and `Track::color_range`. Media Foundation cannot signal one yet, so `Prefer` falls back to the pure-Rust encoder there. Leaving it `None` keeps output unsignaled.
 
 The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-bit 4:2:0) and the HEVC Range Extensions profiles (`CodecProfile::HevcRext`, 8- to 12-bit 4:0:0, 4:2:0, 4:2:2 and 4:4:4, such as 10-bit 4:2:2 camera recordings) on every platform, always in pure Rust, and the VP9 decoder takes VP9 profile 2 (`CodecProfile::Vp9Profile2`, 10- and 12-bit 4:2:0) the same way. VP9 profiles 1 and 3 (`CodecProfile::Vp9Profile1` and `CodecProfile::Vp9Profile3`: 8-, 10- and 12-bit 4:2:2, 4:4:0 and 4:4:4, and RGB) always decode in pure Rust. The AV1 decoder decodes AV1 High (`CodecProfile::Av1High`, 4:4:4) and Professional (`CodecProfile::Av1Professional`, 4:2:2 and 12-bit) tracks in pure Rust on every platform; only Main-profile 8- and 10-bit 4:2:0 tracks use the hardware decoders.
 

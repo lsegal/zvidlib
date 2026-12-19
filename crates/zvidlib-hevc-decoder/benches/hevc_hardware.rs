@@ -419,6 +419,7 @@ fn encode_configuration() -> VideoEncoderConfig {
         timescale: 30,
         frame_duration: 1,
         configuration: 8_000_000_u32.to_be_bytes().to_vec(),
+        color_description: None,
     }
 }
 

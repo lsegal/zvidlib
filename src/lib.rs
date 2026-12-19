@@ -257,7 +257,8 @@ pub use flac::{
 };
 #[doc(no_inline)]
 pub use media::{
-    AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
+    AudioBuffer, Codec, ColorDescription, ColorRange, Container, PixelFormat, Plane,
+    VideoDimensions, VideoFrame,
 };
 #[cfg(feature = "mp3-decoder")]
 #[doc(no_inline)]
