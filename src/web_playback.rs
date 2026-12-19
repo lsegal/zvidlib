@@ -537,8 +537,8 @@ pub(crate) enum AudioIndex {
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, ALAC
 /// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is, PCM when the `pcm-decoder` feature is,
-/// AAC when the `aac-decoder` feature is, and AC-3 when the `ac3-decoder`
-/// feature is; E-AC-3 never does.
+/// AAC when the `aac-decoder` feature is, and AC-3 and E-AC-3 when the
+/// `ac3-decoder` feature is.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -575,7 +575,7 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
             limits,
         )?))),
         #[cfg(feature = "ac3-decoder")]
-        Codec::Ac3 => Ok(Some(Box::new(crate::NativeAc3Decoder::for_track(
+        Codec::Ac3 | Codec::Eac3 => Ok(Some(Box::new(crate::NativeAc3Decoder::for_track(
             track, limits,
         )?))),
         _ => {
