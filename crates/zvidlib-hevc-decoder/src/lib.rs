@@ -954,6 +954,91 @@ mod tests {
         }
     }
 
+    /// Issue #887: the samples of every Range Extensions fixture (4:2:2 10-bit, 4:4:4 8- and
+    /// 12-bit, monochrome) are FFmpeg's decode of it exactly, frame for frame in presentation
+    /// order, before any color conversion.
+    #[test]
+    fn range_extensions_pictures_match_an_independent_reference_decode() {
+        use crate::Mp4DemuxerOptions;
+        use crate::io::MemorySource;
+        use crate::mp4_demux::Mp4Demuxer;
+
+        let fixtures: [(&[u8], &str, u8, u8); 4] = [
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main422_10_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main422_10_128x72_yuv422p10le.sha256"),
+                2,
+                10,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main444_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main444_128x72_yuv444p.sha256"),
+                3,
+                8,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_main444_12_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_main444_12_128x72_yuv444p12le.sha256"),
+                3,
+                12,
+            ),
+            (
+                include_bytes!("../tests/fixtures/bbb_hevc_monochrome_128x72.mp4"),
+                include_str!("../tests/fixtures/bbb_hevc_monochrome_128x72_gray.sha256"),
+                0,
+                8,
+            ),
+        ];
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        for (mp4, expected, chroma_array_type, bit_depth) in fixtures {
+            let expected = expected
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().1.to_owned())
+                .collect::<Vec<_>>();
+            let source = MemorySource::new(mp4.to_vec());
+            let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+            let track = &movie.tracks[0];
+            let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+            let configuration = VideoDecoderConfig {
+                codec: Codec::Hevc,
+                profile: CodecProfile::HevcRext,
+                coded_dimensions: track.dimensions.unwrap(),
+                output_format: PixelFormat::Rgba8,
+                color_range: ColorRange::Limited,
+                hardware: HardwarePreference::Avoid,
+                configuration: track.decoder_config.clone(),
+            };
+            let parsed = ParsedConfiguration::parse(&configuration, &limits).unwrap();
+            assert!(parsed.software_only);
+            let mut decoder = HevcDecoder::new(configuration, limits, parsed).unwrap();
+            let mut pictures = Vec::new();
+            for sample in &samples {
+                decoder.push_sample(sample, &cancellation).unwrap();
+                pictures.extend(decoder.collect_pictures(false).unwrap());
+            }
+            decoder.sequence.flush().unwrap();
+            pictures.extend(decoder.collect_pictures(true).unwrap());
+            pictures.sort_by_key(|(index, _)| *index);
+
+            assert_eq!(pictures.len(), expected.len());
+            for ((index, picture), expected) in pictures.iter().zip(&expected) {
+                assert_eq!(picture.chroma_array_type(), chroma_array_type);
+                assert_eq!(picture.bit_depth_luma(), bit_depth);
+                let samples = picture
+                    .to_planar_u8()
+                    .unwrap_or_else(|| picture.to_planar_le16());
+                let digest = crate::conformance::FrameDigest(crate::conformance::sha256(&samples));
+                assert_eq!(
+                    &digest.to_hex(),
+                    expected,
+                    "chroma {chroma_array_type}, {bit_depth}-bit, frame {}",
+                    index.0
+                );
+            }
+        }
+    }
+
     #[test]
     fn main10_is_decoded_in_software_whatever_the_hardware_preference() {
         let factory = native_hevc_video_decoder_factory();
