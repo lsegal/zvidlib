@@ -2,7 +2,8 @@
 //!
 //! Each `tests/fixtures/*.264` stream was encoded with x264 from an FFmpeg
 //! test source, and its `.sha256` file lists the SHA-256 of every picture
-//! FFmpeg decodes from it, as packed I420 in output order:
+//! FFmpeg decodes from it, as packed I420 (I422 for the 4:2:2 streams) in
+//! output order:
 //!
 //! ```text
 //! ffmpeg -i NAME.264 -fps_mode passthrough -pix_fmt yuv420p -f framehash -hash sha256 -
@@ -11,7 +12,10 @@
 //! The `high10_*` streams are 10-bit High 10 and High 10 Intra streams
 //! (`x264 --output-depth 10 --profile high10`), hashed the same way with
 //! `-pix_fmt yuv420p10le`: their pictures' planes are little-endian 16-bit
-//! samples, as FFmpeg's are.
+//! samples, as FFmpeg's are. The `high422_*` and `mbaff422_*` streams
+//! (`x264 --profile high422 --output-csp i422`) are 8-bit 4:2:2 streams
+//! hashed with `-pix_fmt yuv422p`, and the `high422p10_*` streams 10-bit
+//! 4:2:2 ones hashed with `-pix_fmt yuv422p10le`.
 //!
 //! Together they cover CAVLC and CABAC; Baseline, Main and High; P and B
 //! slices with up to six references; spatial and temporal direct prediction;
@@ -41,6 +45,8 @@
 //! `yuv420p10le`, such as FFmpeg's decode of the suite's 10-bit 4:2:0
 //! streams: `FREH10-1` and `FREH10-2` (High 10) in its FRExt set and
 //! `PPH10I1` to `PPH10I7` (High 10 Intra) in its professional profiles set.
+//! 4:2:2 references are `yuv422p` or `yuv422p10le`, such as FFmpeg's decode
+//! of the suite's `Hi422` and `PPH422` streams.
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
@@ -229,6 +235,42 @@ reference_test!(
     "high10_mbaff_cavlc"
 );
 
+reference_test!(
+    high422_cavlc_with_8x8_transform_b_frames_and_temporal_direct,
+    "high422_cavlc_8x8_bframes"
+);
+reference_test!(
+    high422_cabac_with_spatial_direct_and_weighted_prediction,
+    "high422_cabac_spatial_weighted"
+);
+reference_test!(
+    high422_with_scaling_matrices_slices_deblocking_offsets_and_chroma_qp_offset,
+    "high422_cqm_slices_deblock"
+);
+reference_test!(
+    high422_with_constrained_intra_and_intra_refresh,
+    "high422_constrained_intra_refresh"
+);
+reference_test!(high422_with_frame_cropping, "high422_cropped_318x180");
+reference_test!(
+    mbaff422_cavlc_with_b_frames_and_temporal_direct,
+    "mbaff422_cavlc_bframes"
+);
+reference_test!(
+    mbaff422_cabac_with_8x8_transform_and_weighted_prediction,
+    "mbaff422_cabac_8x8_weighted"
+);
+
+reference_test!(
+    high422p10_cavlc_with_b_frames_and_temporal_direct,
+    "high422p10_cavlc_bframes"
+);
+reference_test!(
+    high422p10_mbaff_cabac_with_weighted_prediction,
+    "high422p10_mbaff_cabac"
+);
+reference_test!(high422p10_intra_cabac, "high422p10_intra_cabac");
+
 #[test]
 fn high10_pictures_carry_their_bit_depth_and_16_bit_planes() {
     let units = nal_units(include_bytes!("fixtures/high10_intra_cavlc.264"));
@@ -284,8 +326,8 @@ fn refusal(stream: &[u8]) -> String {
 }
 
 #[test]
-fn chroma_formats_other_than_4_2_0_and_4_0_0_are_refused() {
-    assert!(refusal(include_bytes!("fixtures/refuse_422.264")).contains("4:2:2"));
+fn chroma_formats_other_than_4_2_0_4_2_2_and_4_0_0_are_refused() {
+    assert!(refusal(include_bytes!("fixtures/refuse_444.264")).contains("4:4:4"));
 }
 
 #[test]
@@ -309,7 +351,7 @@ fn conformance_directory_matches_its_reference_decodes() {
         let name = path.display();
         let pictures = match decode(&nal_units(&stream)) {
             Ok(pictures) => pictures,
-            // 4:2:2, bit depths above 10, FMO and similar streams are out of
+            // 4:4:4, bit depths above 10, FMO and similar streams are out of
             // scope.
             Err(H264Error::Unsupported(_)) => continue,
             Err(error) => panic!("{name}: {error}"),

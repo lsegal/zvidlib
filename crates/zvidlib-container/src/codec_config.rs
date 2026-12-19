@@ -33,20 +33,21 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
     match codec {
         Codec::Hevc => derive_hevc(decoder_config),
         // `avc1.PPCCLL` from the `avcC` record; only the profiles a decoder
-        // here can output are given a profile, so a 4:2:2 or 4:4:4 track is
-        // refused here rather than on its first frame.
+        // here can output are given a profile, so a 4:4:4 track, or a 4:2:2
+        // one outside the High 4:2:2 profile, is refused here rather than on
+        // its first frame.
         Codec::H264 => {
             let record = zvidlib_core::AvcConfigurationRecord::parse(decoder_config)?;
             let profile = record.codec_profile()?;
-            let decodable = if profile == CodecProfile::H264High10 {
-                record.is_high10_420()
-            } else {
-                record.is_8bit_420()
+            let decodable = match profile {
+                CodecProfile::H264High10 => record.is_high10_420(),
+                CodecProfile::H264High422 => record.is_high422(),
+                _ => record.is_8bit_420(),
             };
             if !decodable {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "H.264 decoding supports 4:2:0 streams of 8 bits, or up to 10 bits in High 10, only",
+                    "H.264 decoding supports 4:2:0 streams of 8 bits, up to 10 bits in High 10, and 4:2:2 up to 10 bits in High 4:2:2, only",
                 ));
             }
             Ok(DerivedCodecString {
@@ -399,10 +400,15 @@ mod tests {
         assert_eq!(derived.profile, CodecProfile::H264Baseline);
 
         // `1 011 1 1`: seq_parameter_set_id 0, chroma_format_idc 2 (4:2:2),
-        // 8-bit luma and chroma. The High 4:2:2 profile is refused for its
-        // profile, and a High-profile SPS with 4:2:2 chroma for its format.
-        let error = derive_codec_string(Codec::H264, &avcc(122, &[0xbe])).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        // 8-bit luma and chroma. The High 4:2:2 profile takes it, but a
+        // High-profile SPS with 4:2:2 chroma is refused for its format.
+        let derived = derive_codec_string(Codec::H264, &avcc(122, &[0xbe])).unwrap();
+        assert_eq!(derived.codec_string, "avc1.7A001F");
+        assert_eq!(derived.profile, CodecProfile::H264High422);
+        // `1 011 011 011 0 0`: 10-bit 4:2:2 in High 4:2:2.
+        let derived =
+            derive_codec_string(Codec::H264, &avcc(122, &[0xb6, 0xc8, 0x00, 0x50])).unwrap();
+        assert_eq!(derived.profile, CodecProfile::H264High422);
         let error = derive_codec_string(Codec::H264, &avcc(100, &[0xbe])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
 

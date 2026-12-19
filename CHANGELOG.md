@@ -14,6 +14,7 @@ All notable changes to zvidlib will be documented in this file.
 ## 0.5.993 - 2026-12-19
 - The VP9 decoder now decodes profiles 1 and 3: 8-, 10- and 12-bit video with 4:2:2, 4:4:0 or 4:4:4 chroma, including RGB, such as screen recordings and graphics encoded with libvpx `--profile=1`. These always decode in software and match libvpx bit for bit (issue #884).
 - The HEVC decoder now decodes the Range Extensions profiles in pure Rust: Main 4:2:2 10 and 12, Main 4:4:4 at 8, 10 and 12 bits, Main 12 and Monochrome, so 10-bit 4:2:2 camera recordings and 4:4:4 HEVC files open. These tracks report the new `CodecProfile::HevcRext` and always decode in software (issue #887).
+- The pure-Rust H.264 decoder decodes High 4:2:2 and High 4:2:2 Intra streams (8- to 10-bit 4:2:2 camera footage such as XAVC and AVC-Intra), reported as `CodecProfile::H264High422`. They decode to `Rgba8`, or, for 10-bit streams, to the new `PixelFormat::Yuv422p10` with the samples unchanged; like High 10, they always decode in software (issue #900).
 
 ## 0.5.992 - 2026-12-19
 - G.711 A-law and μ-law audio now decodes, natively and in the browser build: QuickTime/MOV `alaw` and `ulaw` tracks and Matroska `A_MS/ACM` tracks open with their audio instead of without it (issue #888).

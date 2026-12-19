@@ -130,6 +130,9 @@ pub enum PixelFormat {
     /// Each plane's row is two bytes per sample, and `Plane::stride` is in
     /// bytes.
     Yuv420p10,
+    /// Planar 4:2:2 Y, U and V with 10-bit samples: [`Self::Yuv420p10`]'s
+    /// layout with full-height chroma planes (FFmpeg's `yuv422p10le`).
+    Yuv422p10,
 }
 
 /// Whether component values use the full numeric range or video range.
@@ -308,6 +311,17 @@ pub fn required_plane_layouts(
                 (luma_row, height),
                 (chroma_row, height.div_ceil(2)),
                 (chroma_row, height.div_ceil(2)),
+            ])
+        }
+        PixelFormat::Yuv422p10 => {
+            let luma_row = width
+                .checked_mul(2)
+                .ok_or_else(|| resource_limit("video row size overflow"))?;
+            let chroma_row = width.div_ceil(2) * 2;
+            Ok(vec![
+                (luma_row, height),
+                (chroma_row, height),
+                (chroma_row, height),
             ])
         }
     }

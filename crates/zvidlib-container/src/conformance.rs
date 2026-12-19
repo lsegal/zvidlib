@@ -553,6 +553,14 @@ fn plane_layouts(frame: &VideoFrame) -> Result<Vec<(usize, usize)>> {
                 (chroma_row, chroma_height),
             ]
         }),
+        PixelFormat::Yuv422p10 => width.checked_mul(2).map(|luma_row| {
+            let chroma_row = width.div_ceil(2) * 2;
+            vec![
+                (luma_row, height),
+                (chroma_row, height),
+                (chroma_row, height),
+            ]
+        }),
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -575,6 +583,7 @@ fn pixel_format_tag(format: PixelFormat) -> u8 {
         PixelFormat::Gray8 => 3,
         PixelFormat::Yuv420p8 => 4,
         PixelFormat::Yuv420p10 => 5,
+        PixelFormat::Yuv422p10 => 6,
         _ => u8::MAX,
     }
 }

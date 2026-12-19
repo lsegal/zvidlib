@@ -8,6 +8,9 @@ const INTERLACED_FIXTURE: &[u8] =
     include_bytes!("../tests/fixtures/interlaced_h264_high_176x144.mp4");
 const INTERLACED_DIGESTS: &str =
     include_str!("../tests/fixtures/interlaced_h264_high_176x144_rgba.sha256");
+const HIGH422_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/bbb_h264_high422_256x140.mp4");
+const HIGH422_DIGESTS: &str =
+    include_str!("../tests/fixtures/bbb_h264_high422_256x140_rgba.sha256");
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
@@ -28,6 +31,7 @@ fn fixture_vector(hardware: HardwarePreference) -> VideoDecoderConformanceVector
         FIXTURE,
         FIXTURE_DIGESTS,
         (256, 140),
+        CodecProfile::H264High,
         hardware,
     )
 }
@@ -38,6 +42,7 @@ fn vector(
     fixture: &[u8],
     digests: &str,
     (width, height): (u32, u32),
+    profile: CodecProfile,
     hardware: HardwarePreference,
 ) -> VideoDecoderConformanceVector {
     let expected = digests
@@ -52,7 +57,7 @@ fn vector(
         1,
         VideoDecoderConfig {
             codec: Codec::H264,
-            profile: CodecProfile::H264High,
+            profile,
             coded_dimensions: VideoDimensions::new(width, height, &limits).unwrap(),
             output_format: PixelFormat::Rgba8,
             color_range: ColorRange::Limited,
@@ -317,6 +322,7 @@ fn software_decoder_decodes_interlaced_streams_like_ffmpeg() {
         INTERLACED_FIXTURE,
         INTERLACED_DIGESTS,
         (176, 144),
+        CodecProfile::H264High,
         HardwarePreference::Avoid,
     );
     let factory = native_h264_video_decoder_factory();
@@ -414,4 +420,60 @@ fn high10_profile_and_output_format_are_checked() {
     full.output_format = PixelFormat::Yuv420p10;
     full.color_range = ColorRange::Full;
     assert!(!invalid(&full));
+}
+
+/// An 8-bit High 4:2:2 track (two 24-frame groups of pictures with
+/// B-frames, B-pyramid and CABAC) decodes in pure Rust whatever the hardware
+/// preference allows, frame for frame as FFmpeg decodes it, under every
+/// access pattern of `get(n)`.
+#[test]
+fn software_decoder_decodes_high_4_2_2_streams_like_ffmpeg() {
+    use zvidlib_container::verify_video_decoder_conformance;
+
+    let limits = Limits::default();
+    let factory = native_h264_video_decoder_factory();
+    let vector = vector(
+        "H.264 High 4:2:2 256x140 with B-frames",
+        HIGH422_FIXTURE,
+        HIGH422_DIGESTS,
+        (256, 140),
+        CodecProfile::H264High422,
+        HardwarePreference::Prefer,
+    );
+    // No hardware backend outputs 4:2:2, so `Prefer` decodes in software
+    // and `Require` has nothing to use.
+    assert_eq!(
+        factory.capability(&vector.configuration),
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software
+        }
+    );
+    let mut require = vector.configuration.clone();
+    require.hardware = HardwarePreference::Require;
+    assert_eq!(
+        factory.capability(&require),
+        CodecSupport::HardwareUnavailable
+    );
+    assert_eq!(
+        factory.create(&require, &limits).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+    // Decoders opened for High or High 10 do not take a 4:2:2 stream.
+    for profile in [CodecProfile::H264High, CodecProfile::H264High10] {
+        let mut other = vector.configuration.clone();
+        other.profile = profile;
+        assert!(matches!(
+            factory.capability(&other),
+            CodecSupport::InvalidConfiguration { .. }
+        ));
+    }
+    // `Yuv422p10` needs a 10-bit stream.
+    let mut planar = vector.configuration.clone();
+    planar.output_format = PixelFormat::Yuv422p10;
+    assert!(matches!(
+        factory.capability(&planar),
+        CodecSupport::InvalidConfiguration { .. }
+    ));
+    let report = verify_video_decoder_conformance(&factory, &vector, limits).unwrap();
+    assert_eq!(report.frames_verified, 3 * 48);
 }

@@ -48,3 +48,19 @@ ffmpeg -f lavfi -i "testsrc2=size=176x144:rate=25,format=yuv420p" -frames:v 24 \
   -x264-params "tff=1:keyint=12:min-keyint=12:scenecut=0:bframes=2:direct=spatial:ref=3:qp=24" \
   -movflags +faststart interlaced_h264_high_176x144.mp4
 ```
+
+`bbb_h264_high422_256x140.mp4` is the same 48-frame cut encoded in the High
+4:2:2 profile (8-bit 4:2:2, CABAC, B-frames with B-pyramid), for the pure-Rust
+decoder's 4:2:2 path:
+
+```sh
+ffmpeg -ss 10 -i ../../../../examples/media/BigBuckBunny.mp4 -an -frames:v 48 \
+  -vf scale=256:140 -pix_fmt yuv422p -c:v libx264 -profile:v high422 \
+  -preset medium -crf 30 \
+  -x264-params "keyint=24:min-keyint=24:scenecut=0:bframes=3:b-pyramid=normal:ref=4" \
+  -movflags +faststart bbb_h264_high422_256x140.mp4
+```
+
+`bbb_h264_high422_256x140_rgba.sha256` lists the digest of each frame of
+FFmpeg's `-pix_fmt yuv422p` decode, converted to RGBA with the same BT.601
+conversion, each chroma sample covering its 2x1 pair of luma samples.

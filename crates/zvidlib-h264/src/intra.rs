@@ -248,7 +248,7 @@ pub(crate) fn predict8x8<T: Pixel>(
 
 /// Intra plane prediction (sections 8.3.3.4 and 8.3.4.4) of an `N`x`N` block
 /// from its top row, left column and top-left corner sample. `scale` weighs
-/// the gradients: 5 for 16x16 luma, 34 for 4:2:0 chroma.
+/// the gradients: 5 for 16x16 luma.
 #[inline(always)]
 fn plane_prediction<const N: usize, T: Pixel>(
     top: &[i32; N],
@@ -341,16 +341,20 @@ pub(crate) fn predict16x16<T: Pixel>(
     }
 }
 
-/// 4:2:0 chroma intra prediction of the 8x8 block at (x, y).
+/// Chroma intra prediction (8.3.4) of the 8-wide block at (x, y), `height`
+/// 8 (4:2:0) or 16 (4:2:2) rows high. `avail.left` covers the upper half of
+/// the left column and `avail.left_lower` the lower half.
 pub(crate) fn predict_chroma<T: Pixel>(
     plane: &mut [T],
     stride: usize,
     x: usize,
     y: usize,
+    height: usize,
     mode: u8,
     avail: Neighbors,
     depth: u32,
 ) {
+    let half = height / 2;
     let top: [i32; 8] = std::array::from_fn(|k| {
         if avail.top {
             plane[(y - 1) * stride + x + k].get()
@@ -358,34 +362,30 @@ pub(crate) fn predict_chroma<T: Pixel>(
             0
         }
     });
-    let left: [i32; 8] = std::array::from_fn(|k| {
-        if (k < 4 && avail.left) || (k >= 4 && avail.left_lower) {
-            plane[(y + k) * stride + x - 1].get()
-        } else {
-            0
+    let mut left = [0i32; 16];
+    for (k, value) in left.iter_mut().enumerate().take(height) {
+        if (k < half && avail.left) || (k >= half && avail.left_lower) {
+            *value = plane[(y + k) * stride + x - 1].get();
         }
-    });
-    let mut block = [[T::default(); 8]; 8];
+    }
+    let mut block = [[T::default(); 8]; 16];
     match mode {
         0 => {
-            for by in 0..2 {
+            for by in 0..height / 4 {
                 for bx in 0..2 {
                     let sum_top: i32 = top[bx * 4..bx * 4 + 4].iter().sum();
                     let sum_left: i32 = left[by * 4..by * 4 + 4].iter().sum();
                     let both = (sum_top + sum_left + 4) >> 3;
                     let only_top = (sum_top + 2) >> 2;
                     let only_left = (sum_left + 2) >> 2;
-                    let left_avail = if by == 0 {
+                    let left_avail = if by * 4 < half {
                         avail.left
                     } else {
                         avail.left_lower
                     };
-                    let avail = Neighbors {
-                        left: left_avail,
-                        ..avail
-                    };
                     let dc = match (bx, by) {
-                        (0, 0) | (1, 1) => match (avail.top, avail.left) {
+                        // (xO, yO) equal to (0, 0), or both positive.
+                        (0, 0) | (1, 1..) => match (avail.top, left_avail) {
                             (true, true) => both,
                             (false, true) => only_left,
                             (true, false) => only_top,
@@ -394,14 +394,14 @@ pub(crate) fn predict_chroma<T: Pixel>(
                         (1, 0) => {
                             if avail.top {
                                 only_top
-                            } else if avail.left {
+                            } else if left_avail {
                                 only_left
                             } else {
                                 mid(depth)
                             }
                         }
                         _ => {
-                            if avail.left {
+                            if left_avail {
                                 only_left
                             } else if avail.top {
                                 only_top
@@ -417,23 +417,44 @@ pub(crate) fn predict_chroma<T: Pixel>(
             }
         }
         1 => {
-            for (k, row) in block.iter_mut().enumerate() {
+            for (k, row) in block.iter_mut().enumerate().take(height) {
                 row.fill(T::from_clipped(left[k]));
             }
         }
         2 => {
-            for row in &mut block {
+            for row in block.iter_mut().take(height) {
                 for (k, value) in row.iter_mut().enumerate() {
                     *value = T::from_clipped(top[k]);
                 }
             }
         }
         _ => {
+            // Plane prediction: xCF is 0, and yCF is 4 for 4:2:2.
             let corner = plane[(y - 1) * stride + x - 1].get();
-            plane_prediction(&top, &left, corner, 34, &mut block, depth);
+            let edge = |samples: &[i32], k: isize| if k < 0 { corner } else { samples[k as usize] };
+            let gradient = |samples: &[i32], half: isize| {
+                (0..half)
+                    .map(|k| {
+                        (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k))
+                    })
+                    .sum::<i32>()
+            };
+            let a = 16 * (left[height - 1] + top[7]);
+            let b = (34 * gradient(&top, 4) + 32) >> 6;
+            let scale_c = if height == 8 { 34 } else { 5 };
+            let c = (scale_c * gradient(&left, half as isize) + 32) >> 6;
+            let center = half as i32 - 1;
+            for (row, values) in block.iter_mut().enumerate().take(height) {
+                for (col, value) in values.iter_mut().enumerate() {
+                    *value = clip(
+                        (a + b * (col as i32 - 3) + c * (row as i32 - center) + 16) >> 5,
+                        depth,
+                    );
+                }
+            }
         }
     }
-    for (row, values) in block.iter().enumerate() {
+    for (row, values) in block.iter().enumerate().take(height) {
         let start = (y + row) * stride + x;
         plane[start..start + 8].copy_from_slice(values);
     }

@@ -21,12 +21,16 @@ pub struct DecodedPicture {
     pub height: u32,
     /// The sample bit depth of every plane, 8 to 10.
     pub bit_depth: u32,
-    /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)` x
-    /// `height.div_ceil(2)`. 8-bit samples take one byte each; deeper
-    /// samples take two, little-endian (FFmpeg's `yuv420p10le` layout). A
-    /// monochrome (4:0:0) picture has neutral (mid-gray) chroma, so it
+    /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)`
+    /// wide and `height.div_ceil(2)` (4:2:0) or `height` (4:2:2) high. 8-bit
+    /// samples take one byte each; deeper samples take two, little-endian
+    /// (FFmpeg's `yuv420p10le` and `yuv422p10le` layouts). A monochrome
+    /// (4:0:0) picture has 4:2:0 planes with neutral (mid-gray) chroma, so it
     /// converts to gray.
     pub planes: [Vec<u8>; 3],
+    /// The planes' chroma format: 1 for 4:2:0 (and 4:0:0, stored as 4:2:0
+    /// gray), 2 for 4:2:2.
+    pub chroma_format_idc: u8,
     /// `PicOrderCnt` of the picture within its coded video sequence.
     pub poc: i32,
     /// Whether the VUI signals full-range samples.
@@ -366,7 +370,7 @@ impl H264Decoder {
                 self.next_id = self.next_id.wrapping_add(1) & 0x1FFF_FFFF;
                 (
                     id,
-                    Frame::new(width, height, [sps.bit_depth; 2]),
+                    Frame::new(width, height, [sps.bit_depth; 2], sps.chroma_format_idc),
                     vec![MbMotion::default(); mb_count],
                     false,
                 )
@@ -652,7 +656,7 @@ impl H264Decoder {
             qp: 0,
             prev_qp_delta_nonzero: false,
             coeffs: Coeffs::new(),
-            pcm: [0; 384],
+            pcm: [0; 512],
         };
         decoder.decode(rbsp)
     }
@@ -1276,16 +1280,18 @@ fn crop(frame: &Frame, poc: i32, sps: Option<&Sps>) -> DecodedPicture {
             }
         }
     };
-    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let shift = frame.chroma_shift_y;
+    let (cw, ch) = (width.div_ceil(2), (height + shift) >> shift);
     DecodedPicture {
         width: width as u32,
         height: height as u32,
         bit_depth: frame.depth[0],
         planes: [
             plane(0, left, top, width, height),
-            plane(1, left / 2, top / 2, cw, ch),
-            plane(2, left / 2, top / 2, cw, ch),
+            plane(1, left / 2, top >> shift, cw, ch),
+            plane(2, left / 2, top >> shift, cw, ch),
         ],
+        chroma_format_idc: if shift == 0 { 2 } else { 1 },
         poc,
         full_range: color.full_range,
         matrix_coefficients: color.matrix_coefficients,
