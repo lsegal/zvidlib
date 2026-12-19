@@ -1,0 +1,119 @@
+//! The ISO/IEC 14496-12 §12.1.5 `colr` box of a video sample entry, in its
+//! `nclx` form: the ITU-T H.273 color primaries, transfer characteristics,
+//! matrix coefficients and full-range flag.
+//!
+//! [`crate::mp4::Mp4Muxer`] writes one for an HEVC track whose `hvcC` SPS
+//! signals a color description in its VUI, so a player that reads color from
+//! the container rather than the bitstream sees the same values, and
+//! [`crate::Mp4Demuxer`] reads one back into [`crate::Track`].
+
+use zvidlib_core::{ColorDescription, ColorRange};
+use zvidlib_hevc_syntax::{SeqParameterSet, parse_hvcc};
+
+/// The color an HEVC `hvcC` box's SPS signals in its §E.2.1 VUI, or `None`
+/// when the record has no SPS, the SPS does not parse, or its VUI carries no
+/// color description.
+pub(crate) fn hevc_signaled_color(hvcc_box: &[u8]) -> Option<(ColorDescription, ColorRange)> {
+    let record = parse_hvcc(hvcc_box.get(8..)?).ok()?;
+    let sps = record
+        .nal_units
+        .iter()
+        .find(|unit| unit.header.nal_unit_type == 33)?;
+    let sps = SeqParameterSet::parse(&sps.rbsp).ok()?;
+    let signal = sps.vui_parameters?.video_signal_type?;
+    let color = signal.color_description?;
+    Some((
+        ColorDescription {
+            color_primaries: color.color_primaries,
+            transfer_characteristics: color.transfer_characteristics,
+            matrix_coefficients: color.matrix_coeffs,
+        },
+        if signal.video_full_range_flag {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        },
+    ))
+}
+
+/// A complete `colr` box of type `nclx`.
+pub(crate) fn nclx_box(color: ColorDescription, range: ColorRange) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    out.extend_from_slice(&19_u32.to_be_bytes());
+    out.extend_from_slice(b"colr");
+    out.extend_from_slice(b"nclx");
+    out.extend_from_slice(&u16::from(color.color_primaries).to_be_bytes());
+    out.extend_from_slice(&u16::from(color.transfer_characteristics).to_be_bytes());
+    out.extend_from_slice(&u16::from(color.matrix_coefficients).to_be_bytes());
+    out.push(if range == ColorRange::Full { 0x80 } else { 0 });
+    out
+}
+
+/// Reads a `colr` box's payload. An `nclx` box gives the description and
+/// its range; QuickTime's `nclc`, which has no range flag, gives the
+/// description alone. Code points above 255, which ITU-T H.273 leaves
+/// reserved, and the ICC profile forms (`rICC`, `prof`) give `None`.
+pub(crate) fn parse_colr(payload: &[u8]) -> Option<(ColorDescription, Option<ColorRange>)> {
+    let (kind, rest) = payload.split_first_chunk::<4>()?;
+    let range = match kind {
+        b"nclx" => {
+            let flags = *rest.get(6)?;
+            Some(if flags & 0x80 != 0 {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            })
+        }
+        b"nclc" => None,
+        _ => return None,
+    };
+    let code =
+        |at: usize| u8::try_from(u16::from_be_bytes([*rest.get(at)?, *rest.get(at + 1)?])).ok();
+    Some((
+        ColorDescription {
+            color_primaries: code(0)?,
+            transfer_characteristics: code(2)?,
+            matrix_coefficients: code(4)?,
+        },
+        range,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_nclx_box_reads_back_as_written() {
+        for (color, range) in [
+            (ColorDescription::HDR10, ColorRange::Limited),
+            (ColorDescription::HLG, ColorRange::Full),
+        ] {
+            let colr = nclx_box(color, range);
+            assert_eq!(&colr[4..8], b"colr");
+            assert_eq!(
+                u32::from_be_bytes(colr[..4].try_into().unwrap()) as usize,
+                colr.len()
+            );
+            assert_eq!(parse_colr(&colr[8..]), Some((color, Some(range))));
+        }
+    }
+
+    #[test]
+    fn nclc_has_no_range_and_other_forms_are_ignored() {
+        let mut nclc = b"nclc".to_vec();
+        nclc.extend_from_slice(&[0, 9, 0, 16, 0, 9]);
+        assert_eq!(parse_colr(&nclc), Some((ColorDescription::HDR10, None)));
+        assert_eq!(parse_colr(b"rICCxxxx"), None);
+        assert_eq!(parse_colr(b"nclx\0\x09\0\x10"), None);
+        let mut reserved = b"nclx".to_vec();
+        reserved.extend_from_slice(&[1, 0, 0, 16, 0, 9, 0]);
+        assert_eq!(parse_colr(&reserved), None);
+    }
+
+    #[test]
+    fn an_hvcc_without_a_vui_signals_no_color() {
+        assert_eq!(hevc_signaled_color(&[]), None);
+        assert_eq!(hevc_signaled_color(b"\0\0\0\x08hvcC"), None);
+    }
+}

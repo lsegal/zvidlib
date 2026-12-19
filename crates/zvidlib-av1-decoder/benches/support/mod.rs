@@ -76,6 +76,7 @@ pub fn synthetic_av1_stream() -> &'static SyntheticAv1Stream {
                     timescale: 30,
                     frame_duration: 1,
                     configuration: Vec::new(),
+                    color_description: None,
                 },
                 &limits,
             )

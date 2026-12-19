@@ -146,6 +146,7 @@ fn configuration(
         timescale: 30,
         frame_duration: 1,
         configuration: vec![base_q_idx, high, low],
+        color_description: None,
     }
 }
 

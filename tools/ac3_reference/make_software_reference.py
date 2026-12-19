@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Writes the pure-Rust AC-3 decoder's FFmpeg reference windows.
+"""Writes the pure-Rust AC-3 and E-AC-3 decoders' FFmpeg reference windows.
 
 `tools/ac3_reference/make_reference.py` writes the reference the
 AudioToolbox backend's test uses, from FFmpeg's ordinary decode; this one
-writes the crate's and `tests/software_ac3_decoder.rs`'s.
+writes the crate's, `tests/software_ac3_decoder.rs`'s and
+`tests/software_eac3_decoder.rs`'s.
 
-For each AC-3 fixture, in the order its test lists them, FFmpeg decodes the
+For each AC-3 and E-AC-3 fixture, in the order its test lists them, FFmpeg decodes the
 whole stream, and three 512-frame windows of the decode are written as
 interleaved little-endian f32: the first window, one starting at half the
 length plus 333 frames, and the last full window.
@@ -20,11 +21,14 @@ dependency. Decode each fixture with FFmpeg into a scratch directory, then run
 this from the repository root with that directory:
 
     mkdir -p /tmp/ac3_reference
-    for fixture in crates/zvidlib-ac3-decoder/tests/fixtures/*.ac3; do
+    for fixture in crates/zvidlib-ac3-decoder/tests/fixtures/*.ac3 \\
+        crates/zvidlib-ac3-decoder/tests/fixtures/*.eac3; do
       ffmpeg -v error -cons_noisegen 1 -i "$fixture" -f f32le \\
         "/tmp/ac3_reference/$(basename "${fixture%.*}").f32"
     done
-    for fixture in crates/zvidlib-container/tests/fixtures/dolby/ac3_*; do
+    for fixture in crates/zvidlib-container/tests/fixtures/dolby/ac3_* \\
+        crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.m* \\
+        crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.m*; do
       name=$(basename "${fixture%.*}")_${fixture##*.}
       ffmpeg -v error -cons_noisegen 1 -i "$fixture" -f f32le \\
         "/tmp/ac3_reference/$name.f32"
@@ -33,8 +37,30 @@ this from the repository root with that directory:
 
 FFmpeg trims the MP4 and Matroska fixtures from #806 as their containers
 say, which is the presentation timeline zvidlib's `AudioSampleReader`
-returns. The raw `.ac3` fixtures are not trimmed. The raw fixtures
-themselves are FFmpeg's AC-3 encoder's output:
+returns. The raw `.ac3` and `.eac3` fixtures are not trimmed.
+
+The E-AC-3 fixtures and their windows are from #883. FFmpeg's E-AC-3
+encoder wrote two, `-fflags +bitexact -flags:a +bitexact` added to its
+commands below; the rest come from the crate's test-only stream writer,
+`src/eac3_writer.rs`, as `tests/fixtures/README.md` describes. The
+seeded dither reads a whole packet, and FFmpeg's parser makes each raw
+E-AC-3 independent frame and the dependent frames after it one packet, so
+the crate's test decodes the raw fixtures in packets of the same frames.
+
+    D=crates/zvidlib-ac3-decoder/tests/fixtures
+    ffmpeg -f lavfi -i "anoisesrc=d=0.3:c=pink:r=48000:a=0.3:seed=7" \\
+      -f lavfi -i "sine=frequency=440:duration=0.3:sample_rate=48000" \\
+      -filter_complex "[0][1]amerge=inputs=2" \\
+      -c:a eac3 -b:a 192k $D/eac3_stereo_48k.eac3
+    ffmpeg -f lavfi -i "anoisesrc=d=0.3:c=pink:r=48000:a=0.3:seed=11" \\
+      -af "pan=5.1(side)|FL=c0|FR=0.5*c0|FC=0.3*c0|LFE=0.8*c0|SL=0.2*c0|SR=-0.4*c0" \\
+      -c:a eac3 -b:a 384k $D/eac3_5_1_48k.eac3
+    for ext in mp4 mkv; do
+      ffmpeg -i $D/eac3_7_1_48k.eac3 -c copy -map_metadata -1 \\
+        -fflags +bitexact -flags:a +bitexact $D/eac3_7_1_48k.$ext
+    done
+
+The raw AC-3 fixtures themselves are FFmpeg's AC-3 encoder's output:
 
     D=crates/zvidlib-ac3-decoder/tests/fixtures
     ffmpeg -f lavfi -i "sine=frequency=1000:duration=0.2:sample_rate=32000" \\
@@ -98,6 +124,28 @@ GROUPS = [
         ],
     ),
     (
+        "crates/zvidlib-ac3-decoder/tests/fixtures/eac3_reference.bin",
+        [
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_stereo_48k.eac3", 2),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_5_1_48k.eac3", 6),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_aht_stereo_48k.eac3", 2),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_spx_5_1_48k.eac3", 6),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.eac3", 8),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_mono_1blk_44k.eac3", 1),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_2_1_lfe_3blk_32k.eac3", 4),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_dual_mono_2blk_48k.eac3", 2),
+        ],
+    ),
+    (
+        "tests/fixtures/codec/eac3_software_reference.bin",
+        [
+            ("crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mp4", 6),
+            ("crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mkv", 6),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.mp4", 8),
+            ("crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.mkv", 8),
+        ],
+    ),
+    (
         "tests/fixtures/codec/ac3_software_reference.bin",
         [
             ("crates/zvidlib-container/tests/fixtures/dolby/ac3_stereo_48k.mp4", 2),
@@ -117,7 +165,8 @@ def main():
         out = bytearray()
         for path, channels in fixtures:
             stem, extension = os.path.splitext(os.path.basename(path))
-            name = stem if extension == ".ac3" else f"{stem}_{extension[1:]}"
+            raw = extension in (".ac3", ".eac3")
+            name = stem if raw else f"{stem}_{extension[1:]}"
             pcm = open(os.path.join(sys.argv[1], name + ".f32"), "rb").read()
             samples = struct.unpack(f"<{len(pcm) // 4}f", pcm)
             length = len(samples) // channels

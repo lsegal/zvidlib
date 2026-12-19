@@ -544,9 +544,25 @@ fn plane_layouts(frame: &VideoFrame) -> Result<Vec<(usize, usize)>> {
                 (chroma_width, chroma_height),
             ])
         }
-        PixelFormat::Yuv420p10 => width.checked_mul(2).map(|luma_row| {
-            let chroma_row = width.div_ceil(2) * 2;
-            let chroma_height = height.div_ceil(2);
+        format @ (PixelFormat::Yuv420p10
+        | PixelFormat::Yuv422p10
+        | PixelFormat::Yuv444p10
+        | PixelFormat::Yuv420p12
+        | PixelFormat::Yuv422p12
+        | PixelFormat::Yuv444p12) => width.checked_mul(2).map(|luma_row| {
+            let (_, subsampling_x, subsampling_y) = format
+                .high_bit_depth_yuv()
+                .expect("a 16-bit planar YUV format");
+            let chroma_row = if subsampling_x {
+                width.div_ceil(2) * 2
+            } else {
+                luma_row
+            };
+            let chroma_height = if subsampling_y {
+                height.div_ceil(2)
+            } else {
+                height
+            };
             vec![
                 (luma_row, height),
                 (chroma_row, chroma_height),
@@ -575,6 +591,11 @@ fn pixel_format_tag(format: PixelFormat) -> u8 {
         PixelFormat::Gray8 => 3,
         PixelFormat::Yuv420p8 => 4,
         PixelFormat::Yuv420p10 => 5,
+        PixelFormat::Yuv422p10 => 6,
+        PixelFormat::Yuv444p10 => 7,
+        PixelFormat::Yuv420p12 => 8,
+        PixelFormat::Yuv422p12 => 9,
+        PixelFormat::Yuv444p12 => 10,
         _ => u8::MAX,
     }
 }
@@ -881,6 +902,7 @@ mod tests {
                 timescale: 1,
                 frame_duration: 1,
                 configuration: Vec::new(),
+                color_description: None,
             },
             decoder_configuration: decoder,
             frames: vec![frame(1), frame(3)],

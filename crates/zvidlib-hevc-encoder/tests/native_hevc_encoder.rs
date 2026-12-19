@@ -71,6 +71,7 @@ fn configuration(
         timescale: 30,
         frame_duration: 1,
         configuration: rate,
+        color_description: None,
     }
 }
 

@@ -427,6 +427,7 @@ fn hardware_vp9_encoder_output_muxes_and_decodes_through_the_native_decoder() {
         timescale: 30,
         frame_duration: 1,
         configuration: vec![60, 0, 5],
+        color_description: None,
     };
     let required = encoder_configuration(HardwarePreference::Require);
     let hardware = CodecSupport::Supported {

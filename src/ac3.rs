@@ -4,12 +4,19 @@
 //!
 //! [`NativeAc3Decoder`] decodes through the operating system's decoder where
 //! it has one: AudioToolbox on macOS and Media Foundation's Dolby decoder on
-//! Windows. AC-3 decodes on every other target, and wherever the platform's
-//! decoder refuses a stream (a Windows edition without a decoding Dolby MFT,
-//! say), through [`SoftwareAc3Decoder`], zvidlib's own pure-Rust A/52
-//! decoder. E-AC-3 has no software decoder, so without a platform decoder
-//! creating an E-AC-3 decoder reports
-//! [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
+//! Windows. On every other target, and wherever the platform's decoder
+//! refuses a stream (a Windows edition without a decoding Dolby MFT, say),
+//! AC-3 decodes through [`SoftwareAc3Decoder`] and E-AC-3 through
+//! [`SoftwareEac3Decoder`], zvidlib's own pure-Rust A/52 and Annex E
+//! decoders. The browser build uses them where WebCodecs has no `ac-3` or
+//! `ec-3`.
+//!
+//! E-AC-3's reduced sample rates (24, 22.05 and 16 kHz, `fscod` 3) are out
+//! of scope: ETSI TS 102 366 now reserves that code, FFmpeg's decoder
+//! refuses it, and no reference exists to check a decoder against, so such
+//! tracks report [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
+//! Transient pre-noise processing, an optional post-process whose windows
+//! the standard leaves to the decoder, is not applied, as FFmpeg does not.
 //!
 //! Decoded PCM is interleaved in WAVE channel order, as FFmpeg's decoder
 //! gives it: front left, right and center, LFE, then the surround channels.
@@ -36,4 +43,4 @@ mod windows_mf;
 pub use native::NativeAc3Decoder;
 #[cfg(feature = "ac3-decoder")]
 #[doc(inline)]
-pub use zvidlib_ac3_decoder::SoftwareAc3Decoder;
+pub use zvidlib_ac3_decoder::{SoftwareAc3Decoder, SoftwareEac3Decoder};

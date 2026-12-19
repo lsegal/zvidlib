@@ -350,6 +350,7 @@ fn encoder_configuration(
         timescale: TIMESCALE,
         frame_duration: FRAME_DURATION,
         configuration,
+        color_description: None,
     }
 }
 
@@ -1135,5 +1136,78 @@ fn hardware_hevc_main10_accepts_rgba_and_bottom_up_10_bit_input() {
             psnr >= 40.0,
             "bottom-up frame {index} decoded at {psnr:.2} dB"
         );
+    }
+}
+
+/// HDR10 is Main 10 with a color description: a hardware Main 10 stream from 10-bit input
+/// declares profile 2 and 10-bit depth beside the described BT.2020 primaries, PQ transfer and
+/// BT.2020 matrix in its SPS VUI, and its samples come back at full precision. On a host whose
+/// hardware cannot signal the description (Media Foundation), `Require` is refused instead.
+#[test]
+fn hardware_hevc_main10_signals_an_hdr10_color_description() {
+    let size = (320, 240);
+    let frame_count = 4_u32;
+    let configuration = VideoEncoderConfig {
+        color_description: Some(zvidlib_core::ColorDescription::HDR10),
+        ..main10_configuration(
+            size,
+            PixelFormat::Yuv420p10,
+            HardwarePreference::Require,
+            bitrate(8_000_000, None),
+        )
+    };
+    if !hardware_encoder_available(&configuration) {
+        return;
+    }
+    let limits = Limits::default();
+    let frames: Vec<VideoFrame> = (0..frame_count)
+        .map(|index| yuv420p10_frame(size, index))
+        .collect();
+    let mut encoder = native_hevc_video_encoder_factory()
+        .create(&configuration, &limits)
+        .unwrap();
+    assert_eq!(encoder.implementation(), CodecImplementation::Hardware);
+    let hvcc = encoder.config().decoder_config.clone();
+    assert_main10_hvcc(&hvcc);
+    let record = zvidlib_hevc_encoder::engine::hvcc::parse_hvcc(&hvcc[8..]).unwrap();
+    let sps = record
+        .nal_units
+        .iter()
+        .find(|unit| unit.header.nal_unit_type == 33)
+        .unwrap();
+    let sps = zvidlib_hevc_encoder::engine::sps::SeqParameterSet::parse(&sps.rbsp).unwrap();
+    assert_eq!(sps.ptl.general_profile_idc, 2);
+    assert_eq!(sps.bit_depth_luma_minus8, 2);
+    let described = sps
+        .vui_parameters
+        .and_then(|vui| vui.video_signal_type)
+        .and_then(|signal| signal.color_description)
+        .expect("the SPS VUI describes the color");
+    assert_eq!(
+        (
+            described.color_primaries,
+            described.transfer_characteristics,
+            described.matrix_coeffs
+        ),
+        (9, 16, 9)
+    );
+    let samples = encode_all(encoder.as_mut(), &frames, Orientation::TopLeft);
+    assert_muxable_samples(&samples, u64::from(frame_count));
+    let mut reader = reader_over(
+        &samples,
+        configuration.coded_dimensions,
+        hvcc,
+        PixelFormat::Yuv420p10,
+    );
+    let cancellation = CancellationToken::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let decoded = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+        let psnr = plane10_psnr(
+            &frame.planes[0],
+            &decoded.planes[0].data,
+            decoded.planes[0].stride,
+            size.0 as usize,
+        );
+        assert!(psnr >= 40.0, "HDR10 frame {index} decoded at {psnr:.2} dB");
     }
 }

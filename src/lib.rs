@@ -158,7 +158,7 @@ pub use ac3::{
 };
 #[cfg(feature = "ac3-decoder")]
 #[doc(no_inline)]
-pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder};
+pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder, SoftwareEac3Decoder};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;
@@ -257,7 +257,8 @@ pub use flac::{
 };
 #[doc(no_inline)]
 pub use media::{
-    AudioBuffer, Codec, ColorRange, Container, PixelFormat, Plane, VideoDimensions, VideoFrame,
+    AudioBuffer, Codec, ColorDescription, ColorRange, Container, PixelFormat, Plane,
+    VideoDimensions, VideoFrame,
 };
 #[cfg(feature = "mp3-decoder")]
 #[doc(no_inline)]

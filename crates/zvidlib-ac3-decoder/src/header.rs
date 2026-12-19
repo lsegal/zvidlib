@@ -165,7 +165,7 @@ pub(crate) fn check_crc(frame: &[u8]) -> Result<()> {
 }
 
 /// CRC-16 with generator `x^16 + x^15 + x^2 + 1`, initial value zero.
-fn crc16(data: &[u8]) -> u16 {
+pub(crate) fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0_u16;
     for &byte in data {
         crc ^= u16::from(byte) << 8;

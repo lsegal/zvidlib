@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timescale: 30,
         frame_duration: 1,
         configuration: Vec::new(),
+        color_description: None,
     };
     let mut encoder = native_av1_video_encoder_factory().create(&configuration, &limits)?;
     let mut muxer = block_on(Mp4Muxer::new(
