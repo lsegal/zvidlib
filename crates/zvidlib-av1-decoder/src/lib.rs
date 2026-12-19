@@ -323,7 +323,7 @@ impl ParsedConfiguration {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "av1C describes a {bit_depth}-bit {} stream, which the AV1 {} profile does not allow",
+                    "av1C describes {bit_depth}-bit {} video, which the AV1 {} profile does not allow",
                     chroma_format_name(record.monochrome, subsampling),
                     profile_name(record.seq_profile)
                 ),
@@ -339,7 +339,7 @@ impl ParsedConfiguration {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     format!(
-                        "{:?} output requires a {:?} AV1 stream, but av1C describes a {bit_depth}-bit {} stream",
+                        "{:?} output requires a {:?} AV1 stream, but av1C describes {bit_depth}-bit {} video",
                         configuration.output_format,
                         configuration
                             .output_format
@@ -854,15 +854,15 @@ mod tests {
         for (record, message) in [
             (
                 [0x81, 0x20, 0x0C, 0x00],
-                "8-bit 4:2:0 stream, which the AV1 High",
+                "8-bit 4:2:0 video, which the AV1 High",
             ),
             (
                 [0x81, 0x40, 0x00, 0x00],
-                "8-bit 4:4:4 stream, which the AV1 Professional",
+                "8-bit 4:4:4 video, which the AV1 Professional",
             ),
             (
                 [0x81, 0x40, 0x64, 0x00],
-                "12-bit 4:4:0 stream, which the AV1 Professional",
+                "12-bit 4:4:0 video, which the AV1 Professional",
             ),
         ] {
             let candidate = with(CodecProfile::Av1High, &record, PixelFormat::Rgba8);

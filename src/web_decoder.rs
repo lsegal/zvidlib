@@ -1802,6 +1802,11 @@ mod tests {
         // `seq_profile` is the top three bits of the record's second byte.
         assert_eq!(main_444_av1[av1c + 5] >> 5, 1);
         main_444_av1[av1c + 5] &= 0x1f;
+        // The record's sequence header OBU (8 bytes after the 4-byte record
+        // header) would contradict that, so it becomes a metadata OBU of the
+        // same length, which `configOBUs` may carry instead.
+        assert_eq!(&main_444_av1[av1c + 8..av1c + 10], [0x0a, 0x06]);
+        main_444_av1[av1c + 8..av1c + 16].copy_from_slice(&[0x2a, 0x06, 0x1f, 0, 0, 0, 0, 0]);
         let error = match WebVideoDecodeSession::open_with(
             &main_444_av1,
             0,
@@ -1815,7 +1820,8 @@ mod tests {
         };
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(
-            error.message().contains("software decoder cannot either"),
+            error.message().contains("software decoder cannot either")
+                && error.message().contains("AV1 Main profile does not allow"),
             "{}",
             error.message()
         );

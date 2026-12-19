@@ -28,8 +28,9 @@ streams; `tests/av1_conformance.rs` and the browser fallback test in
 
 `av1_high444_64x64.mp4` is a single 64x64 8-bit 4:4:4 AV1 High-profile
 frame. The browser fallback test in `src/web_decoder.rs` rewrites its `av1C`
-to claim the Main profile, which AV1 does not allow at 4:4:4, as its example of
-a track neither decoder can take. It was generated offline with
+to claim the Main profile, which AV1 does not allow at 4:4:4 (turning the
+record's sequence header OBU into a metadata OBU so the two do not disagree),
+as its example of a track neither decoder can take. It was generated offline with
 
 ```sh
 ffmpeg -f lavfi -i testsrc=size=64x64:rate=30 -frames:v 1 -pix_fmt yuv444p hi.y4m
