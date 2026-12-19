@@ -445,7 +445,9 @@ fn sum_tiles<const N: usize>(
 
 /// Defines a [`MetricKernel`] that sums the SATD `$tile` computes for one 8x8 tile, given
 /// pointers to its top-left samples, over every tile of a block. The callers' bounds checks
-/// (see [`dispatch_metric`]) cover every tile [`sum_tiles`] yields.
+/// (see [`dispatch_metric`]) cover every tile [`sum_tiles`] yields. Only the SIMD kernels use
+/// it, so a target with none of them (`wasm32`) leaves it out.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! satd_8x8_tiles_kernel {
     ($(#[$attr:meta])* $vis:vis fn $name:ident => $tile:ident) => {
         $(#[$attr])*

@@ -11,9 +11,9 @@
 //! build the MP4 track configuration once that first chunk arrives.
 //!
 //! Scope for this bridge: AV1 Main, H.264 (High, Main or Constrained
-//! Baseline, whichever the browser offers), HEVC Main, VP8 and VP9 profile 0
-//! output from
-//! RGBA8, BGRA8, and YUV 4:2:0 planar 8-bit input frames, and AAC-LC audio
+//! Baseline, whichever the browser offers), HEVC Main and Main 10, VP8 and VP9
+//! profile 0 output from RGBA8, BGRA8, and YUV 4:2:0 planar 8-bit input frames
+//! (and 10-bit ones for HEVC Main 10), and AAC-LC audio
 //! output from interleaved f32 PCM. Broader video codec and pixel-format
 //! coverage is tracked as follow-up work.
 
@@ -70,7 +70,10 @@ pub fn video_encode_capability(
                 Codec::H264,
                 CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
             )
-            | (Codec::Hevc, CodecProfile::HevcMain)
+            | (
+                Codec::Hevc,
+                CodecProfile::HevcMain | CodecProfile::HevcMain10
+            )
             | (Codec::Vp8, CodecProfile::Vp8)
             | (Codec::Vp9, CodecProfile::Vp9Profile0)
     );
@@ -95,10 +98,12 @@ pub fn video_encode_capability(
 }
 
 /// A lazily-driven `WebCodecs` encode session producing AV1 Main, H.264, HEVC
-/// Main, VP8 or VP9 profile 0 chunks from RGBA8, BGRA8 or YUV 4:2:0 frames.
+/// Main or Main 10, VP8 or VP9 profile 0 chunks from RGBA8, BGRA8 or YUV 4:2:0
+/// frames, 10-bit ones included for HEVC Main 10.
 pub struct WebVideoEncodeSession {
     encoder: JsVideoEncoder,
     codec: Codec,
+    profile: CodecProfile,
     /// The VP9 level the session's codec string names, for its `vpcC`.
     vp9_level: u8,
     width: u32,
@@ -116,9 +121,16 @@ pub struct WebVideoEncodeSession {
 impl WebVideoEncodeSession {
     /// Opens a session targeting `codec` (AV1 Main, H.264, HEVC Main, VP8 or
     /// VP9 profile 0) at `width`x`height` and `timescale / frame_duration` frames
-    /// a second, timestamps and durations given in microseconds.
+    /// a second, timestamps and durations given in microseconds. `profile`
+    /// matters only for HEVC, where [`CodecProfile::HevcMain10`] asks for an
+    /// `hvc1.2.4.*` Main 10 encoder; every other codec's profile is the one
+    /// its codec string names.
+    ///
+    /// A browser that cannot encode the configuration, including one with no
+    /// `VideoEncoder` at all, is reported as [`ErrorKind::Unsupported`].
     pub async fn open(
         codec: Codec,
+        profile: CodecProfile,
         width: u32,
         height: u32,
         timescale: u32,
@@ -152,6 +164,18 @@ impl WebVideoEncodeSession {
             // Main profile, tier L, level 3.1, no constraint flags. Only a
             // starting point for `configure()`: like AV1, the real profile
             // and level are read back from what the encoder actually emits.
+            // Main 10 at the level the picture size and rate need, which the
+            // browser has to support as asked: profile 2 is the point.
+            Codec::Hevc if profile == CodecProfile::HevcMain10 => {
+                let level = crate::hevc_web::pick_level(width, height, timescale, frame_duration)
+                    .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unsupported,
+                        "the frame size and rate exceed every HEVC level",
+                    )
+                })?;
+                vec![crate::hevc_web::main10_codec_string(level)]
+            }
             Codec::Hevc => vec!["hev1.1.6.L93.B0".to_owned()],
             Codec::Vp8 => vec!["vp8".to_owned()],
             Codec::Vp9 => vec![vp9_codec_string],
@@ -172,6 +196,15 @@ impl WebVideoEncodeSession {
         // unsupported codec (e.g. no HEVC software encoder) surfaces here as
         // a normal error rather than as a "closed codec" failure on the
         // first `encode()` call.
+        let has_constructor =
+            js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("VideoEncoder"))
+                .unwrap_or(false);
+        if !has_constructor {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "this browser has no WebCodecs VideoEncoder",
+            ));
+        }
         let mut supported_config = None;
         for codec_string in &candidates {
             let config = JsVideoEncoderConfig::new(codec_string, height, width);
@@ -251,6 +284,7 @@ impl WebVideoEncodeSession {
         Ok(Self {
             encoder,
             codec,
+            profile,
             vp9_level,
             width,
             height,
@@ -268,7 +302,8 @@ impl WebVideoEncodeSession {
     ///
     /// `frame` must match the session's configured width/height and carry a
     /// pixel format this bridge supports (RGBA8, BGRA8, or YUV 4:2:0 planar
-    /// 8-bit); see [`web_pixel_format`].
+    /// 8-bit, or 10-bit for an HEVC Main 10 session); see
+    /// [`web_pixel_format`].
     ///
     /// Blocks until exactly one output chunk is available, which keeps
     /// ordering trivial: `WebCodecs` never reorders a video encoder's output
@@ -292,7 +327,7 @@ impl WebVideoEncodeSession {
                 "video frame dimensions do not match the configured width/height",
             ));
         }
-        let format = web_pixel_format(frame.pixel_format)?;
+        let format = web_pixel_format(frame.pixel_format, self.profile)?;
         let (bytes, layout) = pack_planes_tightly(frame)?;
 
         let data = js_sys::Uint8Array::from(bytes.as_slice());
@@ -377,6 +412,16 @@ impl WebVideoEncodeSession {
                 // The encoder is only ever configured for the five above.
                 _ => None,
             };
+            if self.profile == CodecProfile::HevcMain10
+                && let Some(config) = &config
+                && !crate::hevc_web::hvcc_reports_main10(config)
+            {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the browser's HEVC encoder was asked for Main 10 but produced a stream \
+                     that is not 10-bit Main 10",
+                ));
+            }
             config.inspect(|_| {
                 self.emitted_config = true;
             })
@@ -414,12 +459,21 @@ impl Drop for WebVideoEncodeSession {
 ///
 /// Only formats `WebCodecs` accepts as a `VideoFrameBufferInit.format` and
 /// this bridge has been wired up for are supported; other formats are
-/// rejected rather than silently reinterpreted.
-fn web_pixel_format(pixel_format: PixelFormat) -> Result<VideoPixelFormat> {
+/// rejected rather than silently reinterpreted. 10-bit 4:2:0 frames go only
+/// to an HEVC Main 10 session (`I420P10`): the 8-bit profiles would have the
+/// browser quietly drop the two low bits.
+fn web_pixel_format(pixel_format: PixelFormat, profile: CodecProfile) -> Result<VideoPixelFormat> {
     match pixel_format {
         PixelFormat::Rgba8 => Ok(VideoPixelFormat::Rgba),
         PixelFormat::Bgra8 => Ok(VideoPixelFormat::Bgra),
         PixelFormat::Yuv420p8 => Ok(VideoPixelFormat::I420),
+        PixelFormat::Yuv420p10 if profile == CodecProfile::HevcMain10 => {
+            Ok(VideoPixelFormat::I420p10)
+        }
+        PixelFormat::Yuv420p10 => Err(Error::new(
+            ErrorKind::Unsupported,
+            "10-bit frames need a 10-bit profile; set CreateOptions.videoCodec to \"hevc-main10\"",
+        )),
         // `Rgb8`, `Gray8`, and any format a later zvidlib-core adds.
         _ => Err(Error::new(
             ErrorKind::Unsupported,
