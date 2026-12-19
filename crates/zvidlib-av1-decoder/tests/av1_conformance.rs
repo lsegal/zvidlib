@@ -344,11 +344,7 @@ fn native_av1_decoder_outputs_high_and_professional_samples_matching_libdav1d() 
             hardware: HardwarePreference::Prefer,
             configuration: track.decoder_config.clone(),
         };
-        assert!(
-            factory.capability(&configuration).is_supported(),
-            "{name} {:?}",
-            factory.capability(&configuration)
-        );
+        assert!(factory.capability(&configuration).is_supported(), "{name}");
         let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
         let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
         // Backwards, so every frame is reached by a seek.
