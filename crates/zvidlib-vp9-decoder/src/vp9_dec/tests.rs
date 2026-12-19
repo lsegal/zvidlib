@@ -265,6 +265,8 @@ fn shape_of(picture: &DecodedPicture) -> FrameShape {
         color_space: picture.color_space,
         full_range: picture.full_range,
         bit_depth: picture.bit_depth,
+        subsampling_x: picture.subsampling_x,
+        subsampling_y: picture.subsampling_y,
     }
 }
 
