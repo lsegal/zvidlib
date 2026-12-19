@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.998 - 2026-12-19
 - The pure-Rust H.264 decoder decodes High 4:2:2 and High 4:2:2 Intra streams (8- to 10-bit 4:2:2 camera footage such as XAVC and AVC-Intra), reported as `CodecProfile::H264High422`. They decode to `Rgba8`, or, for 10-bit streams, to the new `PixelFormat::Yuv422p10` with the samples unchanged; like High 10, they always decode in software (issue #900).
 
 ## 0.5.997 - 2026-12-19
@@ -14,6 +16,8 @@ All notable changes to zvidlib will be documented in this file.
 - The pure-Rust AV1 decoder decodes High-profile (8- and 10-bit 4:4:4) and Professional-profile (8- and 10-bit 4:2:2, and 12-bit 4:2:0, 4:2:2, 4:4:4 and monochrome) streams, such as AV1 screen captures, frame for frame equal to libdav1d. High-bit-depth streams can be decoded to the new `Yuv422p10`, `Yuv444p10`, `Yuv420p12`, `Yuv422p12` and `Yuv444p12` pixel formats as well as `Rgba8` (issue #885).
 - The pure-Rust H.264 decoder decodes High 10 and High 10 Intra streams (9- and 10-bit 4:2:0), reported as `CodecProfile::H264High10`. They decode to `Rgba8` from their full-precision samples, or, for 10-bit streams, to `Yuv420p10` with the samples unchanged; the hardware backends stay 8-bit, so High 10 always decodes in software (issue #899).
 - The pure-Rust H.264 decoder no longer fails, or outputs pictures out of order, on streams whose decoded picture buffer is full of reference frames when a non-reference picture arrives, such as x264 streams with a single B-frame between P-frames.
+- The pure-Rust H.264 decoder decodes High 4:2:2 and High 4:2:2 Intra streams (8- to 10-bit 4:2:2 camera footage such as XAVC and AVC-Intra), reported as `CodecProfile::H264High422`. They decode to `Rgba8`, or, for 10-bit streams, to the new `PixelFormat::Yuv422p10` with the samples unchanged; like High 10, they always decode in software (issue #900).
+- H.264 High 10 and High 4:2:2 streams (8- and 10-bit 4:2:0 and 4:2:2) now decode in hardware where the platform supports them: on VideoToolbox where the Mac decodes the format in hardware (an Apple M1 does), on NVDEC where the GPU's decode caps report it, and in the browser through WebCodecs where `isConfigSupported` accepts the track's `avc1.6E…` or `avc1.7A…` codec string. Media Foundation, whose H.264 decoder is 8-bit 4:2:0 only, and every other unsupported combination fall back to the pure-Rust decoder, and a hardware-decoded frame is identical to the pure-Rust decoder's (issue #902).
 
 ## 0.5.995 - 2026-12-19
 - E-AC-3 (Dolby Digital Plus) audio now decodes on Linux, other native targets, Windows editions without a Dolby decoder (Windows Server, N editions) and in browsers whose WebCodecs lacks `ec-3`, through a new pure-Rust decoder, `SoftwareEac3Decoder`, covering spectral extension, enhanced coupling, the adaptive hybrid transform and up to 7.1 from dependent substreams; it no longer reports `Unsupported` there (issue #883).
