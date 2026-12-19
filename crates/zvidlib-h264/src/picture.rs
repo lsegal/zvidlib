@@ -3,6 +3,73 @@
 
 use std::sync::Arc;
 
+/// The storage of one decoded sample: `u8` for 8-bit pictures, `u16` for
+/// deeper ones, so 8-bit decoding keeps its compact planes while every
+/// kernel serves both.
+pub(crate) trait Pixel: Copy + Default + 'static {
+    fn get(self) -> i32;
+    /// `value`, which the caller has clipped to the bit depth.
+    fn from_clipped(value: i32) -> Self;
+    /// `Clip1`: `value` clipped to `depth` bits. 8-bit storage only ever
+    /// holds 8-bit samples, so it clips to a constant.
+    fn clip(value: i32, depth: u32) -> Self;
+}
+
+impl Pixel for u8 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        i32::from(self)
+    }
+
+    #[inline(always)]
+    fn from_clipped(value: i32) -> Self {
+        value as u8
+    }
+
+    #[inline(always)]
+    fn clip(value: i32, _depth: u32) -> Self {
+        value.clamp(0, 255) as u8
+    }
+}
+
+impl Pixel for u16 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        i32::from(self)
+    }
+
+    #[inline(always)]
+    fn from_clipped(value: i32) -> Self {
+        value as u16
+    }
+
+    #[inline(always)]
+    fn clip(value: i32, depth: u32) -> Self {
+        value.clamp(0, (1 << depth) - 1) as u16
+    }
+}
+
+/// A frame's Y, Cb and Cr sample planes at its storage width.
+#[derive(Clone, Debug)]
+pub(crate) enum Planes {
+    /// 8-bit samples.
+    Narrow([Vec<u8>; 3]),
+    /// 9- and 10-bit samples.
+    Wide([Vec<u16>; 3]),
+}
+
+/// Evaluates `$body` with `$planes` bound to the sample planes of
+/// `$frame_planes` (a [`Planes`] place), whichever their storage.
+macro_rules! with_planes {
+    ($frame_planes:expr, $planes:ident => $body:expr) => {
+        match $frame_planes {
+            $crate::picture::Planes::Narrow($planes) => $body,
+            $crate::picture::Planes::Wide($planes) => $body,
+        }
+    };
+}
+pub(crate) use with_planes;
+
 /// A decoded 4:2:0 frame, uncropped: `planes[0]` is `width` x `height` luma,
 /// `planes[1]` and `planes[2]` half that in each direction. A 4:0:0 picture
 /// leaves its chroma planes at their initial neutral 128.
@@ -10,21 +77,39 @@ use std::sync::Arc;
 pub(crate) struct Frame {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) planes: [Vec<u8>; 3],
+    /// `BitDepthY` and `BitDepthC`.
+    pub(crate) depth: [u32; 2],
+    pub(crate) planes: Planes,
 }
 
 impl Frame {
-    pub(crate) fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn new(width: usize, height: usize, depth: [u32; 2]) -> Self {
         let chroma = (width / 2) * (height / 2);
+        let gray = 1 << (depth[1] - 1);
+        let planes = if depth == [8; 2] {
+            Planes::Narrow([
+                vec![0; width * height],
+                vec![gray as u8; chroma],
+                vec![gray as u8; chroma],
+            ])
+        } else {
+            Planes::Wide([
+                vec![0; width * height],
+                vec![gray; chroma],
+                vec![gray; chroma],
+            ])
+        };
         Self {
             width,
             height,
-            planes: [
-                vec![0; width * height],
-                vec![128; chroma],
-                vec![128; chroma],
-            ],
+            depth,
+            planes,
         }
+    }
+
+    /// The bit depth of `plane`.
+    pub(crate) fn depth(&self, plane: usize) -> u32 {
+        self.depth[usize::from(plane != 0)]
     }
 
     pub(crate) fn stride(&self, plane: usize) -> usize {
@@ -97,7 +182,9 @@ pub(crate) struct MbInfo {
     pub(crate) transform8x8: bool,
     /// `coded_block_pattern`: luma in bits 0-3, chroma in bits 4-5.
     pub(crate) cbp: u8,
-    pub(crate) qp: u8,
+    /// `QPY`, which is negative below 0 at high bit depths, and 0 for
+    /// I_PCM macroblocks.
+    pub(crate) qp: i8,
     pub(crate) chroma_pred_mode: u8,
     /// Intra 4x4/8x8 prediction modes per 4x4 block, in raster order.
     pub(crate) intra_modes: [u8; 16],

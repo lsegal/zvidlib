@@ -276,3 +276,87 @@ fn native_av1_decoder_outputs_10_bit_samples_matching_libdav1d() {
         }
     }
 }
+
+/// Issue #885: 10- and 12-bit High-profile (4:4:4) and Professional-profile
+/// (4:2:2, 12-bit) tracks decode through the factory and `ExactFrameReader`
+/// to the 16-bit planar format of their bit depth and subsampling, matching
+/// libdav1d's raw output byte for byte.
+#[test]
+fn native_av1_decoder_outputs_high_and_professional_samples_matching_libdav1d() {
+    let fixtures: [(&str, &[u8], &str, CodecProfile, PixelFormat); 5] = [
+        (
+            "av1_high444_10_tools",
+            include_bytes!("fixtures/av1_high444_10_tools.mp4"),
+            include_str!("fixtures/av1_high444_10_tools_yuv444p10le.sha256"),
+            CodecProfile::Av1High,
+            PixelFormat::Yuv444p10,
+        ),
+        (
+            "av1_professional422_10_film_grain",
+            include_bytes!("fixtures/av1_professional422_10_film_grain.mp4"),
+            include_str!("fixtures/av1_professional422_10_film_grain_yuv422p10le.sha256"),
+            CodecProfile::Av1Professional,
+            PixelFormat::Yuv422p10,
+        ),
+        (
+            "av1_professional420_12_tools",
+            include_bytes!("fixtures/av1_professional420_12_tools.mp4"),
+            include_str!("fixtures/av1_professional420_12_tools_yuv420p12le.sha256"),
+            CodecProfile::Av1Professional,
+            PixelFormat::Yuv420p12,
+        ),
+        (
+            "av1_professional422_12",
+            include_bytes!("fixtures/av1_professional422_12.mp4"),
+            include_str!("fixtures/av1_professional422_12_yuv422p12le.sha256"),
+            CodecProfile::Av1Professional,
+            PixelFormat::Yuv422p12,
+        ),
+        (
+            "av1_professional444_12_film_grain",
+            include_bytes!("fixtures/av1_professional444_12_film_grain.mp4"),
+            include_str!("fixtures/av1_professional444_12_film_grain_yuv444p12le.sha256"),
+            CodecProfile::Av1Professional,
+            PixelFormat::Yuv444p12,
+        ),
+    ];
+    let limits = Limits::default();
+    let factory = native_av1_video_decoder_factory();
+    let cancellation = CancellationToken::new();
+    for (name, mp4, digests, profile, output_format) in fixtures {
+        let expected = digests
+            .lines()
+            .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
+            .collect::<Vec<_>>();
+        let source = MemorySource::new(mp4.to_vec());
+        let movie = block_on(zvidlib_container::Mp4Demuxer::open(
+            &source,
+            Mp4DemuxerOptions::default(),
+        ))
+        .unwrap();
+        let track = movie.track(1).unwrap();
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Av1,
+            profile,
+            coded_dimensions: VideoDimensions::new(256, 144, &limits).unwrap(),
+            output_format,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Prefer,
+            configuration: track.decoder_config.clone(),
+        };
+        assert!(factory.capability(&configuration).is_supported(), "{name}");
+        let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+        let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
+        // Backwards, so every frame is reached by a seek.
+        for (index, digest) in expected.iter().enumerate().rev() {
+            let frame = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+            assert_eq!(frame.pixel_format, output_format, "{name}");
+            let mut bytes = Vec::new();
+            for plane in &frame.planes {
+                assert_eq!(plane.data.len() % plane.stride, 0, "{name}");
+                bytes.extend_from_slice(&plane.data);
+            }
+            assert_eq!(FrameDigest(sha256(&bytes)), *digest, "{name} frame {index}");
+        }
+    }
+}
