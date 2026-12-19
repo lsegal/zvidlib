@@ -6,7 +6,7 @@ use crate::cabac::{CabacDecoder, init_contexts, read_pcm_samples};
 use crate::cavlc;
 use crate::error::{Res, malformed};
 use crate::params::{Pps, Sps};
-use crate::picture::{Frame, MbInfo, MbKind, MbMotion, RefPic, Sample, Structure};
+use crate::picture::{Frame, MbInfo, MbKind, MbMotion, Pixel, RefPic, Structure, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{
     BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTRA_CBP, ZIGZAG4, ZIGZAG8,
@@ -262,7 +262,7 @@ pub(crate) struct SliceDecoder<'a> {
     pub(crate) qp: i32,
     pub(crate) prev_qp_delta_nonzero: bool,
     pub(crate) coeffs: Coeffs,
-    pub(crate) pcm: [Sample; 384],
+    pub(crate) pcm: [u16; 384],
 }
 
 /// A neighboring macroblock: `None` when not available.
@@ -932,20 +932,29 @@ impl<'a> SliceDecoder<'a> {
         // The QP prediction continues from the previous macroblock's QP:
         // I_PCM has no mb_qp_delta and its own QP'Y is 0 for deblocking.
         self.prev_qp_delta_nonzero = false;
-        let (offset, stride, x, y) = self.luma_view();
-        for row in 0..16 {
-            let start = offset + (y + row) * stride + x;
-            self.frame.planes[0][start..start + 16]
-                .copy_from_slice(&self.pcm[row * 16..row * 16 + 16]);
-        }
-        let (offset, cstride, x, y) = self.chroma_view();
-        for c in 0..2 {
-            for row in 0..8 {
-                let start = offset + (y + row) * cstride + x;
-                let src = 256 + c * 64 + row * 8;
-                self.frame.planes[1 + c][start..start + 8].copy_from_slice(&self.pcm[src..src + 8]);
+        let luma = self.luma_view();
+        let chroma = self.chroma_view();
+        let pcm = &self.pcm;
+        with_planes!(&mut self.frame.planes, planes => {
+            let (offset, stride, x, y) = luma;
+            for row in 0..16 {
+                let start = offset + (y + row) * stride + x;
+                let src = &pcm[row * 16..row * 16 + 16];
+                for (sample, &value) in planes[0][start..start + 16].iter_mut().zip(src) {
+                    *sample = Pixel::from_clipped(i32::from(value));
+                }
             }
-        }
+            let (offset, cstride, x, y) = chroma;
+            for c in 0..2 {
+                for row in 0..8 {
+                    let start = offset + (y + row) * cstride + x;
+                    let src = &pcm[256 + c * 64 + row * 8..][..8];
+                    for (sample, &value) in planes[1 + c][start..start + 8].iter_mut().zip(src) {
+                        *sample = Pixel::from_clipped(i32::from(value));
+                    }
+                }
+            }
+        });
         Ok(())
     }
 

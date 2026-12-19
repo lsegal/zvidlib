@@ -9,7 +9,7 @@ use crate::bitreader::unescape_rbsp;
 use crate::deblock::deblock;
 use crate::error::{H264Error, Res, malformed, unsupported};
 use crate::params::{Pps, Sps};
-use crate::picture::{Frame, MbInfo, MbMotion, RefPic, SliceParams, Structure};
+use crate::picture::{Frame, MbInfo, MbMotion, Planes, RefPic, SliceParams, Structure};
 use crate::slice::{Mmco, SliceHeader, SliceType};
 use crate::slice_data::{Coeffs, SliceDecoder, SliceTools};
 use crate::transform::{LevelScale4, LevelScale8, level_scale4, level_scale8};
@@ -1251,20 +1251,26 @@ fn crop(frame: &Frame, poc: i32, sps: Option<&Sps>) -> DecodedPicture {
         ),
         None => (0, 0, frame.width, frame.height, Default::default()),
     };
-    let wide = frame.depth != [8; 2];
     let plane = |index: usize, x: usize, y: usize, w: usize, h: usize| {
         let stride = frame.stride(index);
-        let mut out = Vec::with_capacity(w * h * if wide { 2 } else { 1 });
-        for row in 0..h {
-            let start = (y + row) * stride + x;
-            let samples = &frame.planes[index][start..start + w];
-            if wide {
-                out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
-            } else {
-                out.extend(samples.iter().map(|&sample| sample as u8));
+        let rows = (0..h).map(|row| (y + row) * stride + x);
+        match &frame.planes {
+            Planes::Narrow(planes) => {
+                let mut out = Vec::with_capacity(w * h);
+                for start in rows {
+                    out.extend_from_slice(&planes[index][start..start + w]);
+                }
+                out
+            }
+            Planes::Wide(planes) => {
+                let mut out = Vec::with_capacity(w * h * 2);
+                for start in rows {
+                    let samples = &planes[index][start..start + w];
+                    out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+                }
+                out
             }
         }
-        out
     };
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
     DecodedPicture {

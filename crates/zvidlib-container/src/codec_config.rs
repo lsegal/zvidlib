@@ -395,8 +395,8 @@ mod tests {
         assert_eq!(derived.codec_string, "avc1.6E001F");
         assert_eq!(derived.profile, CodecProfile::H264High10);
         // `1 011 011 011 0 0`: High 10's bit depth at 4:2:2 is refused.
-        let error = derive_codec_string(Codec::H264, &avcc(110, &[0xb6, 0xc8, 0x00, 0x50]))
-            .unwrap_err();
+        let error =
+            derive_codec_string(Codec::H264, &avcc(110, &[0xb6, 0xc8, 0x00, 0x50])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
 
         let error = derive_codec_string(Codec::H264, &boxed(b"avcC", &[1])).unwrap_err();

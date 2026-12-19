@@ -164,19 +164,13 @@ reference_test!(
     high10_cabac_with_b_pyramid_and_a_negative_luma_qp,
     "high10_cabac_low_qp"
 );
-reference_test!(
-    high10_cavlc_with_a_negative_luma_qp,
-    "high10_cavlc_low_qp"
-);
+reference_test!(high10_cavlc_with_a_negative_luma_qp, "high10_cavlc_low_qp");
 reference_test!(
     high10_cabac_with_scaling_matrices_slices_and_deblocking_offsets,
     "high10_cabac_cqm_slices"
 );
 reference_test!(high10_intra_cavlc, "high10_intra_cavlc");
-reference_test!(
-    high10_mbaff_cabac_with_spatial_direct,
-    "high10_mbaff_cabac"
-);
+reference_test!(high10_mbaff_cabac_with_spatial_direct, "high10_mbaff_cabac");
 reference_test!(
     high10_mbaff_cavlc_with_temporal_direct,
     "high10_mbaff_cavlc"
@@ -240,7 +234,6 @@ fn refusal(stream: &[u8]) -> String {
 fn chroma_formats_other_than_4_2_0_are_refused() {
     assert!(refusal(include_bytes!("fixtures/refuse_422.264")).contains("4:2:2"));
 }
-
 
 #[test]
 fn conformance_directory_matches_its_reference_decodes() {

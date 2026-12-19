@@ -50,9 +50,9 @@ pub use error::H264Error;
 
 use zvidlib_color::color_convert;
 use zvidlib_core::{
-    AvcConfigurationRecord, CancellationToken, Codec, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind,
-    FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
-    VideoDimensions, VideoFrame,
+    AvcConfigurationRecord, CancellationToken, Codec, ColorRange, DecodedVideoFrame,
+    EncodedVideoSample, Error, ErrorKind, FrameIndex, Limits, PixelFormat, Plane, Result,
+    VideoDecoder, VideoDecoderConfig, VideoDimensions, VideoFrame,
 };
 
 fn to_error(error: H264Error) -> Error {
@@ -175,7 +175,9 @@ impl SoftwareDecoder {
             })?;
             if self.output_wanted {
                 let frame = match self.output_format {
-                    PixelFormat::Yuv420p10 => picture_to_yuv420p10(&picture, self.color_range, &self.limits)?,
+                    PixelFormat::Yuv420p10 => {
+                        picture_to_yuv420p10(&picture, self.color_range, &self.limits)?
+                    }
                     _ => picture_to_rgba(&picture, &self.limits)?,
                 };
                 frames.push(DecodedVideoFrame {

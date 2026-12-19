@@ -4,7 +4,7 @@
 use crate::error::{Res, malformed};
 use crate::inter::{self, RefPlane, Weighting};
 use crate::intra::{self, Neighbors};
-use crate::picture::{MbKind, MbMotion, Structure};
+use crate::picture::{MbKind, MbMotion, Structure, with_planes};
 use crate::slice::SliceType;
 use crate::slice_data::{MbType, SliceDecoder};
 use crate::tables::{BLK_INDEX, BLK_XY, chroma_qp};
@@ -507,41 +507,20 @@ impl SliceDecoder<'_> {
                 Structure::Frame => (false, 0),
                 structure => (true, structure.parity()),
             };
-            let plane = |index: usize| {
+            // Where plane `index` of the reference is: offset, stride, width
+            // and height.
+            let geometry = |index: usize| {
                 let (width, height) = if index == 0 {
                     (frame.width, frame.height)
                 } else {
                     (frame.width / 2, frame.height / 2)
                 };
                 if field {
-                    RefPlane {
-                        samples: &frame.planes[index],
-                        offset: ref_parity * width,
-                        stride: width * 2,
-                        width,
-                        height: height / 2,
-                        depth: frame.depth(index),
-                    }
+                    (ref_parity * width, width * 2, width, height / 2)
                 } else {
-                    RefPlane {
-                        samples: &frame.planes[index],
-                        offset: 0,
-                        stride: width,
-                        width,
-                        height,
-                        depth: frame.depth(index),
-                    }
+                    (0, width, width, height)
                 }
             };
-            inter::luma(
-                plane(0),
-                px as isize,
-                py as isize,
-                mv,
-                w,
-                h,
-                &mut luma[list],
-            );
             // A field predicting from the field of the other parity shifts
             // its chroma vector by a quarter chroma line (Table 8-9).
             let chroma_mv = if field {
@@ -549,47 +528,69 @@ impl SliceDecoder<'_> {
             } else {
                 mv
             };
-            for c in 0..2 {
-                inter::chroma(
-                    plane(1 + c),
-                    (cx0 + x4 * 2) as isize,
-                    (cy0 + y4 * 2) as isize,
-                    chroma_mv,
-                    w / 2,
-                    h / 2,
-                    &mut chroma[list][c],
+            with_planes!(&frame.planes, planes => {
+                let plane = |index: usize| {
+                    let (offset, stride, width, height) = geometry(index);
+                    RefPlane {
+                        samples: &planes[index][..],
+                        offset,
+                        stride,
+                        width,
+                        height,
+                        depth: frame.depth(index),
+                    }
+                };
+                inter::luma(
+                    plane(0),
+                    px as isize,
+                    py as isize,
+                    mv,
+                    w,
+                    h,
+                    &mut luma[list],
                 );
-            }
+                for c in 0..2 {
+                    inter::chroma(
+                        plane(1 + c),
+                        (cx0 + x4 * 2) as isize,
+                        (cy0 + y4 * 2) as isize,
+                        chroma_mv,
+                        w / 2,
+                        h / 2,
+                        &mut chroma[list][c],
+                    );
+                }
+            });
         }
         if !used[0] && !used[1] {
             return Err(malformed("inter block predicts from neither list"));
         }
         let luma_weighting = self.weighting(ref_idx, 0);
-        inter::combine(
+        with_planes!(&mut self.frame.planes, planes => inter::combine(
             used[0].then_some(&luma[0][..]),
             used[1].then_some(&luma[1][..]),
             luma_weighting,
             w,
             h,
             16,
-            &mut self.frame.planes[0][offset + py * stride + px..],
+            &mut planes[0][offset + py * stride + px..],
             stride,
             self.frame.depth[0],
-        );
+        ));
         let (cpx, cpy) = (cx0 + x4 * 2, cy0 + y4 * 2);
         for c in 0..2 {
             let weighting = self.weighting(ref_idx, 1 + c);
-            inter::combine(
+            with_planes!(&mut self.frame.planes, planes => inter::combine(
                 used[0].then_some(&chroma[0][c][..]),
                 used[1].then_some(&chroma[1][c][..]),
                 weighting,
                 w / 2,
                 h / 2,
                 8,
-                &mut self.frame.planes[1 + c][coffset + cpy * cstride + cpx..],
+                &mut planes[1 + c][coffset + cpy * cstride + cpx..],
                 cstride,
                 self.frame.depth[1],
-            );
+            ));
         }
         Ok(())
     }
@@ -646,12 +647,12 @@ impl SliceDecoder<'_> {
                 if self.coeffs.luma8_nz & (1 << b8) != 0 {
                     scale8(&mut self.coeffs.luma8[b8], scale, qp);
                     let (x, y) = (x0 + (b8 % 2) * 8, y0 + (b8 / 2) * 8);
-                    idct8_add(
+                    with_planes!(&mut self.frame.planes, planes => idct8_add(
                         &self.coeffs.luma8[b8],
-                        &mut self.frame.planes[0][offset + y * stride + x..],
+                        &mut planes[0][offset + y * stride + x..],
                         stride,
                         depth,
-                    );
+                    ));
                 }
             }
         } else {
@@ -660,12 +661,12 @@ impl SliceDecoder<'_> {
                 if self.coeffs.luma_nz & (1 << blk) != 0 {
                     scale4(&mut self.coeffs.luma[blk], scale, qp, false);
                     let (x, y) = (x0 + (blk % 4) * 4, y0 + (blk / 4) * 4);
-                    idct4_add(
+                    with_planes!(&mut self.frame.planes, planes => idct4_add(
                         &self.coeffs.luma[blk],
-                        &mut self.frame.planes[0][offset + y * stride + x..],
+                        &mut planes[0][offset + y * stride + x..],
                         stride,
                         depth,
-                    );
+                    ));
                 }
             }
         }
@@ -708,12 +709,12 @@ impl SliceDecoder<'_> {
                 }
                 block[0] = dc[blk];
                 let (x, y) = (x0 + (blk % 2) * 4, y0 + (blk / 2) * 4);
-                idct4_add(
+                with_planes!(&mut self.frame.planes, planes => idct4_add(
                     block,
-                    &mut self.frame.planes[1 + comp][offset + y * cstride + x..],
+                    &mut planes[1 + comp][offset + y * cstride + x..],
                     cstride,
                     depth,
-                );
+                ));
                 // Mark the block so `Coeffs::clear` zeroes it.
                 self.coeffs.chroma_ac_nz[comp] |= 1 << blk;
             }
@@ -780,8 +781,7 @@ impl SliceDecoder<'_> {
                 if !intra16x16_mode_available(*mode, a, b, d) {
                     return Err(malformed("Intra_16x16 prediction uses unavailable samples"));
                 }
-                let plane = &mut self.frame.planes[0][offset..];
-                intra::predict16x16(plane, stride, x0, y0, *mode, avail, depth);
+                with_planes!(&mut self.frame.planes, planes => intra::predict16x16(&mut planes[0][offset..], stride, x0, y0, *mode, avail, depth));
                 let mut dc = self.coeffs.luma_dc;
                 if self.coeffs.luma_dc_nz {
                     luma_dc(&mut dc, &self.scale4[0], qp);
@@ -798,7 +798,7 @@ impl SliceDecoder<'_> {
                     }
                     block[0] = dc[blk];
                     let (x, y) = (x0 + (blk % 4) * 4, y0 + (blk / 4) * 4);
-                    idct4_add(block, &mut plane[y * stride + x..], stride, depth);
+                    with_planes!(&mut self.frame.planes, planes => idct4_add(block, &mut planes[0][offset + y * stride + x..], stride, depth));
                     self.coeffs.luma_nz |= 1 << blk;
                 }
             }
@@ -810,16 +810,15 @@ impl SliceDecoder<'_> {
                     let mode = self.mbs[self.mb_addr].intra_modes[by * 4 + bx];
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
-                    let plane = &mut self.frame.planes[0][offset..];
-                    intra::predict8x8(plane, stride, x, y, mode, avail, depth);
+                    with_planes!(&mut self.frame.planes, planes => intra::predict8x8(&mut planes[0][offset..], stride, x, y, mode, avail, depth));
                     if self.coeffs.luma8_nz & (1 << b8) != 0 {
                         scale8(&mut self.coeffs.luma8[b8], scale, qp);
-                        idct8_add(
+                        with_planes!(&mut self.frame.planes, planes => idct8_add(
                             &self.coeffs.luma8[b8],
-                            &mut plane[y * stride + x..],
+                            &mut planes[0][offset + y * stride + x..],
                             stride,
                             depth,
-                        );
+                        ));
                     }
                 }
             }
@@ -832,16 +831,15 @@ impl SliceDecoder<'_> {
                     let mode = self.mbs[self.mb_addr].intra_modes[raster];
                     check_directional(mode, avail)?;
                     let (x, y) = (x0 + bx * 4, y0 + by * 4);
-                    let plane = &mut self.frame.planes[0][offset..];
-                    intra::predict4x4(plane, stride, x, y, mode, avail, depth);
+                    with_planes!(&mut self.frame.planes, planes => intra::predict4x4(&mut planes[0][offset..], stride, x, y, mode, avail, depth));
                     if self.coeffs.luma_nz & (1 << raster) != 0 {
                         scale4(&mut self.coeffs.luma[raster], scale, qp, false);
-                        idct4_add(
+                        with_planes!(&mut self.frame.planes, planes => idct4_add(
                             &self.coeffs.luma[raster],
-                            &mut plane[y * stride + x..],
+                            &mut planes[0][offset + y * stride + x..],
                             stride,
                             depth,
-                        );
+                        ));
                     }
                 }
             }
@@ -868,15 +866,15 @@ impl SliceDecoder<'_> {
         };
         let (offset, cstride, cx0, cy0) = self.chroma_view();
         for comp in 0..2 {
-            intra::predict_chroma(
-                &mut self.frame.planes[1 + comp][offset..],
+            with_planes!(&mut self.frame.planes, planes => intra::predict_chroma(
+                &mut planes[1 + comp][offset..],
                 cstride,
                 cx0,
                 cy0,
                 mode,
                 avail,
                 self.frame.depth[1],
-            );
+            ));
         }
         self.add_chroma_residual(true);
         Ok(())

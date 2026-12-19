@@ -1,6 +1,6 @@
 //! Scaling and inverse transforms (clause 8.5.12 to 8.5.14).
 
-use crate::picture::Sample;
+use crate::picture::Pixel;
 use crate::tables::{norm_adjust4, norm_adjust8};
 
 /// `LevelScale4x4` for one weight list: `[qP % 6][raster position]`.
@@ -101,12 +101,12 @@ pub(crate) fn chroma_dc(dc: &mut [i32; 4], scale: &LevelScale4, qp: i32) {
 
 /// `Clip1` of a sample at `depth` bits.
 #[inline]
-fn clip_pixel(value: i32, depth: u32) -> Sample {
-    value.clamp(0, (1 << depth) - 1) as Sample
+fn clip_pixel<T: Pixel>(value: i32, depth: u32) -> T {
+    T::from_clipped(value.clamp(0, (1 << depth) - 1))
 }
 
 /// Inverse-transforms a scaled 4x4 block and adds it to `dst` (8.5.12.2).
-pub(crate) fn idct4_add(coeffs: &[i32; 16], dst: &mut [Sample], stride: usize, depth: u32) {
+pub(crate) fn idct4_add<T: Pixel>(coeffs: &[i32; 16], dst: &mut [T], stride: usize, depth: u32) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let row = &coeffs[i * 4..i * 4 + 4];
@@ -127,13 +127,13 @@ pub(crate) fn idct4_add(coeffs: &[i32; 16], dst: &mut [Sample], stride: usize, d
         let column = [e + h, f + g, f - g, e - h];
         for (i, value) in column.into_iter().enumerate() {
             let sample = &mut dst[i * stride + j];
-            *sample = clip_pixel(i32::from(*sample) + ((value + 32) >> 6), depth);
+            *sample = clip_pixel(sample.get() + ((value + 32) >> 6), depth);
         }
     }
 }
 
 /// Inverse-transforms a scaled 8x8 block and adds it to `dst` (8.5.13.2).
-pub(crate) fn idct8_add(coeffs: &[i32; 64], dst: &mut [Sample], stride: usize, depth: u32) {
+pub(crate) fn idct8_add<T: Pixel>(coeffs: &[i32; 64], dst: &mut [T], stride: usize, depth: u32) {
     fn transform(input: [i32; 8]) -> [i32; 8] {
         let [d0, d1, d2, d3, d4, d5, d6, d7] = input;
         let e0 = d0 + d4;
@@ -172,7 +172,7 @@ pub(crate) fn idct8_add(coeffs: &[i32; 64], dst: &mut [Sample], stride: usize, d
         let column: [i32; 8] = std::array::from_fn(|i| tmp[i * 8 + j]);
         for (i, value) in transform(column).into_iter().enumerate() {
             let sample = &mut dst[i * stride + j];
-            *sample = clip_pixel(i32::from(*sample) + ((value + 32) >> 6), depth);
+            *sample = clip_pixel(sample.get() + ((value + 32) >> 6), depth);
         }
     }
 }
@@ -185,12 +185,12 @@ mod tests {
     fn dc_only_block_adds_a_constant() {
         let mut coeffs = [0i32; 16];
         coeffs[0] = 64 * 3;
-        let mut dst: [Sample; 16] = [100; 16];
+        let mut dst = [100u8; 16];
         idct4_add(&coeffs, &mut dst, 4, 8);
         assert!(dst.iter().all(|&s| s == 103));
         let mut coeffs8 = [0i32; 64];
         coeffs8[0] = 64 * 5;
-        let mut dst8: [Sample; 64] = [10; 64];
+        let mut dst8 = [10u8; 64];
         idct8_add(&coeffs8, &mut dst8, 8, 8);
         assert!(dst8.iter().all(|&s| s == 15));
     }
@@ -199,10 +199,10 @@ mod tests {
     fn high_bit_depth_blocks_clip_to_their_depth() {
         let mut coeffs = [0i32; 16];
         coeffs[0] = 64 * 200;
-        let mut dst: [Sample; 16] = [900; 16];
+        let mut dst = [900u16; 16];
         idct4_add(&coeffs, &mut dst, 4, 10);
         assert!(dst.iter().all(|&s| s == 1023));
-        let mut dst8: [Sample; 16] = [100; 16];
+        let mut dst8 = [100u8; 16];
         idct4_add(&coeffs, &mut dst8, 4, 8);
         assert!(dst8.iter().all(|&s| s == 255));
     }

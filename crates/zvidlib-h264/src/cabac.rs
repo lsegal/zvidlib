@@ -4,7 +4,6 @@
 
 use crate::bitreader::BitReader;
 use crate::error::{Res, malformed};
-use crate::picture::Sample;
 use crate::tables::{CABAC_INIT_I, CABAC_INIT_PB, RANGE_TAB_LPS};
 
 /// `transIdxLPS` of Table 9-45.
@@ -176,7 +175,7 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
-    pub(crate) fn read_pcm(&mut self, out: &mut [Sample; 384], depth: [u32; 2]) -> Res<()> {
+    pub(crate) fn read_pcm(&mut self, out: &mut [u16; 384], depth: [u32; 2]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
         // 256 luma and 128 chroma samples always fill whole bytes.
         let end = byte + (256 * depth[0] as usize + 128 * depth[1] as usize) / 8;
@@ -518,6 +517,19 @@ const LAST_8X8: [u8; 63] = [
     3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
 ];
 
+/// Reads the `pcm_sample_luma` and `pcm_sample_chroma` of an I_PCM
+/// macroblock, each `BitDepthY` or `BitDepthC` bits.
+pub(crate) fn read_pcm_samples(
+    reader: &mut BitReader<'_>,
+    out: &mut [u16; 384],
+    depth: [u32; 2],
+) -> Res<()> {
+    for (index, sample) in out.iter_mut().enumerate() {
+        *sample = reader.u(depth[usize::from(index >= 256)])? as u16;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,17 +541,4 @@ mod tests {
         let contexts = init_contexts(26, None);
         assert_eq!(contexts[0], 46 << 1);
     }
-}
-
-/// Reads the `pcm_sample_luma` and `pcm_sample_chroma` of an I_PCM
-/// macroblock, each `BitDepthY` or `BitDepthC` bits.
-pub(crate) fn read_pcm_samples(
-    reader: &mut BitReader<'_>,
-    out: &mut [Sample; 384],
-    depth: [u32; 2],
-) -> Res<()> {
-    for (index, sample) in out.iter_mut().enumerate() {
-        *sample = reader.u(depth[usize::from(index >= 256)])? as Sample;
-    }
-    Ok(())
 }

@@ -240,7 +240,10 @@ fn high10_rgba_matches_the_8_bit_conversion_of_its_rounded_samples() {
             worst = worst.max(a.abs_diff(*b));
         }
     }
-    assert!(worst <= 2, "10-bit RGBA differs from 8-bit by {worst}");
+    // Rounding to 8 bits moves each sample by up to half an 8-bit step,
+    // which BT.601 amplifies by up to (1.164 + 2.018) / 2 in blue; each
+    // conversion also rounds its own output.
+    assert!(worst <= 3, "10-bit RGBA differs from 8-bit by {worst}");
 }
 
 #[test]
