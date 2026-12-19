@@ -11,7 +11,7 @@ The fixtures of the codecs zvidlib implements live with the crate that implement
 - `crates/zvidlib-vp8/tests/fixtures/`
 - `crates/zvidlib-vp9-decoder/tests/fixtures/`
 
-This directory keeps the AAC, MP3, PCM and ALAC fixtures, which the root package's `NativeAacDecoder`, `NativeMp3Decoder`, `NativePcmDecoder` and `NativeAlacDecoder` tests and audio benchmarks read.
+This directory keeps the AAC, MP3, PCM, G.711 and ALAC fixtures, which the root package's `NativeAacDecoder`, `NativeMp3Decoder`, `NativePcmDecoder` and `NativeAlacDecoder` tests and audio benchmarks read.
 
 FFmpeg is only the offline fixture oracle. It is not a build, test, or runtime
 dependency, and zvidlib's native codec implementations may not call or link it.
@@ -220,6 +220,35 @@ ffmpeg -f f32le -ar 48000 -ac 3 -i f32.raw -c:a pcm_f32le pcm_lpcm_f32_3ch_48k.m
 beside a 440 Hz 16-bit PCM tone at 16 kHz in stereo, for `OnDemandPlayer`,
 which needs a video track. The MP4's `ipcm` track interleaves its frames with
 the video in chunks of 2,048, 1,024 and 832 frames. They were generated with
+
+## G.711
+
+The G.711 A-law and μ-law fixtures are what `tests/g711.rs` decodes (#888).
+Each holds 6,000 frames at 8 kHz whose code for frame `i` and channel `c` is
+`(37 * i + 101 * c) % 256`, so every code appears in every channel, and the
+test regenerates the codes rather than storing them.
+
+- `g711_alaw_mono_8k.mov` (QuickTime `alaw`) and `g711_mulaw_stereo_8k.mov`
+  (QuickTime `ulaw`).
+- `g711_alaw_stereo_8k.mkv` and `g711_mulaw_mono_8k.mkv` (Matroska `A_MS/ACM`
+  with `WAVEFORMATEX` tag `0x0006` and `0x0007`).
+- `g711_reference.bin` is FFmpeg's 16-bit little-endian decode of every A-law
+  code from 0 to 255, then of every μ-law code: the ITU-T G.711 tables the
+  decoded samples are held to.
+
+```sh
+python3 -c "
+for name, ch in [('mono', 1), ('stereo', 2)]:
+    open(name + '.raw', 'wb').write(bytes((i * 37 + c * 101) % 256 for i in range(6000) for c in range(ch)))
+open('codes.raw', 'wb').write(bytes(range(256)))"
+ffmpeg -f alaw -ar 8000 -ac 1 -i mono.raw -c:a copy g711_alaw_mono_8k.mov
+ffmpeg -f mulaw -ar 8000 -ac 2 -i stereo.raw -c:a copy g711_mulaw_stereo_8k.mov
+ffmpeg -f alaw -ar 8000 -ac 2 -i stereo.raw -c:a copy g711_alaw_stereo_8k.mkv
+ffmpeg -f mulaw -ar 8000 -ac 1 -i mono.raw -c:a copy g711_mulaw_mono_8k.mkv
+ffmpeg -f alaw -ar 8000 -ac 1 -i codes.raw -f s16le alaw.s16
+ffmpeg -f mulaw -ar 8000 -ac 1 -i codes.raw -f s16le mulaw.s16
+cat alaw.s16 mulaw.s16 > g711_reference.bin
+```
 
 ## ALAC
 
