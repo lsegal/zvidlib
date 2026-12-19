@@ -1,20 +1,22 @@
 //! A pure-Rust H.264/AVC software decoder.
 //!
-//! It decodes 8-bit 4:2:0 streams of the Constrained Baseline,
-//! Main and High profiles: CAVLC and CABAC entropy coding, I, P and B slices
+//! It decodes 4:2:0 streams of the Constrained Baseline, Main and High
+//! profiles, and the 9- and 10-bit streams of the High 10 and High 10 Intra
+//! profiles: CAVLC and CABAC entropy coding, I, P and B slices
 //! with multiple references, B-frame reordering, spatial and temporal direct
 //! prediction, explicit and implicit weighted prediction, the 8x8 transform
 //! and scaling matrices, long-term references and memory management
 //! operations, frame-coded or interlaced: field pictures and complementary
 //! field pairs, and MBAFF frames of frame and field macroblock pairs, output
 //! as woven frames with both fields interleaved. Other chroma
-//! formats, bit depths above 8, slice groups, data partitioning and SP/SI
+//! formats, bit depths above 10, slice groups, data partitioning and SP/SI
 //! slices are refused with [`H264Error::Unsupported`] rather than decoded
 //! wrongly.
 //!
 //! [`H264Decoder`] works on NAL units; [`create_video_decoder`] wraps it as a
 //! [`VideoDecoder`] fed from an MP4 track's `avcC` record and length-prefixed
-//! samples, converting its pictures to RGBA.
+//! samples, converting its pictures to RGBA, or for 10-bit streams
+//! returning their samples unchanged as `Yuv420p10`.
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
 //! Depend on `zvidlib` rather than on this crate directly.
@@ -48,7 +50,7 @@ pub use error::H264Error;
 
 use zvidlib_color::color_convert;
 use zvidlib_core::{
-    CancellationToken, Codec, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind,
+    AvcConfigurationRecord, CancellationToken, Codec, ColorRange, DecodedVideoFrame, EncodedVideoSample, Error, ErrorKind,
     FrameIndex, Limits, PixelFormat, Plane, Result, VideoDecoder, VideoDecoderConfig,
     VideoDimensions, VideoFrame,
 };
@@ -79,11 +81,25 @@ fn validate(configuration: &VideoDecoderConfig) -> Result<(usize, Vec<Vec<u8>>)>
             "the H.264 software decoder requires H.264",
         ));
     }
-    if configuration.output_format != PixelFormat::Rgba8 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "the H.264 software decoder outputs RGBA8",
-        ));
+    match configuration.output_format {
+        PixelFormat::Rgba8 => {}
+        PixelFormat::Yuv420p10 => {
+            // The format carries 10-bit samples unchanged; widening 8- or
+            // 9-bit samples would misrepresent them.
+            let record = AvcConfigurationRecord::parse(&configuration.configuration)?;
+            if (record.bit_depth_luma, record.bit_depth_chroma) != (10, 10) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Yuv420p10 output requires a 10-bit H.264 High 10 stream",
+                ));
+            }
+        }
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "the H.264 software decoder outputs RGBA8, or Yuv420p10 for 10-bit streams",
+            ));
+        }
     }
     let (length_size, units) =
         parse_avcc(avcc_record(&configuration.configuration)).map_err(to_error)?;
@@ -110,6 +126,8 @@ pub fn create_video_decoder(
     let (length_size, units) = validate(configuration)?;
     let mut decoder = SoftwareDecoder {
         limits: *limits,
+        output_format: configuration.output_format,
+        color_range: configuration.color_range,
         length_size,
         parameter_sets: units,
         inner: H264Decoder::new(),
@@ -122,6 +140,8 @@ pub fn create_video_decoder(
 
 struct SoftwareDecoder {
     limits: Limits,
+    output_format: PixelFormat,
+    color_range: ColorRange,
     length_size: usize,
     parameter_sets: Vec<Vec<u8>>,
     inner: H264Decoder,
@@ -132,10 +152,10 @@ struct SoftwareDecoder {
 impl SoftwareDecoder {
     fn reinitialize(&mut self) -> Result<()> {
         self.inner = H264Decoder::new();
-        // Each picture costs about 1.5 bytes per pixel plus its motion; the
-        // allocation limit bounds a single picture.
+        // Each picture costs 3 bytes per pixel (16-bit 4:2:0 samples) plus
+        // its motion; the allocation limit bounds a single picture.
         self.inner
-            .set_max_pixels(self.limits.max_allocation_bytes / 2);
+            .set_max_pixels(self.limits.max_allocation_bytes / 4);
         for unit in &self.parameter_sets {
             self.inner.decode_nal(unit).map_err(to_error)?;
         }
@@ -154,9 +174,13 @@ impl SoftwareDecoder {
                 )
             })?;
             if self.output_wanted {
+                let frame = match self.output_format {
+                    PixelFormat::Yuv420p10 => picture_to_yuv420p10(&picture, self.color_range, &self.limits)?,
+                    _ => picture_to_rgba(&picture, &self.limits)?,
+                };
                 frames.push(DecodedVideoFrame {
                     presentation_index,
-                    frame: picture_to_rgba(&picture, &self.limits)?,
+                    frame,
                 });
             }
         }
@@ -227,10 +251,24 @@ impl VideoDecoder for SoftwareDecoder {
     }
 }
 
+/// The samples of one plane of `picture`, widened to `i32`.
+fn plane_samples(picture: &DecodedPicture, plane: usize) -> Vec<i32> {
+    let bytes = &picture.planes[plane];
+    if picture.bit_depth == 8 {
+        bytes.iter().map(|&s| i32::from(s)).collect()
+    } else {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| i32::from(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect()
+    }
+}
+
 /// Converts a decoded picture to a limited-range RGBA frame with the fixed
 /// BT.601 integer conversion every zvidlib video decoder uses
 /// (`zvidlib_color::color_convert`), so the software decoder returns the same
-/// pixels as the hardware backends.
+/// pixels as the hardware backends. 9- and 10-bit pictures convert from
+/// their full-precision samples, as the HEVC Main 10 decoder's do.
 pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<VideoFrame> {
     let (width, height) = (picture.width as usize, picture.height as usize);
     let stride = width
@@ -245,24 +283,91 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
                 "H.264 RGBA output exceeds the allocation limit",
             )
         })?;
-    let widen = |plane: &[u8]| plane.iter().map(|&s| i32::from(s)).collect::<Vec<i32>>();
-    let mut rgba = vec![0u8; length];
-    color_convert::convert_yuv420_to_rgba(
-        &widen(&picture.planes[0]),
-        width,
-        &widen(&picture.planes[1]),
-        &widen(&picture.planes[2]),
-        width.div_ceil(2),
-        width,
-        height,
-        &mut rgba,
-        stride,
+    let (luma, cb, cr) = (
+        plane_samples(picture, 0),
+        plane_samples(picture, 1),
+        plane_samples(picture, 2),
     );
+    let mut rgba = vec![0u8; length];
+    if picture.bit_depth == 8 {
+        color_convert::convert_yuv420_to_rgba(
+            &luma,
+            width,
+            &cb,
+            &cr,
+            width.div_ceil(2),
+            width,
+            height,
+            &mut rgba,
+            stride,
+        );
+    } else {
+        let depth = picture.bit_depth as u8;
+        color_convert::convert_high_bit_depth_yuv420_to_rgba(
+            &luma,
+            width,
+            depth,
+            &cb,
+            &cr,
+            width.div_ceil(2),
+            depth,
+            width,
+            height,
+            &mut rgba,
+            stride,
+        );
+    }
     VideoFrame::new(
         VideoDimensions::new(picture.width, picture.height, limits)?,
         PixelFormat::Rgba8,
         ColorRange::Limited,
         vec![Plane { data: rgba, stride }],
+        limits,
+    )
+}
+
+/// Returns a 10-bit picture's samples unchanged as a `Yuv420p10` frame of
+/// `range`: each sample a little-endian 16-bit word in tightly packed rows,
+/// the layout [`DecodedPicture::planes`] already has.
+pub fn picture_to_yuv420p10(
+    picture: &DecodedPicture,
+    range: ColorRange,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    if picture.bit_depth != 10 {
+        return Err(Error::new(
+            ErrorKind::MalformedMedia,
+            "Yuv420p10 output requires 10-bit H.264 pictures, but this picture is not",
+        ));
+    }
+    let length: usize = picture.planes.iter().map(Vec::len).sum();
+    if length as u64 > limits.max_allocation_bytes {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "H.264 Yuv420p10 output exceeds the allocation limit",
+        ));
+    }
+    let width = picture.width as usize;
+    let chroma_stride = width.div_ceil(2) * 2;
+    let [luma, cb, cr] = picture.planes.clone();
+    VideoFrame::new(
+        VideoDimensions::new(picture.width, picture.height, limits)?,
+        PixelFormat::Yuv420p10,
+        range,
+        vec![
+            Plane {
+                data: luma,
+                stride: width * 2,
+            },
+            Plane {
+                data: cb,
+                stride: chroma_stride,
+            },
+            Plane {
+                data: cr,
+                stride: chroma_stride,
+            },
+        ],
         limits,
     )
 }

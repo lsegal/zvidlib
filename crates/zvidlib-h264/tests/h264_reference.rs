@@ -8,18 +8,28 @@
 //! ffmpeg -i NAME.264 -fps_mode passthrough -pix_fmt yuv420p -f framehash -hash sha256 -
 //! ```
 //!
+//! The `high10_*` streams are 10-bit High 10 and High 10 Intra streams
+//! (`x264 --output-depth 10 --profile high10`), hashed the same way with
+//! `-pix_fmt yuv420p10le`: their pictures' planes are little-endian 16-bit
+//! samples, as FFmpeg's are.
+//!
 //! Together they cover CAVLC and CABAC; Baseline, Main and High; P and B
 //! slices with up to six references; spatial and temporal direct prediction;
 //! explicit and implicit weighted prediction; the 8x8 transform; scaling
 //! matrices; multiple slices with deblocking offsets; constrained intra
 //! prediction with periodic intra refresh; frame cropping; and interlaced
 //! MBAFF frames (`x264 --tff`) with CAVLC and CABAC, B-frames, temporal and
-//! spatial direct prediction, weighted prediction and the 8x8 transform.
+//! spatial direct prediction, weighted prediction and the 8x8 transform. The
+//! 10-bit streams cover the same tools at the higher bit depth, including
+//! very low QPs whose `QPY` is negative (`--qp 2` and `--qp 3`) and a high
+//! QP with scaling matrices, slices and deblocking offsets.
 //!
 //! Set `ZVIDLIB_H264_CONFORMANCE_DIR` to a directory of `NAME.264` bitstreams
 //! with `NAME.yuv` reference decodes (such as the ITU-T H.264.1 conformance
 //! suite with its reference YUV files) to check those too; that is what covers
-//! field pictures, which x264 does not encode.
+//! field pictures, which x264 does not encode. 10-bit references are
+//! `yuv420p10le`, such as FFmpeg's decode of the High 10 Intra streams of the
+//! suite's professional profiles set (`PPH10I1` to `PPH10I7`).
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
@@ -139,6 +149,62 @@ reference_test!(
     "mbaff_high_cabac_spatial_8x8"
 );
 
+// One non-reference B-frame between P-frames that keep three references: the
+// decoded picture buffer is full of reference frames when each B-frame is
+// stored, so the B-frame must leave for output rather than evict one.
+reference_test!(
+    high_with_single_b_frames_and_a_full_picture_buffer,
+    "high_single_bframe_full_dpb"
+);
+reference_test!(
+    high10_cavlc_with_b_frames_weights_and_8x8_transform,
+    "high10_cavlc_bframes"
+);
+reference_test!(
+    high10_cabac_with_b_pyramid_and_a_negative_luma_qp,
+    "high10_cabac_low_qp"
+);
+reference_test!(
+    high10_cavlc_with_a_negative_luma_qp,
+    "high10_cavlc_low_qp"
+);
+reference_test!(
+    high10_cabac_with_scaling_matrices_slices_and_deblocking_offsets,
+    "high10_cabac_cqm_slices"
+);
+reference_test!(high10_intra_cavlc, "high10_intra_cavlc");
+reference_test!(
+    high10_mbaff_cabac_with_spatial_direct,
+    "high10_mbaff_cabac"
+);
+reference_test!(
+    high10_mbaff_cavlc_with_temporal_direct,
+    "high10_mbaff_cavlc"
+);
+
+#[test]
+fn high10_pictures_carry_their_bit_depth_and_16_bit_planes() {
+    let units = nal_units(include_bytes!("fixtures/high10_intra_cavlc.264"));
+    let pictures = decode(&units).unwrap();
+    let picture = &pictures[0];
+    assert_eq!(picture.bit_depth, 10);
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    assert_eq!(picture.planes[0].len(), width * height * 2);
+    assert_eq!(
+        picture.planes[1].len(),
+        width.div_ceil(2) * height.div_ceil(2) * 2
+    );
+    // Every sample fits in 10 bits, and some use more than 8.
+    let samples: Vec<u16> = picture.planes[0]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    assert!(samples.iter().all(|&sample| sample < 1024));
+    assert!(samples.iter().any(|&sample| sample > 255));
+    let eight_bit = decode(&nal_units(include_bytes!("fixtures/high_cavlc_8x8.264"))).unwrap();
+    assert_eq!(eight_bit[0].bit_depth, 8);
+}
+
 #[test]
 fn decoding_from_a_later_idr_picture_matches_decoding_from_the_start() {
     // The stream has an IDR picture every 12 frames and no B-frames.
@@ -175,10 +241,6 @@ fn chroma_formats_other_than_4_2_0_are_refused() {
     assert!(refusal(include_bytes!("fixtures/refuse_422.264")).contains("4:2:2"));
 }
 
-#[test]
-fn high_bit_depth_streams_are_refused() {
-    assert!(refusal(include_bytes!("fixtures/refuse_10bit.264")).contains("10-bit"));
-}
 
 #[test]
 fn conformance_directory_matches_its_reference_decodes() {
@@ -201,7 +263,8 @@ fn conformance_directory_matches_its_reference_decodes() {
         let name = path.display();
         let pictures = match decode(&nal_units(&stream)) {
             Ok(pictures) => pictures,
-            // 4:2:2, high bit depth, FMO and similar streams are out of scope.
+            // 4:2:2, bit depths above 10, FMO and similar streams are out of
+            // scope.
             Err(H264Error::Unsupported(_)) => continue,
             Err(error) => panic!("{name}: {error}"),
         };

@@ -928,8 +928,16 @@ impl H264Decoder {
                     epoch: self.epoch,
                     sps_id: sps.id,
                 };
-                self.make_room(&sps);
-                self.dpb.push(pic);
+                if reference == 0 && !pic.open && self.output_directly(&sps, &pic) {
+                    // A non-reference picture earlier in output order than
+                    // every stored one leaves without being stored, rather
+                    // than evicting a reference picture (C.4.5.2).
+                    let picture = crop(&pic.frame, pic.poc(), Some(&sps));
+                    self.output.push(picture);
+                } else {
+                    self.make_room(&sps);
+                    self.dpb.push(pic);
+                }
             }
         }
         if let Some(reorder) = sps.max_num_reorder_frames {
@@ -950,6 +958,28 @@ impl H264Decoder {
 
     /// Removes pictures that are neither referenced nor waiting for output,
     /// then outputs pictures until the DPB has room for one more.
+    /// Whether the non-reference picture `pic` goes straight to output: the
+    /// buffer has no room for it without bumping, and it precedes every
+    /// picture waiting for output (C.4.5.2). Bumps the pictures that precede
+    /// it until there is room or it is next.
+    fn output_directly(&mut self, sps: &Sps, pic: &StoredPic) -> bool {
+        self.dpb.retain(|p| p.is_ref() || p.needed_for_output);
+        let size = sps.max_dpb_frames() as usize;
+        while self.dpb.len() >= size {
+            let next = self
+                .dpb
+                .iter()
+                .filter(|p| p.needed_for_output && !p.open)
+                .map(|p| (p.epoch, p.poc()))
+                .min();
+            if next.is_none_or(|next| (pic.epoch, pic.poc()) < next) {
+                return true;
+            }
+            self.bump();
+        }
+        false
+    }
+
     fn make_room(&mut self, sps: &Sps) {
         self.dpb.retain(|p| p.is_ref() || p.needed_for_output);
         let size = sps.max_dpb_frames() as usize;
