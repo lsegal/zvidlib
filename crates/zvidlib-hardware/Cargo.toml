@@ -37,3 +37,8 @@ zvidlib-container = { path = "../zvidlib-container" }
 zvidlib-hevc-decoder = { path = "../zvidlib-hevc-decoder" }
 zvidlib-hevc-encoder = { path = "../zvidlib-hevc-encoder" }
 zvidlib-vp9-decoder = { path = "../zvidlib-vp9-decoder" }
+
+# `#[implement]` expands to `windows_core` paths: the Media Foundation
+# encoder's tests stand a fake MFT in for the hardware encoders CI lacks.
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = "0.62.2"

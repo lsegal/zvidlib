@@ -278,9 +278,11 @@ mod platform {
         }
     }
 
-    /// The Media Foundation encoders a preference allows, in order.
+    /// The Media Foundation encoders a preference allows, in order. Main 10
+    /// is only asked of the hardware ones; without one, `Prefer` falls back
+    /// to the native encoder.
     fn classes(c: &VideoEncoderConfig) -> &'static [MftClass] {
-        if c.hardware == HardwarePreference::Prefer {
+        if c.hardware == HardwarePreference::Prefer && c.profile != CodecProfile::HevcMain10 {
             &[MftClass::Hardware, MftClass::Software]
         } else {
             &[MftClass::Hardware]

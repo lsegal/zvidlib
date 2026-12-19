@@ -1,4 +1,4 @@
-//! Windows Media Foundation HEVC Main, H.264 and VP9 profile 0 encode: the GPU
+//! Windows Media Foundation HEVC Main and Main 10, H.264 and VP9 profile 0 encode: the GPU
 //! vendor's hardware MFT when one is registered (NVENC, Quick Sync, AMF), else,
 //! for HEVC, Microsoft's software HEVC MFT from the HEVC Video Extensions, and
 //! for H.264, the software H.264 MFT Windows ships.
@@ -25,6 +25,12 @@
 //! that, so the color conversion runs on the GPU; everything else is
 //! converted to NV12 on the CPU with the same BT.601 studio-swing kernels the
 //! native encoder uses.
+//!
+//! HEVC Main 10 is asked of an MFT as `eAVEncH265VProfile_Main_420_10`, and an
+//! MFT that does not offer it refuses that output type, so only the ones that
+//! do are used. Its YUV input is P010: `Yuv420p10` keeps its ten bits, moved to
+//! the high bits of each word, and RGBA or BGRA the hardware does not convert
+//! itself goes through the same 8-bit kernels and is widened.
 
 use std::ffi::c_void;
 use std::future::Future;
@@ -57,10 +63,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT601, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncVP9VProfile_420_8,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
+    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncVP9VProfile_420_8,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -119,6 +126,8 @@ impl MftClass {
 pub enum OutputFormat {
     /// HEVC Main, rate controlled to [`Settings::bits_per_second`].
     Hevc,
+    /// HEVC Main 10, rate controlled to [`Settings::bits_per_second`].
+    HevcMain10,
     /// H.264 in the given Baseline, Main or High profile, rate controlled to
     /// [`Settings::bits_per_second`].
     H264(CodecProfile),
@@ -129,7 +138,7 @@ pub enum OutputFormat {
 impl OutputFormat {
     fn subtype(self) -> GUID {
         match self {
-            Self::Hevc => MFVideoFormat_HEVC,
+            Self::Hevc | Self::HevcMain10 => MFVideoFormat_HEVC,
             Self::H264(_) => MFVideoFormat_H264,
             Self::Vp9 => MFVideoFormat_VP90,
         }
@@ -139,6 +148,7 @@ impl OutputFormat {
     fn profile(self) -> u32 {
         match self {
             Self::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+            Self::HevcMain10 => eAVEncH265VProfile_Main_420_10.0 as u32,
             Self::H264(CodecProfile::H264Baseline) => eAVEncH264VProfile_Base.0 as u32,
             Self::H264(CodecProfile::H264Main) => eAVEncH264VProfile_Main.0 as u32,
             Self::H264(_) => eAVEncH264VProfile_High.0 as u32,
@@ -148,7 +158,7 @@ impl OutputFormat {
 
     fn codec(self) -> Codec {
         match self {
-            Self::Hevc => Codec::Hevc,
+            Self::Hevc | Self::HevcMain10 => Codec::Hevc,
             Self::H264(_) => Codec::H264,
             Self::Vp9 => Codec::Vp9,
         }
@@ -157,6 +167,7 @@ impl OutputFormat {
     fn name(self) -> &'static str {
         match self {
             Self::Hevc => "HEVC",
+            Self::HevcMain10 => "HEVC Main 10",
             Self::H264(_) => "H.264",
             Self::Vp9 => "VP9",
         }
@@ -165,7 +176,7 @@ impl OutputFormat {
     /// The NAL unit syntax of the formats framed as NAL units.
     fn nal(self) -> Option<NalCodec> {
         match self {
-            Self::Hevc => Some(NalCodec::Hevc),
+            Self::Hevc | Self::HevcMain10 => Some(NalCodec::Hevc),
             Self::H264(_) => Some(NalCodec::H264),
             Self::Vp9 => None,
         }
@@ -196,12 +207,15 @@ impl Settings {
     /// Why this backend cannot take `self`, if it cannot.
     pub fn unsupported_reason(&self) -> Option<String> {
         let name = self.format.name();
-        if !matches!(
-            self.input_format,
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Yuv420p8
-        ) {
+        let (yuv, yuv_name) = match self.format {
+            OutputFormat::HevcMain10 => (PixelFormat::Yuv420p10, "Yuv420p10"),
+            _ => (PixelFormat::Yuv420p8, "Yuv420p8"),
+        };
+        if !matches!(self.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
+            && self.input_format != yuv
+        {
             return Some(format!(
-                "Media Foundation {name} encoding accepts Rgba8, Bgra8 or Yuv420p8 input"
+                "Media Foundation {name} encoding accepts Rgba8, Bgra8 or {yuv_name} input"
             ));
         }
         if self.width % 2 != 0 || self.height % 2 != 0 {
@@ -261,6 +275,9 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 enum Feed {
     /// 8-bit 4:2:0 with interleaved chroma, converted on the CPU.
     Nv12,
+    /// 10-bit 4:2:0 with interleaved chroma, each sample in the high ten bits
+    /// of a little-endian word, for Main 10.
+    P010,
     /// 32-bit BGRA in memory, converted to YUV by the MFT on the GPU.
     Argb32,
 }
@@ -269,6 +286,7 @@ impl Feed {
     fn subtype(self) -> GUID {
         match self {
             Self::Nv12 => MFVideoFormat_NV12,
+            Self::P010 => MFVideoFormat_P010,
             Self::Argb32 => MFVideoFormat_ARGB32,
         }
     }
@@ -276,7 +294,27 @@ impl Feed {
     fn stride(self, width: u32) -> u32 {
         match self {
             Self::Nv12 => width,
+            Self::P010 => width * 2,
             Self::Argb32 => width * 4,
+        }
+    }
+
+    /// One video-range black frame in this layout.
+    fn black(self, width: u32, height: u32) -> Vec<u8> {
+        let luma = width as usize * height as usize;
+        match self {
+            Self::Nv12 => {
+                let mut frame = vec![16; luma];
+                frame.resize(luma * 3 / 2, 128);
+                frame
+            }
+            // 64 and 512 in the high ten bits of little-endian words.
+            Self::P010 => {
+                let mut frame = (64_u16 << 6).to_le_bytes().repeat(luma);
+                frame.extend((512_u16 << 6).to_le_bytes().repeat(luma / 2));
+                frame
+            }
+            Self::Argb32 => [0, 0, 0, 255].repeat(luma),
         }
     }
 
@@ -284,9 +322,79 @@ impl Feed {
         let (width, height) = (width as usize, height as usize);
         match self {
             Self::Nv12 => width * height * 3 / 2,
+            Self::P010 => width * height * 3,
             Self::Argb32 => width * height * 4,
         }
     }
+}
+
+/// The input layouts to offer an MFT of `class` for `settings`, in order: ARGB32
+/// first where a hardware encoder may convert RGB itself, then the 4:2:0 layout
+/// of the output's bit depth.
+fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
+    let rgb = matches!(
+        settings.input_format,
+        PixelFormat::Rgba8 | PixelFormat::Bgra8
+    );
+    match (settings.format, rgb && class == MftClass::Hardware) {
+        (OutputFormat::HevcMain10, true) => &[Feed::Argb32, Feed::P010],
+        (OutputFormat::HevcMain10, false) => &[Feed::P010],
+        (_, true) => &[Feed::Argb32, Feed::Nv12],
+        (_, false) => &[Feed::Nv12],
+    }
+}
+
+/// Sets `transform`'s output type for `settings`, profile included, and then
+/// the first input layout from [`feeds`] it accepts, returning that layout.
+/// An MFT that does not offer the profile refuses the output type here.
+fn negotiate(transform: &IMFTransform, class: MftClass, settings: &Settings) -> Result<Feed> {
+    let output = video_type(settings, settings.format.subtype())?;
+    // SAFETY: plain Media Foundation calls on objects this thread owns.
+    unsafe {
+        set(
+            output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bits_per_second),
+            "bitrate",
+        )?;
+        set(
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, settings.format.profile()),
+            "profile",
+        )?;
+        transform
+            .SetOutputType(0, &output, 0)
+            .map_err(|error| windows_error("encoder rejected the output format", error))?;
+    }
+    let mut last = None;
+    for &feed in feeds(settings, class) {
+        let input = video_type(settings, feed.subtype())?;
+        // SAFETY: plain Media Foundation calls on objects this thread owns.
+        let result = unsafe {
+            // Positive: top-down rows, packed with no padding.
+            set(
+                input.SetUINT32(&MF_MT_DEFAULT_STRIDE, feed.stride(settings.width)),
+                "input stride",
+            )?;
+            // The crate's decoder, like its encoder, is BT.601 studio
+            // swing throughout, so an encoder converting RGB itself has
+            // to be asked for the same matrix.
+            set(
+                input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32),
+                "color matrix",
+            )?;
+            set(
+                input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+                "nominal range",
+            )?;
+            transform.SetInputType(0, &input, 0)
+        };
+        match result {
+            Ok(()) => return Ok(feed),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(windows_error(
+        "encoder rejected the input format",
+        last.expect("at least one input format is tried"),
+    ))
 }
 
 /// Whether an MFT of `class` can take `settings`, by configuring one.
@@ -517,20 +625,7 @@ impl Mft {
             // several encoders only read them when the output type is set.
             self.set_codec_values(settings);
 
-            let output = video_type(settings, settings.format.subtype())?;
-            set(
-                output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bits_per_second),
-                "bitrate",
-            )?;
-            set(
-                output.SetUINT32(&MF_MT_MPEG2_PROFILE, settings.format.profile()),
-                "profile",
-            )?;
-            self.transform
-                .SetOutputType(0, &output, 0)
-                .map_err(|error| windows_error("encoder rejected the output format", error))?;
-
-            self.feed = self.set_input_type(settings)?;
+            self.feed = negotiate(&self.transform, self.class, settings)?;
             // Some encoders settle their final values only once both types
             // are known, so the settings are applied again.
             self.set_codec_values(settings);
@@ -552,52 +647,6 @@ impl Mft {
             );
         }
         Ok(())
-    }
-
-    /// Picks the input layout: ARGB32 where a hardware encoder will convert
-    /// RGB itself, else NV12.
-    fn set_input_type(&self, settings: &Settings) -> Result<Feed> {
-        let rgb = matches!(
-            settings.input_format,
-            PixelFormat::Rgba8 | PixelFormat::Bgra8
-        );
-        let feeds: &[Feed] = if rgb && self.class == MftClass::Hardware {
-            &[Feed::Argb32, Feed::Nv12]
-        } else {
-            &[Feed::Nv12]
-        };
-        let mut last = None;
-        for &feed in feeds {
-            let input = video_type(settings, feed.subtype())?;
-            // SAFETY: plain Media Foundation calls on objects this thread owns.
-            let result = unsafe {
-                // Positive: top-down rows, packed with no padding.
-                set(
-                    input.SetUINT32(&MF_MT_DEFAULT_STRIDE, feed.stride(settings.width)),
-                    "input stride",
-                )?;
-                // The crate's decoder, like its encoder, is BT.601 studio
-                // swing throughout, so an encoder converting RGB itself has
-                // to be asked for the same matrix.
-                set(
-                    input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32),
-                    "color matrix",
-                )?;
-                set(
-                    input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
-                    "nominal range",
-                )?;
-                self.transform.SetInputType(0, &input, 0)
-            };
-            match result {
-                Ok(()) => return Ok(feed),
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(windows_error(
-            "encoder rejected the input format",
-            last.expect("at least one input format is tried"),
-        ))
     }
 
     /// Applies the encoder settings that are not media type attributes. Each
@@ -1264,15 +1313,7 @@ fn probe_encode(
 ) -> Result<Vec<RawOutput>> {
     let mut mft = Mft::open(activate, class, settings)?;
     mft.start()?;
-    let payload = match mft.feed {
-        Feed::Nv12 => {
-            let luma = settings.width as usize * settings.height as usize;
-            let mut frame = vec![16; luma];
-            frame.resize(luma * 3 / 2, 128);
-            frame
-        }
-        Feed::Argb32 => [0, 0, 0, 255].repeat(settings.width as usize * settings.height as usize),
-    };
+    let payload = mft.feed.black(settings.width, settings.height);
     let sample = input_sample(&payload, settings, 0)?;
     let never = AtomicBool::new(false);
     let mut out = Vec::new();
@@ -1525,6 +1566,14 @@ impl MfVideoEncoder {
             let plane = &frame.planes[plane];
             &plane.data[y * plane.stride..][..bytes]
         };
+        if feed == Feed::P010
+            && matches!(frame.pixel_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
+        {
+            // The 8-bit conversion, widened to ten bits in the high bits of
+            // each word.
+            let nv12 = Self::payload(Feed::Nv12, settings, FrameSource::Cpu(source))?;
+            return Ok(nv12.iter().flat_map(|&value| [0, value]).collect());
+        }
         let mut out = vec![0; feed.frame_len(settings.width, settings.height)];
         match (feed, frame.pixel_format) {
             (Feed::Argb32, PixelFormat::Bgra8) => {
@@ -1547,6 +1596,29 @@ impl MfVideoEncoder {
                     for ((pair, &cb), &cr) in dst.chunks_exact_mut(2).zip(cb).zip(cr) {
                         pair[0] = cb;
                         pair[1] = cr;
+                    }
+                }
+            }
+            (Feed::P010, PixelFormat::Yuv420p10) => {
+                let word = |bytes: &[u8]| (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3ff) << 6;
+                let (luma, chroma) = out.split_at_mut(width * height * 2);
+                for (y, dst) in luma.chunks_exact_mut(width * 2).enumerate() {
+                    for (to, from) in dst
+                        .chunks_exact_mut(2)
+                        .zip(row(0, y, width * 2).chunks_exact(2))
+                    {
+                        to.copy_from_slice(&word(from).to_le_bytes());
+                    }
+                }
+                for (y, dst) in chroma.chunks_exact_mut(width * 2).enumerate() {
+                    let (cb, cr) = (row(1, y, width), row(2, y, width));
+                    for ((pair, cb), cr) in dst
+                        .chunks_exact_mut(4)
+                        .zip(cb.chunks_exact(2))
+                        .zip(cr.chunks_exact(2))
+                    {
+                        pair[..2].copy_from_slice(&word(cb).to_le_bytes());
+                        pair[2..].copy_from_slice(&word(cr).to_le_bytes());
                     }
                 }
             }
