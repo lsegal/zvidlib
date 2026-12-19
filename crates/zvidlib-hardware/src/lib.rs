@@ -21,6 +21,15 @@ pub mod av1;
 #[cfg(any(windows, target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 #[doc(hidden)]
 pub mod annexb;
+// The High 10 and High 4:2:2 formats and readback shared by the NVDEC, Media Foundation and
+// VideoToolbox H.264 decoders.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_pointer_width = "64"),
+    target_os = "macos"
+))]
+#[doc(hidden)]
+pub mod h264;
 // Annex B reframing of H.264 access units for NVDEC and Media Foundation.
 #[cfg(any(
     windows,

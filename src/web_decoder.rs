@@ -213,6 +213,21 @@ impl WebVideoDecodeSession {
             #[cfg(all(test, feature = "all"))]
             BackendChoice::SoftwareOnly => false,
         };
+        // An H.264 High 10 or High 4:2:2 track goes to the browser only when
+        // `isConfigSupported` accepts its `avc1.6E....` or `avc1.7A....` codec
+        // string and its samples are a format `VideoFrame` carries (8 or 10
+        // bits); anything else decodes in pure Rust.
+        #[cfg(feature = "h264-decoder")]
+        let webcodecs_supported = if track.codec == Codec::H264 {
+            let record = zvidlib_core::AvcConfigurationRecord::parse(&track.decoder_config)?;
+            zvidlib_h264_decoder::routing::routes_to(
+                zvidlib_h264_decoder::routing::H264Backend::WebCodecs,
+                &record,
+                webcodecs_supported,
+            )
+        } else {
+            webcodecs_supported
+        };
 
         let samples = track.to_encoded_video_samples(&source, limits).await?;
         // A decode-only sample, such as a hidden VP8 frame, is not a frame.
@@ -1785,6 +1800,41 @@ mod tests {
                 .unwrap();
             assert_eq!((dimensions.width, dimensions.height), (256, 144));
             assert_eq!(rgba.len(), 256 * 144 * 4, "frame {frame}");
+        }
+    }
+
+    /// H.264 High 10 and High 4:2:2 tracks carry the `avc1.6E....` and
+    /// `avc1.7A....` codec strings `isConfigSupported` is probed with, and
+    /// decode through `WebCodecs` where the browser accepts them or through the
+    /// software fallback where it does not, to frames of the track's size.
+    #[wasm_bindgen_test(async)]
+    async fn h264_high_10_and_high_4_2_2_decode_through_webcodecs_or_the_fallback() {
+        const HIGH10: &[u8] =
+            include_bytes!("../crates/zvidlib-h264/tests/fixtures/long_gop_high10_160x96.mp4");
+        const HIGH422P10: &[u8] =
+            include_bytes!("../crates/zvidlib-h264/tests/fixtures/long_gop_high422p10_160x96.mp4");
+        for (bytes, prefix) in [(HIGH10, "avc1.6E"), (HIGH422P10, "avc1.7A")] {
+            let limits = Limits::default();
+            let source = MemorySource::new(bytes.to_vec());
+            let track = parse_video_track(&source, 0, &limits).await.unwrap();
+            let derived = derive_codec_string(track.codec, &track.decoder_config).unwrap();
+            assert!(
+                derived.codec_string.starts_with(prefix),
+                "{}",
+                derived.codec_string
+            );
+            let mut session = WebVideoDecodeSession::open(bytes, 0, &limits)
+                .await
+                .unwrap();
+            let last = session.frame_count() - 1;
+            for frame in [0, last, 12] {
+                let (dimensions, rgba) = session
+                    .get(FrameIndex(frame), &CancellationToken::new())
+                    .await
+                    .unwrap();
+                assert_eq!((dimensions.width, dimensions.height), (160, 96));
+                assert_eq!(rgba.len(), 160 * 96 * 4, "{prefix} frame {frame}");
+            }
         }
     }
 

@@ -38,6 +38,8 @@ pub mod sps;
 #[cfg(test)]
 mod test_bits;
 #[doc(hidden)]
+pub mod video_signal;
+#[doc(hidden)]
 pub mod vps;
 #[doc(hidden)]
 pub mod vui;
@@ -91,6 +93,8 @@ pub use sps::{
     ShortTermRefPicSet, SpsExtensionFlags, SpsRangeExtension,
 };
 pub use sps::{ShortTermRefPicSetMaterializeError, SpsError};
+#[doc(hidden)]
+pub use video_signal::sps_with_video_signal;
 pub use vps::VpsError;
 #[doc(hidden)]
 pub use vps::{

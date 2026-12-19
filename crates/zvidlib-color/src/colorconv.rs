@@ -215,6 +215,70 @@ pub fn chroma_row_pair_scalar(top: &[u8], bottom: &[u8], cb: &mut [u8], cr: &mut
     }
 }
 
+/// The luma weights (`Kr`, `Kb`) for an H.273 `matrix_coefficients` code point an encoder
+/// can convert RGBA8 input with: `Some(None)` for BT.601 (5 and 6) and unspecified (2), which
+/// use [`luma_row`] and [`chroma_row_pair`]; `Some(Some(weights))` for BT.709 (1) and BT.2020
+/// non-constant luminance (9), which use [`luma_row_weighted`] and
+/// [`chroma_row_pair_weighted`]; `None` for any other matrix.
+pub fn matrix_weights(matrix_coefficients: u8) -> Option<Option<(f32, f32)>> {
+    match matrix_coefficients {
+        2 | 5 | 6 => Some(None),
+        1 => Some(Some((0.2126, 0.0722))),
+        9 => Some(Some((0.2627, 0.0593))),
+        _ => None,
+    }
+}
+
+/// [`luma_row`] with the luma weights `kr` and `kb` instead of BT.601's, in floating point.
+///
+/// Panics if `rgba` is shorter than `out.len()` whole pixels.
+pub fn luma_row_weighted(rgba: &[u8], out: &mut [u8], (kr, kb): (f32, f32)) {
+    check_row(rgba, out.len());
+    let kg = 1.0 - kr - kb;
+    for (x, sample) in out.iter_mut().enumerate() {
+        let p = &rgba[x * 4..];
+        let value = kr * f32::from(p[0]) + kg * f32::from(p[1]) + kb * f32::from(p[2]);
+        *sample = (16.0 + value * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8;
+    }
+}
+
+/// [`chroma_row_pair`] with the luma weights `kr` and `kb` instead of BT.601's, in floating
+/// point: each sample from the average of the 2x2 block of source pixels it subsamples.
+///
+/// Panics if `cb` and `cr` differ in length or either row is shorter than `2 * cb.len()`
+/// whole pixels.
+pub fn chroma_row_pair_weighted(
+    top: &[u8],
+    bottom: &[u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    (kr, kb): (f32, f32),
+) {
+    assert_eq!(cb.len(), cr.len(), "Cb and Cr rows differ in length");
+    check_row(top, cb.len() * 2);
+    check_row(bottom, cb.len() * 2);
+    let kg = 1.0 - kr - kb;
+    let scale = 224.0 / 255.0;
+    for (x, (u, v)) in cb.iter_mut().zip(cr.iter_mut()).enumerate() {
+        let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+        for row in [top, bottom] {
+            for px in row[x * 8..x * 8 + 8].chunks_exact(4) {
+                r += f32::from(px[0]);
+                g += f32::from(px[1]);
+                b += f32::from(px[2]);
+            }
+        }
+        let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
+        let value = kr * r + kg * g + kb * b;
+        *u = (128.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
+            .round()
+            .clamp(16.0, 240.0) as u8;
+        *v = (128.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
+            .round()
+            .clamp(16.0, 240.0) as u8;
+    }
+}
+
 /// Converts the `pixels` trailing pixels a vector kernel could not fill a whole vector with.
 fn luma_tail(rgba: &[u8], out: &mut [u8], done: usize) {
     if done < out.len() {

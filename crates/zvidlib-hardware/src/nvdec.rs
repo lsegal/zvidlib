@@ -2,7 +2,9 @@
 //!
 //! It decodes H.264 for the H.264 factory, HEVC Main for the HEVC factory, VP8 for the VP8
 //! factory and VP9 profile 0 and profile 2 (10- and 12-bit, read back from P016 surfaces) for the
-//! VP9 factory, and AV1 Main (8- and 10-bit 4:2:0) for the AV1 factory. They share the driver
+//! VP9 factory, and AV1 Main (8- and 10-bit 4:2:0) for the AV1 factory. H.264 High 10 and High
+//! 4:2:2 decode here only on adapters whose decode caps report the stream's bit depth and chroma
+//! format, read back from P016, NV16 or P216 surfaces. They share the driver
 //! loading, the worker thread that owns the CUDA context, and the parser callbacks; a `Bitstream`
 //! holds what differs between them.
 
@@ -18,6 +20,7 @@ use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
 use super::engine::hvcc::HvccRecord;
+use super::h264::{H264Converter, H264Format, biplanar_to_picture};
 use super::nv12::nv12_row_to_rgba;
 use super::p016::p016_to_planar;
 use super::planar::{
@@ -38,8 +41,11 @@ const CUDA_VIDEO_CODEC_VP8: u32 = 9;
 const CUDA_VIDEO_CODEC_VP9: u32 = 10;
 const CUDA_VIDEO_CODEC_AV1: u32 = 11;
 const CUDA_VIDEO_CHROMA_420: u32 = 1;
+const CUDA_VIDEO_CHROMA_422: u32 = 2;
 const CUDA_VIDEO_SURFACE_NV12: u32 = 0;
 const CUDA_VIDEO_SURFACE_P016: u32 = 1;
+const CUDA_VIDEO_SURFACE_NV16: u32 = 4;
+const CUDA_VIDEO_SURFACE_P216: u32 = 5;
 const CUDA_VIDEO_DEINTERLACE_WEAVE: u32 = 0;
 const CUDA_VIDEO_CREATE_PREFER_CUVID: u32 = 4;
 const CUVID_PKT_ENDOFSTREAM: u32 = 0x01;
@@ -84,6 +90,23 @@ pub fn is_h264_available(dimensions: VideoDimensions) -> bool {
     probe(CUDA_VIDEO_CODEC_H264, dimensions, 8)
 }
 
+/// Whether NVDEC can decode the H.264 stream `record` describes at `dimensions` on this host:
+/// 8-bit 4:2:0 wherever H.264 decodes at all, and High 10 or High 4:2:2 only where the decode
+/// caps query reports that bit depth and chroma format, as few adapters do.
+pub fn is_h264_format_available(
+    dimensions: VideoDimensions,
+    record: &AvcConfigurationRecord,
+) -> bool {
+    H264Format::of(record).is_some_and(|format| {
+        probe_format(
+            CUDA_VIDEO_CODEC_H264,
+            dimensions,
+            format.bit_depth,
+            chroma_format_for(format),
+        )
+    })
+}
+
 /// Whether NVDEC can decode VP8 at `dimensions` on this host.
 pub fn is_vp8_available(dimensions: VideoDimensions) -> bool {
     probe(CUDA_VIDEO_CODEC_VP8, dimensions, 8)
@@ -102,10 +125,29 @@ pub fn is_av1_available(dimensions: VideoDimensions, bit_depth: u8) -> bool {
 }
 
 fn probe(codec_type: u32, dimensions: VideoDimensions, bit_depth: u8) -> bool {
+    probe_format(codec_type, dimensions, bit_depth, CUDA_VIDEO_CHROMA_420)
+}
+
+fn probe_format(
+    codec_type: u32,
+    dimensions: VideoDimensions,
+    bit_depth: u8,
+    chroma_format: u32,
+) -> bool {
     probe_on_thread("zvidlib-nvdec-probe", move || {
-        NvRuntime::start()
-            .and_then(|runtime| runtime.require_codec(codec_type, dimensions, bit_depth))
+        NvRuntime::start().and_then(|runtime| {
+            runtime.require_codec(codec_type, dimensions, bit_depth, chroma_format)
+        })
     })
+}
+
+/// The `cudaVideoChromaFormat` of an H.264 format.
+fn chroma_format_for(format: H264Format) -> u32 {
+    if format.chroma_format_idc == 2 {
+        CUDA_VIDEO_CHROMA_422
+    } else {
+        CUDA_VIDEO_CHROMA_420
+    }
 }
 
 pub fn create(
@@ -121,15 +163,27 @@ pub fn create(
 }
 
 /// Creates an NVDEC H.264 decoder configured from `record`'s parameter sets.
+///
+/// 8-bit 4:2:0 pictures are read back as NV12 and converted to RGBA here. High 10 and High 4:2:2
+/// pictures are read back from P016, NV16 or P216 surfaces and converted by `convert`, the
+/// pure-Rust decoder's own conversion; an adapter whose decode caps do not report the format
+/// refuses the stream.
 pub fn create_h264(
     configuration: &VideoDecoderConfig,
     limits: &Limits,
     record: &AvcConfigurationRecord,
+    convert: H264Converter,
 ) -> Result<Box<dyn VideoDecoder>> {
+    let format = H264Format::of(record)
+        .ok_or_else(|| unsupported("NVDEC decodes only 8- and 10-bit 4:2:0 and 4:2:2 H.264"))?;
     spawn(
         configuration,
         limits,
-        Bitstream::H264(LengthPrefixed::h264(record)),
+        Bitstream::H264 {
+            source: LengthPrefixed::h264(record),
+            format,
+            convert,
+        },
     )
 }
 
@@ -201,8 +255,13 @@ fn spawn(
 /// What differs between the codecs this backend decodes.
 enum Bitstream {
     /// Length-prefixed H.264 access units. Like HEVC's, pictures are cropped to the configured
-    /// dimensions by the decoder and converted with [`nv12_to_rgba`].
-    H264(LengthPrefixed),
+    /// dimensions by the decoder. 8-bit 4:2:0 pictures are converted with [`nv12_to_rgba`], and
+    /// the High 10 and High 4:2:2 formats with `convert`.
+    H264 {
+        source: LengthPrefixed,
+        format: H264Format,
+        convert: H264Converter,
+    },
     /// Length-prefixed HEVC access units. Pictures are scaled to the configured dimensions by the
     /// decoder and converted with [`nv12_to_rgba`].
     Hevc(LengthPrefixed),
@@ -240,7 +299,7 @@ enum Bitstream {
 impl Bitstream {
     fn codec_type(&self) -> u32 {
         match self {
-            Self::H264(_) => CUDA_VIDEO_CODEC_H264,
+            Self::H264 { .. } => CUDA_VIDEO_CODEC_H264,
             Self::Hevc(_) => CUDA_VIDEO_CODEC_HEVC,
             Self::Vp8 { .. } => CUDA_VIDEO_CODEC_VP8,
             Self::Vp9 { .. } => CUDA_VIDEO_CODEC_VP9,
@@ -250,7 +309,7 @@ impl Bitstream {
 
     fn name(&self) -> &'static str {
         match self {
-            Self::H264(_) => "H.264",
+            Self::H264 { .. } => "H.264",
             Self::Hevc(_) => "HEVC",
             Self::Vp8 { .. } => "VP8",
             Self::Vp9 { .. } => "VP9",
@@ -262,7 +321,17 @@ impl Bitstream {
         match self {
             Self::Vp9 { bit_depth, .. } => *bit_depth,
             Self::Av1(Av1Decode { stream, .. }) => stream.bit_depth(),
-            Self::H264(_) | Self::Hevc(_) | Self::Vp8 { .. } => 8,
+            Self::H264 { format, .. } => format.bit_depth,
+            Self::Hevc(_) | Self::Vp8 { .. } => 8,
+        }
+    }
+
+    /// The `cudaVideoChromaFormat` the decoder is created for: 4:2:0, or 4:2:2 for a High 4:2:2
+    /// stream.
+    fn chroma_format(&self) -> u32 {
+        match self {
+            Self::H264 { format, .. } => chroma_format_for(*format),
+            _ => CUDA_VIDEO_CHROMA_420,
         }
     }
 }
@@ -289,6 +358,7 @@ impl NvDecoderCore {
             bitstream.codec_type(),
             configuration.coded_dimensions,
             bitstream.bit_depth(),
+            bitstream.chroma_format(),
         )?;
         let callback_api = CallbackApi::from_api(&runtime.api);
         let mut callback_state = Box::new(CallbackState {
@@ -297,7 +367,8 @@ impl NvDecoderCore {
             codec_type: bitstream.codec_type(),
             codec_name: bitstream.name(),
             bit_depth: bitstream.bit_depth(),
-            crop_on_readback: !matches!(bitstream, Bitstream::H264(_) | Bitstream::Hevc(_)),
+            chroma_format: bitstream.chroma_format(),
+            crop_on_readback: !matches!(bitstream, Bitstream::H264 { .. } | Bitstream::Hevc(_)),
             surface_height: 0,
             dimensions: configuration.coded_dimensions,
             max_allocation_bytes: limits.max_allocation_bytes,
@@ -466,7 +537,20 @@ impl NvDecoderCore {
             .into_iter()
             .map(|(presentation_index, raw)| {
                 let frame = match &self.bitstream {
-                    Bitstream::H264(_) | Bitstream::Hevc(_) => {
+                    Bitstream::H264 {
+                        format, convert, ..
+                    } if !format.is_8bit_420() => convert(
+                        biplanar_to_picture(
+                            &raw.data,
+                            raw.pitch,
+                            raw.surface_height,
+                            self.configuration.coded_dimensions,
+                            *format,
+                        )?,
+                        &self.configuration,
+                        &self.limits,
+                    )?,
+                    Bitstream::H264 { .. } | Bitstream::Hevc(_) => {
                         nv12_to_rgba(raw, &self.configuration, &self.limits)?
                     }
                     Bitstream::Vp8 { convert } => convert(
@@ -551,7 +635,7 @@ impl WorkerCore for NvDecoderCore {
             return self.take_frames();
         }
         let (data, displayed) = match &mut self.bitstream {
-            Bitstream::H264(source) => (
+            Bitstream::H264 { source, .. } => (
                 source.h264_sample(sample, self.limits.max_allocation_bytes)?,
                 true,
             ),
@@ -672,9 +756,20 @@ impl NvRuntime {
         codec_type: u32,
         dimensions: VideoDimensions,
         bit_depth: u8,
+        chroma_format: u32,
     ) -> Result<()> {
         let name = match (codec_type, bit_depth) {
-            (CUDA_VIDEO_CODEC_H264, _) => "H.264".to_owned(),
+            (CUDA_VIDEO_CODEC_H264, 8) if chroma_format == CUDA_VIDEO_CHROMA_420 => {
+                "H.264".to_owned()
+            }
+            (CUDA_VIDEO_CODEC_H264, _) => format!(
+                "H.264 {bit_depth}-bit {}",
+                if chroma_format == CUDA_VIDEO_CHROMA_422 {
+                    "4:2:2"
+                } else {
+                    "4:2:0"
+                }
+            ),
             (CUDA_VIDEO_CODEC_VP8, _) => "VP8".to_owned(),
             (CUDA_VIDEO_CODEC_VP9, 8) => "VP9 profile 0".to_owned(),
             (CUDA_VIDEO_CODEC_VP9, _) => format!("VP9 profile 2 {bit_depth}-bit"),
@@ -683,7 +778,7 @@ impl NvRuntime {
         };
         let mut caps = CuvidDecodeCaps {
             codec_type,
-            chroma_format: CUDA_VIDEO_CHROMA_420,
+            chroma_format,
             bit_depth_minus8: u32::from(bit_depth - 8),
             ..CuvidDecodeCaps::zeroed()
         };
@@ -695,7 +790,7 @@ impl NvRuntime {
             u64::from(dimensions.width.div_ceil(16)) * u64::from(dimensions.height.div_ceil(16));
         // Drivers older than the mask report it as zero; the decoder's creation is then what
         // finds out whether the surface format is supported.
-        let output_format = output_format_for(bit_depth);
+        let output_format = output_format_for(bit_depth, chroma_format);
         let format_unsupported =
             caps.output_format_mask != 0 && caps.output_format_mask & (1 << output_format) == 0;
         let width_fits = (u32::from(caps.min_width)..=caps.max_width).contains(&dimensions.width);
@@ -821,6 +916,9 @@ struct CallbackState {
     /// The sample bit depth the sequence must have and the decoder is created for: 8, or 10
     /// or 12 for VP9 profile 2, whose pictures are output to P016 surfaces.
     bit_depth: u8,
+    /// The `cudaVideoChromaFormat` the sequence must have and the decoder is created for: 4:2:0,
+    /// or 4:2:2 for H.264 High 4:2:2, whose pictures are output to NV16 or P216 surfaces.
+    chroma_format: u32,
     /// Whether the decoder outputs the whole coded surface, to be cropped to `dimensions` on
     /// readback, rather than a picture already scaled to them.
     crop_on_readback: bool,
@@ -852,13 +950,14 @@ struct RawNv12Frame {
     data: Vec<u8>,
 }
 
-/// The surface format a decoder outputs `bit_depth`-bit pictures to: NV12, or above 8 bits P016,
-/// which holds each sample at the top of a 16-bit word.
-fn output_format_for(bit_depth: u8) -> u32 {
-    if bit_depth > 8 {
-        CUDA_VIDEO_SURFACE_P016
-    } else {
-        CUDA_VIDEO_SURFACE_NV12
+/// The surface format a decoder outputs `bit_depth`-bit pictures of `chroma_format` to: NV12 or
+/// NV16, or above 8 bits P016 or P216, which hold each sample at the top of a 16-bit word.
+fn output_format_for(bit_depth: u8, chroma_format: u32) -> u32 {
+    match (bit_depth > 8, chroma_format == CUDA_VIDEO_CHROMA_422) {
+        (false, false) => CUDA_VIDEO_SURFACE_NV12,
+        (true, false) => CUDA_VIDEO_SURFACE_P016,
+        (false, true) => CUDA_VIDEO_SURFACE_NV16,
+        (true, true) => CUDA_VIDEO_SURFACE_P216,
     }
 }
 
@@ -905,13 +1004,19 @@ unsafe extern "system" fn sequence_callback(
     let result = (|| {
         let format = unsafe { format.as_ref() }.ok_or("NVDEC sequence format was null")?;
         if format.codec != state.codec_type
-            || format.chroma_format != CUDA_VIDEO_CHROMA_420
+            || format.chroma_format != state.chroma_format
             || format.bit_depth_luma_minus8 != state.bit_depth - 8
             || format.bit_depth_chroma_minus8 != state.bit_depth - 8
         {
             return Err(format!(
-                "NVDEC sequence is not {}-bit {} 4:2:0",
-                state.bit_depth, state.codec_name
+                "NVDEC sequence is not {}-bit {} {}",
+                state.bit_depth,
+                state.codec_name,
+                if state.chroma_format == CUDA_VIDEO_CHROMA_422 {
+                    "4:2:2"
+                } else {
+                    "4:2:0"
+                }
             ));
         }
         let display_width = format.display_area.right - format.display_area.left;
@@ -970,13 +1075,13 @@ unsafe extern "system" fn sequence_callback(
             height: format.coded_height,
             num_decode_surfaces: 20,
             codec_type: state.codec_type,
-            chroma_format: CUDA_VIDEO_CHROMA_420,
+            chroma_format: state.chroma_format,
             creation_flags: CUDA_VIDEO_CREATE_PREFER_CUVID,
             bit_depth_minus8: u32::from(state.bit_depth - 8),
             max_width: format.coded_width,
             max_height: format.coded_height,
             display_area,
-            output_format: output_format_for(state.bit_depth),
+            output_format: output_format_for(state.bit_depth, state.chroma_format),
             deinterlace_mode: CUDA_VIDEO_DEINTERLACE_WEAVE,
             target_width,
             target_height,
@@ -1096,7 +1201,14 @@ fn read_back(
     let byte_count = usize::try_from(pitch)
         .ok()
         .and_then(|pitch| pitch.checked_mul(state.surface_height as usize))
-        .and_then(|luma| luma.checked_add(luma / 2))
+        .and_then(|luma| {
+            // A 4:2:2 surface's interleaved chroma plane has as many rows as its luma plane.
+            luma.checked_add(if state.chroma_format == CUDA_VIDEO_CHROMA_422 {
+                luma
+            } else {
+                luma / 2
+            })
+        })
         .ok_or_else(|| "NVDEC frame size overflows".to_owned())?;
     if byte_count as u64 > state.max_allocation_bytes {
         unsafe { (state.api.cuvid_unmap_video_frame)(state.decoder, device_pointer) };
