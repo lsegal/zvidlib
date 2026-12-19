@@ -1101,6 +1101,23 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
         // its frames, so the Audio element is all there is.
         let (decoder_config, header_channels, sample_rate) = match codec {
             Codec::Mp3 => mp3_track_format(&codec_id, sampling_frequency, channels)?,
+            Codec::Pcm if codec_id == ACM_CODEC_ID => {
+                match acm_track_format(codec_private, sampling_frequency, channels) {
+                    Some(Ok(format)) => format,
+                    Some(Err(error)) if error.kind() != ErrorKind::Unsupported => {
+                        return Err(error);
+                    }
+                    // Any other ACM format is skipped like any other
+                    // unsupported codec.
+                    _ => {
+                        return Ok(TrackEntry {
+                            number,
+                            codec_id,
+                            indexed: None,
+                        });
+                    }
+                }
+            }
             Codec::Pcm => pcm_track_format(&codec_id, sampling_frequency, channels, bit_depth)?,
             Codec::Aac => {
                 let format = AacTrackFormat {
@@ -1302,6 +1319,9 @@ fn audio_codec(codec_id: &str) -> Option<Codec> {
         "A_ALAC" => Some(Codec::Alac),
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Some(Codec::Mp3),
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => Some(Codec::Pcm),
+        // Video for Windows audio, read when its WAVEFORMATEX names G.711
+        // A-law or μ-law; see `acm_track_format`.
+        ACM_CODEC_ID => Some(Codec::Pcm),
         "A_AC3" => Some(Codec::Ac3),
         "A_EAC3" => Some(Codec::Eac3),
         _ => None,
@@ -1476,6 +1496,32 @@ fn pcm_track_format(
     let config = PcmConfig::from_matroska(codec_id, bit_depth, channels, sample_rate)
         .ok_or_else(|| unsupported(format!("unsupported Matroska PCM codec {codec_id}")))??;
     Ok((config.to_bytes(), config.channels, config.sample_rate))
+}
+
+/// The Matroska `CodecID` of Video for Windows audio, whose `CodecPrivate`
+/// is a `WAVEFORMATEX` record.
+const ACM_CODEC_ID: &str = "A_MS/ACM";
+
+/// The decoder configuration, channels and sample rate of an `A_MS/ACM`
+/// track whose `CodecPrivate` `WAVEFORMATEX` names G.711 A-law or μ-law, or
+/// `None` for any other format. The record's channel count and sample rate
+/// describe the stream; the `Audio` element, when present, must agree.
+fn acm_track_format(
+    codec_private: Option<&[u8]>,
+    sampling_frequency: Option<f64>,
+    channels: Option<u64>,
+) -> Option<Result<(Vec<u8>, u16, u32)>> {
+    let config = PcmConfig::from_waveformatex(codec_private.unwrap_or_default())?;
+    Some(config.and_then(|config| {
+        if channels.is_some_and(|channels| channels != u64::from(config.channels))
+            || sampling_frequency.is_some_and(|rate| rate != f64::from(config.sample_rate))
+        {
+            return Err(malformed(
+                "A_MS/ACM track's Audio element disagrees with its WAVEFORMATEX",
+            ));
+        }
+        Ok((config.to_bytes(), config.channels, config.sample_rate))
+    }))
 }
 
 /// The channels and sample rate of an `A_AC3` or `A_EAC3` track's `Audio`
@@ -2065,6 +2111,44 @@ fn limit(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acm_tracks_read_only_g711_records_that_agree_with_their_audio() {
+        let record = |tag: u16, channels: u16| {
+            let mut record = Vec::new();
+            record.extend_from_slice(&tag.to_le_bytes());
+            record.extend_from_slice(&channels.to_le_bytes());
+            record.extend_from_slice(&8_000_u32.to_le_bytes());
+            record.extend_from_slice(&(8_000 * u32::from(channels)).to_le_bytes());
+            record.extend_from_slice(&channels.to_le_bytes());
+            record.extend_from_slice(&8_u16.to_le_bytes());
+            record
+        };
+        let mulaw = record(7, 2);
+        let (config, channels, rate) = acm_track_format(Some(&mulaw), Some(8_000.0), Some(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!((channels, rate), (2, 8_000));
+        assert_eq!(
+            PcmConfig::from_bytes(&config).unwrap().format,
+            crate::PcmSampleFormat::MuLaw
+        );
+        // The Audio element may be absent, but must not disagree.
+        assert!(acm_track_format(Some(&mulaw), None, None).unwrap().is_ok());
+        let error = acm_track_format(Some(&mulaw), Some(8_000.0), Some(1))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        assert!(
+            acm_track_format(Some(&mulaw), Some(16_000.0), Some(2))
+                .unwrap()
+                .is_err()
+        );
+        // Any other format, or no record, is not G.711.
+        assert!(acm_track_format(Some(&record(0x55, 2)), Some(8_000.0), Some(2)).is_none());
+        assert!(acm_track_format(None, Some(8_000.0), Some(2)).is_none());
+        assert_eq!(audio_codec(ACM_CODEC_ID), Some(Codec::Pcm));
+    }
     use crate::ebml::{write_element, write_id, write_string, write_uint, write_vint};
     use crate::io::MemorySource;
     use std::future::Future;

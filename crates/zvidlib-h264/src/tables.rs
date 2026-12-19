@@ -109,6 +109,15 @@ pub(crate) const GOLOMB_TO_INTER_CBP: [u8; 48] = [
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
+/// The intra column of Table 9-4 for `ChromaArrayType` 0 (and 3), whose
+/// `coded_block_pattern` has no chroma bits.
+pub(crate) const GOLOMB_TO_INTRA_CBP_GRAY: [u8; 16] =
+    [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9];
+
+/// The inter column of Table 9-4 for `ChromaArrayType` 0 (and 3).
+pub(crate) const GOLOMB_TO_INTER_CBP_GRAY: [u8; 16] =
+    [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9];
+
 /// `alpha'` of Table 8-16, indexed by `indexA`.
 pub(crate) const ALPHA: [u8; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,

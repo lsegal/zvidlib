@@ -4,6 +4,10 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - HEVC encoders can tag their output's color, so HDR10 (BT.2020 / PQ) and HLG video plays back with the right colors (issue #898). **Breaking:** `VideoEncoderConfig` has a new `color_description: Option<ColorDescription>` field; set it to `None` to keep the previous output. With a `ColorDescription` (for example `ColorDescription::HDR10` or `ColorDescription::HLG`), the pure-Rust and VideoToolbox HEVC encoders write the color primaries, transfer characteristics, matrix coefficients and range into the SPS VUI, and convert RGB input with that matrix (BT.601, BT.709 or BT.2020 non-constant luminance; other matrices are an invalid configuration). Media Foundation cannot signal one yet, so `Prefer` falls back to the pure-Rust encoder on Windows. `Mp4Muxer` writes an `nclx` `colr` box for an HEVC track whose SPS signals a color description, and `Mp4Demuxer` reads `colr` boxes into the new `Track::color_description` and `Track::color_range` fields.
+- G.711 A-law and μ-law audio now decodes, natively and in the browser build: QuickTime/MOV `alaw` and `ulaw` tracks and Matroska `A_MS/ACM` tracks open with their audio instead of without it (issue #888).
+
+## 0.5.991 - 2026-12-19
+- The pure-Rust H.264 decoder decodes monochrome (4:0:0) High-profile streams, such as `x264 --output-csp i400` output, as gray frames instead of refusing them (issue #901).
 
 ## 0.5.990 - 2026-12-18
 
