@@ -1,10 +1,15 @@
-//! macOS VideoToolbox hardware HEVC Main, H.264 and VP9 profile 0 encoder.
+//! macOS VideoToolbox hardware HEVC Main and Main 10, H.264 and VP9 profile 0 encoder.
 //!
 //! A `VTCompressionSession` that is required to be hardware-backed, in real-time mode, with frame
 //! reordering off so decode order is presentation order and every sample's DTS equals its PTS.
 //! Frames are copied into BGRA pixel buffers from the session's own pool - a straight row copy for
 //! `Bgra8` input and a byte swizzle for `Rgba8` - and VideoToolbox does the conversion to YCbCr on
 //! the media engine, so no CPU color conversion runs.
+//!
+//! HEVC Main 10 takes the same RGBA or BGRA input, which the media engine converts straight to
+//! 10-bit YCbCr, or `Yuv420p10`, which is copied into 10-bit 4:2:0 biplanar pixel buffers
+//! (`x420`, the P010 layout: each sample in the high ten bits of a little-endian 16-bit word, with
+//! Cb and Cr interleaved) so it reaches the encoder without passing through 8 bits.
 //!
 //! # The `hvcC` or `avcC` has to exist before the first frame
 //!
@@ -86,6 +91,8 @@ const H264: u32 = u32::from_be_bytes(*b"avc1");
 const VP9: u32 = u32::from_be_bytes(*b"vp09");
 /// `kCVPixelFormatType_32BGRA`.
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+/// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`: P010.
+const X420: u32 = u32::from_be_bytes(*b"x420");
 /// `kCFNumberSInt32Type`.
 const CF_NUMBER_SINT32: isize = 3;
 /// `kCFNumberFloat64Type`.
@@ -124,6 +131,7 @@ unsafe extern "C" {
     fn CFArrayGetCount(array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
     fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFRelease(value: CFTypeRef);
 }
 
@@ -152,6 +160,9 @@ unsafe extern "C" {
     fn CVPixelBufferGetBytesPerRow(buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetWidth(buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetHeight(buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetPlaneCount(buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(buffer: CVPixelBufferRef, plane: usize) -> *mut u8;
+    fn CVPixelBufferGetBytesPerRowOfPlane(buffer: CVPixelBufferRef, plane: usize) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -194,6 +205,8 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
+    static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
+    static kVTPropertySupportedValueListKey: CFStringRef;
     static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
     static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
     static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
@@ -339,6 +352,37 @@ fn nal_codec(codec: Codec) -> Option<NalCodec> {
 /// the session is created with, which answers without creating a session.
 #[doc(hidden)]
 pub fn is_available(codec: Codec, dimensions: VideoDimensions) -> bool {
+    supports(codec, None, dimensions)
+}
+
+/// Whether VideoToolbox has a hardware `codec` encoder for pictures of this size that encodes
+/// `profile`.
+///
+/// HEVC Main 10 is checked against the profile levels the hardware encoder lists as supported,
+/// which older media engines leave it out of; every other profile the encoder takes is
+/// [`is_available`].
+#[doc(hidden)]
+pub fn is_profile_available(
+    codec: Codec,
+    profile: CodecProfile,
+    dimensions: VideoDimensions,
+) -> bool {
+    match (codec, profile) {
+        // SAFETY: a framework constant.
+        (Codec::Hevc, CodecProfile::HevcMain10) => supports(
+            codec,
+            Some(unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel }),
+            dimensions,
+        ),
+        _ => is_available(codec, dimensions),
+    }
+}
+
+/// Whether a hardware `codec` encoder exists for this size and, when `profile_level` is given,
+/// does not leave that `kVTCompressionPropertyKey_ProfileLevel` value out of the ones it lists.
+/// An encoder that lists no values is taken at its word that it has the codec; session creation
+/// still checks the profile.
+fn supports(codec: Codec, profile_level: Option<CFStringRef>, dimensions: VideoDimensions) -> bool {
     let Some(codec) = codec_type(codec) else {
         return false;
     };
@@ -362,8 +406,40 @@ pub fn is_available(codec: Codec, dimensions: VideoDimensions) -> bool {
             &mut properties,
         );
         drop(Owned(encoder_id));
-        drop(Owned(properties));
-        status == 0
+        let properties = Owned(properties);
+        if status != 0 {
+            return false;
+        }
+        let Some(profile_level) = profile_level else {
+            return true;
+        };
+        let Some(values) = supported_values(properties.0, kVTCompressionPropertyKey_ProfileLevel)
+        else {
+            return true;
+        };
+        (0..CFArrayGetCount(values))
+            .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
+    }
+}
+
+/// The supported value list a supported-property dictionary gives `key`, if it gives one.
+///
+/// # Safety
+///
+/// `properties` must be null or a valid supported-property dictionary; the array returned is
+/// borrowed from it.
+unsafe fn supported_values(properties: CFDictionaryRef, key: CFStringRef) -> Option<CFArrayRef> {
+    if properties.is_null() {
+        return None;
+    }
+    // SAFETY: the caller vouches for the dictionary; every value read is borrowed from it.
+    unsafe {
+        let entry = CFDictionaryGetValue(properties, key);
+        if entry.is_null() {
+            return None;
+        }
+        let values = CFDictionaryGetValue(entry, kVTPropertySupportedValueListKey);
+        (!values.is_null()).then_some(values)
     }
 }
 
@@ -451,7 +527,10 @@ impl VideoToolboxEncoder {
         // `shared` that the encoder releases only after invalidating the session.
         let status = unsafe {
             let specification = hardware_specification();
-            let format = number_i32(BGRA as i32);
+            let format = number_i32(match configuration.input_format {
+                PixelFormat::Yuv420p10 => X420,
+                _ => BGRA,
+            } as i32);
             let pixel_width = number_i32(width);
             let pixel_height = number_i32(height);
             let surface = dictionary(&[]);
@@ -592,6 +671,9 @@ impl VideoToolboxEncoder {
                 )),
             }
             let profile = match (self.configuration.codec, self.configuration.profile) {
+                (Codec::Hevc, CodecProfile::HevcMain10) => {
+                    Some(kVTProfileLevel_HEVC_Main10_AutoLevel)
+                }
                 (Codec::Hevc, _) => Some(kVTProfileLevel_HEVC_Main_AutoLevel),
                 (Codec::H264, CodecProfile::H264Baseline) => {
                     Some(kVTProfileLevel_H264_Baseline_AutoLevel)
@@ -654,16 +736,37 @@ impl VideoToolboxEncoder {
     /// signaling, it came out with.
     fn prime(&mut self) -> Result<()> {
         let dimensions = self.configuration.coded_dimensions;
-        let black = VideoFrame::new(
-            dimensions,
-            PixelFormat::Bgra8,
-            ColorRange::Limited,
-            vec![crate::Plane {
-                data: [0, 0, 0, 255].repeat(dimensions.width as usize * dimensions.height as usize),
-                stride: dimensions.width as usize * 4,
-            }],
-            &self.limits,
-        )?;
+        let (width, height) = (dimensions.width as usize, dimensions.height as usize);
+        let black = match self.configuration.input_format {
+            PixelFormat::Yuv420p10 => {
+                // Video-range black: Y 64 and Cb, Cr 512, as little-endian 16-bit words.
+                let plane = |value: u16, width: usize, height: usize| crate::Plane {
+                    data: value.to_le_bytes().repeat(width * height),
+                    stride: width * 2,
+                };
+                VideoFrame::new(
+                    dimensions,
+                    PixelFormat::Yuv420p10,
+                    ColorRange::Limited,
+                    vec![
+                        plane(64, width, height),
+                        plane(512, width / 2, height / 2),
+                        plane(512, width / 2, height / 2),
+                    ],
+                    &self.limits,
+                )?
+            }
+            _ => VideoFrame::new(
+                dimensions,
+                PixelFormat::Bgra8,
+                ColorRange::Limited,
+                vec![crate::Plane {
+                    data: [0, 0, 0, 255].repeat(width * height),
+                    stride: width * 4,
+                }],
+                &self.limits,
+            )?,
+        };
         let buffer = self.pixel_buffer(&black, Orientation::TopLeft)?;
         self.submit(&buffer, 0, true)?;
         self.complete()?;
@@ -739,8 +842,12 @@ impl VideoToolboxEncoder {
         Ok(())
     }
 
-    /// A pixel buffer from the session's pool holding `frame` as BGRA, top row first.
+    /// A pixel buffer from the session's pool holding `frame` as BGRA, or for `Yuv420p10` input
+    /// as P010, top row first.
     fn pixel_buffer(&self, frame: &VideoFrame, orientation: Orientation) -> Result<Owned> {
+        if frame.pixel_format == PixelFormat::Yuv420p10 {
+            return self.p010_pixel_buffer(frame, orientation);
+        }
         let width = frame.dimensions.width as usize;
         let height = frame.dimensions.height as usize;
         let plane = frame
@@ -756,31 +863,14 @@ impl VideoToolboxEncoder {
             PixelFormat::Rgba8 => true,
             _ => {
                 return Err(invalid_input(
-                    "VideoToolbox encoding accepts Rgba8 or Bgra8",
+                    "VideoToolbox encoding accepts Rgba8, Bgra8 or Yuv420p10",
                 ));
             }
         };
         // SAFETY: the buffer is locked while it is written, each row write stays inside the row
         // the buffer reports, and the buffer's size is checked against the frame's first.
         unsafe {
-            let pool = VTCompressionSessionGetPixelBufferPool(self.session);
-            if pool.is_null() {
-                return Err(codec("the VideoToolbox encoder has no pixel buffer pool"));
-            }
-            let mut buffer: CVPixelBufferRef = ptr::null_mut();
-            let status = CVPixelBufferPoolCreatePixelBuffer(ptr::null(), pool, &mut buffer);
-            if status != 0 || buffer.is_null() {
-                return Err(codec(format!(
-                    "could not allocate a VideoToolbox pixel buffer (CVReturn {status})"
-                )));
-            }
-            let owned = Owned(buffer.cast_const());
-            if CVPixelBufferGetWidth(buffer) != width || CVPixelBufferGetHeight(buffer) != height {
-                return Err(codec("the VideoToolbox pixel buffer has the wrong size"));
-            }
-            if CVPixelBufferLockBaseAddress(buffer, 0) != 0 {
-                return Err(codec("could not lock the VideoToolbox pixel buffer"));
-            }
+            let (owned, buffer) = self.locked_buffer(width, height)?;
             let base = CVPixelBufferGetBaseAddress(buffer);
             let stride = CVPixelBufferGetBytesPerRow(buffer);
             if base.is_null() || stride < row_bytes {
@@ -804,6 +894,108 @@ impl VideoToolboxEncoder {
             }
             CVPixelBufferUnlockBaseAddress(buffer, 0);
             Ok(owned)
+        }
+    }
+
+    /// A pixel buffer from the session's pool holding a `Yuv420p10` frame as P010: each sample
+    /// moved to the high ten bits of its word, and Cb and Cr interleaved into one plane.
+    fn p010_pixel_buffer(&self, frame: &VideoFrame, orientation: Orientation) -> Result<Owned> {
+        let width = frame.dimensions.width as usize;
+        let height = frame.dimensions.height as usize;
+        let [luma, cb, cr] = frame.planes.as_slice() else {
+            return Err(invalid_input("Yuv420p10 input needs three planes"));
+        };
+        let (chroma_width, chroma_height) = (width / 2, height / 2);
+        for (plane, row_bytes, rows) in [
+            (luma, width * 2, height),
+            (cb, chroma_width * 2, chroma_height),
+            (cr, chroma_width * 2, chroma_height),
+        ] {
+            if plane.stride < row_bytes || plane.data.len() < plane.stride * (rows - 1) + row_bytes
+            {
+                return Err(invalid_input("input frame plane is shorter than its size"));
+            }
+        }
+        let source_row = |row: usize, rows: usize| match orientation {
+            Orientation::TopLeft => row,
+            Orientation::BottomLeft => rows - 1 - row,
+        };
+        let sample = |plane: &crate::Plane, row: usize, column: usize| {
+            let offset = row * plane.stride + column * 2;
+            (u16::from_le_bytes([plane.data[offset], plane.data[offset + 1]]) & 0x3ff) << 6
+        };
+        // SAFETY: the buffer is locked while it is written, each row write stays inside the row
+        // its plane reports, and the buffer's size and planes are checked first.
+        unsafe {
+            let (owned, buffer) = self.locked_buffer(width, height)?;
+            let planes = [0, 1].map(|plane| {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(buffer, plane),
+                    CVPixelBufferGetBytesPerRowOfPlane(buffer, plane),
+                )
+            });
+            if CVPixelBufferGetPlaneCount(buffer) != 2
+                || planes
+                    .iter()
+                    .any(|&(base, stride)| base.is_null() || stride < width * 2)
+            {
+                CVPixelBufferUnlockBaseAddress(buffer, 0);
+                return Err(codec("the VideoToolbox pixel buffer is not P010"));
+            }
+            let [(luma_base, luma_stride), (chroma_base, chroma_stride)] = planes;
+            for row in 0..height {
+                let from = source_row(row, height);
+                let target =
+                    std::slice::from_raw_parts_mut(luma_base.add(row * luma_stride), width * 2);
+                for (column, to) in target.chunks_exact_mut(2).enumerate() {
+                    to.copy_from_slice(&sample(luma, from, column).to_le_bytes());
+                }
+            }
+            for row in 0..chroma_height {
+                let from = source_row(row, chroma_height);
+                let target =
+                    std::slice::from_raw_parts_mut(chroma_base.add(row * chroma_stride), width * 2);
+                for (column, to) in target.chunks_exact_mut(4).enumerate() {
+                    to[..2].copy_from_slice(&sample(cb, from, column).to_le_bytes());
+                    to[2..].copy_from_slice(&sample(cr, from, column).to_le_bytes());
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, 0);
+            Ok(owned)
+        }
+    }
+
+    /// A `width` by `height` pixel buffer from the session's pool, locked for writing.
+    ///
+    /// # Safety
+    ///
+    /// The caller unlocks the buffer before returning it.
+    unsafe fn locked_buffer(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Result<(Owned, CVPixelBufferRef)> {
+        // SAFETY: the session is valid, and the buffer is owned before anything can fail.
+        unsafe {
+            let pool = VTCompressionSessionGetPixelBufferPool(self.session);
+            if pool.is_null() {
+                return Err(codec("the VideoToolbox encoder has no pixel buffer pool"));
+            }
+            let mut buffer: CVPixelBufferRef = ptr::null_mut();
+            let status = CVPixelBufferPoolCreatePixelBuffer(ptr::null(), pool, &mut buffer);
+            if status != 0 || buffer.is_null() {
+                return Err(codec(format!(
+                    "could not allocate a VideoToolbox pixel buffer (CVReturn {status})"
+                )));
+            }
+            let owned = Owned(buffer.cast_const());
+            if CVPixelBufferGetWidth(buffer) != width || CVPixelBufferGetHeight(buffer) != height {
+                return Err(codec("the VideoToolbox pixel buffer has the wrong size"));
+            }
+            if CVPixelBufferLockBaseAddress(buffer, 0) != 0 {
+                return Err(codec("could not lock the VideoToolbox pixel buffer"));
+            }
+            Ok((owned, buffer))
         }
     }
 

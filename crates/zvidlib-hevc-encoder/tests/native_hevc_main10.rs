@@ -340,7 +340,7 @@ fn ffmpeg_decode(mp4: &[u8], width: usize, height: usize, name: &str) -> Option<
 }
 
 #[test]
-fn main10_capability_takes_ten_bit_and_rgb_input_and_has_no_hardware_encoder() {
+fn main10_capability_takes_ten_bit_and_rgb_input_and_no_hardware_takes_a_fixed_qp() {
     let factory = native_hevc_video_encoder_factory();
     for format in [
         PixelFormat::Yuv420p10,
@@ -358,8 +358,14 @@ fn main10_capability_takes_ten_bit_and_rgb_input_and_has_no_hardware_encoder() {
                 "{format:?} {hardware:?}"
             );
         }
+        // The hardware encoders take target-bitrate Main 10 only, so a fixed
+        // QP cannot be required of them: unavailable where there is no
+        // platform encoder, and an invalid configuration where there is.
         c.hardware = HardwarePreference::Require;
-        assert_eq!(factory.capability(&c), CodecSupport::HardwareUnavailable);
+        assert!(matches!(
+            factory.capability(&c),
+            CodecSupport::HardwareUnavailable | CodecSupport::InvalidConfiguration { .. }
+        ));
         assert!(factory.create(&c, &Limits::default()).is_err());
     }
     for format in [PixelFormat::Yuv420p8, PixelFormat::Gray8] {
