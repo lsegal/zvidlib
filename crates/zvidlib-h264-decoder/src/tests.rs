@@ -329,3 +329,89 @@ fn software_decoder_decodes_interlaced_streams_like_ffmpeg() {
     let report = verify_video_decoder_conformance(&factory, &vector, limits).unwrap();
     assert_eq!(report.frames_verified, 3 * 24);
 }
+
+/// The 10-bit High 10 long-GOP track of the software decoder's own tests.
+const HIGH10_FIXTURE: &[u8] =
+    include_bytes!("../../zvidlib-h264/tests/fixtures/long_gop_high10_160x96.mp4");
+
+fn high10_configuration(hardware: HardwarePreference) -> VideoDecoderConfig {
+    let limits = Limits::default();
+    let source = MemorySource::new(HIGH10_FIXTURE.to_vec());
+    let movie = block_on(zvidlib_container::Mp4Demuxer::open(
+        &source,
+        Mp4DemuxerOptions::default(),
+    ))
+    .unwrap();
+    VideoDecoderConfig {
+        codec: Codec::H264,
+        profile: CodecProfile::H264High10,
+        coded_dimensions: VideoDimensions::new(160, 96, &limits).unwrap(),
+        output_format: PixelFormat::Rgba8,
+        color_range: ColorRange::Limited,
+        hardware,
+        configuration: movie.track(1).unwrap().decoder_config.clone(),
+    }
+}
+
+/// High 10 decodes in pure Rust only: the hardware backends output 8-bit NV12.
+#[test]
+fn high10_streams_decode_in_pure_rust_only() {
+    let factory = native_h264_video_decoder_factory();
+    let limits = Limits::default();
+    let software = CodecSupport::Supported {
+        implementation: CodecImplementation::Software,
+    };
+    for hardware in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+        let configuration = high10_configuration(hardware);
+        assert_eq!(factory.capability(&configuration), software);
+        assert!(factory.create(&configuration, &limits).is_ok());
+        let mut yuv = configuration.clone();
+        yuv.output_format = PixelFormat::Yuv420p10;
+        assert_eq!(factory.capability(&yuv), software);
+        assert!(factory.create(&yuv, &limits).is_ok());
+    }
+    let require = high10_configuration(HardwarePreference::Require);
+    assert_eq!(
+        factory.capability(&require),
+        CodecSupport::HardwareUnavailable
+    );
+    assert_eq!(
+        factory.create(&require, &limits).err().unwrap().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn high10_profile_and_output_format_are_checked() {
+    let factory = native_h264_video_decoder_factory();
+    let invalid = |configuration: &VideoDecoderConfig| {
+        matches!(
+            factory.capability(configuration),
+            CodecSupport::InvalidConfiguration { .. }
+        )
+    };
+    // A 10-bit stream is refused by a decoder opened for High.
+    let mut high = high10_configuration(HardwarePreference::Avoid);
+    high.profile = CodecProfile::H264High;
+    assert!(invalid(&high));
+    // `Yuv420p10` is only for 10-bit High 10 streams, not 8-bit ones.
+    let mut eight_bit = fixture_vector(HardwarePreference::Avoid).configuration;
+    eight_bit.output_format = PixelFormat::Yuv420p10;
+    assert!(invalid(&eight_bit));
+    eight_bit.profile = CodecProfile::H264High10;
+    assert!(invalid(&eight_bit));
+    // An 8-bit High stream may be opened as High 10, which it is a subset of.
+    let mut subset = fixture_vector(HardwarePreference::Avoid).configuration;
+    subset.profile = CodecProfile::H264High10;
+    assert_eq!(
+        factory.capability(&subset),
+        CodecSupport::Supported {
+            implementation: CodecImplementation::Software
+        }
+    );
+    // `Yuv420p10` carries samples unchanged, so it accepts any range.
+    let mut full = high10_configuration(HardwarePreference::Avoid);
+    full.output_format = PixelFormat::Yuv420p10;
+    full.color_range = ColorRange::Full;
+    assert!(!invalid(&full));
+}

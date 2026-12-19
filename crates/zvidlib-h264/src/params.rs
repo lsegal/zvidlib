@@ -143,6 +143,8 @@ pub(crate) struct Sps {
     pub(crate) constraint_set_flags: u8,
     pub(crate) level_idc: u8,
     pub(crate) id: u32,
+    /// `BitDepthY`, which equals `BitDepthC` (8 to 10).
+    pub(crate) bit_depth: u32,
     pub(crate) scaling: Option<ScalingMatrix>,
     pub(crate) log2_max_frame_num: u32,
     pub(crate) poc_type: u32,
@@ -174,6 +176,11 @@ pub(crate) struct Sps {
 }
 
 impl Sps {
+    /// `QpBdOffsetY`, which is also `QpBdOffsetC`.
+    pub(crate) fn qp_bd_offset(&self) -> i32 {
+        6 * (self.bit_depth as i32 - 8)
+    }
+
     pub(crate) fn parse(rbsp: &[u8]) -> Res<Self> {
         let mut r = BitReader::new(rbsp);
         let profile_idc = r.u(8)? as u8;
@@ -181,6 +188,7 @@ impl Sps {
         let level_idc = r.u(8)? as u8;
         let id = r.ue_max(31, "seq_parameter_set_id")?;
         let mut scaling = None;
+        let mut bit_depth = 8;
         let mut monochrome = false;
         if matches!(
             profile_idc,
@@ -204,11 +212,13 @@ impl Sps {
                     "{name} chroma is not supported; only 4:2:0 and 4:0:0 are"
                 )));
             }
-            if bit_depth_luma != 8 || bit_depth_chroma != 8 {
+            // 4:0:0 has no chroma samples, so only its luma depth matters.
+            if (bit_depth_luma != bit_depth_chroma && !monochrome) || bit_depth_luma > 10 {
                 return Err(unsupported(format!(
-                    "{bit_depth_luma}-bit luma / {bit_depth_chroma}-bit chroma is not supported; only 8-bit is"
+                    "{bit_depth_luma}-bit luma / {bit_depth_chroma}-bit chroma is not supported; only 8- to 10-bit with equal luma and chroma depths is"
                 )));
             }
+            bit_depth = bit_depth_luma;
             if transform_bypass {
                 return Err(unsupported("lossless transform bypass is not supported"));
             }
@@ -268,6 +278,7 @@ impl Sps {
             constraint_set_flags,
             level_idc,
             id,
+            bit_depth,
             scaling,
             log2_max_frame_num,
             poc_type,
@@ -461,7 +472,9 @@ impl Pps {
         if weighted_bipred_idc == 3 {
             return Err(malformed("weighted_bipred_idc 3 is reserved"));
         }
-        let pic_init_qp = 26 + r.se_range(-26, 25, "pic_init_qp_minus26")?;
+        // The lower bound is -(26 + QpBdOffsetY); the slice header checks
+        // SliceQPY against the bit depth of its sequence.
+        let pic_init_qp = 26 + r.se_range(-38, 25, "pic_init_qp_minus26")?;
         r.se_range(-26, 25, "pic_init_qs_minus26")?;
         let chroma_qp_index_offset = r.se_range(-12, 12, "chroma_qp_index_offset")?;
         let deblocking_filter_control_present = r.flag()?;

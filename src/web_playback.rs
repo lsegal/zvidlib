@@ -537,8 +537,8 @@ pub(crate) enum AudioIndex {
 /// Opus has one when the `opus-decoder` feature is on, Vorbis when the
 /// `vorbis-decoder` feature is, FLAC when the `flac-decoder` feature is, ALAC
 /// when the `alac-decoder` feature is, MP3 when the `mp3-decoder` feature is, PCM when the `pcm-decoder` feature is,
-/// AAC when the `aac-decoder` feature is, and AC-3 when the `ac3-decoder`
-/// feature is; E-AC-3 never does.
+/// AAC when the `aac-decoder` feature is, and AC-3 and E-AC-3 when the
+/// `ac3-decoder` feature is.
 fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dyn AudioDecoder>>> {
     match track.codec {
         #[cfg(feature = "opus-decoder")]
@@ -575,7 +575,7 @@ fn software_audio_decoder(track: &Track, limits: Limits) -> Result<Option<Box<dy
             limits,
         )?))),
         #[cfg(feature = "ac3-decoder")]
-        Codec::Ac3 => Ok(Some(Box::new(crate::NativeAc3Decoder::for_track(
+        Codec::Ac3 | Codec::Eac3 => Ok(Some(Box::new(crate::NativeAc3Decoder::for_track(
             track, limits,
         )?))),
         _ => {
@@ -2837,10 +2837,10 @@ mod tests {
     /// Issue #818: #806's AC-3 and E-AC-3 MP4 and Matroska fixtures play on
     /// demand. Where the browser's `WebCodecs` decodes them, reads over a
     /// suspending source within a small budget are the samples an eager
-    /// `WebAudioDecodeSession` decode gives. Where it does not, an AC-3 track
-    /// falls back to the crate's pure-Rust decoder (#809) and passes the
-    /// same checks, and an E-AC-3 track, which has no software decoder,
-    /// reports `Unsupported` when opening.
+    /// `WebAudioDecodeSession` decode gives. Where it does not, AC-3 and
+    /// E-AC-3 tracks fall back to the crate's pure-Rust decoders (#809, #883)
+    /// and pass the same checks; without the `ac3-decoder` feature they report
+    /// `Unsupported` when opening.
     #[wasm_bindgen_test(async)]
     async fn ac3_audio_plays_on_demand_through_webcodecs_or_reports_unsupported() {
         use crate::web_audio_decoder::tests::{

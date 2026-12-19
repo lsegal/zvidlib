@@ -2,7 +2,8 @@
 //! frame in macroblock order.
 
 use crate::picture::{Frame, MbInfo, MbMotion, SliceParams, Structure};
-use crate::tables::{ALPHA, BETA, CHROMA_QP, TC0};
+use crate::picture::{Pixel, with_planes};
+use crate::tables::{ALPHA, BETA, TC0, chroma_qp as qpc};
 
 /// Whether the motion of two blocks differs enough to filter (bS 1). Field
 /// macroblocks compare vertical components in field units, where
@@ -54,26 +55,40 @@ fn motion_differs(p: &MbMotion, p_blk: usize, q: &MbMotion, q_blk: usize, mvy_li
 struct EdgeParams {
     alpha: i32,
     beta: i32,
-    index_a: usize,
+    /// `tC0` for bS 1 to 3.
+    tc0: [i32; 3],
+    /// The sample bit depth.
+    depth: u32,
 }
 
-fn edge_params(qp_p: i32, qp_q: i32, params: &SliceParams) -> EdgeParams {
+/// The thresholds of an edge between macroblocks with QPs `qp_p` and `qp_q`
+/// in a plane of `depth`-bit samples, scaled from the 8-bit tables
+/// (clause 8.7.2.2).
+fn edge_params(qp_p: i32, qp_q: i32, params: &SliceParams, depth: u32) -> EdgeParams {
     let qp_av = (qp_p + qp_q + 1) >> 1;
     let index_a = (qp_av + params.alpha_offset).clamp(0, 51) as usize;
     let index_b = (qp_av + params.beta_offset).clamp(0, 51) as usize;
+    let scale = depth - 8;
     EdgeParams {
-        alpha: i32::from(ALPHA[index_a]),
-        beta: i32::from(BETA[index_b]),
-        index_a,
+        alpha: i32::from(ALPHA[index_a]) << scale,
+        beta: i32::from(BETA[index_b]) << scale,
+        tc0: TC0[index_a].map(|tc0| i32::from(tc0) << scale),
+        depth,
     }
 }
 
 /// Filters one line of samples across an edge: `base` is the index of q0 and
 /// `step` the distance between successive samples across the edge.
 #[inline]
-fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParams, chroma: bool) {
-    let at =
-        |plane: &[u8], k: isize| i32::from(plane[(base as isize + k * step as isize) as usize]);
+fn filter_line<T: Pixel>(
+    plane: &mut [T],
+    base: usize,
+    step: usize,
+    bs: u8,
+    e: &EdgeParams,
+    chroma: bool,
+) {
+    let at = |plane: &[T], k: isize| plane[(base as isize + k * step as isize) as usize].get();
     let p0 = at(plane, -1);
     let q0 = at(plane, 0);
     let p1 = at(plane, -2);
@@ -87,11 +102,11 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
         (at(plane, -3), at(plane, 2), at(plane, -4), at(plane, 3))
     };
     let mut set = |k: isize, value: i32| {
-        plane[(base as isize + k * step as isize) as usize] = value.clamp(0, 255) as u8;
+        plane[(base as isize + k * step as isize) as usize] = T::clip(value, e.depth);
     };
     if chroma {
         if bs < 4 {
-            let tc = i32::from(TC0[e.index_a][usize::from(bs) - 1]) + 1;
+            let tc = e.tc0[usize::from(bs) - 1] + 1;
             let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
             set(-1, p0 + delta);
             set(0, q0 - delta);
@@ -104,7 +119,7 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
     let ap = (p2 - p0).abs();
     let aq = (q2 - q0).abs();
     if bs < 4 {
-        let tc0 = i32::from(TC0[e.index_a][usize::from(bs) - 1]);
+        let tc0 = e.tc0[usize::from(bs) - 1];
         let tc = tc0 + i32::from(ap < e.beta) + i32::from(aq < e.beta);
         let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
         set(-1, p0 + delta);
@@ -140,8 +155,9 @@ fn filter_line(plane: &mut [u8], base: usize, step: usize, bs: u8, e: &EdgeParam
     }
 }
 
-fn chroma_qp(qp: u8, offset: i32) -> i32 {
-    i32::from(CHROMA_QP[(i32::from(qp) + offset).clamp(0, 51) as usize])
+/// `QPC` of a macroblock with `QPY` `qp` in a plane of `depth`-bit samples.
+fn chroma_qp(qp: i8, offset: i32, depth: u32) -> i32 {
+    qpc(i32::from(qp) + offset, 6 * (depth as i32 - 8))
 }
 
 /// Where a macroblock's samples are in a plane: offset, stride and the
@@ -200,14 +216,14 @@ fn filter_edge(
     vertical: bool,
     edge: usize,
     bs: [u8; 4],
-    qp_p: u8,
+    qp_p: i8,
     q: &MbInfo,
     params: &SliceParams,
 ) {
     let luma_edge = !(q.transform8x8 && edge % 2 == 1);
     let chroma_edge = edge % 2 == 0;
     if luma_edge {
-        let e = edge_params(i32::from(qp_p), i32::from(q.qp), params);
+        let e = edge_params(i32::from(qp_p), i32::from(q.qp), params, frame.depth[0]);
         for line in 0..16 {
             let segment_bs = bs[line / 4];
             if segment_bs == 0 {
@@ -218,14 +234,19 @@ fn filter_edge(
             } else {
                 (view.at(line, edge * 4), view.stride)
             };
-            filter_line(&mut frame.planes[0], base, step, segment_bs, &e, false);
+            with_planes!(&mut frame.planes, planes => filter_line(&mut planes[0], base, step, segment_bs, &e, false));
         }
     }
     if chroma_edge {
         let cview = view.chroma();
         for comp in 0..params.chroma_planes {
             let offset = params.chroma_qp_offset[comp];
-            let e = edge_params(chroma_qp(qp_p, offset), chroma_qp(q.qp, offset), params);
+            let e = edge_params(
+                chroma_qp(qp_p, offset, frame.depth[1]),
+                chroma_qp(q.qp, offset, frame.depth[1]),
+                params,
+                frame.depth[1],
+            );
             for line in 0..8 {
                 let segment_bs = bs[line / 2];
                 if segment_bs == 0 {
@@ -236,14 +257,14 @@ fn filter_edge(
                 } else {
                     (cview.at(line, edge * 2), cview.stride)
                 };
-                filter_line(
-                    &mut frame.planes[1 + comp],
+                with_planes!(&mut frame.planes, planes => filter_line(
+                    &mut planes[1 + comp],
                     base,
                     step,
                     segment_bs,
                     &e,
                     true,
-                );
+                ));
             }
         }
     }
@@ -556,8 +577,13 @@ fn filter_mixed_left(
     let chroma = |y: usize| -> (usize, usize) { (y, if q.field { y >> 2 } else { y & 1 }) };
     for y in 0..16 {
         let (i, j) = luma(y);
-        let e = edge_params(i32::from(left[j].qp), i32::from(q.qp), params);
-        filter_line(&mut frame.planes[0], view.at(0, y), 1, bs[i], &e, false);
+        let e = edge_params(
+            i32::from(left[j].qp),
+            i32::from(q.qp),
+            params,
+            frame.depth[0],
+        );
+        with_planes!(&mut frame.planes, planes => filter_line(&mut planes[0], view.at(0, y), 1, bs[i], &e, false));
     }
     let cview = view.chroma();
     for comp in 0..params.chroma_planes {
@@ -565,18 +591,19 @@ fn filter_mixed_left(
         for y in 0..8 {
             let (i, j) = chroma(y);
             let e = edge_params(
-                chroma_qp(left[j].qp, offset),
-                chroma_qp(q.qp, offset),
+                chroma_qp(left[j].qp, offset, frame.depth[1]),
+                chroma_qp(q.qp, offset, frame.depth[1]),
                 params,
+                frame.depth[1],
             );
-            filter_line(
-                &mut frame.planes[1 + comp],
+            with_planes!(&mut frame.planes, planes => filter_line(
+                &mut planes[1 + comp],
                 cview.at(0, y),
                 1,
                 bs[i],
                 &e,
                 true,
-            );
+            ));
         }
     }
 }
@@ -604,32 +631,37 @@ fn filter_frame_under_field(
         x: view.x,
         y: view.y / 2,
     };
-    let e = edge_params(i32::from(p.qp), i32::from(q.qp), params);
+    let e = edge_params(i32::from(p.qp), i32::from(q.qp), params, frame.depth[0]);
     for line in 0..16 {
         let base = field_view.at(line, 0);
-        filter_line(
-            &mut frame.planes[0],
+        with_planes!(&mut frame.planes, planes => filter_line(
+            &mut planes[0],
             base,
             field_view.stride,
             bs[line / 4],
             &e,
             false,
-        );
+        ));
     }
     let cview = field_view.chroma();
     for comp in 0..params.chroma_planes {
         let offset = params.chroma_qp_offset[comp];
-        let e = edge_params(chroma_qp(p.qp, offset), chroma_qp(q.qp, offset), params);
+        let e = edge_params(
+            chroma_qp(p.qp, offset, frame.depth[1]),
+            chroma_qp(q.qp, offset, frame.depth[1]),
+            params,
+            frame.depth[1],
+        );
         for line in 0..8 {
             let base = cview.at(line, 0);
-            filter_line(
-                &mut frame.planes[1 + comp],
+            with_planes!(&mut frame.planes, planes => filter_line(
+                &mut planes[1 + comp],
                 base,
                 cview.stride,
                 bs[line / 2],
                 &e,
                 true,
-            );
+            ));
         }
     }
 }
