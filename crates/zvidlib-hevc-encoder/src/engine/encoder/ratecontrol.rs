@@ -100,6 +100,11 @@ pub struct RateController {
     picture_bits: u64,
     /// The QP the next picture is coded at.
     qp: i32,
+    /// The finest QP the loop may choose: 0 at 8 bits, `-QpBdOffsetY` deeper.
+    min_qp: i32,
+    /// The QP the budget's bits per pixel opens at, before it is clamped to
+    /// the codable range, so a deeper stream's wider range can open finer.
+    open_qp: i32,
     /// Pictures from one IDR picture to the next; 1 for an all-intra stream.
     keyframe_interval: u64,
     /// The I/P size ratio the budget is split by, in Q8.
@@ -130,9 +135,12 @@ impl RateController {
         let picture_bits = (u64::from(bits_per_second) * u64::from(frame_duration)
             / u64::from(timescale.max(1)))
         .max(1);
+        let open_qp = open_qp(picture_bits, pixels.max(1));
         Self {
             picture_bits,
-            qp: initial_qp(picture_bits, pixels.max(1)),
+            qp: open_qp.clamp(*QP_RANGE.start(), *QP_RANGE.end()),
+            min_qp: *QP_RANGE.start(),
+            open_qp,
             keyframe_interval: 1,
             key_ratio_q8: INITIAL_KEY_RATIO_Q8,
             key_bits: 0,
@@ -151,6 +159,18 @@ impl RateController {
     #[must_use]
     pub fn with_keyframe_interval(mut self, frames: u64) -> Self {
         self.keyframe_interval = frames.max(1);
+        self
+    }
+
+    /// The same controller for a stream whose `SliceQpY` may go as fine as
+    /// `min_qp`: `-QpBdOffsetY`, which is -12 for a 10-bit stream. At equal
+    /// `SliceQpY` a deeper stream quantizes as finely relative to its sample
+    /// range as an 8-bit one does, so the rate model is the same and only the
+    /// range it may reach grows.
+    #[must_use]
+    pub fn with_min_qp(mut self, min_qp: i32) -> Self {
+        self.min_qp = min_qp.min(*QP_RANGE.end());
+        self.qp = self.open_qp.clamp(self.min_qp, *QP_RANGE.end());
         self
     }
 
@@ -274,23 +294,25 @@ impl RateController {
         // `qp + 6 * log2(coded / budget)`.
         let error_q8 = log2_q8(coded) - log2_q8(target);
         let step = round_shift(i64::from(error_q8) * 6, 8) as i32;
-        self.qp = (self.qp + step.clamp(-MAX_QP_STEP, MAX_QP_STEP))
-            .clamp(*QP_RANGE.start(), *QP_RANGE.end());
+        self.qp =
+            (self.qp + step.clamp(-MAX_QP_STEP, MAX_QP_STEP)).clamp(self.min_qp, *QP_RANGE.end());
     }
 }
 
 /// The QP to open at, from the budget's bits per pixel.
 ///
 /// The same doubling-per-six-QP model, anchored at the QP this writer spends
-/// one bit per luma sample at. A budget the writer cannot reach at any codable
-/// QP opens at the closest end of the range and stays there, which is the
-/// honest answer for a writer asked for a rate it cannot reach. It only has to be close enough that the feedback loop is
-/// correcting rather than searching.
-fn initial_qp(picture_bits: u64, pixels: u64) -> i32 {
+/// one bit per luma sample at. It is not clamped here: the controller clamps
+/// it to the range its stream can code, and a budget the writer cannot reach
+/// at any codable QP opens at the closest end of that range and stays there,
+/// which is the honest answer for a writer asked for a rate it cannot reach.
+/// It only has to be close enough that the feedback loop is correcting rather
+/// than searching.
+fn open_qp(picture_bits: u64, pixels: u64) -> i32 {
     // log2(bits per pixel) in Q8, without leaving the integers.
     let log2_bpp_q8 = log2_q8(picture_bits) - log2_q8(pixels);
     let qp = i64::from(QP_AT_UNIT_BPP) - round_shift(i64::from(log2_bpp_q8) * 6, 8);
-    (qp as i32).clamp(*QP_RANGE.start(), *QP_RANGE.end())
+    qp.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// `round(x / 2^shift)` for a signed numerator, rounding halves away from
@@ -547,6 +569,22 @@ mod tests {
 
     /// The loop's whole claim: pointed at a source whose rate follows the
     /// model, it settles on the QP that spends the budget.
+    #[test]
+    fn a_deeper_stream_may_go_below_qp_zero() {
+        // A budget far past what QP 0 spends opens at the bottom of the range:
+        // 0 at 8 bits, and the deeper stream's own -12 once it allows it.
+        let generous = RateController::new(u32::MAX, 30, 1, 16 * 16);
+        assert_eq!(generous.qp(), 0);
+        let mut deep = generous.with_min_qp(-12);
+        assert_eq!(deep.qp(), -12);
+        // Undershooting keeps refining, but never past the deeper floor.
+        deep.observe(1);
+        assert_eq!(deep.qp(), -12);
+        // Overshooting coarsens out of it as an 8-bit stream would.
+        deep.observe(u64::MAX / 2);
+        assert_eq!(deep.qp(), -12 + MAX_QP_STEP);
+    }
+
     #[test]
     fn the_loop_converges_on_the_qp_that_spends_the_budget() {
         // A synthetic picture costing `K * 2^(-qp/6)` bits.

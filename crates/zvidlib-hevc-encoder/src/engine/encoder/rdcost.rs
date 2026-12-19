@@ -16,6 +16,7 @@
 //! `satd` follows x264's normalization so the two metrics stay on comparable scales across
 //! block sizes: a 4x4 Hadamard sum is rounded down by one bit and an 8x8 sum by two.
 
+use super::sample::Sample;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The instruction set the distortion metrics in this module, and the reconstruction
@@ -385,10 +386,10 @@ pub(crate) fn satd(
 }
 
 /// Portable SAD, and the reference every vectorized SAD path is checked against.
-pub(crate) fn sad_scalar(
-    src: &[u8],
+pub(crate) fn sad_scalar<S: Sample>(
+    src: &[S],
     src_stride: usize,
-    pred: &[u8],
+    pred: &[S],
     pred_stride: usize,
     w: usize,
     h: usize,
@@ -398,17 +399,17 @@ pub(crate) fn sad_scalar(
         let s = &src[y * src_stride..][..w];
         let p = &pred[y * pred_stride..][..w];
         for x in 0..w {
-            sum += u32::from(s[x].abs_diff(p[x]));
+            sum += (s[x].to_i32() - p[x].to_i32()).unsigned_abs();
         }
     }
     sum
 }
 
 /// Portable SATD, and the reference every vectorized SATD path is checked against.
-pub(crate) fn satd_scalar(
-    src: &[u8],
+pub(crate) fn satd_scalar<S: Sample>(
+    src: &[S],
     src_stride: usize,
-    pred: &[u8],
+    pred: &[S],
     pred_stride: usize,
     w: usize,
     h: usize,
@@ -470,10 +471,10 @@ macro_rules! satd_8x8_tiles_kernel {
     };
 }
 
-fn satd_8x8_tiles_scalar(
-    src: &[u8],
+fn satd_8x8_tiles_scalar<S: Sample>(
+    src: &[S],
     src_stride: usize,
-    pred: &[u8],
+    pred: &[S],
     pred_stride: usize,
     w: usize,
     h: usize,
@@ -483,10 +484,10 @@ fn satd_8x8_tiles_scalar(
     })
 }
 
-fn satd_4x4_tiles_scalar(
-    src: &[u8],
+fn satd_4x4_tiles_scalar<S: Sample>(
+    src: &[S],
     src_stride: usize,
-    pred: &[u8],
+    pred: &[S],
     pred_stride: usize,
     w: usize,
     h: usize,
@@ -565,17 +566,17 @@ fn hadamard8(v: &mut [i32; 8]) {
 /// Scalar SATD over one `N`x`N` tile: a 2-D Hadamard of the differences, whose absolute sum
 /// is rounded down by `SHIFT` bits (x264's normalization).
 #[inline(always)]
-fn satd_nxn_scalar<const N: usize, const SHIFT: u32>(
-    src: &[u8],
+fn satd_nxn_scalar<S: Sample, const N: usize, const SHIFT: u32>(
+    src: &[S],
     src_stride: usize,
-    pred: &[u8],
+    pred: &[S],
     pred_stride: usize,
     hadamard: fn(&mut [i32; N]),
 ) -> u32 {
     let mut d = [[0i32; N]; N];
     for (y, row) in d.iter_mut().enumerate() {
         for (x, cell) in row.iter_mut().enumerate() {
-            *cell = i32::from(src[y * src_stride + x]) - i32::from(pred[y * pred_stride + x]);
+            *cell = src[y * src_stride + x].to_i32() - pred[y * pred_stride + x].to_i32();
         }
     }
     for row in d.iter_mut() {
@@ -595,12 +596,12 @@ fn satd_nxn_scalar<const N: usize, const SHIFT: u32>(
     (sum + (1 << (SHIFT - 1))) >> SHIFT
 }
 
-fn satd_4x4_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
-    satd_nxn_scalar::<4, 1>(src, src_stride, pred, pred_stride, hadamard4)
+fn satd_4x4_scalar<S: Sample>(src: &[S], src_stride: usize, pred: &[S], pred_stride: usize) -> u32 {
+    satd_nxn_scalar::<S, 4, 1>(src, src_stride, pred, pred_stride, hadamard4)
 }
 
-fn satd_8x8_scalar(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
-    satd_nxn_scalar::<8, 2>(src, src_stride, pred, pred_stride, hadamard8)
+fn satd_8x8_scalar<S: Sample>(src: &[S], src_stride: usize, pred: &[S], pred_stride: usize) -> u32 {
+    satd_nxn_scalar::<S, 8, 2>(src, src_stride, pred, pred_stride, hadamard8)
 }
 
 #[cfg(target_arch = "x86_64")]

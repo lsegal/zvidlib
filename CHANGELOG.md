@@ -4,6 +4,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The browser build encodes HEVC Main 10: set `CreateOptions.videoCodec` to `"hevc-main10"` and put RGBA, BGRA or the new 10-bit `VideoFrame.yuv420p10` frames. It encodes through WebCodecs (`hvc1.2.4.*`) where the browser can, and through zvidlib's own HEVC encoder where it cannot; `videoEncodeSupport(undefined, "hevc-main10")` reports it (issue #897).
+- The pure-Rust HEVC encoder encodes HEVC Main 10 (`CodecProfile::HevcMain10`): 10-bit 4:2:0 from `Yuv420p10` input, or from `Rgba8` and `Bgra8` input converted to 10-bit, losslessly, at a fixed QP or at a target bitrate, with I, P and B pictures. Its streams declare Main 10 and 10-bit samples in their parameter sets and `hvcC` (issue #895).
 
 ## 0.5.990 - 2026-12-18
 
