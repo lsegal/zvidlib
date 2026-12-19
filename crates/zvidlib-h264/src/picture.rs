@@ -203,4 +203,6 @@ pub(crate) struct SliceParams {
     pub(crate) alpha_offset: i32,
     pub(crate) beta_offset: i32,
     pub(crate) chroma_qp_offset: [i32; 2],
+    /// The number of chroma planes to filter: 2, or 0 for 4:0:0.
+    pub(crate) chroma_planes: usize,
 }

@@ -620,6 +620,7 @@ impl H264Decoder {
                 pps.chroma_qp_index_offset,
                 pps.second_chroma_qp_index_offset,
             ],
+            chroma_planes: if sps.monochrome { 0 } else { 2 },
         });
         let slice_num = current.slices.len() as u32;
         let mut decoder = SliceDecoder {
