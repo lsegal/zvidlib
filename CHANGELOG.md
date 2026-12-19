@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust H.264 decoder decodes High 10 and High 10 Intra streams (9- and 10-bit 4:2:0), reported as `CodecProfile::H264High10`. They decode to `Rgba8` from their full-precision samples, or, for 10-bit streams, to `Yuv420p10` with the samples unchanged; the hardware backends stay 8-bit, so High 10 always decodes in software (issue #899).
+- The pure-Rust H.264 decoder no longer fails, or outputs pictures out of order, on streams whose decoded picture buffer is full of reference frames when a non-reference picture arrives, such as x264 streams with a single B-frame between P-frames.
 
 ## 0.5.995 - 2026-12-19
 - E-AC-3 (Dolby Digital Plus) audio now decodes on Linux, other native targets, Windows editions without a Dolby decoder (Windows Server, N editions) and in browsers whose WebCodecs lacks `ec-3`, through a new pure-Rust decoder, `SoftwareEac3Decoder`, covering spectral extension, enhanced coupling, the adaptive hybrid transform and up to 7.1 from dependent substreams; it no longer reports `Unsupported` there (issue #883).

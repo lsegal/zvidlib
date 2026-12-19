@@ -13,16 +13,25 @@ pub(crate) struct Neighbors {
     pub(crate) top_left: bool,
 }
 
+use crate::picture::Pixel;
+
+/// `Clip1` of a sample at `depth` bits.
 #[inline]
-fn clip(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
+fn clip<T: Pixel>(value: i32, depth: u32) -> T {
+    T::clip(value, depth)
+}
+
+/// The mid-gray value predictions fall back to without neighbors.
+#[inline]
+fn mid(depth: u32) -> i32 {
+    1 << (depth - 1)
 }
 
 /// Gathers the edge samples of an `n`x`n` block at (x, y): `top[k + 1]` is
 /// p[k, -1] for k in -1..2n, `left[k + 1]` is p[-1, k] for k in -1..n.
 /// Unavailable top-right samples are replaced by p[n - 1, -1].
-fn gather(
-    plane: &[u8],
+fn gather<T: Pixel>(
+    plane: &[T],
     stride: usize,
     x: usize,
     y: usize,
@@ -34,11 +43,11 @@ fn gather(
     if avail.top {
         let row = (y - 1) * stride + x;
         for k in 0..n {
-            top[k + 1] = i32::from(plane[row + k]);
+            top[k + 1] = plane[row + k].get();
         }
         for k in n..2 * n {
             top[k + 1] = if avail.top_right {
-                i32::from(plane[row + k])
+                plane[row + k].get()
             } else {
                 top[n]
             };
@@ -46,11 +55,11 @@ fn gather(
     }
     if avail.left {
         for k in 0..n {
-            left[k + 1] = i32::from(plane[(y + k) * stride + x - 1]);
+            left[k + 1] = plane[(y + k) * stride + x - 1].get();
         }
     }
     if avail.top_left {
-        let corner = i32::from(plane[(y - 1) * stride + x - 1]);
+        let corner = plane[(y - 1) * stride + x - 1].get();
         top[0] = corner;
         left[0] = corner;
     }
@@ -58,13 +67,14 @@ fn gather(
 
 /// The nine directional modes shared by Intra_4x4 and Intra_8x8, on edge
 /// arrays (already filtered for 8x8).
-fn directional(
+fn directional<T: Pixel>(
     mode: u8,
     n: usize,
     top: &[i32; 17],
     left: &[i32; 9],
-    out: &mut [[u8; 8]; 8],
+    out: &mut [[T; 8]; 8],
     avail: Neighbors,
+    depth: u32,
 ) {
     let t = |k: isize| top[(k + 1) as usize];
     let l = |k: isize| left[(k + 1) as usize];
@@ -82,7 +92,7 @@ fn directional(
                         (true, true) => (sum_top + sum_left + n as i32) >> (shift + 1),
                         (false, true) => (sum_left + (n as i32 >> 1)) >> shift,
                         (true, false) => (sum_top + (n as i32 >> 1)) >> shift,
-                        (false, false) => 128,
+                        (false, false) => mid(depth),
                     }
                 }
                 3 => {
@@ -146,12 +156,19 @@ fn directional(
                     }
                 }
             };
-            out[y as usize][x as usize] = clip(value);
+            out[y as usize][x as usize] = clip(value, depth);
         }
     }
 }
 
-fn store(plane: &mut [u8], stride: usize, x: usize, y: usize, n: usize, out: &[[u8; 8]; 8]) {
+fn store<T: Pixel>(
+    plane: &mut [T],
+    stride: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+    out: &[[T; 8]; 8],
+) {
     for (row, values) in out.iter().enumerate().take(n) {
         let start = (y + row) * stride + x;
         plane[start..start + n].copy_from_slice(&values[..n]);
@@ -159,34 +176,36 @@ fn store(plane: &mut [u8], stride: usize, x: usize, y: usize, n: usize, out: &[[
 }
 
 /// Intra_4x4 prediction of the block at (x, y).
-pub(crate) fn predict4x4(
-    plane: &mut [u8],
+pub(crate) fn predict4x4<T: Pixel>(
+    plane: &mut [T],
     stride: usize,
     x: usize,
     y: usize,
     mode: u8,
     avail: Neighbors,
+    depth: u32,
 ) {
-    let mut top = [128i32; 17];
-    let mut left = [128i32; 9];
+    let mut top = [mid(depth); 17];
+    let mut left = [mid(depth); 9];
     gather(plane, stride, x, y, 4, avail, &mut top, &mut left);
-    let mut out = [[0u8; 8]; 8];
-    directional(mode, 4, &top, &left, &mut out, avail);
+    let mut out = [[T::default(); 8]; 8];
+    directional(mode, 4, &top, &left, &mut out, avail, depth);
     store(plane, stride, x, y, 4, &out);
 }
 
 /// Intra_8x8 prediction of the block at (x, y), with the reference sample
 /// filtering of 8.3.2.2.1.
-pub(crate) fn predict8x8(
-    plane: &mut [u8],
+pub(crate) fn predict8x8<T: Pixel>(
+    plane: &mut [T],
     stride: usize,
     x: usize,
     y: usize,
     mode: u8,
     avail: Neighbors,
+    depth: u32,
 ) {
-    let mut top = [128i32; 17];
-    let mut left = [128i32; 9];
+    let mut top = [mid(depth); 17];
+    let mut left = [mid(depth); 9];
     gather(plane, stride, x, y, 8, avail, &mut top, &mut left);
     let mut ft = top;
     let mut fl = left;
@@ -222,8 +241,8 @@ pub(crate) fn predict8x8(
         }
         fl[8] = (left[7] + 3 * left[8] + 2) >> 2;
     }
-    let mut out = [[0u8; 8]; 8];
-    directional(mode, 8, &ft, &fl, &mut out, avail);
+    let mut out = [[T::default(); 8]; 8];
+    directional(mode, 8, &ft, &fl, &mut out, avail, depth);
     store(plane, stride, x, y, 8, &out);
 }
 
@@ -231,12 +250,13 @@ pub(crate) fn predict8x8(
 /// from its top row, left column and top-left corner sample. `scale` weighs
 /// the gradients: 5 for 16x16 luma, 34 for 4:2:0 chroma.
 #[inline(always)]
-fn plane_prediction<const N: usize>(
+fn plane_prediction<const N: usize, T: Pixel>(
     top: &[i32; N],
     left: &[i32; N],
     corner: i32,
     scale: i32,
-    block: &mut [[u8; N]; N],
+    block: &mut [[T; N]; N],
+    depth: u32,
 ) {
     let half = N as isize / 2;
     let edge = |samples: &[i32; N], k: isize| if k < 0 { corner } else { samples[k as usize] };
@@ -251,46 +271,50 @@ fn plane_prediction<const N: usize>(
     let center = half as i32 - 1;
     for (row, values) in block.iter_mut().enumerate() {
         for (col, value) in values.iter_mut().enumerate() {
-            *value = clip((a + b * (col as i32 - center) + c * (row as i32 - center) + 16) >> 5);
+            *value = clip(
+                (a + b * (col as i32 - center) + c * (row as i32 - center) + 16) >> 5,
+                depth,
+            );
         }
     }
 }
 
 /// Intra_16x16 prediction of the macroblock at (x, y).
-pub(crate) fn predict16x16(
-    plane: &mut [u8],
+pub(crate) fn predict16x16<T: Pixel>(
+    plane: &mut [T],
     stride: usize,
     x: usize,
     y: usize,
     mode: u8,
     avail: Neighbors,
+    depth: u32,
 ) {
     let top: [i32; 16] = std::array::from_fn(|k| {
         if avail.top {
-            i32::from(plane[(y - 1) * stride + x + k])
+            plane[(y - 1) * stride + x + k].get()
         } else {
             0
         }
     });
     let left: [i32; 16] = std::array::from_fn(|k| {
         if avail.left {
-            i32::from(plane[(y + k) * stride + x - 1])
+            plane[(y + k) * stride + x - 1].get()
         } else {
             0
         }
     });
-    let mut block = [[0u8; 16]; 16];
+    let mut block = [[T::default(); 16]; 16];
     match mode {
         0 => {
             for row in &mut block {
                 for (k, value) in row.iter_mut().enumerate() {
-                    *value = top[k] as u8;
+                    *value = T::from_clipped(top[k]);
                 }
             }
         }
         1 => {
             for (k, row) in block.iter_mut().enumerate() {
-                row.fill(left[k] as u8);
+                row.fill(T::from_clipped(left[k]));
             }
         }
         2 => {
@@ -300,15 +324,15 @@ pub(crate) fn predict16x16(
                 (true, true) => (sum_top + sum_left + 16) >> 5,
                 (false, true) => (sum_left + 8) >> 4,
                 (true, false) => (sum_top + 8) >> 4,
-                (false, false) => 128,
+                (false, false) => mid(depth),
             };
             for row in &mut block {
-                row.fill(dc as u8);
+                row.fill(T::from_clipped(dc));
             }
         }
         _ => {
-            let corner = i32::from(plane[(y - 1) * stride + x - 1]);
-            plane_prediction(&top, &left, corner, 5, &mut block);
+            let corner = plane[(y - 1) * stride + x - 1].get();
+            plane_prediction(&top, &left, corner, 5, &mut block, depth);
         }
     }
     for (row, values) in block.iter().enumerate() {
@@ -318,29 +342,30 @@ pub(crate) fn predict16x16(
 }
 
 /// 4:2:0 chroma intra prediction of the 8x8 block at (x, y).
-pub(crate) fn predict_chroma(
-    plane: &mut [u8],
+pub(crate) fn predict_chroma<T: Pixel>(
+    plane: &mut [T],
     stride: usize,
     x: usize,
     y: usize,
     mode: u8,
     avail: Neighbors,
+    depth: u32,
 ) {
     let top: [i32; 8] = std::array::from_fn(|k| {
         if avail.top {
-            i32::from(plane[(y - 1) * stride + x + k])
+            plane[(y - 1) * stride + x + k].get()
         } else {
             0
         }
     });
     let left: [i32; 8] = std::array::from_fn(|k| {
         if (k < 4 && avail.left) || (k >= 4 && avail.left_lower) {
-            i32::from(plane[(y + k) * stride + x - 1])
+            plane[(y + k) * stride + x - 1].get()
         } else {
             0
         }
     });
-    let mut block = [[0u8; 8]; 8];
+    let mut block = [[T::default(); 8]; 8];
     match mode {
         0 => {
             for by in 0..2 {
@@ -364,7 +389,7 @@ pub(crate) fn predict_chroma(
                             (true, true) => both,
                             (false, true) => only_left,
                             (true, false) => only_top,
-                            (false, false) => 128,
+                            (false, false) => mid(depth),
                         },
                         (1, 0) => {
                             if avail.top {
@@ -372,7 +397,7 @@ pub(crate) fn predict_chroma(
                             } else if avail.left {
                                 only_left
                             } else {
-                                128
+                                mid(depth)
                             }
                         }
                         _ => {
@@ -381,31 +406,31 @@ pub(crate) fn predict_chroma(
                             } else if avail.top {
                                 only_top
                             } else {
-                                128
+                                mid(depth)
                             }
                         }
                     };
                     for row in &mut block[by * 4..by * 4 + 4] {
-                        row[bx * 4..bx * 4 + 4].fill(dc as u8);
+                        row[bx * 4..bx * 4 + 4].fill(T::from_clipped(dc));
                     }
                 }
             }
         }
         1 => {
             for (k, row) in block.iter_mut().enumerate() {
-                row.fill(left[k] as u8);
+                row.fill(T::from_clipped(left[k]));
             }
         }
         2 => {
             for row in &mut block {
                 for (k, value) in row.iter_mut().enumerate() {
-                    *value = top[k] as u8;
+                    *value = T::from_clipped(top[k]);
                 }
             }
         }
         _ => {
-            let corner = i32::from(plane[(y - 1) * stride + x - 1]);
-            plane_prediction(&top, &left, corner, 34, &mut block);
+            let corner = plane[(y - 1) * stride + x - 1].get();
+            plane_prediction(&top, &left, corner, 34, &mut block, depth);
         }
     }
     for (row, values) in block.iter().enumerate() {

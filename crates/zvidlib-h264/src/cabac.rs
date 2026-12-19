@@ -2,6 +2,7 @@
 //! context initialization (clause 9.3.1.1) and the binarizations that do not
 //! depend on neighboring macroblocks.
 
+use crate::bitreader::BitReader;
 use crate::error::{Res, malformed};
 use crate::tables::{CABAC_INIT_I, CABAC_INIT_PB, RANGE_TAB_LPS};
 
@@ -174,13 +175,16 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
-    pub(crate) fn read_pcm(&mut self, out: &mut [u8]) -> Res<()> {
+    pub(crate) fn read_pcm(&mut self, out: &mut [u16], depth: [u32; 2]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
-        let end = byte + out.len();
+        // 256 luma samples, and 128 chroma ones unless the stream is 4:0:0,
+        // always fill whole bytes.
+        let chroma = out.len().saturating_sub(256);
+        let end = byte + (256 * depth[0] as usize + chroma * depth[1] as usize) / 8;
         if end > self.data.len() {
             return Err(malformed("I_PCM samples run past the end of the slice"));
         }
-        out.copy_from_slice(&self.data[byte..end]);
+        read_pcm_samples(&mut BitReader::new(&self.data[byte..end]), out, depth)?;
         self.next_byte = end;
         self.cache = 0;
         self.cache_bits = 0;
@@ -516,6 +520,20 @@ const LAST_8X8: [u8; 63] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
 ];
+
+/// Reads the `pcm_sample_luma` and `pcm_sample_chroma` of an I_PCM
+/// macroblock, each `BitDepthY` or `BitDepthC` bits: 256 luma samples, then
+/// whatever chroma samples `out` has room for (none for 4:0:0).
+pub(crate) fn read_pcm_samples(
+    reader: &mut BitReader<'_>,
+    out: &mut [u16],
+    depth: [u32; 2],
+) -> Res<()> {
+    for (index, sample) in out.iter_mut().enumerate() {
+        *sample = reader.u(depth[usize::from(index >= 256)])? as u16;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

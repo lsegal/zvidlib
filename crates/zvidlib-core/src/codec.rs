@@ -173,9 +173,12 @@ pub enum CodecProfile {
     H264Baseline,
     /// H.264 Main: 8-bit 4:2:0 with B-slices and CABAC.
     H264Main,
-    /// H.264 High: Main plus 8x8 transforms and scaling matrices. zvidlib's
-    /// H.264 decoders take 8-bit 4:2:0 High streams only.
+    /// H.264 High: Main plus 8x8 transforms and scaling matrices, 8-bit
+    /// 4:2:0 only.
     H264High,
+    /// H.264 High 10 and High 10 Intra: High at 8 to 10 bits, 4:2:0. Only
+    /// zvidlib's pure-Rust H.264 decoder takes it.
+    H264High10,
     HevcMain,
     HevcMain10,
     /// HEVC Format Range Extensions (`general_profile_idc` 4): Main 12,

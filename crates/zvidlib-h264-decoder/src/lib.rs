@@ -49,7 +49,9 @@ impl VideoDecoderFactory for H264DecoderFactory {
                 };
             }
         }
-        if configuration.hardware != HardwarePreference::Avoid && hardware_available(configuration)
+        if configuration.hardware != HardwarePreference::Avoid
+            && !software_only(configuration)
+            && hardware_available(configuration)
         {
             return CodecSupport::Supported {
                 implementation: CodecImplementation::Hardware,
@@ -84,13 +86,23 @@ impl VideoDecoderFactory for H264DecoderFactory {
             Err(Rejection::Profile) => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native H.264 decoder supports the Baseline, Main and High profiles",
+                    "native H.264 decoder supports the Baseline, Main, High and High 10 profiles",
                 ));
             }
             Err(Rejection::Configuration(error)) => return Err(error),
         };
         if configuration.hardware == HardwarePreference::Avoid {
             return zvidlib_h264::create_video_decoder(configuration, limits);
+        }
+        if software_only(configuration) {
+            if configuration.hardware == HardwarePreference::Prefer {
+                return zvidlib_h264::create_video_decoder(configuration, limits);
+            }
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "hardware H.264 decoding is unavailable (the hardware backends output 8-bit \
+                 NV12, so High 10 decodes in pure Rust only)",
+            ));
         }
         #[cfg_attr(
             any(target_arch = "wasm32", not(feature = "hardware")),
@@ -148,16 +160,30 @@ fn validate(
     }
     if !matches!(
         configuration.profile,
-        CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
+        CodecProfile::H264Baseline
+            | CodecProfile::H264Main
+            | CodecProfile::H264High
+            | CodecProfile::H264High10
     ) {
         return Err(Rejection::Profile);
     }
     let invalid =
         |message: &str| Rejection::Configuration(Error::new(ErrorKind::InvalidInput, message));
-    if configuration.output_format != PixelFormat::Rgba8 {
-        return Err(invalid("native H.264 decoding outputs RGBA8"));
+    let high10 = configuration.profile == CodecProfile::H264High10;
+    match configuration.output_format {
+        PixelFormat::Rgba8 => {}
+        PixelFormat::Yuv420p10 if high10 => {}
+        _ => {
+            return Err(invalid(
+                "native H.264 decoding outputs RGBA8, or Yuv420p10 for 10-bit High 10 streams",
+            ));
+        }
     }
-    if configuration.color_range != ColorRange::Limited {
+    // `Yuv420p10` returns the samples unchanged, so only the RGBA conversion
+    // depends on the range.
+    if configuration.output_format == PixelFormat::Rgba8
+        && configuration.color_range != ColorRange::Limited
+    {
         return Err(invalid(
             "native H.264 RGBA output requires limited-range input",
         ));
@@ -175,18 +201,40 @@ fn validate(
     let allowed = match configuration.profile {
         CodecProfile::H264Baseline => record.profile_idc == 66,
         CodecProfile::H264Main => matches!(record.profile_idc, 66 | 77),
-        _ => matches!(record.profile_idc, 66 | 77 | 100),
+        CodecProfile::H264High => matches!(record.profile_idc, 66 | 77 | 100),
+        _ => matches!(record.profile_idc, 66 | 77 | 100 | 110),
     };
-    if !allowed || !record.is_8bit_420() {
+    let format = if high10 {
+        record.is_high10_420()
+    } else {
+        record.is_8bit_420()
+    };
+    if !allowed || !format {
         return Err(Rejection::Configuration(Error::new(
             ErrorKind::Unsupported,
             format!(
-                "native H.264 decoder requires an 8-bit 4:2:0 avcC configuration within the {:?} profile",
+                "native H.264 decoder requires a 4:2:0 avcC configuration of 8 bits (or up to 10 \
+                 in High 10) within the {:?} profile",
                 configuration.profile
             ),
         )));
     }
+    if configuration.output_format == PixelFormat::Yuv420p10
+        && (record.bit_depth_luma, record.bit_depth_chroma) != (10, 10)
+    {
+        // The format carries 10-bit samples unchanged; widening 8- or 9-bit
+        // samples would misrepresent them.
+        return Err(invalid(
+            "Yuv420p10 output requires a 10-bit H.264 High 10 stream",
+        ));
+    }
     Ok(record)
+}
+
+/// Whether only the pure-Rust decoder takes `configuration`: the hardware
+/// backends output 8-bit NV12, so High 10 never reaches them.
+fn software_only(configuration: &VideoDecoderConfig) -> bool {
+    configuration.profile == CodecProfile::H264High10
 }
 
 fn hardware_available(_configuration: &VideoDecoderConfig) -> bool {

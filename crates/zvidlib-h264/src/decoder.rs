@@ -9,7 +9,7 @@ use crate::bitreader::unescape_rbsp;
 use crate::deblock::deblock;
 use crate::error::{H264Error, Res, malformed, unsupported};
 use crate::params::{Pps, Sps};
-use crate::picture::{Frame, MbInfo, MbMotion, RefPic, SliceParams, Structure};
+use crate::picture::{Frame, MbInfo, MbMotion, Planes, RefPic, SliceParams, Structure};
 use crate::slice::{Mmco, SliceHeader, SliceType};
 use crate::slice_data::{Coeffs, SliceDecoder, SliceTools};
 use crate::transform::{LevelScale4, LevelScale8, level_scale4, level_scale8};
@@ -19,9 +19,13 @@ use crate::transform::{LevelScale4, LevelScale8, level_scale4, level_scale8};
 pub struct DecodedPicture {
     pub width: u32,
     pub height: u32,
+    /// The sample bit depth of every plane, 8 to 10.
+    pub bit_depth: u32,
     /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)` x
-    /// `height.div_ceil(2)`. A monochrome (4:0:0) picture has neutral (128)
-    /// chroma, so it converts to gray.
+    /// `height.div_ceil(2)`. 8-bit samples take one byte each; deeper
+    /// samples take two, little-endian (FFmpeg's `yuv420p10le` layout). A
+    /// monochrome (4:0:0) picture has neutral (mid-gray) chroma, so it
+    /// converts to gray.
     pub planes: [Vec<u8>; 3],
     /// `PicOrderCnt` of the picture within its coded video sequence.
     pub poc: i32,
@@ -362,7 +366,7 @@ impl H264Decoder {
                 self.next_id = self.next_id.wrapping_add(1) & 0x1FFF_FFFF;
                 (
                     id,
-                    Frame::new(width, height),
+                    Frame::new(width, height, [sps.bit_depth; 2]),
                     vec![MbMotion::default(); mb_count],
                     false,
                 )
@@ -928,8 +932,16 @@ impl H264Decoder {
                     epoch: self.epoch,
                     sps_id: sps.id,
                 };
-                self.make_room(&sps);
-                self.dpb.push(pic);
+                if reference == 0 && !pic.open && self.output_directly(&sps, &pic) {
+                    // A non-reference picture earlier in output order than
+                    // every stored one leaves without being stored, rather
+                    // than evicting a reference picture (C.4.5.2).
+                    let picture = crop(&pic.frame, pic.poc(), Some(&sps));
+                    self.output.push(picture);
+                } else {
+                    self.make_room(&sps);
+                    self.dpb.push(pic);
+                }
             }
         }
         if let Some(reorder) = sps.max_num_reorder_frames {
@@ -950,6 +962,28 @@ impl H264Decoder {
 
     /// Removes pictures that are neither referenced nor waiting for output,
     /// then outputs pictures until the DPB has room for one more.
+    /// Whether the non-reference picture `pic` goes straight to output: the
+    /// buffer has no room for it without bumping, and it precedes every
+    /// picture waiting for output (C.4.5.2). Bumps the pictures that precede
+    /// it until there is room or it is next.
+    fn output_directly(&mut self, sps: &Sps, pic: &StoredPic) -> bool {
+        self.dpb.retain(|p| p.is_ref() || p.needed_for_output);
+        let size = sps.max_dpb_frames() as usize;
+        while self.dpb.len() >= size {
+            let next = self
+                .dpb
+                .iter()
+                .filter(|p| p.needed_for_output && !p.open)
+                .map(|p| (p.epoch, p.poc()))
+                .min();
+            if next.is_none_or(|next| (pic.epoch, pic.poc()) < next) {
+                return true;
+            }
+            self.bump();
+        }
+        false
+    }
+
     fn make_room(&mut self, sps: &Sps) {
         self.dpb.retain(|p| p.is_ref() || p.needed_for_output);
         let size = sps.max_dpb_frames() as usize;
@@ -1223,17 +1257,30 @@ fn crop(frame: &Frame, poc: i32, sps: Option<&Sps>) -> DecodedPicture {
     };
     let plane = |index: usize, x: usize, y: usize, w: usize, h: usize| {
         let stride = frame.stride(index);
-        let mut out = Vec::with_capacity(w * h);
-        for row in 0..h {
-            let start = (y + row) * stride + x;
-            out.extend_from_slice(&frame.planes[index][start..start + w]);
+        let rows = (0..h).map(|row| (y + row) * stride + x);
+        match &frame.planes {
+            Planes::Narrow(planes) => {
+                let mut out = Vec::with_capacity(w * h);
+                for start in rows {
+                    out.extend_from_slice(&planes[index][start..start + w]);
+                }
+                out
+            }
+            Planes::Wide(planes) => {
+                let mut out = Vec::with_capacity(w * h * 2);
+                for start in rows {
+                    let samples = &planes[index][start..start + w];
+                    out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+                }
+                out
+            }
         }
-        out
     };
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
     DecodedPicture {
         width: width as u32,
         height: height as u32,
+        bit_depth: frame.depth[0],
         planes: [
             plane(0, left, top, width, height),
             plane(1, left / 2, top / 2, cw, ch),
