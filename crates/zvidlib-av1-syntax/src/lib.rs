@@ -848,16 +848,21 @@ fn parse_color_config(b: &mut Bits<'_>, profile: u8) -> Result<Av1ColorConfig> {
     let (color_range, sx, sy, pos, separate) = if monochrome {
         (b.flag("color_range")?, true, true, 0, false)
     } else if identity_rgb {
-        if profile != 1 {
-            return malformed("identity RGB requires AV1 profile 1");
+        // sRGB is coded 4:4:4, which only the High profile and 12-bit
+        // Professional streams carry.
+        if profile == 0 || (profile == 2 && bit_depth != 12) {
+            return malformed("identity RGB requires 4:4:4, AV1 profile 1 or 12-bit profile 2");
         }
-        (true, false, false, 0, false)
+        (true, false, false, 0, b.flag("separate_uv_delta_q")?)
     } else {
         let range = b.flag("color_range")?;
         let (sx, sy) = match profile {
             0 => (true, true),
             1 => (false, false),
-            2 if bit_depth == 12 => (b.flag("subsampling_x")?, b.flag("subsampling_y")?),
+            2 if bit_depth == 12 => {
+                let sx = b.flag("subsampling_x")?;
+                (sx, sx && b.flag("subsampling_y")?)
+            }
             2 => (true, false),
             _ => unreachable!(),
         };
@@ -1337,6 +1342,46 @@ mod tests {
         let error =
             Av1CodecConfigurationRecord::parse(&av1c(&record), &Limits::default()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    }
+
+    /// Issue #885: a 12-bit 4:4:4 Professional record (rav1e's), whose
+    /// sequence header codes `subsampling_x = 0` and so no `subsampling_y`,
+    /// and a High-profile identity-RGB one (libaom's), whose sequence header
+    /// still codes `separate_uv_delta_q`, both parse and agree with their
+    /// configuration OBU.
+    #[test]
+    fn av1c_parses_12_bit_444_and_identity_rgb_sequence_headers() {
+        let hex = |text: &str| -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let twelve_bit_444 = Av1CodecConfigurationRecord::parse(
+            &hex("0000001961763143815f60000a0b400000f9dffe3c4215e1c0"),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(twelve_bit_444.seq_profile, 2);
+        assert!(twelve_bit_444.twelve_bit);
+        assert!(!twelve_bit_444.chroma_subsampling_x && !twelve_bit_444.chroma_subsampling_y);
+        let Av1Obu::SequenceHeader { sequence, .. } = &twelve_bit_444.config_obus[0] else {
+            panic!("expected a sequence header");
+        };
+        assert_eq!(sequence.color_config.bit_depth, 12);
+        assert!(!sequence.color_config.subsampling_x && !sequence.color_config.subsampling_y);
+
+        let identity_rgb = Av1CodecConfigurationRecord::parse(
+            &hex("0000001761763143812000000a09381dffe3db40434008"),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(identity_rgb.seq_profile, 1);
+        let Av1Obu::SequenceHeader { sequence, .. } = &identity_rgb.config_obus[0] else {
+            panic!("expected a sequence header");
+        };
+        assert_eq!(sequence.color_config.color_description, Some((1, 13, 0)));
+        assert!(sequence.color_config.color_range);
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //! format, has chroma planes holding the neutral value (512 at 10 bits, 2048
 //! at 12). For `Rgba8`, color
 //! pictures use the matrix their sequence header signals (BT.601 when it is
-//! unspecified or one the conversion does not implement); monochrome pictures
+//! unspecified or one the conversion does not implement, and for `Identity`
+//! on anything but 4:4:4, where AV1 cannot code it); monochrome pictures
 //! carry neutral chroma, for which the matrix choice is a no-op on the
 //! resulting R=G=B luma value for every supported matrix except `Identity`, so
 //! they are converted with `Bt601` whatever they signal.
@@ -586,6 +587,13 @@ fn picture_to_rgba(
         let frame = FilterFrame::new_yuv(y, u, v, picture.subsampling_x, picture.subsampling_y)
             .map_err(|error| malformed(format!("invalid AV1 decoded plane layout: {error}")))?;
         let matrix = match MatrixCoefficients::from_raw(picture.matrix_coefficients) {
+            // Identity (GBR) is only coded 4:4:4; on subsampled chroma it is
+            // not a valid AV1 stream and falls back like an unknown matrix.
+            Ok(MatrixCoefficients::Identity)
+                if !picture.subsampling_x && !picture.subsampling_y =>
+            {
+                MatrixCoefficients::Identity
+            }
             Ok(MatrixCoefficients::Identity) | Err(_) => MatrixCoefficients::Bt601,
             Ok(matrix) => matrix,
         };
@@ -921,6 +929,36 @@ mod tests {
         let error =
             picture_to_yuv16(&monochrome, &configured(PixelFormat::Rgb8), &limits).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// Issue #885: an identity-matrix 4:4:4 track's planes are G, B and R,
+    /// so its `Rgba8` output is those samples, not a BT.601 conversion.
+    #[test]
+    fn identity_rgb_tracks_convert_with_the_identity_matrix() {
+        let limits = Limits::default();
+        let (mut configuration, samples) = fixture(
+            include_bytes!("../tests/fixtures/av1_high444_identity_rgb.mp4"),
+            PixelFormat::Rgba8,
+        );
+        configuration.profile = CodecProfile::Av1High;
+        let mut decoder = native_av1_video_decoder_factory()
+            .create(&configuration, &limits)
+            .unwrap();
+        let mut reference = Decoder::new(limits);
+        let outputs = decoder
+            .submit(&samples[0], &CancellationToken::new())
+            .unwrap();
+        let picture = reference
+            .decode_temporal_unit(&samples[0].data)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let rgba = &outputs[0].frame.planes[0].data;
+        assert_eq!(rgba.len(), 256 * 144 * 4);
+        for (pixel, rgba) in rgba.chunks_exact(4).enumerate() {
+            let [g, b, r] = [0, 1, 2].map(|plane| picture.planes[plane][pixel] as u8);
+            assert_eq!(rgba, [r, g, b, 255], "pixel {pixel}");
+        }
     }
 
     /// Issue #885: a 4:4:4 and a 12-bit 4:2:2 track decode through the

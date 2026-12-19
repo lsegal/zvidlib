@@ -535,6 +535,28 @@ fn high_and_professional_profiles_decode_bit_exactly() {
     }
 }
 
+/// Issue #885: a High-profile identity-matrix (sRGB, coded G, B, R) frame
+/// decodes to exactly libdav1d's planes, at full range.
+#[test]
+fn identity_rgb_444_decodes_bit_exactly() {
+    let expected = digests(include_str!(
+        "../../tests/fixtures/av1_high444_identity_rgb_gbrp.sha256"
+    ));
+    let mut decoder = Decoder::new(Limits::default());
+    let mut shown = 0;
+    for sample in samples_of(include_bytes!(
+        "../../tests/fixtures/av1_high444_identity_rgb.mp4"
+    )) {
+        for picture in decoder.decode_temporal_unit(&sample.data).unwrap() {
+            assert!(picture.full_range && !picture.subsampling_x && !picture.subsampling_y);
+            assert_eq!(picture.matrix_coefficients, 0);
+            assert_eq!(raw_digest(&picture), expected[shown]);
+            shown += 1;
+        }
+    }
+    assert_eq!(shown, expected.len());
+}
+
 /// Between them the fixtures are required to reach every tool `coverage`
 /// tracks, so none is left without a reference check.
 #[test]
