@@ -83,15 +83,70 @@ pub(crate) fn falls_back_to_software(codec: Codec, profile: CodecProfile) -> boo
     cfg!(feature = "hevc-encoder") && codec == Codec::Hevc && profile == CodecProfile::HevcMain10
 }
 
-/// The fixed quantizer (`SliceQpY`) the software fallback encodes at: the
-/// browser path leaves the bitrate to the browser's default, so the fallback
-/// picks the conventional middle-quality HEVC operating point rather than the
-/// encoder's lossless default, whose output is many times larger.
-pub(crate) const SOFTWARE_FALLBACK_QP: u8 = 26;
+/// Whether a complete `hvcC` box (size, fourcc and payload) declares HEVC
+/// Main 10: `general_profile_idc` 2, or the Main 10 compatibility flag a
+/// higher profile also sets, with 10-bit luma and chroma.
+///
+/// A browser asked for `hvc1.2.4.*` could still hand back an 8-bit Main
+/// stream; the bridge checks the record its first key chunk carries rather
+/// than mux a track labeled with a profile it does not have.
+pub(crate) fn hvcc_reports_main10(hvcc_box: &[u8]) -> bool {
+    let Some(payload) = hvcc_box.get(8..) else {
+        return false;
+    };
+    if hvcc_box.get(4..8) != Some(b"hvcC") {
+        return false;
+    }
+    let Ok(record) = zvidlib_hevc_syntax::parse_hvcc(payload) else {
+        return false;
+    };
+    // `general_profile_compatibility_flag[j]` is bit `31 - j`.
+    let main10_compatible = record.general_profile_compatibility_flags & (1 << (31 - 2)) != 0;
+    (record.general_profile_idc == 2 || main10_compatible)
+        && record.bit_depth_luma_minus8 == 2
+        && record.bit_depth_chroma_minus8 == 2
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A complete `hvcC` box with no parameter-set arrays.
+    fn hvcc_box(profile_idc: u8, compatibility: u32, bit_depth_minus8: u8) -> Vec<u8> {
+        let mut payload = vec![1, profile_idc & 0x1f];
+        payload.extend_from_slice(&compatibility.to_be_bytes());
+        payload.extend_from_slice(&[0x90, 0, 0, 0, 0, 0]); // progressive, frame-only
+        payload.push(93);
+        payload.extend_from_slice(&[0xf0, 0x00, 0xfc, 0xfd]);
+        payload.push(0xf8 | bit_depth_minus8);
+        payload.push(0xf8 | bit_depth_minus8);
+        payload.extend_from_slice(&[0, 0, 0x0f, 0]);
+        let mut hvcc = (u32::try_from(payload.len()).unwrap() + 8)
+            .to_be_bytes()
+            .to_vec();
+        hvcc.extend_from_slice(b"hvcC");
+        hvcc.extend_from_slice(&payload);
+        hvcc
+    }
+
+    #[test]
+    fn a_main10_hvcc_reports_main10() {
+        assert!(hvcc_reports_main10(&hvcc_box(2, 0x2000_0000, 2)));
+        // A Main 10 stream that only says so through its compatibility flag.
+        assert!(hvcc_reports_main10(&hvcc_box(4, 0x2000_0000, 2)));
+    }
+
+    #[test]
+    fn main_or_8_bit_or_malformed_hvcc_does_not_report_main10() {
+        assert!(!hvcc_reports_main10(&hvcc_box(1, 0x6000_0000, 0)));
+        // Main 10 labeled, but 8-bit samples.
+        assert!(!hvcc_reports_main10(&hvcc_box(2, 0x2000_0000, 0)));
+        let mut wrong_fourcc = hvcc_box(2, 0x2000_0000, 2);
+        wrong_fourcc[4..8].copy_from_slice(b"avcC");
+        assert!(!hvcc_reports_main10(&wrong_fourcc));
+        assert!(!hvcc_reports_main10(&hvcc_box(2, 0x2000_0000, 2)[..12]));
+        assert!(!hvcc_reports_main10(&[]));
+    }
 
     #[test]
     fn small_and_hd_pictures_start_at_level_3_1() {
