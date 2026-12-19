@@ -8,6 +8,11 @@
 //! then converted to RGBA to fingerprint every frame. Those fingerprints are
 //! what `ExactFrameReader` must return for each frame under sequential,
 //! reverse and alternating seeks.
+//!
+//! `fixtures/long_gop_mono_160x96.mp4` is the same check for a monochrome
+//! (4:0:0) High-profile track: two 24-frame groups of pictures from
+//! `libx264 -pix_fmt gray`, its `.sha256` hashing FFmpeg's luma alone
+//! (`-vf extractplanes=y`).
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::Future;
@@ -26,7 +31,32 @@ use zvidlib_core::{
 };
 use zvidlib_h264::{H264Decoder, parse_avcc, picture_to_rgba};
 
-const MP4: &[u8] = include_bytes!("fixtures/long_gop_bframes_160x96.mp4");
+/// A test track and FFmpeg's decode of it.
+struct Case {
+    name: &'static str,
+    mp4: &'static [u8],
+    ffmpeg: &'static str,
+    /// The stream is 4:0:0: FFmpeg's hashes cover luma only, and the
+    /// decoder's chroma must be neutral.
+    monochrome: bool,
+    frames: usize,
+}
+
+const LONG_GOP: Case = Case {
+    name: "long-GOP H.264 High with B-frames",
+    mp4: include_bytes!("fixtures/long_gop_bframes_160x96.mp4"),
+    ffmpeg: include_str!("fixtures/long_gop_bframes_160x96.sha256"),
+    monochrome: false,
+    frames: 96,
+};
+
+const MONOCHROME: Case = Case {
+    name: "long-GOP H.264 High 4:0:0 with B-frames",
+    mp4: include_bytes!("fixtures/long_gop_mono_160x96.mp4"),
+    ffmpeg: include_str!("fixtures/long_gop_mono_160x96.sha256"),
+    monochrome: true,
+    frames: 48,
+};
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     let mut context = Context::from_waker(Waker::noop());
@@ -75,8 +105,8 @@ fn configuration(limits: &Limits) -> VideoDecoderConfig {
 
 /// Decodes the track in order with the NAL-level decoder, checks each
 /// picture against FFmpeg's, and returns each frame's RGBA fingerprint.
-fn reference_digests(limits: &Limits) -> Vec<FrameDigest> {
-    let source = MemorySource::new(MP4.to_vec());
+fn reference_digests(case: &Case, limits: &Limits) -> Vec<FrameDigest> {
+    let source = MemorySource::new(case.mp4.to_vec());
     let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
     let track = movie.track(1).unwrap();
     let samples = block_on(track.to_encoded_video_samples(&source, limits)).unwrap();
@@ -108,16 +138,23 @@ fn reference_digests(limits: &Limits) -> Vec<FrameDigest> {
     }
     decoder.flush().unwrap();
     pictures.extend(decoder.take_output());
-    let ffmpeg: Vec<&str> = include_str!("fixtures/long_gop_bframes_160x96.sha256")
-        .lines()
-        .collect();
+    let ffmpeg: Vec<&str> = case.ffmpeg.lines().collect();
     assert_eq!(pictures.len(), ffmpeg.len());
     pictures
         .iter()
         .zip(ffmpeg)
         .enumerate()
         .map(|(index, (picture, want))| {
-            let got: String = sha256(&picture.planes.concat())
+            let hashed = if case.monochrome {
+                assert!(
+                    picture.planes[1..].iter().flatten().all(|&s| s == 128),
+                    "picture {index} has non-neutral chroma"
+                );
+                picture.planes[0].clone()
+            } else {
+                picture.planes.concat()
+            };
+            let got: String = sha256(&hashed)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
@@ -127,13 +164,12 @@ fn reference_digests(limits: &Limits) -> Vec<FrameDigest> {
         .collect()
 }
 
-#[test]
-fn exact_frame_reader_returns_every_frame_of_a_long_gop_b_frame_stream() {
+fn verify_exact_frames(case: &Case) {
     let limits = Limits::default();
-    let expected = reference_digests(&limits);
-    let source = MemorySource::new(MP4.to_vec());
+    let expected = reference_digests(case, &limits);
+    let source = MemorySource::new(case.mp4.to_vec());
     let vector = block_on(VideoDecoderConformanceVector::from_mp4(
-        "long-GOP H.264 High with B-frames",
+        case.name,
         &source,
         Mp4DemuxerOptions::default(),
         1,
@@ -141,9 +177,19 @@ fn exact_frame_reader_returns_every_frame_of_a_long_gop_b_frame_stream() {
         &expected,
     ))
     .unwrap();
-    assert_eq!(vector.samples.len(), 96);
+    assert_eq!(vector.samples.len(), case.frames);
     assert_eq!(vector.samples.iter().filter(|s| s.random_access).count(), 2);
     let report = verify_video_decoder_conformance(&SoftwareFactory, &vector, limits).unwrap();
     assert_eq!(report.access_patterns_verified, 3);
-    assert!(report.frames_verified >= 96 * 3);
+    assert!(report.frames_verified >= case.frames as u64 * 3);
+}
+
+#[test]
+fn exact_frame_reader_returns_every_frame_of_a_long_gop_b_frame_stream() {
+    verify_exact_frames(&LONG_GOP);
+}
+
+#[test]
+fn exact_frame_reader_returns_every_frame_of_a_monochrome_stream() {
+    verify_exact_frames(&MONOCHROME);
 }
