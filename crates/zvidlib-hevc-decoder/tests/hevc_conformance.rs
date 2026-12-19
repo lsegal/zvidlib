@@ -1,5 +1,6 @@
 //! The registered HEVC decoder against reference RGBA digests (#508): HEVC
-//! Main on the bundled 1080p sample and HEVC Main 10, through sequential,
+//! Main on the bundled 1080p sample, HEVC Main 10 and the Range Extensions
+//! profiles (#887), through sequential,
 //! reverse and alternating seeks, and a seek that skips pictures still
 //! returning the fixture's frames. Moved here from the root package's
 //! `codec_conformance` (#612), so it runs with the crate it covers.
@@ -299,4 +300,197 @@ fn a_seek_that_skips_the_pictures_it_passes_still_decodes_the_frames_it_returns(
         "a frame the seek passed does not match the fixture when it is asked for"
     );
     assert_eq!(reader.statistics().resets, statistics.resets + 1);
+}
+
+/// One Range Extensions fixture (#887): its file and the RGBA digests of FFmpeg's decode put
+/// through the decoder's documented matrix.
+struct RextFixture {
+    name: &'static str,
+    mp4: &'static [u8],
+    rgba: &'static str,
+    frames: usize,
+}
+
+const REXT_FIXTURES: [RextFixture; 4] = [
+    RextFixture {
+        name: "HEVC Main 4:2:2 10",
+        mp4: include_bytes!("fixtures/bbb_hevc_main422_10_128x72.mp4"),
+        rgba: include_str!("fixtures/bbb_hevc_main422_10_128x72_rgba.sha256"),
+        frames: 36,
+    },
+    RextFixture {
+        name: "HEVC Main 4:4:4",
+        mp4: include_bytes!("fixtures/bbb_hevc_main444_128x72.mp4"),
+        rgba: include_str!("fixtures/bbb_hevc_main444_128x72_rgba.sha256"),
+        frames: 12,
+    },
+    RextFixture {
+        name: "HEVC Main 4:4:4 12",
+        mp4: include_bytes!("fixtures/bbb_hevc_main444_12_128x72.mp4"),
+        rgba: include_str!("fixtures/bbb_hevc_main444_12_128x72_rgba.sha256"),
+        frames: 12,
+    },
+    RextFixture {
+        name: "HEVC Monochrome",
+        mp4: include_bytes!("fixtures/bbb_hevc_monochrome_128x72.mp4"),
+        rgba: include_str!("fixtures/bbb_hevc_monochrome_128x72_rgba.sha256"),
+        frames: 12,
+    },
+];
+
+fn digests(fixture: &str) -> Vec<FrameDigest> {
+    fixture
+        .lines()
+        .map(|line| FrameDigest::from_hex(line.split_once(' ').unwrap().1).unwrap())
+        .collect()
+}
+
+/// A Range Extensions fixture's configuration, with the profile its `hvcC` names, and its samples
+/// in decode order.
+fn rext_track(
+    fixture: &RextFixture,
+    hardware: HardwarePreference,
+) -> (VideoDecoderConfig, Vec<EncodedVideoSample>) {
+    let limits = Limits::default();
+    let source = MemorySource::new(fixture.mp4.to_vec());
+    let movie = block_on(zvidlib_container::Mp4Demuxer::open(
+        &source,
+        Mp4DemuxerOptions::default(),
+    ))
+    .unwrap();
+    let track = movie.track(1).unwrap();
+    let profile = zvidlib_container::derive_codec_string(Codec::Hevc, &track.decoder_config)
+        .unwrap()
+        .profile;
+    assert_eq!(profile, CodecProfile::HevcRext, "{}", fixture.name);
+    let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+    let configuration = VideoDecoderConfig {
+        codec: Codec::Hevc,
+        profile,
+        coded_dimensions: VideoDimensions::new(128, 72, &limits).unwrap(),
+        output_format: PixelFormat::Rgba8,
+        color_range: ColorRange::Limited,
+        hardware,
+        configuration: track.decoder_config.clone(),
+    };
+    (configuration, samples)
+}
+
+/// Issue #887: 4:2:2 10-bit, 4:4:4 8- and 12-bit and monochrome tracks decode in software, even when
+/// hardware is preferred, to the fixtures' frames in order, in reverse and alternating.
+#[test]
+fn native_hevc_decoder_conforms_for_range_extensions() {
+    let factory = native_hevc_video_decoder_factory();
+    let limits = Limits::default();
+    for fixture in &REXT_FIXTURES {
+        let expected = digests(fixture.rgba);
+        assert_eq!(expected.len(), fixture.frames, "{}", fixture.name);
+        let (configuration, _) = rext_track(fixture, HardwarePreference::Prefer);
+        assert_eq!(
+            factory.capability(&configuration),
+            zvidlib_core::CodecSupport::Supported {
+                implementation: zvidlib_core::CodecImplementation::Software
+            },
+            "{}",
+            fixture.name
+        );
+        let source = MemorySource::new(fixture.mp4.to_vec());
+        let vector = block_on(VideoDecoderConformanceVector::from_mp4(
+            fixture.name,
+            &source,
+            Mp4DemuxerOptions::default(),
+            1,
+            configuration,
+            &expected,
+        ))
+        .unwrap();
+        let report = verify_video_decoder_conformance(&factory, &vector, limits)
+            .unwrap_or_else(|error| panic!("{}: {error}", fixture.name));
+        assert_eq!(
+            report.frames_verified,
+            3 * fixture.frames as u64,
+            "{}",
+            fixture.name
+        );
+    }
+}
+
+/// Issue #887: a camera-style 10-bit 4:2:2 Long-GOP track, with B-frames and a key frame every 12
+/// frames, returns exactly frame `n` from `get(n)`, whether a fresh reader starts there or a
+/// reader that has already moved elsewhere seeks to it.
+#[test]
+fn main_422_10_long_gop_get_returns_the_exact_frame() {
+    let fixture = &REXT_FIXTURES[0];
+    let expected = digests(fixture.rgba);
+    let limits = Limits::default();
+    let factory = native_hevc_video_decoder_factory();
+    let (configuration, samples) = rext_track(fixture, HardwarePreference::Avoid);
+    let cancellation = CancellationToken::new();
+    for index in [0_u64, 5, 11, 12, 13, 23, 30, 35] {
+        let mut reader =
+            ExactFrameReader::new(&factory, configuration.clone(), samples.clone(), limits)
+                .unwrap();
+        let frame = reader.get(FrameIndex(index), &cancellation).unwrap();
+        assert_eq!(
+            FrameDigest::from_frame(&frame).unwrap(),
+            expected[index as usize],
+            "frame {index} from a fresh reader"
+        );
+    }
+    let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
+    for index in [35_u64, 2, 24, 17, 0, 29, 12, 34] {
+        let frame = reader.get(FrameIndex(index), &cancellation).unwrap();
+        assert_eq!(
+            FrameDigest::from_frame(&frame).unwrap(),
+            expected[index as usize],
+            "frame {index} after a seek"
+        );
+    }
+}
+
+/// Issue #887: a Range Extensions track is refused under the Main and Main 10 profiles, is never
+/// routed to an accelerated backend, and has no `Yuv420p10` output, since that format is 4:2:0.
+#[test]
+fn range_extensions_tracks_need_their_own_profile_and_software() {
+    let factory = native_hevc_video_decoder_factory();
+    let limits = Limits::default();
+    for fixture in &REXT_FIXTURES {
+        for profile in [CodecProfile::HevcMain, CodecProfile::HevcMain10] {
+            let (mut configuration, _) = rext_track(fixture, HardwarePreference::Avoid);
+            configuration.profile = profile;
+            assert!(
+                matches!(
+                    factory.capability(&configuration),
+                    zvidlib_core::CodecSupport::InvalidConfiguration { .. }
+                ),
+                "{} under {profile:?}",
+                fixture.name
+            );
+            let error = factory.create(&configuration, &limits).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{}", fixture.name);
+        }
+
+        let (configuration, _) = rext_track(fixture, HardwarePreference::Require);
+        assert_eq!(
+            factory.capability(&configuration),
+            zvidlib_core::CodecSupport::HardwareUnavailable,
+            "{}",
+            fixture.name
+        );
+        let error = factory.create(&configuration, &limits).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{}", fixture.name);
+
+        let (mut configuration, _) = rext_track(fixture, HardwarePreference::Avoid);
+        configuration.output_format = PixelFormat::Yuv420p10;
+        assert!(
+            matches!(
+                factory.capability(&configuration),
+                zvidlib_core::CodecSupport::InvalidConfiguration { .. }
+            ),
+            "{}",
+            fixture.name
+        );
+        let error = factory.create(&configuration, &limits).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{}", fixture.name);
+    }
 }
