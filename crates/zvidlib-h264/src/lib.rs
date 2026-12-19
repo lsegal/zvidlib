@@ -153,10 +153,11 @@ struct SoftwareDecoder {
 impl SoftwareDecoder {
     fn reinitialize(&mut self) -> Result<()> {
         self.inner = H264Decoder::new();
-        // Each picture costs 3 bytes per pixel (16-bit 4:2:0 samples) plus
-        // its motion; the allocation limit bounds a single picture.
+        // Each picture costs about 1.5 bytes per pixel (3 for 9- and 10-bit
+        // samples) plus its motion; the allocation limit bounds a single
+        // 8-bit picture.
         self.inner
-            .set_max_pixels(self.limits.max_allocation_bytes / 4);
+            .set_max_pixels(self.limits.max_allocation_bytes / 2);
         for unit in &self.parameter_sets {
             self.inner.decode_nal(unit).map_err(to_error)?;
         }

@@ -38,8 +38,9 @@
 //! with `NAME.yuv` reference decodes (such as the ITU-T H.264.1 conformance
 //! suite with its reference YUV files) to check those too; that is what covers
 //! field pictures, which x264 does not encode. 10-bit references are
-//! `yuv420p10le`, such as FFmpeg's decode of the High 10 Intra streams of the
-//! suite's professional profiles set (`PPH10I1` to `PPH10I7`).
+//! `yuv420p10le`, such as FFmpeg's decode of the suite's 10-bit 4:2:0
+//! streams: `FREH10-1` and `FREH10-2` (High 10) in its FRExt set and
+//! `PPH10I1` to `PPH10I7` (High 10 Intra) in its professional profiles set.
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
