@@ -13,12 +13,14 @@ use super::engine::{
     },
     nal::collect_nal_units,
 };
+use crate::video_signal::{VideoSignal, with_video_signal};
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
     Limits, PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderConfig,
     VideoEncoderFactory, VideoEncoderFormat,
 };
+use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 
 /// Returns the HEVC Main encoder factory.
 ///
@@ -173,7 +175,13 @@ fn create_native(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn Vide
         config: EncoderConfig {
             codec: Codec::Hevc,
             timescale: c.timescale,
-            decoder_config: hvcc_box(&au)?,
+            decoder_config: hvcc_box_signaling(
+                &au,
+                c.color_description.map(|color| VideoSignal {
+                    color,
+                    range: c.color_range,
+                }),
+            )?,
         },
         next_index: 0,
         next_decode: 0,
@@ -1003,6 +1011,11 @@ fn coded(unit: &super::engine::nal::NalUnit) -> Vec<u8> {
 /// bitstream with the encoder's own writer rather than a fixture.
 #[doc(hidden)]
 pub fn hvcc_box(annexb: &[u8]) -> Result<Vec<u8>> {
+    hvcc_box_signaling(annexb, None)
+}
+
+/// [`hvcc_box`] with its SPS carrying `signal` in a VUI, when there is one.
+fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<u8>> {
     let units = collect_nal_units(annexb)
         .map_err(|e| invalid_input(format!("invalid generated HEVC parameter sets: {e}")))?;
     let mut p = vec![
@@ -1013,7 +1026,15 @@ pub fn hvcc_box(annexb: &[u8]) -> Result<Vec<u8>> {
             .iter()
             .find(|u| u.header.nal_unit_type == kind)
             .ok_or_else(|| invalid_input("generated HEVC access unit omitted a parameter set"))?;
-        let n = coded(u);
+        let n = match signal {
+            Some(signal) if kind == 33 => {
+                let rbsp = with_video_signal(&u.rbsp, signal).ok_or_else(|| {
+                    invalid_input("generated HEVC SPS cannot carry a color description")
+                })?;
+                nal_unit(kind, 0, 0, &rbsp)
+            }
+            _ => coded(u),
+        };
         p.push(0x80 | kind);
         p.extend_from_slice(&1_u16.to_be_bytes());
         p.extend_from_slice(&(n.len() as u16).to_be_bytes());
