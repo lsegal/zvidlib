@@ -4,6 +4,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - `native_hevc_video_encoder_factory` encodes HEVC Main 10 (`CodecProfile::HevcMain10`) on the hardware encoders, VideoToolbox on macOS and Media Foundation (NVENC, Quick Sync, AMF) on Windows, from `Rgba8`, `Bgra8` or `Yuv420p10` input; `Yuv420p10` keeps its full 10-bit precision. Under `Prefer`, a host without a hardware Main 10 encoder falls back to the pure-Rust encoder, and `Require` reports `HardwareUnavailable` (issue #896).
+- The pure-Rust HEVC encoder encodes HEVC Main 10 (`CodecProfile::HevcMain10`): 10-bit 4:2:0 from `Yuv420p10` input, or from `Rgba8` and `Bgra8` input converted to 10-bit, losslessly, at a fixed QP or at a target bitrate, with I, P and B pictures. Its streams declare Main 10 and 10-bit samples in their parameter sets and `hvcC` (issue #895).
 
 ## 0.5.990 - 2026-12-18
 
