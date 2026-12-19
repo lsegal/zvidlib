@@ -66,7 +66,8 @@ pub fn limit(message: impl Into<String>) -> Error {
 pub struct DecodedPicture {
     pub width: usize,
     pub height: usize,
-    /// Y, U and V, tightly packed; the chroma planes are subsampled 2x2.
+    /// Y, U and V (G, B and R for [`CS_RGB`]), tightly packed; the chroma
+    /// planes are subsampled as `subsampling_x` and `subsampling_y` say.
     /// Above 8 bits each sample takes two bytes, little-endian, as libvpx
     /// writes high-bit-depth pictures out.
     pub planes: [Vec<u8>; 3],
@@ -74,8 +75,12 @@ pub struct DecodedPicture {
     /// `CS_BT_709` 2 and so on).
     pub color_space: u8,
     pub full_range: bool,
-    /// The sample bit depth: 8, or 10 or 12 for a profile 2 picture.
+    /// The sample bit depth: 8, or 10 or 12 for a profile 2 or 3 picture.
     pub bit_depth: u8,
+    /// Whether the chroma planes have half the luma width, rounded up.
+    pub subsampling_x: bool,
+    /// Whether the chroma planes have half the luma height, rounded up.
+    pub subsampling_y: bool,
 }
 
 #[doc(hidden)]
@@ -95,19 +100,37 @@ pub fn read_render_size(reader: &mut BitReader) -> Result<()> {
     Ok(())
 }
 
-/// The color configuration `read_bitdepth_colorspace_sampling` codes for
-/// profiles 0 and 2.
+/// `color_space` value of `CS_RGB` (libvpx's `VPX_CS_SRGB`): the planes are
+/// G, B and R, at full resolution and full range. Only profiles 1 and 3 may
+/// code it.
+pub const CS_RGB: u8 = 7;
+
+/// The color configuration `read_bitdepth_colorspace_sampling` codes.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorConfig {
     pub bit_depth: u8,
     pub color_space: u8,
     pub full_range: bool,
+    /// Whether the chroma planes have half the luma width (4:2:0 and 4:2:2).
+    pub subsampling_x: bool,
+    /// Whether the chroma planes have half the luma height (4:2:0 and 4:4:0).
+    pub subsampling_y: bool,
 }
 
-/// `read_bitdepth_colorspace_sampling` for profiles 0 and 2, the 4:2:0 ones:
-/// profile 2 starts with the bit depth, and neither codes the subsampling.
-/// The software decoder and [`ChunkInspector`] both read it here.
+impl ColorConfig {
+    /// The chroma subsampling as shifts, 1 or 0 for each direction:
+    /// (`subsampling_x`, `subsampling_y`).
+    pub fn subsampling(&self) -> (usize, usize) {
+        (usize::from(self.subsampling_x), usize::from(self.subsampling_y))
+    }
+}
+
+/// `read_bitdepth_colorspace_sampling`: profiles 2 and 3 start with the bit
+/// depth; profiles 1 and 3 code the chroma subsampling (any but 4:2:0) and a
+/// reserved bit, or are 4:4:4 when the color space is RGB; profiles 0 and 2
+/// are 4:2:0 and cannot be RGB. The software decoder and [`ChunkInspector`]
+/// both read it here.
 #[doc(hidden)]
 pub fn read_color_config(reader: &mut BitReader, profile: u32) -> Result<ColorConfig> {
     let bit_depth = if profile >= 2 {
@@ -115,26 +138,51 @@ pub fn read_color_config(reader: &mut BitReader, profile: u32) -> Result<ColorCo
     } else {
         8
     };
+    let odd_profile = profile == 1 || profile == 3;
     let color_space = reader.literal(3)? as u8;
-    if color_space == 7 {
-        return Err(unsupported(format!(
-            "VP9 sRGB (4:4:4) color is not supported in profile {profile}"
-        )));
-    }
-    let full_range = reader.bit()?;
+    let (full_range, subsampling_x, subsampling_y) = if color_space != CS_RGB {
+        let full_range = reader.bit()?;
+        if odd_profile {
+            let subsampling_x = reader.bit()?;
+            let subsampling_y = reader.bit()?;
+            if subsampling_x && subsampling_y {
+                return Err(unsupported(format!(
+                    "VP9 4:2:0 color is not supported in profile {profile}"
+                )));
+            }
+            if reader.bit()? {
+                return Err(unsupported("VP9 color configuration sets its reserved bit"));
+            }
+            (full_range, subsampling_x, subsampling_y)
+        } else {
+            (full_range, true, true)
+        }
+    } else {
+        if !odd_profile {
+            return Err(unsupported(format!(
+                "VP9 RGB (4:4:4) color is not supported in profile {profile}"
+            )));
+        }
+        if reader.bit()? {
+            return Err(unsupported("VP9 color configuration sets its reserved bit"));
+        }
+        (true, false, false)
+    };
     Ok(ColorConfig {
         bit_depth,
         color_space,
         full_range,
+        subsampling_x,
+        subsampling_y,
     })
 }
 
 /// The color range a chunk's first frame signals: `Some(full_range)` when
-/// that frame is a profile 0 or 2 key frame, or an intra-only frame (which
-/// profile 0 makes studio range and profile 2 signals), and `None` for any
-/// other frame or for data that does not parse. A track's first sample is a
-/// key frame, so this is the range of its first picture, read without
-/// decoding it.
+/// that frame is a key frame, or an intra-only frame (which profile 0 makes
+/// studio range and the other profiles signal), and `None` for any other
+/// frame or for data that does not parse. An RGB frame is full range. A
+/// track's first sample is a key frame, so this is the range of its first
+/// picture, read without decoding it.
 #[doc(hidden)]
 pub fn chunk_full_range(data: &[u8]) -> Option<bool> {
     let first = first_frame(data)?;
@@ -142,9 +190,12 @@ pub fn chunk_full_range(data: &[u8]) -> Option<bool> {
     if reader.literal(2).ok()? != 2 {
         return None;
     }
-    let profile = reader.literal(1).ok()? | (reader.literal(1).ok()? << 1);
-    if (profile != 0 && profile != 2) || reader.bit().ok()? {
-        // Not a 4:2:0 profile, or show_existing_frame.
+    let mut profile = reader.literal(1).ok()? | (reader.literal(1).ok()? << 1);
+    if profile > 2 {
+        profile += reader.literal(1).ok()?;
+    }
+    if profile > 3 || reader.bit().ok()? {
+        // An invalid profile, or show_existing_frame.
         return None;
     }
     let key_frame = !reader.bit().ok()?;
@@ -165,14 +216,9 @@ pub fn chunk_full_range(data: &[u8]) -> Option<bool> {
     if reader.literal(24).ok()? != 0x49_83_42 {
         return None;
     }
-    if profile == 2 {
-        // ten_or_twelve_bit
-        reader.bit().ok()?;
-    }
-    if reader.literal(3).ok()? == 7 {
-        return None;
-    }
-    reader.bit().ok()
+    read_color_config(&mut reader, profile)
+        .ok()
+        .map(|config| config.full_range)
 }
 
 /// The profile a chunk's first frame names (0 to 3), or `None` for data

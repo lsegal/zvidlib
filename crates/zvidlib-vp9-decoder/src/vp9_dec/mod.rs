@@ -1,4 +1,6 @@
-//! A dependency-free VP9 profile 0 (8-bit 4:2:0) decoder.
+//! A dependency-free VP9 decoder of every profile: 8-bit (profiles 0 and
+//! 1) and 10- and 12-bit (profiles 2 and 3) samples, with 4:2:0 (profiles 0
+//! and 2) or 4:2:2, 4:4:0 and 4:4:4 chroma (profiles 1 and 3), and RGB.
 //!
 //! The decoding process is the one of the VP9 Bitstream & Decoding Process
 //! Specification, implemented to match libvpx, the reference decoder, bit
@@ -51,7 +53,7 @@ use pixel::Pixel;
 use probs::{FrameContext, FrameCounts};
 use zvidlib_vp9_syntax::bits::{BitReader, BoolDecoder};
 pub use zvidlib_vp9_syntax::{
-    DecodedPicture, limit, malformed, read_render_size, read_sync_code, superframe_index,
+    ColorConfig, DecodedPicture, limit, malformed, read_render_size, read_sync_code, superframe_index,
     unsupported,
 };
 
@@ -78,11 +80,18 @@ pub struct Plane<P = u8> {
 }
 
 impl<P: Pixel> Plane<P> {
-    fn new(width: usize, height: usize, crop_width: usize, crop_height: usize, sb: usize) -> Self {
+    fn new(
+        width: usize,
+        height: usize,
+        crop_width: usize,
+        crop_height: usize,
+        sb_width: usize,
+        sb_height: usize,
+    ) -> Self {
         // Blocks may extend past the decoded area to the end of their
         // superblock, so the allocation covers whole superblocks.
-        let alloc_width = width.div_ceil(sb) * sb;
-        let alloc_height = height.div_ceil(sb) * sb;
+        let alloc_width = width.div_ceil(sb_width) * sb_width;
+        let alloc_height = height.div_ceil(sb_height) * sb_height;
         let stride = alloc_width + 2 * BORDER;
         Self {
             data: vec![P::default(); stride * (alloc_height + 2 * BORDER)],
@@ -109,31 +118,38 @@ pub struct Frame<P = u8> {
     pub planes: [Plane<P>; 3],
     pub color_space: u8,
     pub full_range: bool,
-    /// 8, or 10 or 12 for a profile 2 frame, whose samples are `u16`.
+    /// 8, or 10 or 12 for a profile 2 or 3 frame, whose samples are `u16`.
     pub bit_depth: u8,
+    /// The chroma subsampling, 1 or 0 for each direction:
+    /// (`subsampling_x`, `subsampling_y`).
+    pub subsampling: (usize, usize),
 }
 
 impl<P: Pixel> Frame<P> {
-    fn new(width: usize, height: usize, color_space: u8, full_range: bool, bit_depth: u8) -> Self {
+    fn new(width: usize, height: usize, color: &ColorConfig) -> Self {
+        let (ss_x, ss_y) = color.subsampling();
         let aligned_width = (width + 7) & !7;
         let aligned_height = (height + 7) & !7;
-        let luma = Plane::new(aligned_width, aligned_height, width, height, 64);
+        let luma = Plane::new(aligned_width, aligned_height, width, height, 64, 64);
+        // libvpx's `uv_width`, `uv_crop_width` and so on.
         let chroma = || {
             Plane::new(
-                aligned_width >> 1,
-                aligned_height >> 1,
-                (width + 1) >> 1,
-                (height + 1) >> 1,
-                32,
+                aligned_width >> ss_x,
+                aligned_height >> ss_y,
+                (width + ss_x) >> ss_x,
+                (height + ss_y) >> ss_y,
+                64 >> ss_x,
+                64 >> ss_y,
             )
         };
         Self {
             width,
             height,
             planes: [luma, chroma(), chroma()],
-            color_space,
-            full_range,
-            bit_depth,
+            color_space: color.color_space,
+            full_range: color.full_range,
+            bit_depth: color.bit_depth,
+            subsampling: (ss_x, ss_y),
         }
     }
 
@@ -157,6 +173,8 @@ impl<P: Pixel> Frame<P> {
             color_space: self.color_space,
             full_range: self.full_range,
             bit_depth: self.bit_depth,
+            subsampling_x: self.subsampling.0 == 1,
+            subsampling_y: self.subsampling.1 == 1,
         }
     }
 }
@@ -168,9 +186,9 @@ pub type References<P> = [Option<(Arc<Frame<P>>, Scale)>; 3];
 /// A reference slot's frame, at the bit depth it was decoded at.
 #[derive(Clone, Debug)]
 pub enum RefFrame {
-    /// An 8-bit (profile 0) frame.
+    /// An 8-bit (profile 0 or 1) frame.
     Low(Arc<Frame<u8>>),
-    /// A 10- or 12-bit (profile 2) frame.
+    /// A 10- or 12-bit (profile 2 or 3) frame.
     High(Arc<Frame<u16>>),
 }
 
@@ -193,6 +211,13 @@ impl RefFrame {
         match self {
             Self::Low(frame) => frame.bit_depth,
             Self::High(frame) => frame.bit_depth,
+        }
+    }
+
+    pub fn subsampling(&self) -> (usize, usize) {
+        match self {
+            Self::Low(frame) => frame.subsampling,
+            Self::High(frame) => frame.subsampling,
         }
     }
 
@@ -407,11 +432,10 @@ pub struct Decoder {
     frame_was_key: bool,
     intra_only: bool,
     prev_mvs: Option<Arc<Vec<MvRef>>>,
-    color_space: u8,
-    full_range: bool,
-    /// `cm->bit_depth`: 8, or 10 or 12 after a profile 2 key frame or
-    /// intra-only frame.
-    bit_depth: u8,
+    /// `cm->bit_depth`, `cm->color_space`, `cm->color_range` and
+    /// `cm->subsampling_x`/`_y`, as the last key frame or intra-only frame
+    /// set them.
+    color: ColorConfig,
     /// Whether a key frame has been decoded since the last reset.
     have_key_frame: bool,
     output_wanted: bool,
@@ -438,9 +462,13 @@ impl Decoder {
             frame_was_key: true,
             intra_only: false,
             prev_mvs: None,
-            color_space: 0,
-            full_range: false,
-            bit_depth: 8,
+            color: ColorConfig {
+                bit_depth: 8,
+                color_space: 0,
+                full_range: false,
+                subsampling_x: true,
+                subsampling_y: true,
+            },
             have_key_frame: false,
             output_wanted: true,
             frames_shown: 0,
@@ -458,9 +486,9 @@ impl Decoder {
     }
 
     /// The bit depth of the frames being decoded: 8, or 10 or 12 after a
-    /// profile 2 key frame or intra-only frame.
+    /// profile 2 or 3 key frame or intra-only frame.
     pub fn bit_depth(&self) -> u8 {
-        self.bit_depth
+        self.color.bit_depth
     }
 
     /// How many frames have been shown since the decoder was created or
@@ -530,12 +558,6 @@ impl Decoder {
         if profile > 3 {
             return Err(malformed("VP9 frame names an invalid profile"));
         }
-        if profile == 1 || profile == 3 {
-            return Err(unsupported(format!(
-                "VP9 profile {profile} (4:2:2, 4:4:0 or 4:4:4) is not supported; the decoder \
-                 implements profiles 0 (8-bit 4:2:0) and 2 (10- and 12-bit 4:2:0)"
-            )));
-        }
         if reader.bit()? {
             // show_existing_frame
             let index = reader.literal(3)? as usize;
@@ -579,9 +601,13 @@ impl Decoder {
                 } else {
                     // Profile 0 intra-only frames are 8-bit BT.601
                     // studio-range 4:2:0.
-                    self.color_space = 1;
-                    self.full_range = false;
-                    self.bit_depth = 8;
+                    self.color = ColorConfig {
+                        bit_depth: 8,
+                        color_space: 1,
+                        full_range: false,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    };
                 }
                 header.refresh_frame_flags = reader.literal(8)? as u8;
                 self.read_frame_size(&mut reader, &mut header)?;
@@ -605,9 +631,12 @@ impl Decoder {
                 // `valid_ref_frame_img_fmt` of `setup_frame_size_with_refs`.
                 for index in header.ref_frame_idx {
                     let reference = self.refs[index].as_ref().expect("checked");
-                    if reference.bit_depth() != self.bit_depth {
+                    if reference.bit_depth() != self.color.bit_depth
+                        || reference.subsampling() != self.color.subsampling()
+                    {
                         return Err(malformed(
-                            "VP9 frame references a frame of another bit depth",
+                            "VP9 frame references a frame of another bit depth or chroma \
+                             subsampling",
                         ));
                     }
                 }
@@ -677,7 +706,7 @@ impl Decoder {
         } else {
             None
         };
-        let (frame, tiles_end, counts, cur_mvs) = if self.bit_depth == 8 {
+        let (frame, tiles_end, counts, cur_mvs) = if self.color.bit_depth == 8 {
             self.reconstruct::<u8>(
                 &data[compressed_end..],
                 &header,
@@ -751,13 +780,7 @@ impl Decoder {
         mi_rows: usize,
         mi_cols: usize,
     ) -> Result<(RefFrame, usize, Option<Box<FrameCounts>>, Vec<MvRef>)> {
-        let mut frame = Frame::<P>::new(
-            header.width,
-            header.height,
-            self.color_space,
-            self.full_range,
-            self.bit_depth,
-        );
+        let mut frame = Frame::<P>::new(header.width, header.height, &self.color);
         let mut references: References<P> = [None, None, None];
         for i in 0..3 {
             if let Some(scale) = scales[i] {
@@ -794,13 +817,10 @@ impl Decoder {
         Ok((P::wrap(Arc::new(frame)), tiles_end, counts, cur_mvs))
     }
 
-    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2 (see
+    /// `read_bitdepth_colorspace_sampling` (see
     /// [`zvidlib_vp9_syntax::read_color_config`]).
     fn read_color_config(&mut self, reader: &mut BitReader, profile: u32) -> Result<()> {
-        let config = zvidlib_vp9_syntax::read_color_config(reader, profile)?;
-        self.bit_depth = config.bit_depth;
-        self.color_space = config.color_space;
-        self.full_range = config.full_range;
+        self.color = zvidlib_vp9_syntax::read_color_config(reader, profile)?;
         Ok(())
     }
 
@@ -856,8 +876,12 @@ impl Decoder {
         }
         let luma = (((width + 63) & !63) + 2 * BORDER) as u64
             * (((height + 63) & !63) + 2 * BORDER) as u64;
-        let bytes_per_sample = if self.bit_depth > 8 { 2 } else { 1 };
-        if luma.saturating_mul(3 * bytes_per_sample) / 2 > self.limits.max_allocation_bytes {
+        // Each chroma plane is a quarter of the luma one for 4:2:0, a half
+        // for 4:2:2 and 4:4:0, and all of it for 4:4:4.
+        let (ss_x, ss_y) = self.color.subsampling();
+        let quarters = 4 + (8 >> (ss_x + ss_y)) as u64;
+        let bytes_per_sample = if self.color.bit_depth > 8 { 2 } else { 1 };
+        if luma.saturating_mul(quarters * bytes_per_sample) / 4 > self.limits.max_allocation_bytes {
             return Err(limit("VP9 frame exceeds the allocation limit"));
         }
         let mi_count = ((width + 7) >> 3) * ((height + 7) >> 3);
