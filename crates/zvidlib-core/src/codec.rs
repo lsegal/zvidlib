@@ -179,6 +179,10 @@ pub enum CodecProfile {
     /// H.264 High 10 and High 10 Intra: High at 8 to 10 bits, 4:2:0. Only
     /// zvidlib's pure-Rust H.264 decoder takes it.
     H264High10,
+    /// H.264 High 4:2:2 and High 4:2:2 Intra: High 10 with 4:2:2 chroma, as
+    /// XAVC and AVC-Intra camera footage records it. Only zvidlib's
+    /// pure-Rust H.264 decoder takes it.
+    H264High422,
     HevcMain,
     HevcMain10,
     /// HEVC Format Range Extensions (`general_profile_idc` 4): Main 12,

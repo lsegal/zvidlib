@@ -171,12 +171,13 @@ struct View {
 }
 
 impl View {
-    fn chroma(self) -> Self {
+    /// The chroma view, `shift_y` being log2 of `SubHeightC`.
+    fn chroma(self, shift_y: usize) -> Self {
         Self {
             offset: self.offset / 2,
             stride: self.stride / 2,
             x: self.x / 2,
-            y: self.y / 2,
+            y: self.y >> shift_y,
         }
     }
 
@@ -221,7 +222,11 @@ fn filter_edge(
     params: &SliceParams,
 ) {
     let luma_edge = !(q.transform8x8 && edge % 2 == 1);
-    let chroma_edge = edge % 2 == 0;
+    // 4:2:2 chroma is as high as the luma, so every horizontal luma edge
+    // has a chroma edge, 4 chroma rows apart, with the luma edge's bS.
+    let shift_y = frame.chroma_shift_y;
+    let all_rows = shift_y == 0 && !vertical;
+    let chroma_edge = edge % 2 == 0 || all_rows;
     if luma_edge {
         let e = edge_params(i32::from(qp_p), i32::from(q.qp), params, frame.depth[0]);
         for line in 0..16 {
@@ -238,7 +243,10 @@ fn filter_edge(
         }
     }
     if chroma_edge {
-        let cview = view.chroma();
+        let cview = view.chroma(shift_y);
+        // Chroma lines along the edge: 8, or 16 down a 4:2:2 vertical edge.
+        let lines = if vertical { 16 >> shift_y } else { 8 };
+        let position = if all_rows { edge * 4 } else { edge * 2 };
         for comp in 0..params.chroma_planes {
             let offset = params.chroma_qp_offset[comp];
             let e = edge_params(
@@ -247,15 +255,15 @@ fn filter_edge(
                 params,
                 frame.depth[1],
             );
-            for line in 0..8 {
-                let segment_bs = bs[line / 2];
+            for line in 0..lines {
+                let segment_bs = bs[line * 4 / lines];
                 if segment_bs == 0 {
                     continue;
                 }
                 let (base, step) = if vertical {
-                    (cview.at(edge * 2, line), 1)
+                    (cview.at(position, line), 1)
                 } else {
-                    (cview.at(line, edge * 2), cview.stride)
+                    (cview.at(line, position), cview.stride)
                 };
                 with_planes!(&mut frame.planes, planes => filter_line(
                     &mut planes[1 + comp],
@@ -280,8 +288,11 @@ fn filter_internal(
     params: &SliceParams,
     mvy_limit: i32,
 ) {
+    // 4:2:2 chroma has horizontal edges between 4x4 blocks even where an
+    // 8x8 luma transform has none.
+    let chroma_rows = frame.chroma_shift_y == 0 && !vertical;
     for edge in 1..4 {
-        if q.transform8x8 && edge % 2 == 1 {
+        if q.transform8x8 && edge % 2 == 1 && !chroma_rows {
             continue;
         }
         let mut bs = [0u8; 4];
@@ -574,7 +585,16 @@ fn filter_mixed_left(
             (((y >> 2) << 1) | (y & 1), y & 1)
         }
     };
-    let chroma = |y: usize| -> (usize, usize) { (y, if q.field { y >> 2 } else { y & 1 }) };
+    // 4:2:0 chroma lines each have their own strength; 4:2:2 chroma lines
+    // pair with luma lines.
+    let shift_y = frame.chroma_shift_y;
+    let chroma = |y: usize| -> (usize, usize) {
+        if shift_y == 0 {
+            luma(y)
+        } else {
+            (y, if q.field { y >> 2 } else { y & 1 })
+        }
+    };
     for y in 0..16 {
         let (i, j) = luma(y);
         let e = edge_params(
@@ -585,10 +605,10 @@ fn filter_mixed_left(
         );
         with_planes!(&mut frame.planes, planes => filter_line(&mut planes[0], view.at(0, y), 1, bs[i], &e, false));
     }
-    let cview = view.chroma();
+    let cview = view.chroma(shift_y);
     for comp in 0..params.chroma_planes {
         let offset = params.chroma_qp_offset[comp];
-        for y in 0..8 {
+        for y in 0..16 >> shift_y {
             let (i, j) = chroma(y);
             let e = edge_params(
                 chroma_qp(left[j].qp, offset, frame.depth[1]),
@@ -643,7 +663,7 @@ fn filter_frame_under_field(
             false,
         ));
     }
-    let cview = field_view.chroma();
+    let cview = field_view.chroma(frame.chroma_shift_y);
     for comp in 0..params.chroma_planes {
         let offset = params.chroma_qp_offset[comp];
         let e = edge_params(

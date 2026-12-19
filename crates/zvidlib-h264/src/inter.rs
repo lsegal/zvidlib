@@ -139,8 +139,8 @@ pub(crate) fn luma<T: Pixel>(
     }
 }
 
-/// Predicts a `w`x`h` 4:2:0 chroma block at chroma position (`x`, `y`)
-/// displaced by the luma `mv` (eighth chroma samples), into `out` (stride 8).
+/// Predicts a `w`x`h` chroma block at chroma position (`x`, `y`)
+/// displaced by `mv` in eighth chroma samples, into `out` (stride 8).
 pub(crate) fn chroma<T: Pixel>(
     plane: RefPlane<'_, T>,
     x: isize,
@@ -148,7 +148,7 @@ pub(crate) fn chroma<T: Pixel>(
     mv: [i32; 2],
     w: usize,
     h: usize,
-    out: &mut [i32; 64],
+    out: &mut [i32; 128],
 ) {
     let x_int = x + (mv[0] >> 3) as isize;
     let y_int = y + (mv[1] >> 3) as isize;

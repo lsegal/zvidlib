@@ -8,7 +8,7 @@ use crate::picture::{MbKind, MbMotion, Structure, with_planes};
 use crate::slice::SliceType;
 use crate::slice_data::{MbType, SliceDecoder};
 use crate::tables::{BLK_INDEX, BLK_XY, chroma_qp};
-use crate::transform::{chroma_dc, idct4_add, idct8_add, luma_dc, scale4, scale8};
+use crate::transform::{chroma_dc, chroma_dc422, idct4_add, idct8_add, luma_dc, scale4, scale8};
 
 /// A neighbor partition's motion for one list: `ref_idx` is -2 when the
 /// partition is not available and -1 when it does not use the list.
@@ -479,8 +479,12 @@ impl SliceDecoder<'_> {
         let px = x0 + x4 * 4;
         let py = y0 + y4 * 4;
         let (w, h) = (w4 * 4, h4 * 4);
+        // Chroma is half the luma width, and half (4:2:0) or all (4:2:2)
+        // of its height.
+        let shift_y = self.frame.chroma_shift_y;
+        let (cw, ch) = (w / 2, h >> shift_y);
         let mut luma = [[0i32; 256]; 2];
-        let mut chroma = [[[0i32; 64]; 2]; 2];
+        let mut chroma = [[[0i32; 128]; 2]; 2];
         let mut used = [false; 2];
         let parity = self.parity();
         // A 4:0:0 picture keeps its neutral chroma planes untouched.
@@ -499,9 +503,9 @@ impl SliceDecoder<'_> {
                 i32::from(motion.mv[list][blk][1]),
             ];
             let frame = &reference.frame;
-            if frame.depth != self.frame.depth {
+            if frame.depth != self.frame.depth || frame.chroma_shift_y != shift_y {
                 return Err(malformed(
-                    "inter prediction references a picture of another bit depth",
+                    "inter prediction references a picture of another bit depth or chroma format",
                 ));
             }
             // A field reference is every other line of its frame.
@@ -512,20 +516,20 @@ impl SliceDecoder<'_> {
             // Where plane `index` of the reference is: offset, stride, width
             // and height.
             let geometry = |index: usize| {
-                let (width, height) = if index == 0 {
-                    (frame.width, frame.height)
-                } else {
-                    (frame.width / 2, frame.height / 2)
-                };
+                let (width, height) = (frame.stride(index), frame.plane_height(index));
                 if field {
                     (ref_parity * width, width * 2, width, height / 2)
                 } else {
                     (0, width, width, height)
                 }
             };
-            // A field predicting from the field of the other parity shifts
-            // its chroma vector by a quarter chroma line (Table 8-9).
-            let chroma_mv = if field {
+            // The chroma vector in eighth chroma samples. A 4:2:0 field
+            // predicting from the field of the other parity shifts it by a
+            // quarter chroma line (Table 8-9); 4:2:2 chroma has the luma's
+            // vertical resolution, so its vertical quarter samples double.
+            let chroma_mv = if shift_y == 0 {
+                [mv[0], mv[1] * 2]
+            } else if field {
                 [mv[0], mv[1] + 2 * (parity as i32 - ref_parity as i32)]
             } else {
                 mv
@@ -555,10 +559,10 @@ impl SliceDecoder<'_> {
                     inter::chroma(
                         plane(1 + c),
                         (cx0 + x4 * 2) as isize,
-                        (cy0 + y4 * 2) as isize,
+                        (cy0 + ((y4 * 4) >> shift_y)) as isize,
                         chroma_mv,
-                        w / 2,
-                        h / 2,
+                        cw,
+                        ch,
                         &mut chroma[list][c],
                     );
                 }
@@ -579,15 +583,15 @@ impl SliceDecoder<'_> {
             stride,
             self.frame.depth[0],
         ));
-        let (cpx, cpy) = (cx0 + x4 * 2, cy0 + y4 * 2);
+        let (cpx, cpy) = (cx0 + x4 * 2, cy0 + ((y4 * 4) >> shift_y));
         for c in 0..chroma_planes {
             let weighting = self.weighting(ref_idx, 1 + c);
             with_planes!(&mut self.frame.planes, planes => inter::combine(
                 used[0].then_some(&chroma[0][c][..]),
                 used[1].then_some(&chroma[1][c][..]),
                 weighting,
-                w / 2,
-                h / 2,
+                cw,
+                ch,
                 8,
                 &mut planes[1 + c][coffset + cpy * cstride + cpx..],
                 cstride,
@@ -697,11 +701,18 @@ impl SliceDecoder<'_> {
             }
             let qp = self.chroma_qp(comp);
             let scale = &self.scale4[if intra { 1 + comp } else { 4 + comp }];
+            let blocks = self.mb_height_c() / 2;
             let mut dc = self.coeffs.chroma_dc[comp];
             if dc_nz {
-                chroma_dc(&mut dc, scale, qp);
+                if blocks == 8 {
+                    chroma_dc422(&mut dc, scale, qp);
+                } else {
+                    let mut dc4 = [dc[0], dc[1], dc[2], dc[3]];
+                    chroma_dc(&mut dc4, scale, qp);
+                    dc[..4].copy_from_slice(&dc4);
+                }
             }
-            for blk in 0..4 {
+            for blk in 0..blocks {
                 if dc[blk] == 0 && ac_nz & (1 << blk) == 0 {
                     continue;
                 }
@@ -852,8 +863,9 @@ impl SliceDecoder<'_> {
         let mode = self.mbs[self.mb_addr].chroma_pred_mode;
         // Chroma DC predicts each 4x4 block from its own rows, so an MBAFF
         // frame can use half of the left column.
-        let left_upper = self.intra_left(0, 4, true);
-        let left_lower = self.intra_left(4, 4, true);
+        let half = (self.mb_height_c() / 2) as isize;
+        let left_upper = self.intra_left(0, half, true);
+        let left_lower = self.intra_left(half, half, true);
         let left = left_upper && left_lower;
         let top = self.intra_sample(0, -1, true);
         let top_left = self.intra_sample(-1, -1, true);
@@ -870,12 +882,14 @@ impl SliceDecoder<'_> {
             top_left,
         };
         let (offset, cstride, cx0, cy0) = self.chroma_view();
+        let height_c = self.mb_height_c();
         for comp in 0..2 {
             with_planes!(&mut self.frame.planes, planes => intra::predict_chroma(
                 &mut planes[1 + comp][offset..],
                 cstride,
                 cx0,
                 cy0,
+                height_c,
                 mode,
                 avail,
                 self.frame.depth[1],

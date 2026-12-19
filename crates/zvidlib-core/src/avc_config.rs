@@ -99,21 +99,23 @@ impl AvcConfigurationRecord {
         )
     }
 
-    /// The normalized profile: Baseline (constrained or not), Main, High or
-    /// High 10 (which includes High 10 Intra).
+    /// The normalized profile: Baseline (constrained or not), Main, High,
+    /// High 10 (which includes High 10 Intra) or High 4:2:2 (which includes
+    /// High 4:2:2 Intra).
     ///
-    /// Every other profile - Extended, and the 4:2:2 and 4:4:4 profiles none
-    /// of zvidlib's decoders output - is reported unsupported.
+    /// Every other profile - Extended, and the 4:4:4 profiles none of
+    /// zvidlib's decoders output - is reported unsupported.
     pub fn codec_profile(&self) -> Result<CodecProfile> {
         match self.profile_idc {
             66 => Ok(CodecProfile::H264Baseline),
             77 => Ok(CodecProfile::H264Main),
             100 => Ok(CodecProfile::H264High),
             110 => Ok(CodecProfile::H264High10),
+            122 => Ok(CodecProfile::H264High422),
             other => Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "H.264 profile_idc {other} is unsupported; only Baseline (66), Main (77), High (100) and High 10 (110) are"
+                    "H.264 profile_idc {other} is unsupported; only Baseline (66), Main (77), High (100), High 10 (110) and High 4:2:2 (122) are"
                 ),
             )),
         }
@@ -129,6 +131,15 @@ impl AvcConfigurationRecord {
     /// the same depth: what the pure-Rust decoder takes for High 10.
     pub fn is_high10_420(&self) -> bool {
         self.chroma_format_idc == 1
+            && (8..=10).contains(&self.bit_depth_luma)
+            && self.bit_depth_luma == self.bit_depth_chroma
+    }
+
+    /// Whether the stream is 4:2:0 or 4:2:2 at 8 to 10 bits, with luma and
+    /// chroma at the same depth: what the pure-Rust decoder takes for High
+    /// 4:2:2.
+    pub fn is_high422(&self) -> bool {
+        matches!(self.chroma_format_idc, 1 | 2)
             && (8..=10).contains(&self.bit_depth_luma)
             && self.bit_depth_luma == self.bit_depth_chroma
     }
@@ -405,6 +416,22 @@ mod tests {
     }
 
     #[test]
+    fn maps_high_4_2_2_and_reads_its_chroma_format() {
+        // High 4:2:2: chroma_format_idc 2, 10-bit luma and chroma.
+        let high422 = sps(&[Bits(122, 8), Bits(0, 16), Ue(0), Ue(2), Ue(2), Ue(2)]);
+        let parsed = AvcConfigurationRecord::parse(&record(122, &[&high422], &[PPS])).unwrap();
+        assert_eq!(parsed.codec_profile().unwrap(), CodecProfile::H264High422);
+        assert_eq!(parsed.chroma_format_idc, 2);
+        assert!(!parsed.is_high10_420());
+        assert!(parsed.is_high422());
+
+        // 12-bit 4:2:2 is out of range.
+        let deep = sps(&[Bits(122, 8), Bits(0, 16), Ue(0), Ue(2), Ue(4), Ue(4)]);
+        let parsed = AvcConfigurationRecord::parse(&record(122, &[&deep], &[PPS])).unwrap();
+        assert!(!parsed.is_high422());
+    }
+
+    #[test]
     fn reads_high_10_and_4_4_4_formats_from_the_sps() {
         // High 10: chroma_format_idc 1, 10-bit luma and chroma.
         let high10 = sps(&[Bits(110, 8), Bits(0, 16), Ue(0), Ue(1), Ue(2), Ue(2)]);
@@ -437,6 +464,7 @@ mod tests {
         assert_eq!((parsed.bit_depth_luma, parsed.bit_depth_chroma), (8, 8));
         assert!(!parsed.is_8bit_420());
         assert!(!parsed.is_high10_420());
+        assert!(!parsed.is_high422());
     }
 
     #[test]
