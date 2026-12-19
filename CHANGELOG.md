@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust HEVC encoder encodes HEVC Main 10 (`CodecProfile::HevcMain10`): 10-bit 4:2:0 from `Yuv420p10` input, or from `Rgba8` and `Bgra8` input converted to 10-bit, losslessly, at a fixed QP or at a target bitrate, with I, P and B pictures. Its streams declare Main 10 and 10-bit samples in their parameter sets and `hvcC` (issue #895).
+
+## 0.5.993 - 2026-12-19
 - The VP9 decoder now decodes profiles 1 and 3: 8-, 10- and 12-bit video with 4:2:2, 4:4:0 or 4:4:4 chroma, including RGB, such as screen recordings and graphics encoded with libvpx `--profile=1`. These always decode in software and match libvpx bit for bit (issue #884).
 
 ## 0.5.992 - 2026-12-19
