@@ -209,7 +209,12 @@ impl SliceHeader {
         let weights = if (pps.weighted_pred && slice_type == SliceType::P)
             || (pps.weighted_bipred_idc == 1 && slice_type == SliceType::B)
         {
-            Some(parse_weights(&mut r, slice_type, num_ref_idx_active)?)
+            Some(parse_weights(
+                &mut r,
+                slice_type,
+                num_ref_idx_active,
+                sps.monochrome,
+            )?)
         } else {
             None
         };
@@ -297,9 +302,15 @@ fn parse_weights(
     r: &mut BitReader<'_>,
     slice_type: SliceType,
     num_ref_idx_active: [u32; 2],
+    monochrome: bool,
 ) -> Res<WeightTable> {
     let luma_log2_denom = r.ue_max(7, "luma_log2_weight_denom")?;
-    let chroma_log2_denom = r.ue_max(7, "chroma_log2_weight_denom")?;
+    // A 4:0:0 stream (ChromaArrayType 0) codes no chroma weights.
+    let chroma_log2_denom = if monochrome {
+        0
+    } else {
+        r.ue_max(7, "chroma_log2_weight_denom")?
+    };
     let mut table = WeightTable {
         luma_log2_denom,
         chroma_log2_denom,
@@ -321,7 +332,7 @@ fn parse_weights(
                     r.se_range(-128, 127, "luma_offset")?,
                 );
             }
-            if r.flag()? {
+            if !monochrome && r.flag()? {
                 weight.chroma_flag = true;
                 for chroma in &mut weight.chroma {
                     *chroma = (
