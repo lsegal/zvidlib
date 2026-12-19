@@ -9,7 +9,7 @@ pub enum H264Error {
     /// The bitstream violates the H.264 syntax or semantics.
     Malformed(String),
     /// The stream is valid H.264 but uses a coding tool this decoder does not
-    /// implement: interlaced coding, a chroma format other than 4:2:0, a bit
+    /// implement: interlaced coding, a chroma format other than 4:2:0 or 4:0:0, a bit
     /// depth other than 8, or a profile outside Constrained Baseline, Main and
     /// High.
     Unsupported(String),

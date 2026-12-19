@@ -4,6 +4,10 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust AV1 decoder decodes High-profile (8- and 10-bit 4:4:4) and Professional-profile (8- and 10-bit 4:2:2, and 12-bit 4:2:0, 4:2:2, 4:4:4 and monochrome) streams, such as AV1 screen captures, frame for frame equal to libdav1d. High-bit-depth streams can be decoded to the new `Yuv422p10`, `Yuv444p10`, `Yuv420p12`, `Yuv422p12` and `Yuv444p12` pixel formats as well as `Rgba8` (issue #885).
+- G.711 A-law and μ-law audio now decodes, natively and in the browser build: QuickTime/MOV `alaw` and `ulaw` tracks and Matroska `A_MS/ACM` tracks open with their audio instead of without it (issue #888).
+
+## 0.5.991 - 2026-12-19
+- The pure-Rust H.264 decoder decodes monochrome (4:0:0) High-profile streams, such as `x264 --output-csp i400` output, as gray frames instead of refusing them (issue #901).
 
 ## 0.5.990 - 2026-12-18
 
