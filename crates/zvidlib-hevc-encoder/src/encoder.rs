@@ -55,6 +55,14 @@ use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 /// encoder yet, so there `Prefer` is the native encoder and `Require` is
 /// unavailable. [`VideoEncoder::implementation`] and
 /// [`VideoEncoder::backend_name`] report which one a created encoder is.
+///
+/// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
+/// with the configuration's range, and RGB input is converted with its
+/// matrix: BT.601 (or unspecified), BT.709 or BT.2020 non-constant
+/// luminance, any other being an invalid configuration. VideoToolbox signals
+/// BT.709 or BT.2020 primaries and the BT.709, PQ or HLG transfer; Media
+/// Foundation signals none, so a configuration with one falls back from it
+/// to the native encoder. `None` leaves the stream unsignaled.
 pub fn native_hevc_video_encoder_factory() -> impl VideoEncoderFactory {
     HevcEncoderFactory
 }
