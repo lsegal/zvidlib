@@ -85,7 +85,10 @@ fn check(name: &str, stream: &[u8], expected: &str) {
 fn check_monochrome(name: &str, stream: &[u8], expected: &str) {
     check_with(name, stream, expected, |picture| {
         assert!(
-            picture.planes[1..].iter().flatten().all(|&sample| sample == 128),
+            picture.planes[1..]
+                .iter()
+                .flatten()
+                .all(|&sample| sample == 128),
             "{name}: chroma is not neutral"
         );
         hex(&sha256(&picture.planes[0]))

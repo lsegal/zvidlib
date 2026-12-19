@@ -154,10 +154,7 @@ fn reference_digests(case: &Case, limits: &Limits) -> Vec<FrameDigest> {
             } else {
                 picture.planes.concat()
             };
-            let got: String = sha256(&hashed)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let got: String = sha256(&hashed).iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(got, want, "picture {index} differs from FFmpeg");
             FrameDigest::from_frame(&picture_to_rgba(picture, limits).unwrap()).unwrap()
         })

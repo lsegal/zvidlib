@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 /// A decoded 4:2:0 frame, uncropped: `planes[0]` is `width` x `height` luma,
-/// `planes[1]` and `planes[2]` half that in each direction.
+/// `planes[1]` and `planes[2]` half that in each direction. A 4:0:0 picture
+/// leaves its chroma planes at their initial neutral 128.
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub(crate) width: usize,

@@ -9,8 +9,8 @@ use crate::params::{Pps, Sps};
 use crate::picture::{Frame, MbInfo, MbKind, MbMotion, RefPic, Structure};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{
-    BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTER_CBP_GRAY, GOLOMB_TO_INTRA_CBP,
-    GOLOMB_TO_INTRA_CBP_GRAY, ZIGZAG4, ZIGZAG8,
+    BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTER_CBP_GRAY,
+    GOLOMB_TO_INTRA_CBP, GOLOMB_TO_INTRA_CBP_GRAY, ZIGZAG4, ZIGZAG8,
 };
 use crate::transform::{LevelScale4, LevelScale8};
 

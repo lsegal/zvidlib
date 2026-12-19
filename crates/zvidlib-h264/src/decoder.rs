@@ -20,7 +20,8 @@ pub struct DecodedPicture {
     pub width: u32,
     pub height: u32,
     /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)` x
-    /// `height.div_ceil(2)`.
+    /// `height.div_ceil(2)`. A monochrome (4:0:0) picture has neutral (128)
+    /// chroma, so it converts to gray.
     pub planes: [Vec<u8>; 3],
     /// `PicOrderCnt` of the picture within its coded video sequence.
     pub poc: i32,
@@ -121,7 +122,8 @@ struct Current {
 }
 
 /// An H.264 decoder for 8-bit 4:2:0 Constrained Baseline, Main and High
-/// streams, frame-coded or interlaced.
+/// streams and 8-bit monochrome (4:0:0) High streams, frame-coded or
+/// interlaced.
 pub struct H264Decoder {
     sps: HashMap<u32, Sps>,
     pps: HashMap<u32, Vec<u8>>,
