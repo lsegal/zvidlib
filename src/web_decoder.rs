@@ -1788,26 +1788,40 @@ mod tests {
 
     /// A track neither `WebCodecs` nor the software decoder can take is still
     /// reported `Unsupported`, naming why the fallback refused it. The software
-    /// AV1 decoder covers the Main profile, so a 4:4:4 High-profile track is
-    /// refused.
+    /// AV1 decoder covers every AV1 profile, so the track is a 4:4:4 one whose
+    /// `av1C` claims the Main profile, which AV1 does not allow.
     #[wasm_bindgen_test(async)]
     async fn a_track_the_software_decoder_refuses_stays_unsupported() {
-        const HIGH_444_AV1: &[u8] =
-            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_high444_64x64.mp4");
+        let mut main_444_av1 =
+            include_bytes!("../crates/zvidlib-av1-decoder/tests/fixtures/av1_high444_64x64.mp4")
+                .to_vec();
+        let av1c = main_444_av1
+            .windows(4)
+            .position(|fourcc| fourcc == b"av1C")
+            .unwrap();
+        // `seq_profile` is the top three bits of the record's second byte.
+        assert_eq!(main_444_av1[av1c + 5] >> 5, 1);
+        main_444_av1[av1c + 5] &= 0x1f;
+        // The record's sequence header OBU (8 bytes after the 4-byte record
+        // header) would contradict that, so it becomes a metadata OBU of the
+        // same length, which `configOBUs` may carry instead.
+        assert_eq!(&main_444_av1[av1c + 8..av1c + 10], [0x0a, 0x06]);
+        main_444_av1[av1c + 8..av1c + 16].copy_from_slice(&[0x2a, 0x06, 0x1f, 0, 0, 0, 0, 0]);
         let error = match WebVideoDecodeSession::open_with(
-            HIGH_444_AV1,
+            &main_444_av1,
             0,
             &Limits::default(),
             BackendChoice::SoftwareOnly,
         )
         .await
         {
-            Ok(_) => panic!("the AV1 software decoder covers the Main profile only"),
+            Ok(_) => panic!("AV1 has no 4:4:4 Main profile"),
             Err(error) => error,
         };
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(
-            error.message().contains("software decoder cannot either"),
+            error.message().contains("software decoder cannot either")
+                && error.message().contains("AV1 Main profile does not allow"),
             "{}",
             error.message()
         );

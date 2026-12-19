@@ -27,9 +27,10 @@ streams; `tests/av1_conformance.rs` and the browser fallback test in
 `src/web_decoder.rs` compare the factory's output with them.
 
 `av1_high444_64x64.mp4` is a single 64x64 8-bit 4:4:4 AV1 High-profile
-frame, which the software AV1 decoder refuses because it decodes the Main
-profile only. It is the browser fallback's example of a track neither decoder
-can take, generated offline with
+frame. The browser fallback test in `src/web_decoder.rs` rewrites its `av1C`
+to claim the Main profile, which AV1 does not allow at 4:4:4 (turning the
+record's sequence header OBU into a metadata OBU so the two do not disagree),
+as its example of a track neither decoder can take. It was generated offline with
 
 ```sh
 ffmpeg -f lavfi -i testsrc=size=64x64:rate=30 -frames:v 1 -pix_fmt yuv444p hi.y4m
@@ -164,3 +165,69 @@ ffmpeg -c:v libvpx-vp9 -i vp9_bbb_256x144.mp4 -fps_mode passthrough \
 `src/web_decoder.rs` the factory's RGBA output with the second. As above, FFmpeg
 and libvpx are only the offline fixture generators and are not build, test, or
 runtime dependencies.
+
+The `av1_high444_*` and `av1_professional*` fixtures each hold six 256x144
+frames of AV1 High profile (4:4:4) or Professional profile (4:2:2, and 12-bit
+at every subsampling), coded to reach chroma-from-luma, chroma palette, intra
+block copy and film grain with full-resolution and 4:2:2 chroma (issue #885):
+
+| Fixture | Format | Tools it exists to reach |
+| --- | --- | --- |
+| `av1_high444_tools.mp4` | 8-bit 4:4:4 | filter intra, wedge and difference-weighted compound, quantizer matrices, chroma-from-luma |
+| `av1_high444_film_grain.mp4` | 8-bit 4:4:4 | film grain |
+| `av1_high444_10_tools.mp4` | 10-bit 4:4:4 | as `av1_high444_tools.mp4` |
+| `av1_high444_10_palette_intrabc.mp4` | 10-bit 4:4:4 | luma and chroma palette, intra block copy |
+| `av1_professional422_tools.mp4` | 8-bit 4:2:2 | as `av1_high444_tools.mp4` |
+| `av1_professional422_palette_intrabc.mp4` | 8-bit 4:2:2 | luma and chroma palette, intra block copy |
+| `av1_professional422_10_film_grain.mp4` | 10-bit 4:2:2 | film grain |
+| `av1_professional420_12_tools.mp4` | 12-bit 4:2:0 | as `av1_high444_tools.mp4` |
+| `av1_professional422_12.mp4` | 12-bit 4:2:2 | chroma-from-luma |
+| `av1_professional444_12_film_grain.mp4` | 12-bit 4:4:4 | film grain (photon noise) |
+
+They were generated offline with aomenc (libaom 3.15) and, for 12-bit 4:2:2
+and 4:4:4, which aomenc refuses, rav1e (0.7):
+
+```sh
+B=../../../../examples/media/BigBuckBunny.mp4
+for f in yuv444p yuv422p yuv444p10le yuv422p10le yuv420p12le yuv422p12le yuv444p12le; do
+  ffmpeg -ss 10 -i $B -an -frames:v 6 -vf scale=256:144 -pix_fmt $f -strict -1 bbb_$f.y4m
+  ffmpeg -f lavfi -i testsrc=size=256x144:rate=30 -frames:v 6 -pix_fmt $f -strict -1 screen_$f.y4m
+done
+A="--cpu-used=1 --end-usage=q --limit=6 --ivf"
+T="--cq-level=40 --enable-filter-intra=1 --enable-masked-comp=1 --enable-interinter-wedge=1 \
+  --enable-diff-wtd-comp=1 --enable-dist-wtd-comp=1 --enable-dual-filter=1 --enable-qm=1 \
+  --qm-min=0 --qm-max=15"
+G="--cq-level=40 --film-grain-test=1"
+S="--cq-level=30 --tune-content=screen --enable-palette=1 --enable-intrabc=1"
+aomenc $A --profile=1 --bit-depth=8 --i444 $T -o high444_tools.ivf bbb_yuv444p.y4m
+aomenc $A --profile=1 --bit-depth=8 --i444 $G -o high444_film_grain.ivf bbb_yuv444p.y4m
+aomenc $A --profile=1 --bit-depth=10 --input-bit-depth=10 --i444 $T \
+  -o high444_10_tools.ivf bbb_yuv444p10le.y4m
+aomenc $A --profile=1 --bit-depth=10 --input-bit-depth=10 --i444 $S \
+  -o high444_10_palette_intrabc.ivf screen_yuv444p10le.y4m
+aomenc $A --profile=2 --bit-depth=8 --i422 $T -o professional422_tools.ivf bbb_yuv422p.y4m
+aomenc $A --profile=2 --bit-depth=8 --i422 $S \
+  -o professional422_palette_intrabc.ivf screen_yuv422p.y4m
+aomenc $A --profile=2 --bit-depth=10 --input-bit-depth=10 --i422 $G \
+  -o professional422_10_film_grain.ivf bbb_yuv422p10le.y4m
+aomenc $A --profile=2 --bit-depth=12 --input-bit-depth=12 $T \
+  -o professional420_12_tools.ivf bbb_yuv420p12le.y4m
+rav1e -q --limit 6 --speed 6 --quantizer 150 -o professional422_12.ivf bbb_yuv422p12le.y4m
+rav1e -q --limit 6 --speed 6 --quantizer 150 --photon-noise 16 \
+  -o professional444_12_film_grain.ivf bbb_yuv444p12le.y4m
+for f in *.ivf; do ffmpeg -i $f -c copy -movflags +faststart av1_${f%.ivf}.mp4; done
+```
+
+Each fixture's `_<format>.sha256` (`_yuv444p`, `_yuv422p10le`, `_yuv420p12le`
+and so on) holds, per presentation frame, the SHA-256 of libdav1d's raw output
+for that frame in that FFmpeg layout: its Y, U and V samples, one byte each at
+8 bits and 16-bit little-endian words otherwise, film grain applied:
+
+```sh
+dav1d -i professional422_12.ivf -o ref.yuv
+```
+
+`crates/zvidlib-av1-decoder/src/av1_dec/tests.rs` compares the decoder's
+samples with them and checks each fixture reaches the tools it is listed
+against. As above, FFmpeg, libaom, rav1e and dav1d are only the offline fixture
+generators and oracle, and are not build, test, or runtime dependencies.

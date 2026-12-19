@@ -130,6 +130,56 @@ pub enum PixelFormat {
     /// Each plane's row is two bytes per sample, and `Plane::stride` is in
     /// bytes.
     Yuv420p10,
+    /// Planar 4:2:2 Y, U and V with 10-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv422p10le`): chroma is half width, full height.
+    Yuv422p10,
+    /// Planar 4:4:4 Y, U and V with 10-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv444p10le`): chroma is full resolution.
+    Yuv444p10,
+    /// Planar 4:2:0 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv420p12le`).
+    Yuv420p12,
+    /// Planar 4:2:2 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv422p12le`).
+    Yuv422p12,
+    /// Planar 4:4:4 Y, U and V with 12-bit samples in little-endian 16-bit
+    /// words (FFmpeg's `yuv444p12le`).
+    Yuv444p12,
+}
+
+impl PixelFormat {
+    /// For a planar YUV format whose samples are stored in little-endian
+    /// 16-bit words, its bit depth and whether its chroma is subsampled
+    /// horizontally and vertically; `None` for every other format.
+    pub fn high_bit_depth_yuv(self) -> Option<(u8, bool, bool)> {
+        match self {
+            Self::Yuv420p10 => Some((10, true, true)),
+            Self::Yuv422p10 => Some((10, true, false)),
+            Self::Yuv444p10 => Some((10, false, false)),
+            Self::Yuv420p12 => Some((12, true, true)),
+            Self::Yuv422p12 => Some((12, true, false)),
+            Self::Yuv444p12 => Some((12, false, false)),
+            _ => None,
+        }
+    }
+
+    /// The planar 16-bit-word YUV format with `bit_depth` (10 or 12) and the
+    /// given chroma subsampling, if there is one.
+    pub fn from_high_bit_depth_yuv(
+        bit_depth: u8,
+        subsampling_x: bool,
+        subsampling_y: bool,
+    ) -> Option<Self> {
+        Some(match (bit_depth, subsampling_x, subsampling_y) {
+            (10, true, true) => Self::Yuv420p10,
+            (10, true, false) => Self::Yuv422p10,
+            (10, false, false) => Self::Yuv444p10,
+            (12, true, true) => Self::Yuv420p12,
+            (12, true, false) => Self::Yuv422p12,
+            (12, false, false) => Self::Yuv444p12,
+            _ => return None,
+        })
+    }
 }
 
 /// Whether component values use the full numeric range or video range.
@@ -299,15 +349,35 @@ pub fn required_plane_layouts(
             (width.div_ceil(2), height.div_ceil(2)),
             (width.div_ceil(2), height.div_ceil(2)),
         ]),
-        PixelFormat::Yuv420p10 => {
+        PixelFormat::Yuv420p10
+        | PixelFormat::Yuv422p10
+        | PixelFormat::Yuv444p10
+        | PixelFormat::Yuv420p12
+        | PixelFormat::Yuv422p12
+        | PixelFormat::Yuv444p12 => {
+            let (_, subsampling_x, subsampling_y) = pixel_format
+                .high_bit_depth_yuv()
+                .expect("a 16-bit planar YUV format");
             let luma_row = width
                 .checked_mul(2)
                 .ok_or_else(|| resource_limit("video row size overflow"))?;
-            let chroma_row = width.div_ceil(2) * 2;
+            let chroma_width = if subsampling_x {
+                width.div_ceil(2)
+            } else {
+                width
+            };
+            let chroma_height = if subsampling_y {
+                height.div_ceil(2)
+            } else {
+                height
+            };
+            let chroma_row = chroma_width
+                .checked_mul(2)
+                .ok_or_else(|| resource_limit("video row size overflow"))?;
             Ok(vec![
                 (luma_row, height),
-                (chroma_row, height.div_ceil(2)),
-                (chroma_row, height.div_ceil(2)),
+                (chroma_row, chroma_height),
+                (chroma_row, chroma_height),
             ])
         }
     }
