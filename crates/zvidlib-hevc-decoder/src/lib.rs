@@ -1,8 +1,8 @@
 //! Native HEVC/H.265 decoding with platform acceleration and a dependency-free software fallback.
 //!
 //! The software decoder is portable and also builds for `wasm32`, where it is the browser's
-//! fallback when WebCodecs cannot decode a track (issue #504); the platform backends and the
-//! encoder's public factory stay native-only.
+//! fallback when WebCodecs cannot decode a track (issue #504); the platform backends stay
+//! native-only.
 
 // internal — exposed for the criterion benchmark suite; not part of the stable API
 #[cfg(not(target_arch = "wasm32"))]

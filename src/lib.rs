@@ -107,6 +107,10 @@ mod h264_encoder;
 // The browser H.264 encoder's level table, unit tested natively.
 #[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
 mod avc_level;
+// The browser HEVC Main 10 encoder's level table and fallback rule, unit
+// tested natively.
+#[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
+mod hevc_web;
 
 #[cfg(feature = "aac-decoder")]
 mod aac_decoder;
@@ -401,6 +405,9 @@ pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;
 #[cfg(feature = "hevc-decoder")]
 #[doc(inline)]
 pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
-#[cfg(all(feature = "hevc-encoder", not(target_arch = "wasm32")))]
+// The browser build has no platform encoders either, so there this is the
+// pure-Rust encoder alone: the fallback for HEVC Main 10 where `WebCodecs`
+// cannot encode it (issue #897).
+#[cfg(feature = "hevc-encoder")]
 #[doc(inline)]
 pub use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;

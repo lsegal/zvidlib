@@ -2,15 +2,18 @@
 //! platform hardware encoders (VideoToolbox on macOS, Media Foundation on
 //! Windows) where the host has one.
 //!
+//! The software encoder is portable and also builds for `wasm32`, where it is
+//! the browser's fallback for HEVC Main 10 when `WebCodecs` cannot encode it
+//! (issue #897); the benchmark harness stays native-only.
+//!
 //! The encoder is derived in part from `oxideav-h265`; see `NOTICE.md` and
 //! `LICENSE`. This is an internal crate of
 //! [zvidlib](https://crates.io/crates/zvidlib), which re-exports
 //! `native_hevc_video_encoder_factory`. Depend on `zvidlib` rather than on this
 //! crate directly.
 
-#![cfg(not(target_arch = "wasm32"))]
-
 // internal — exposed for the criterion benchmark suite; not part of the stable API
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod bench;
 #[doc(hidden)]
