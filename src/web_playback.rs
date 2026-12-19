@@ -2837,10 +2837,10 @@ mod tests {
     /// Issue #818: #806's AC-3 and E-AC-3 MP4 and Matroska fixtures play on
     /// demand. Where the browser's `WebCodecs` decodes them, reads over a
     /// suspending source within a small budget are the samples an eager
-    /// `WebAudioDecodeSession` decode gives. Where it does not, an AC-3 track
-    /// falls back to the crate's pure-Rust decoder (#809) and passes the
-    /// same checks, and an E-AC-3 track, which has no software decoder,
-    /// reports `Unsupported` when opening.
+    /// `WebAudioDecodeSession` decode gives. Where it does not, AC-3 and
+    /// E-AC-3 tracks fall back to the crate's pure-Rust decoders (#809, #883)
+    /// and pass the same checks; without the `ac3-decoder` feature they report
+    /// `Unsupported` when opening.
     #[wasm_bindgen_test(async)]
     async fn ac3_audio_plays_on_demand_through_webcodecs_or_reports_unsupported() {
         use crate::web_audio_decoder::tests::{

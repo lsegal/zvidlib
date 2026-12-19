@@ -1288,10 +1288,9 @@ pub(crate) mod tests {
     ];
 
     /// Whether the crate decodes WebCodecs codec `codec` in software when the
-    /// browser does not: AC-3 with the `ac3-decoder` feature, and never
-    /// E-AC-3.
+    /// browser does not: AC-3 and E-AC-3 with the `ac3-decoder` feature.
     pub(crate) fn software_decodes(codec: &str) -> bool {
-        codec == "ac-3" && cfg!(feature = "ac3-decoder")
+        matches!(codec, "ac-3" | "ec-3") && cfg!(feature = "ac3-decoder")
     }
 
     /// Whether this browser's `WebCodecs` decodes `config`.
@@ -1310,9 +1309,9 @@ pub(crate) mod tests {
     /// description. Where the browser's WebCodecs decodes them (some Chromium
     /// builds with platform AC-3 do), reads go through it, give FFmpeg's
     /// level, and a partial read is the same samples as a whole one. Where
-    /// it does not, an AC-3 track falls back to the crate's pure-Rust
-    /// decoder (#809) and passes the same checks, and an E-AC-3 track, which
-    /// has no software decoder, reports `Unsupported` when the session opens.
+    /// it does not, AC-3 and E-AC-3 tracks fall back to the crate's pure-Rust
+    /// decoders (#809, #883) and pass the same checks; without the
+    /// `ac3-decoder` feature they report `Unsupported` when the session opens.
     #[wasm_bindgen_test]
     async fn ac3_tracks_decode_through_webcodecs_or_report_unsupported() {
         for Ac3Fixture {
