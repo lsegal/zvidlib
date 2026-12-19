@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- `native_hevc_video_encoder_factory` encodes HEVC Main 10 (`CodecProfile::HevcMain10`) on the hardware encoders, VideoToolbox on macOS and Media Foundation (NVENC, Quick Sync, AMF) on Windows, from `Rgba8`, `Bgra8` or `Yuv420p10` input; `Yuv420p10` keeps its full 10-bit precision. Under `Prefer`, a host without a hardware Main 10 encoder falls back to the pure-Rust encoder, and `Require` reports `HardwareUnavailable` (issue #896).
 
 ## 0.5.990 - 2026-12-18
 
