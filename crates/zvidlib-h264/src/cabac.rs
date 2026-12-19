@@ -175,10 +175,12 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
-    pub(crate) fn read_pcm(&mut self, out: &mut [u16; 384], depth: [u32; 2]) -> Res<()> {
+    pub(crate) fn read_pcm(&mut self, out: &mut [u16], depth: [u32; 2]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
-        // 256 luma and 128 chroma samples always fill whole bytes.
-        let end = byte + (256 * depth[0] as usize + 128 * depth[1] as usize) / 8;
+        // 256 luma samples, and 128 chroma ones unless the stream is 4:0:0,
+        // always fill whole bytes.
+        let chroma = out.len().saturating_sub(256);
+        let end = byte + (256 * depth[0] as usize + chroma * depth[1] as usize) / 8;
         if end > self.data.len() {
             return Err(malformed("I_PCM samples run past the end of the slice"));
         }
@@ -294,18 +296,20 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// `coded_block_pattern`: `luma_inc(b8, cbp_so_far)` gives each luma
-    /// bin's increment and `chroma_inc(bin)` each chroma prefix bin's.
+    /// bin's increment and `chroma_inc(bin)` each chroma prefix bin's. A
+    /// 4:0:0 stream (`chroma` false) codes no chroma prefix.
     pub(crate) fn coded_block_pattern(
         &mut self,
         mut luma_inc: impl FnMut(usize, u8) -> usize,
         chroma_inc: impl Fn(usize) -> usize,
+        chroma: bool,
     ) -> u8 {
         let mut cbp = 0u8;
         for b8 in 0..4 {
             let inc = luma_inc(b8, cbp);
             cbp |= (self.decision(73 + inc) as u8) << b8;
         }
-        if self.decision(77 + chroma_inc(0)) == 1 {
+        if chroma && self.decision(77 + chroma_inc(0)) == 1 {
             let chroma = 1 + self.decision(77 + 4 + chroma_inc(1)) as u8;
             cbp |= chroma << 4;
         }
@@ -518,10 +522,11 @@ const LAST_8X8: [u8; 63] = [
 ];
 
 /// Reads the `pcm_sample_luma` and `pcm_sample_chroma` of an I_PCM
-/// macroblock, each `BitDepthY` or `BitDepthC` bits.
+/// macroblock, each `BitDepthY` or `BitDepthC` bits: 256 luma samples, then
+/// whatever chroma samples `out` has room for (none for 4:0:0).
 pub(crate) fn read_pcm_samples(
     reader: &mut BitReader<'_>,
-    out: &mut [u16; 384],
+    out: &mut [u16],
     depth: [u32; 2],
 ) -> Res<()> {
     for (index, sample) in out.iter_mut().enumerate() {

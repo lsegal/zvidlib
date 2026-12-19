@@ -165,6 +165,9 @@ pub(crate) struct Sps {
     /// field macroblock pairs (MBAFF).
     pub(crate) mbaff: bool,
     pub(crate) direct_8x8_inference: bool,
+    /// `chroma_format_idc` 0: the stream codes luma only (4:0:0). The decoded
+    /// frames keep neutral (128) chroma planes, so they convert to gray.
+    pub(crate) monochrome: bool,
     /// Frame cropping in luma samples: left, right, top, bottom.
     pub(crate) crop: [u32; 4],
     pub(crate) color: ColorDescription,
@@ -186,6 +189,7 @@ impl Sps {
         let id = r.ue_max(31, "seq_parameter_set_id")?;
         let mut scaling = None;
         let mut bit_depth = 8;
+        let mut monochrome = false;
         if matches!(
             profile_idc,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -197,17 +201,19 @@ impl Sps {
             let bit_depth_luma = r.ue_max(6, "bit_depth_luma_minus8")? + 8;
             let bit_depth_chroma = r.ue_max(6, "bit_depth_chroma_minus8")? + 8;
             let transform_bypass = r.flag()?;
-            if chroma_format_idc != 1 {
-                let name = match chroma_format_idc {
-                    0 => "4:0:0 (monochrome)",
-                    2 => "4:2:2",
-                    _ => "4:4:4",
+            monochrome = chroma_format_idc == 0;
+            if chroma_format_idc > 1 {
+                let name = if chroma_format_idc == 2 {
+                    "4:2:2"
+                } else {
+                    "4:4:4"
                 };
                 return Err(unsupported(format!(
-                    "{name} chroma is not supported; only 4:2:0 is"
+                    "{name} chroma is not supported; only 4:2:0 and 4:0:0 are"
                 )));
             }
-            if bit_depth_luma != bit_depth_chroma || bit_depth_luma > 10 {
+            // 4:0:0 has no chroma samples, so only its luma depth matters.
+            if (bit_depth_luma != bit_depth_chroma && !monochrome) || bit_depth_luma > 10 {
                 return Err(unsupported(format!(
                     "{bit_depth_luma}-bit luma / {bit_depth_chroma}-bit chroma is not supported; only 8- to 10-bit with equal luma and chroma depths is"
                 )));
@@ -254,11 +260,13 @@ impl Sps {
         let direct_8x8_inference = r.flag()?;
         let mut crop = [0u32; 4];
         if r.flag()? {
-            // CropUnitX is 2 for 4:2:0; CropUnitY is 2 for frames and 4 when
-            // fields can be coded.
-            let unit_y = if frame_mbs_only { 2 } else { 4 };
+            // CropUnitX is 2 for 4:2:0 and 1 for 4:0:0; CropUnitY equals it
+            // for frames and is twice it when fields can be coded (equations
+            // 7-19 to 7-22).
+            let unit_x = if monochrome { 1 } else { 2 };
+            let unit_y = if frame_mbs_only { unit_x } else { 2 * unit_x };
             for (k, value) in crop.iter_mut().enumerate() {
-                let unit = if k < 2 { 2 } else { unit_y };
+                let unit = if k < 2 { unit_x } else { unit_y };
                 *value = r.ue_max(8192, "frame_crop_offset")? * unit;
             }
         }
@@ -286,6 +294,7 @@ impl Sps {
             frame_mbs_only,
             mbaff,
             direct_8x8_inference,
+            monochrome,
             crop,
             color: ColorDescription::default(),
             max_num_reorder_frames: None,

@@ -6,6 +6,9 @@ All notable changes to zvidlib will be documented in this file.
 - The pure-Rust H.264 decoder decodes High 10 and High 10 Intra streams (9- and 10-bit 4:2:0), reported as `CodecProfile::H264High10`. They decode to `Rgba8` from their full-precision samples, or, for 10-bit streams, to `Yuv420p10` with the samples unchanged; the hardware backends stay 8-bit, so High 10 always decodes in software (issue #899).
 - The pure-Rust H.264 decoder no longer fails, or outputs pictures out of order, on streams whose decoded picture buffer is full of reference frames when a non-reference picture arrives, such as x264 streams with a single B-frame between P-frames.
 
+## 0.5.991 - 2026-12-19
+- The pure-Rust H.264 decoder decodes monochrome (4:0:0) High-profile streams, such as `x264 --output-csp i400` output, as gray frames instead of refusing them (issue #901).
+
 ## 0.5.990 - 2026-12-18
 
 ## 0.5.989 - 2026-12-18

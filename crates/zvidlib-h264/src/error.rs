@@ -9,9 +9,9 @@ pub enum H264Error {
     /// The bitstream violates the H.264 syntax or semantics.
     Malformed(String),
     /// The stream is valid H.264 but uses a coding tool this decoder does not
-    /// implement: interlaced coding, a chroma format other than 4:2:0, a bit
-    /// depth other than 8, or a profile outside Constrained Baseline, Main and
-    /// High.
+    /// implement: a chroma format other than 4:2:0 or 4:0:0, a bit depth
+    /// above 10 (or luma and chroma depths that differ), lossless transform
+    /// bypass, slice groups, data partitioning or SP/SI slices.
     Unsupported(String),
     /// Decoding the stream would exceed the configured resource limits.
     ResourceLimit(String),

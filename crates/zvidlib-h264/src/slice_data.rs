@@ -9,7 +9,8 @@ use crate::params::{Pps, Sps};
 use crate::picture::{Frame, MbInfo, MbKind, MbMotion, Pixel, RefPic, Structure, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{
-    BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTRA_CBP, ZIGZAG4, ZIGZAG8,
+    BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTER_CBP_GRAY,
+    GOLOMB_TO_INTRA_CBP, GOLOMB_TO_INTRA_CBP_GRAY, ZIGZAG4, ZIGZAG8,
 };
 use crate::transform::{LevelScale4, LevelScale8};
 
@@ -731,6 +732,9 @@ impl<'a> SliceDecoder<'a> {
                     let t = t - 1;
                     let mode = (t % 4) as u8;
                     let chroma = ((t / 4) % 3) as u8;
+                    if chroma != 0 && self.sps.monochrome {
+                        return Err(malformed("4:0:0 mb_type codes chroma residual"));
+                    }
                     let luma = if t >= 12 { 15 } else { 0 };
                     MbType::I16x16 {
                         mode,
@@ -911,14 +915,17 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn pcm(&mut self, entropy: &mut Entropy<'_>) -> Res<()> {
+        // A 4:0:0 macroblock codes only its 256 luma samples.
+        let monochrome = self.sps.monochrome;
+        let samples = if monochrome { 256 } else { 384 };
         match entropy {
             Entropy::Cavlc(r) => {
                 while !r.byte_aligned() {
                     r.skip(1)?;
                 }
-                read_pcm_samples(r, &mut self.pcm, self.frame.depth)?;
+                read_pcm_samples(r, &mut self.pcm[..samples], self.frame.depth)?;
             }
-            Entropy::Cabac(c) => c.read_pcm(&mut self.pcm, self.frame.depth)?,
+            Entropy::Cabac(c) => c.read_pcm(&mut self.pcm[..samples], self.frame.depth)?,
         }
         let pcm_qp = -self.qp_bd_offset();
         let cur = &mut self.mbs[self.mb_addr];
@@ -944,8 +951,9 @@ impl<'a> SliceDecoder<'a> {
                     *sample = Pixel::from_clipped(i32::from(value));
                 }
             }
+            // A 4:0:0 picture keeps its neutral chroma planes.
             let (offset, cstride, x, y) = chroma;
-            for c in 0..2 {
+            for c in 0..if monochrome { 0 } else { 2 } {
                 for row in 0..8 {
                     let start = offset + (y + row) * cstride + x;
                     let src = &pcm[256 + c * 64 + row * 8..][..8];
@@ -1032,6 +1040,10 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn chroma_pred_mode(&mut self, entropy: &mut Entropy<'_>) -> Res<()> {
+        if self.sps.monochrome {
+            // 4:0:0 codes no intra_chroma_pred_mode.
+            return Ok(());
+        }
         let mode = match entropy {
             Entropy::Cavlc(r) => r.ue_max(3, "intra_chroma_pred_mode")? as u8,
             Entropy::Cabac(c) => {
@@ -1051,6 +1063,14 @@ impl<'a> SliceDecoder<'a> {
 
     fn read_cbp(&mut self, entropy: &mut Entropy<'_>, intra: bool) -> Res<u8> {
         match entropy {
+            Entropy::Cavlc(r) if self.sps.monochrome => {
+                let code = r.ue_max(15, "coded_block_pattern")? as usize;
+                Ok(if intra {
+                    GOLOMB_TO_INTRA_CBP_GRAY[code]
+                } else {
+                    GOLOMB_TO_INTER_CBP_GRAY[code]
+                })
+            }
             Entropy::Cavlc(r) => {
                 let code = r.ue_max(47, "coded_block_pattern")? as usize;
                 Ok(if intra {
@@ -1110,7 +1130,7 @@ impl<'a> SliceDecoder<'a> {
                     }) as usize
                 };
                 let chroma_inc = |bin: usize| chroma_cond(a, bin) + 2 * chroma_cond(b, bin);
-                Ok(c.coded_block_pattern(luma_inc, chroma_inc))
+                Ok(c.coded_block_pattern(luma_inc, chroma_inc, !self.sps.monochrome))
             }
         }
     }

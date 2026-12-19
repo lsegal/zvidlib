@@ -24,6 +24,16 @@
 //! very low QPs whose `QPY` is negative (`--qp 2` and `--qp 3`) and a high
 //! QP with scaling matrices, slices and deblocking offsets.
 //!
+//! The `*mono*` fixtures are monochrome (4:0:0) High-profile streams,
+//! encoded with `x264 --output-csp i400`. Their `.sha256` files hash FFmpeg's
+//! luma alone, since FFmpeg's `gray` conversion rescales the range:
+//!
+//! ```text
+//! ffmpeg -i NAME.264 -fps_mode passthrough -vf extractplanes=y -f framehash -hash sha256 -
+//! ```
+//!
+//! and the decoder's chroma planes must be neutral (128), as FFmpeg's are.
+//!
 //! Set `ZVIDLIB_H264_CONFORMANCE_DIR` to a directory of `NAME.264` bitstreams
 //! with `NAME.yuv` reference decodes (such as the ITU-T H.264.1 conformance
 //! suite with its reference YUV files) to check those too; that is what covers
@@ -73,14 +83,38 @@ fn decode(units: &[&[u8]]) -> Result<Vec<DecodedPicture>, H264Error> {
 }
 
 fn digest(picture: &DecodedPicture) -> String {
-    let bytes: Vec<u8> = picture.planes.concat();
-    sha256(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&sha256(&picture.planes.concat()))
 }
 
 fn check(name: &str, stream: &[u8], expected: &str) {
+    check_with(name, stream, expected, digest);
+}
+
+/// Checks a monochrome stream: its luma against FFmpeg's, and its chroma
+/// planes for the neutral value that makes it convert to gray.
+fn check_monochrome(name: &str, stream: &[u8], expected: &str) {
+    check_with(name, stream, expected, |picture| {
+        assert!(
+            picture.planes[1..]
+                .iter()
+                .flatten()
+                .all(|&sample| sample == 128),
+            "{name}: chroma is not neutral"
+        );
+        hex(&sha256(&picture.planes[0]))
+    });
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn check_with(
+    name: &str,
+    stream: &[u8],
+    expected: &str,
+    digest: impl Fn(&DecodedPicture) -> String,
+) {
     let expected: Vec<&str> = expected.lines().collect();
     let pictures = decode(&nal_units(stream)).unwrap_or_else(|error| panic!("{name}: {error}"));
     assert_eq!(pictures.len(), expected.len(), "{name}: picture count");
@@ -95,9 +129,12 @@ fn check(name: &str, stream: &[u8], expected: &str) {
 
 macro_rules! reference_test {
     ($test:ident, $name:literal) => {
+        reference_test!($test, $name, check);
+    };
+    ($test:ident, $name:literal, $check:ident) => {
         #[test]
         fn $test() {
-            check(
+            $check(
                 $name,
                 include_bytes!(concat!("fixtures/", $name, ".264")),
                 include_str!(concat!("fixtures/", $name, ".sha256")),
@@ -147,6 +184,21 @@ reference_test!(
 reference_test!(
     mbaff_high_cabac_with_spatial_direct_and_8x8_transform,
     "mbaff_high_cabac_spatial_8x8"
+);
+reference_test!(
+    monochrome_high_cabac_with_b_pyramid_weights_and_odd_cropping,
+    "high_mono_cabac_175x143",
+    check_monochrome
+);
+reference_test!(
+    monochrome_high_cavlc_with_temporal_direct_and_weights,
+    "high_mono_cavlc_175x143",
+    check_monochrome
+);
+reference_test!(
+    monochrome_mbaff_high_cabac_with_temporal_direct,
+    "mbaff_high_mono_cabac",
+    check_monochrome
 );
 
 // One non-reference B-frame between P-frames that keep three references: the
@@ -231,7 +283,7 @@ fn refusal(stream: &[u8]) -> String {
 }
 
 #[test]
-fn chroma_formats_other_than_4_2_0_are_refused() {
+fn chroma_formats_other_than_4_2_0_and_4_0_0_are_refused() {
     assert!(refusal(include_bytes!("fixtures/refuse_422.264")).contains("4:2:2"));
 }
 

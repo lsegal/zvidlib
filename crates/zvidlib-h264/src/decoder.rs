@@ -23,7 +23,9 @@ pub struct DecodedPicture {
     pub bit_depth: u32,
     /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)` x
     /// `height.div_ceil(2)`. 8-bit samples take one byte each; deeper
-    /// samples take two, little-endian (FFmpeg's `yuv420p10le` layout).
+    /// samples take two, little-endian (FFmpeg's `yuv420p10le` layout). A
+    /// monochrome (4:0:0) picture has neutral (mid-gray) chroma, so it
+    /// converts to gray.
     pub planes: [Vec<u8>; 3],
     /// `PicOrderCnt` of the picture within its coded video sequence.
     pub poc: i32,
@@ -124,7 +126,8 @@ struct Current {
 }
 
 /// An H.264 decoder for 8-bit 4:2:0 Constrained Baseline, Main and High
-/// streams, frame-coded or interlaced.
+/// streams and 8-bit monochrome (4:0:0) High streams, frame-coded or
+/// interlaced.
 pub struct H264Decoder {
     sps: HashMap<u32, Sps>,
     pps: HashMap<u32, Vec<u8>>,
@@ -623,6 +626,7 @@ impl H264Decoder {
                 pps.chroma_qp_index_offset,
                 pps.second_chroma_qp_index_offset,
             ],
+            chroma_planes: if sps.monochrome { 0 } else { 2 },
         });
         let slice_num = current.slices.len() as u32;
         let mut decoder = SliceDecoder {

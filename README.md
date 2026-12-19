@@ -37,13 +37,13 @@ Building something with zvidlib? Open a pull request to add it here.
 
 | Codec | Decode (pure Rust) | Decode (hardware) | Encode (pure Rust) | Encode (hardware) | Browser (`web` feature) |
 | --- | --- | --- | --- | --- | --- |
-| **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0; High 10 and High 10 Intra: 9- and 10-bit 4:2:0; frame-coded and interlaced (field pictures and MBAFF) | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
+| **H.264 / AVC** | Constrained Baseline, Main, High: 8-bit 4:2:0 and monochrome (4:0:0, decoded as gray); High 10 and High 10 Intra: 9- and 10-bit 4:2:0; frame-coded and interlaced (field pictures and MBAFF) | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS): Baseline, Main, High, 8-bit 4:2:0 | Constrained Baseline (CAVLC): IDR and P frames with 16x16 down to 4x4 inter partitions; Main (CABAC): adds B-frames with output reordering, their macroblocks direct or split down to 8x8 partitions; Intra4x4 and Intra16x16 prediction; in-loop deblocking, fixed QP or target bitrate | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs (`avc1.*`), falling back to pure Rust. Encode: WebCodecs |
 | **HEVC / H.265** | Main, Main 10 | NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main: lossless, fixed QP or target bitrate, I, P and B pictures | Media Foundation: NVENC, Quick Sync, AMF (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **AV1** | Main, 8- and 10-bit 4:2:0 and monochrome | Main, 8- and 10-bit 4:2:0: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS) | Main, 8-bit 4:2:0 and monochrome, key and inter frames, lossless or quantized | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP8** | All bitstream versions | NVDEC (Windows, Linux), Media Foundation (Windows) | Key and inter frames, fixed quantizer or target bitrate | — | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 | **VP9** | Profile 0 (8-bit) and profile 2 (10- and 12-bit), 4:2:0 | Profile 0 and 10-bit profile 2: NVDEC (Windows, Linux), Media Foundation (Windows), VideoToolbox (macOS); 12-bit profile 2: NVDEC | Profile 0, key and inter frames | Media Foundation, such as Quick Sync (Windows); VideoToolbox (macOS) | Decode: WebCodecs, falling back to pure Rust. Encode: WebCodecs |
 
-Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite, frame-coded and interlaced, and its 10-bit High 10 Intra streams. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
+Every decoder returns the same pixels whichever backend runs it. `HardwarePreference::Prefer` picks the fastest backend the host has, `Require` refuses to fall back, and `Avoid` always runs pure Rust. The pure-Rust decoders are checked against reference decoders: bit for bit on libvpx's VP8 and VP9 test vectors, frame for frame against libdav1d for AV1, and frame for frame against FFmpeg for H.264, on x264 streams and on every 8-bit 4:2:0 stream of the ITU-T H.264.1 conformance suite and its monochrome streams, frame-coded and interlaced, and its 10-bit High 10 Intra streams. The [platform tables](#platform-expectations) list the order each factory tries its backends in.
 
 ### Audio codecs
 
@@ -399,9 +399,10 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   `VorbisConfig`, `FlacConfig`, `AlacConfig`, `PcmConfig`, the AV1, VP9 and HEVC syntax) are built in every
   configuration, so MP4 and WebM files with any track open regardless; a track
   whose codec is not enabled has no native decoder or encoder.
-- The pure-Rust H.264 decoder decodes 4:2:0 streams of 8 bits, or up to 10
-  bits in High 10, only: a 4:2:2, 4:4:4, monochrome or deeper one is refused
-  with `Unsupported` unless a hardware backend takes it. Interlaced streams decode to woven frames (both fields
+- The pure-Rust H.264 decoder decodes 8-bit 4:2:0 and monochrome (4:0:0)
+  streams, the latter as gray, and 4:2:0 High 10 streams of up to 10 bits
+  only: a 4:2:2, 4:4:4 or deeper one is refused with `Unsupported` unless a
+  hardware backend takes it. Interlaced streams decode to woven frames (both fields
   interleaved), as the hardware backends return them; they are not
   deinterlaced.
 - The AAC decoder runs AAC-LC on the operating system's decoder on macOS and
