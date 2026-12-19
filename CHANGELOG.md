@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- `native_hevc_video_encoder_factory` encodes HEVC Main 10 (`CodecProfile::HevcMain10`) on the hardware encoders, VideoToolbox on macOS and Media Foundation (NVENC, Quick Sync, AMF) on Windows, from `Rgba8`, `Bgra8` or `Yuv420p10` input; `Yuv420p10` keeps its full 10-bit precision. Under `Prefer`, a host without a hardware Main 10 encoder falls back to the pure-Rust encoder, and `Require` reports `HardwareUnavailable` (issue #896).
 
 ## 0.5.999 - 2026-12-19
 
@@ -11,8 +12,6 @@ All notable changes to zvidlib will be documented in this file.
 
 ## 0.5.997 - 2026-12-19
 - The pure-Rust HEVC encoder encodes HEVC Main 10 (`CodecProfile::HevcMain10`): 10-bit 4:2:0 from `Yuv420p10` input, or from `Rgba8` and `Bgra8` input converted to 10-bit, losslessly, at a fixed QP or at a target bitrate, with I, P and B pictures. Its streams declare Main 10 and 10-bit samples in their parameter sets and `hvcC` (issue #895).
-- HEVC encoders can tag their output's color, so HDR10 (BT.2020 / PQ) and HLG video plays back with the right colors (issue #898). **Breaking:** `VideoEncoderConfig` has a new `color_description: Option<ColorDescription>` field; set it to `None` to keep the previous output. With a `ColorDescription` (for example `ColorDescription::HDR10` or `ColorDescription::HLG`), the pure-Rust and VideoToolbox HEVC encoders write the color primaries, transfer characteristics, matrix coefficients and range into the SPS VUI, and convert RGB input with that matrix (BT.601, BT.709 or BT.2020 non-constant luminance; other matrices are an invalid configuration). Media Foundation cannot signal one yet, so `Prefer` falls back to the pure-Rust encoder on Windows. `Mp4Muxer` writes an `nclx` `colr` box for an HEVC track whose SPS signals a color description, and `Mp4Demuxer` reads `colr` boxes into the new `Track::color_description` and `Track::color_range` fields.
-- `native_hevc_video_encoder_factory` encodes HEVC Main 10 (`CodecProfile::HevcMain10`) on the hardware encoders, VideoToolbox on macOS and Media Foundation (NVENC, Quick Sync, AMF) on Windows, from `Rgba8`, `Bgra8` or `Yuv420p10` input; `Yuv420p10` keeps its full 10-bit precision. Under `Prefer`, a host without a hardware Main 10 encoder falls back to the pure-Rust encoder, and `Require` reports `HardwareUnavailable` (issue #896).
 - HEVC encoders can tag their output's color, so HDR10 (BT.2020 / PQ) and HLG video plays back with the right colors (issues #898 and #913). **Breaking:** `VideoEncoderConfig` has a new `color_description: Option<ColorDescription>` field; set it to `None` to keep the previous output. With a `ColorDescription` (for example `ColorDescription::HDR10` or `ColorDescription::HLG`), the pure-Rust, VideoToolbox and Media Foundation (NVENC, Quick Sync, AMF and Microsoft's software encoder) HEVC encoders write the color primaries, transfer characteristics, matrix coefficients and range into the SPS VUI, and convert RGB input with that matrix (BT.601, BT.709 or BT.2020 non-constant luminance; other matrices are an invalid configuration). `Mp4Muxer` writes an `nclx` `colr` box for an HEVC track whose SPS signals a color description, and `Mp4Demuxer` reads `colr` boxes into the new `Track::color_description` and `Track::color_range` fields.
 
 ## 0.5.996 - 2026-12-19
