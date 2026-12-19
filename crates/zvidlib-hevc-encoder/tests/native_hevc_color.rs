@@ -348,7 +348,7 @@ fn a_matrix_the_encoder_cannot_convert_with_is_an_invalid_configuration() {
 }
 
 /// A hardware encoder `Require` selects signals the color description too,
-/// where the host has one; elsewhere this skips.
+/// where the host has one that can (VideoToolbox); elsewhere this skips.
 #[test]
 fn hardware_output_signals_the_color_description() {
     let limits = Limits::default();
@@ -372,8 +372,11 @@ fn hardware_output_signals_the_color_description() {
             color_description: Some(color),
         };
         let factory = native_hevc_video_encoder_factory();
-        if factory.capability(&configuration) == CodecSupport::HardwareUnavailable {
-            eprintln!("skipping: hardware HEVC encoding unavailable");
+        // Media Foundation cannot signal a color description, so on Windows
+        // `Require` reports an invalid configuration rather than an encoder.
+        let support = factory.capability(&configuration);
+        if !support.is_supported() {
+            eprintln!("skipping: no hardware HEVC encoder signals color here: {support:?}");
             return;
         }
         let encoder = factory.create(&configuration, &limits).unwrap();
