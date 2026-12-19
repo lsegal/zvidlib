@@ -180,6 +180,8 @@ fn derive_hevc(decoder_config: &[u8]) -> Result<DerivedCodecString> {
 
     let profile = match profile_idc {
         2 => CodecProfile::HevcMain10,
+        // Format Range Extensions: 4:2:2, 4:4:4, monochrome and 12-bit (#887).
+        4 => CodecProfile::HevcRext,
         _ => CodecProfile::HevcMain,
     };
 
@@ -278,6 +280,22 @@ mod tests {
         let derived = derive_codec_string(Codec::Hevc, &hvcc).unwrap();
         assert_eq!(derived.profile, CodecProfile::HevcMain10);
         assert_eq!(derived.codec_string, "hev1.2.60000000.L120.B0");
+    }
+
+    /// Issue #887: a Format Range Extensions track (4:2:2, 4:4:4, monochrome
+    /// or 12-bit) is opened under its own profile.
+    #[test]
+    fn derives_hevc_range_extensions_profile_from_profile_idc_four() {
+        let mut payload = vec![1_u8, 0b0000_0100];
+        payload.extend_from_slice(&0x0800_0000_u32.to_be_bytes());
+        payload.extend_from_slice(&[0x9C, 0x18, 0, 0, 0, 0]);
+        payload.push(93);
+        payload.extend_from_slice(&[0; 12]);
+        let hvcc = boxed(b"hvcC", &payload);
+
+        let derived = derive_codec_string(Codec::Hevc, &hvcc).unwrap();
+        assert_eq!(derived.profile, CodecProfile::HevcRext);
+        assert_eq!(derived.codec_string, "hev1.4.8000000.L93.9C.18");
     }
 
     #[test]
