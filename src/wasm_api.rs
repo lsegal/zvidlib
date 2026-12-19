@@ -2236,6 +2236,8 @@ fn software_video_encoder(
             timescale,
             frame_duration,
             configuration: vec![SOFTWARE_HEVC_QP],
+            // The browser path signals no color description either.
+            color_description: None,
         };
         return crate::VideoEncoderFactory::create(
             &crate::native_hevc_video_encoder_factory(),
