@@ -53,6 +53,13 @@ use crate::{
 /// encoder yet, so there `Prefer` is the native encoder and `Require` is
 /// unavailable. [`VideoEncoder::implementation`] and
 /// [`VideoEncoder::backend_name`] report which one a created encoder is.
+///
+/// [`CodecProfile::HevcMain10`] goes to the platform encoders too, where the
+/// hardware encodes it: VideoToolbox from limited-range `Rgba8`, `Bgra8` or
+/// `Yuv420p10` input, and the hardware Media Foundation encoders that offer
+/// Main 10 from the same three. Without one, `Prefer` falls back to the
+/// native encoder and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`].
 pub fn native_hevc_video_encoder_factory() -> impl VideoEncoderFactory {
     HevcEncoderFactory
 }
@@ -63,7 +70,7 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         if c.codec != Codec::Hevc {
             return CodecSupport::UnsupportedCodec;
         }
-        if c.profile != CodecProfile::HevcMain {
+        if !matches!(c.profile, CodecProfile::HevcMain | CodecProfile::HevcMain10) {
             return CodecSupport::UnsupportedProfile;
         }
         if c.hardware != HardwarePreference::Avoid {
@@ -77,7 +84,9 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         native_capability(c)
     }
     fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
-        if c.codec != Codec::Hevc || c.profile != CodecProfile::HevcMain {
+        if c.codec != Codec::Hevc
+            || !matches!(c.profile, CodecProfile::HevcMain | CodecProfile::HevcMain10)
+        {
             return Err(support_error(self.capability(c)));
         }
         if c.hardware != HardwarePreference::Avoid {
@@ -93,6 +102,9 @@ impl VideoEncoderFactory for HevcEncoderFactory {
 
 /// What the dependency-free software encoder can do with `c`.
 fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
+    if c.profile != CodecProfile::HevcMain {
+        return CodecSupport::UnsupportedProfile;
+    }
     if c.input_format != PixelFormat::Rgba8 {
         return invalid("native HEVC Main encoding requires RGBA8 input");
     }
@@ -221,8 +233,8 @@ mod platform {
     use super::super::windows_mf_encoder::{self, MftClass, OutputFormat, Settings};
     use super::{OperatingPoint, parse_operating_point};
     use crate::{
-        CodecImplementation, CodecSupport, ColorRange, Error, ErrorKind, HardwarePreference,
-        Limits, Result, VideoEncoder, VideoEncoderConfig,
+        CodecImplementation, CodecProfile, CodecSupport, ColorRange, Error, ErrorKind,
+        HardwarePreference, Limits, Result, VideoEncoder, VideoEncoderConfig,
     };
 
     /// The Media Foundation request `c` resolves to, or why it cannot be one.
@@ -243,7 +255,10 @@ mod platform {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
         }
         let settings = Settings {
-            format: OutputFormat::Hevc,
+            format: match c.profile {
+                CodecProfile::HevcMain10 => OutputFormat::HevcMain10,
+                _ => OutputFormat::Hevc,
+            },
             width: c.coded_dimensions.width,
             height: c.coded_dimensions.height,
             input_format: c.input_format,
@@ -297,15 +312,15 @@ mod platform {
     use super::super::videotoolbox_encoder::{self, Settings};
     use super::{OperatingPoint, parse_operating_point};
     use crate::{
-        Codec, CodecImplementation, CodecSupport, ColorRange, Error, ErrorKind, Limits,
-        PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
+        Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, Error, ErrorKind,
+        Limits, PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
     };
 
     /// The VideoToolbox request `c` resolves to, or why it cannot be one.
     ///
     /// Input must be limited-range `Rgba8` or `Bgra8` - what a camera or a
     /// renderer produces, which the media engine converts to YCbCr itself -
-    /// at even dimensions for 4:2:0, on a clock and at a rate VideoToolbox's
+    /// or, for Main 10, `Yuv420p10` as well, at even dimensions for 4:2:0, on a clock and at a rate VideoToolbox's
     /// 32-bit `CMTime` timescale and `SInt32` properties can carry.
     fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, &'static str> {
         let Some(OperatingPoint::TargetBitrate {
@@ -319,8 +334,15 @@ mod platform {
                  bytes of keyframe interval in frames",
             );
         };
-        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
-            return Err("VideoToolbox HEVC encoding requires Rgba8 or Bgra8 input");
+        match (c.profile, c.input_format) {
+            (_, PixelFormat::Rgba8 | PixelFormat::Bgra8)
+            | (CodecProfile::HevcMain10, PixelFormat::Yuv420p10) => {}
+            (CodecProfile::HevcMain10, _) => {
+                return Err(
+                    "VideoToolbox HEVC Main 10 encoding requires Rgba8, Bgra8 or Yuv420p10 input",
+                );
+            }
+            _ => return Err("VideoToolbox HEVC encoding requires Rgba8 or Bgra8 input"),
         }
         if c.color_range != ColorRange::Limited {
             return Err("VideoToolbox HEVC encoding requires limited-range input");
@@ -351,7 +373,7 @@ mod platform {
 
     pub(super) fn capability(c: &VideoEncoderConfig) -> Option<CodecImplementation> {
         settings(c).ok()?;
-        videotoolbox_encoder::is_available(Codec::Hevc, c.coded_dimensions)
+        videotoolbox_encoder::is_profile_available(Codec::Hevc, c.profile, c.coded_dimensions)
             .then_some(CodecImplementation::Hardware)
     }
 
@@ -369,11 +391,19 @@ mod platform {
 
     pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
         let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
-        if !videotoolbox_encoder::is_available(Codec::Hevc, c.coded_dimensions) {
+        if !videotoolbox_encoder::is_profile_available(Codec::Hevc, c.profile, c.coded_dimensions) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "hardware HEVC encoding is unavailable (VideoToolbox has no hardware HEVC \
-                 encoder for this size)",
+                match c.profile {
+                    CodecProfile::HevcMain10 => {
+                        "hardware HEVC Main 10 encoding is unavailable (VideoToolbox has no \
+                         hardware HEVC Main 10 encoder for this size)"
+                    }
+                    _ => {
+                        "hardware HEVC encoding is unavailable (VideoToolbox has no hardware \
+                         HEVC encoder for this size)"
+                    }
+                },
             ));
         }
         videotoolbox_encoder::create(c, limits, settings)
