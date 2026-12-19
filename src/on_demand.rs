@@ -347,15 +347,18 @@ fn av1_color_range(track: &Track, samples: &[EncodedVideoSample], limits: &Limit
 /// its pictures are decoded in. The `vpcC` box's `videoFullRangeFlag` stands
 /// in when the first sample does not parse, and limited range when neither
 /// says, which leaves the reader to reject the first frame that disagrees.
-/// The VP9 profile to open a track with: profile 2 when the first sample is a
-/// profile 2 frame, which a WebM track without `CodecPrivate` (whose profile
-/// therefore reads as 0) can carry, and otherwise the configured profile.
+/// The VP9 profile to open a track with: the profile the first sample's
+/// frame names when it is 1, 2 or 3, which a WebM track without
+/// `CodecPrivate` (whose profile therefore reads as 0) can carry, and
+/// otherwise the configured profile.
 fn vp9_profile(configured: CodecProfile, samples: &[EncodedVideoSample]) -> CodecProfile {
     match samples
         .first()
         .and_then(|sample| zvidlib_vp9_syntax::chunk_profile(&sample.data))
     {
+        Some(1) => CodecProfile::Vp9Profile1,
         Some(2) => CodecProfile::Vp9Profile2,
+        Some(3) => CodecProfile::Vp9Profile3,
         _ => configured,
     }
 }
@@ -490,8 +493,8 @@ mod tests {
         }
     }
 
-    /// Issue #706: a VP9 track whose first frame names profile 2 opens as
-    /// profile 2 even when its configuration (such as a WebM track without
+    /// Issue #706: a VP9 track whose first frame names profile 2 (or, since
+    /// #884, 1 or 3) opens as that profile even when its configuration (such as a WebM track without
     /// `CodecPrivate`) reads as profile 0, and keeps the configured profile
     /// otherwise.
     #[test]
@@ -507,6 +510,16 @@ mod tests {
             vp9_profile(CodecProfile::Vp9Profile0, std::slice::from_ref(&profile_0)),
             CodecProfile::Vp9Profile0
         );
+        // Issue #884: profiles 1 and 3 open as themselves too.
+        for (first, profile) in [
+            (0b1010_0000, CodecProfile::Vp9Profile1),
+            (0b1011_0000, CodecProfile::Vp9Profile3),
+        ] {
+            assert_eq!(
+                vp9_profile(CodecProfile::Vp9Profile0, &[sample(vec![first, 0, 0])]),
+                profile
+            );
+        }
         assert_eq!(
             vp9_profile(CodecProfile::Vp9Profile0, &[]),
             CodecProfile::Vp9Profile0

@@ -794,8 +794,9 @@ jobs:
           cargo nextest run --profile ci --no-tests=warn -p "$PACKAGE" "${features[@]}" \
             --lib --tests --examples
 
-      # The VP9 decoder is held bit-exact to libvpx on every profile 0 test
-      # vector libvpx's own test suite decodes (#527): hidden frames,
+      # The VP9 decoder is held bit-exact to libvpx on every test vector of
+      # profiles 0 to 3 libvpx's own test suite decodes (#527, #706, #884):
+      # 4:2:0, 4:2:2, 4:4:0 and 4:4:4 chroma at 8, 10 and 12 bits, hidden frames,
       # superframes, show_existing_frame, intra-only frames, scaled reference
       # frames, tiles, frame sizes from 2x2 to 1920x1080 and so on. The vectors
       # and their per-frame MD5s come from the WebM project's test-data bucket,

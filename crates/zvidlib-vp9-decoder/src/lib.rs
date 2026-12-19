@@ -2,9 +2,10 @@
 //! dependency-free software decoder, and the platform's hardware decoder
 //! where the host has one.
 //!
-//! This wraps the crate's VP9 profile 0 and 2 decoder (`crate::vp9_dec`),
-//! which decodes 8-bit, 10-bit and 12-bit 4:2:0 streams bit for bit as libvpx
-//! does: hidden frames,
+//! This wraps the crate's VP9 decoder (`crate::vp9_dec`), which decodes every
+//! profile bit for bit as libvpx does: 8-bit 4:2:0 (profile 0), 8-bit 4:2:2,
+//! 4:4:0 and 4:4:4 (profile 1), 10- and 12-bit 4:2:0 (profile 2) and 10- and
+//! 12-bit 4:2:2, 4:4:0 and 4:4:4 (profile 3), RGB included: hidden frames,
 //! superframes, `show_existing_frame`, intra-only frames, reference frames
 //! of another size, tiles, segmentation, lossless coding and every
 //! interpolation filter.
@@ -16,7 +17,12 @@
 //! (BT.601 when it is unknown or one the conversion does not implement), at
 //! the size the frame was coded at: a stream that changes resolution emits
 //! frames of each size. A 10- or 12-bit picture is rounded to 8 bits before
-//! that conversion.
+//! that conversion. An RGB frame's planes are G, B and R, which convert as
+//! they are.
+//!
+//! Profiles 1 and 3 are always decoded in software: no hardware backend
+//! advertises them, so `Prefer` falls back to software and `Require` reports
+//! that no hardware backend is available.
 //!
 //! Profile 2 is decoded in hardware where a backend decodes its bit depth,
 //! which the track's `vpcC` box or WebM `CodecPrivate` must name: NVDEC
@@ -57,12 +63,13 @@ use zvidlib_container::*;
 /// `hardware_unavailable` is only a fallback.
 const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     unsupported_codec: "native VP9 decoder requires VP9",
-    unsupported_profile: "native VP9 decoder supports profiles 0 and 2",
+    unsupported_profile: "native VP9 decoder supports profiles 0 to 3",
     hardware_unavailable: "native VP9 decoder does not support this configuration",
 };
 
-/// Returns the native VP9 profile 0 (8-bit 4:2:0) and profile 2 (10- and
-/// 12-bit 4:2:0) decoder backend.
+/// Returns the native VP9 decoder backend: profile 0 (8-bit 4:2:0), profile 1
+/// (8-bit 4:2:2, 4:4:0 and 4:4:4), profile 2 (10- and 12-bit 4:2:0) and
+/// profile 3 (10- and 12-bit 4:2:2, 4:4:0 and 4:4:4).
 ///
 /// `Prefer` and `Require` select a hardware decoder where the host has one
 /// that decodes the stream's profile and bit depth at the configured size:
@@ -71,7 +78,8 @@ const DECODER_SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
 /// the D3D11 VP9 profile 0 or 10-bit profile 2 decoder, and VideoToolbox on
 /// Macs whose media engine decodes VP9 (profile 0, and 10-bit profile 2).
 /// A profile 2 track has hardware only when its configuration names its bit
-/// depth, since a hardware session is created for one bit depth.
+/// depth, since a hardware session is created for one bit depth. Profiles 1
+/// and 3 have no hardware backend.
 /// `Prefer` falls back to the dependency-free software
 /// decoder when none is available, and `Require` reports
 /// [`CodecSupport::HardwareUnavailable`]. `Avoid` always selects software.
@@ -132,7 +140,10 @@ impl Vp9DecoderFactory {
         }
         if !matches!(
             configuration.profile,
-            CodecProfile::Vp9Profile0 | CodecProfile::Vp9Profile2
+            CodecProfile::Vp9Profile0
+                | CodecProfile::Vp9Profile1
+                | CodecProfile::Vp9Profile2
+                | CodecProfile::Vp9Profile3
         ) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -184,7 +195,9 @@ fn create_hardware(
     .is_none()
     {
         return Err(vec![
-            "hardware VP9 profile 2 decoding needs a configuration naming the bit depth".to_owned(),
+            "hardware VP9 decoding needs profile 0, or a profile 2 configuration naming the bit \
+             depth"
+                .to_owned(),
         ]);
     }
     #[cfg_attr(
@@ -260,8 +273,10 @@ fn invalid_configuration(reason: impl Into<String>) -> CodecSupport {
 
 /// Validates the track's `vpcC` box (or WebM `CodecPrivate`). Either may be
 /// empty or absent from a stream, since the VP9 bitstream describes itself;
-/// when present it must describe a 4:2:0 stream of the configured profile:
-/// 8-bit for profile 0, 10- or 12-bit for profile 2.
+/// when present it must describe a stream of the configured profile: 8-bit
+/// 4:2:0 for profile 0, 10- or 12-bit 4:2:0 for profile 2, 8-bit for profile 1
+/// and 10- or 12-bit for profile 3. Profiles 1 and 3 accept any chroma
+/// subsampling the record names, since the record cannot name 4:4:0.
 fn parse_configuration(configuration: &VideoDecoderConfig, limits: &Limits) -> Result<()> {
     if configuration.configuration.len() as u64 > limits.max_allocation_bytes {
         return Err(limit("VP9 configuration exceeds the allocation limit"));
@@ -272,14 +287,21 @@ fn parse_configuration(configuration: &VideoDecoderConfig, limits: &Limits) -> R
     let record = Vp9CodecConfig::parse(&configuration.configuration)
         .map_err(|error| malformed(format!("invalid VP9 configuration: {error}")))?;
     let supported = match configuration.profile {
-        CodecProfile::Vp9Profile0 => record.profile == 0 && record.bit_depth == 8,
-        _ => record.profile == 2 && matches!(record.bit_depth, 10 | 12),
+        CodecProfile::Vp9Profile0 => {
+            record.profile == 0 && record.bit_depth == 8 && record.is_420()
+        }
+        CodecProfile::Vp9Profile1 => record.profile == 1 && record.bit_depth == 8,
+        CodecProfile::Vp9Profile2 => {
+            record.profile == 2 && matches!(record.bit_depth, 10 | 12) && record.is_420()
+        }
+        _ => record.profile == 3 && matches!(record.bit_depth, 10 | 12),
     };
-    if !supported || !record.is_420() {
+    if !supported {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "native VP9 decoder requires a profile 0 8-bit or profile 2 10- or 12-bit 4:2:0 \
-             configuration",
+            "native VP9 decoder requires a configuration of the configured profile: 8-bit \
+             4:2:0 for profile 0, 8-bit for profile 1, 10- or 12-bit 4:2:0 for profile 2 and \
+             10- or 12-bit for profile 3",
         ));
     }
     Ok(())
@@ -393,13 +415,92 @@ mod tests {
             CodecSupport::UnsupportedCodec
         );
 
-        for profile in [CodecProfile::Vp9Profile1, CodecProfile::Vp9Profile3] {
+        // Profiles 1 and 3 (#884) decode in software from a configuration of
+        // their own profile and bit depth, whatever chroma subsampling it
+        // names, or from none. No hardware backend decodes them, so
+        // `Require` is refused.
+        for (profile, configuration) in [
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0x84, 2, 2, 2, 0, 0]),
+            ),
+            (CodecProfile::Vp9Profile1, Vec::new()),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0xa4, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0xc6, 2, 2, 2, 0, 0]),
+            ),
+            (CodecProfile::Vp9Profile3, Vec::new()),
+        ] {
             candidate = config();
             candidate.profile = profile;
+            candidate.configuration = configuration;
+            assert_eq!(
+                zvidlib_vp9_syntax::configured_bit_depth(
+                    candidate.profile,
+                    &candidate.configuration
+                ),
+                None
+            );
+            for preference in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+                candidate.hardware = preference;
+                assert_eq!(
+                    factory.capability(&candidate),
+                    CodecSupport::Supported {
+                        implementation: CodecImplementation::Software
+                    },
+                    "{profile:?} {preference:?}"
+                );
+                assert!(factory.create(&candidate, &Limits::default()).is_ok());
+            }
+            candidate.hardware = HardwarePreference::Require;
             assert_eq!(
                 factory.capability(&candidate),
-                CodecSupport::UnsupportedProfile
+                CodecSupport::HardwareUnavailable
             );
+            assert_eq!(
+                factory
+                    .create(&candidate, &Limits::default())
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+        }
+        // A profile 1 track configured as 10-bit or as profile 3, and a
+        // profile 3 track configured as 8-bit or as profile 1, are refused.
+        for (profile, configuration) in [
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile1,
+                vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[3, 10, 0x86, 2, 2, 2, 0, 0]),
+            ),
+            (
+                CodecProfile::Vp9Profile3,
+                vpcc(&[1, 10, 0xa6, 2, 2, 2, 0, 0]),
+            ),
+        ] {
+            candidate = config();
+            candidate.profile = profile;
+            candidate.configuration = configuration;
+            assert!(matches!(
+                factory.capability(&candidate),
+                CodecSupport::InvalidConfiguration { .. }
+            ));
         }
 
         // Profile 2 (#706) decodes from a 10- or 12-bit 4:2:0 configuration

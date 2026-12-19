@@ -4,11 +4,11 @@
 //! The platform decoders decode the chunk; this reads only the start of each frame's
 //! uncompressed header (section 6.2), as far as the frame size, and follows the reference slots
 //! so that `show_existing_frame` and a size taken from a reference resolve as the software
-//! decoder resolves them. It accepts and refuses exactly the profile 0 and 2 streams the VP9
-//! decoder does at that depth, and follows each frame's bit depth as the decoder does.
+//! decoder resolves them. It accepts and refuses exactly the streams the VP9 decoder does at that
+//! depth, and follows each frame's bit depth and chroma subsampling as the decoder does.
 
 use super::bits::BitReader;
-use super::{malformed, read_render_size, read_sync_code, superframe_index, unsupported};
+use super::{malformed, read_render_size, read_sync_code, superframe_index};
 use crate::Result;
 
 /// The size and color of a decoded frame.
@@ -20,8 +20,12 @@ pub struct FrameShape {
     /// reports it.
     pub color_space: u8,
     pub full_range: bool,
-    /// The sample bit depth: 8, or 10 or 12 for a profile 2 frame.
+    /// The sample bit depth: 8, or 10 or 12 for a profile 2 or 3 frame.
     pub bit_depth: u8,
+    /// Whether the chroma planes have half the luma width (4:2:0 and 4:2:2).
+    pub subsampling_x: bool,
+    /// Whether the chroma planes have half the luma height (4:2:0 and 4:4:0).
+    pub subsampling_y: bool,
 }
 
 /// What the start of one frame's header says.
@@ -47,6 +51,8 @@ pub struct ChunkInspector {
     color_space: u8,
     full_range: bool,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
     have_key_frame: bool,
 }
 
@@ -57,6 +63,8 @@ impl Default for ChunkInspector {
             color_space: 0,
             full_range: false,
             bit_depth: 8,
+            subsampling_x: true,
+            subsampling_y: true,
             have_key_frame: false,
         }
     }
@@ -95,12 +103,6 @@ impl ChunkInspector {
         if profile > 3 {
             return Err(malformed("VP9 frame names an invalid profile"));
         }
-        if profile == 1 || profile == 3 {
-            return Err(unsupported(format!(
-                "VP9 profile {profile} (4:2:2, 4:4:0 or 4:4:4) is not supported; the decoder \
-                 implements profiles 0 (8-bit 4:2:0) and 2 (10- and 12-bit 4:2:0)"
-            )));
-        }
         if reader.bit()? {
             // show_existing_frame
             let index = reader.literal(3)? as usize;
@@ -138,6 +140,8 @@ impl ChunkInspector {
                     self.color_space = 1;
                     self.full_range = false;
                     self.bit_depth = 8;
+                    self.subsampling_x = true;
+                    self.subsampling_y = true;
                 }
                 let refresh_frame_flags = reader.literal(8)? as u8;
                 let (width, height) = read_frame_size(&mut reader)?;
@@ -156,6 +160,8 @@ impl ChunkInspector {
                     color_space: 0,
                     full_range: false,
                     bit_depth: 0,
+                    subsampling_x: false,
+                    subsampling_y: false,
                 }; 3];
                 for reference in &mut references {
                     let index = reader.literal(3)? as usize;
@@ -178,12 +184,13 @@ impl ChunkInspector {
                     None => read_frame_size(&mut reader)?,
                 };
                 // `valid_ref_frame_img_fmt` of `setup_frame_size_with_refs`.
-                if references
-                    .iter()
-                    .any(|reference| reference.bit_depth != self.bit_depth)
-                {
+                if references.iter().any(|reference| {
+                    reference.bit_depth != self.bit_depth
+                        || reference.subsampling_x != self.subsampling_x
+                        || reference.subsampling_y != self.subsampling_y
+                }) {
                     return Err(malformed(
-                        "VP9 frame references a frame of another bit depth",
+                        "VP9 frame references a frame of another bit depth or chroma subsampling",
                     ));
                 }
                 (refresh_frame_flags, width, height)
@@ -195,6 +202,8 @@ impl ChunkInspector {
             color_space: self.color_space,
             full_range: self.full_range,
             bit_depth: self.bit_depth,
+            subsampling_x: self.subsampling_x,
+            subsampling_y: self.subsampling_y,
         };
         for (slot, reference) in self.refs.iter_mut().enumerate() {
             if refresh_frame_flags & (1 << slot) != 0 {
@@ -210,13 +219,14 @@ impl ChunkInspector {
         })
     }
 
-    /// `read_bitdepth_colorspace_sampling` for profiles 0 and 2 (see
-    /// [`super::read_color_config`]).
+    /// `read_bitdepth_colorspace_sampling` (see [`super::read_color_config`]).
     fn read_color_config(&mut self, reader: &mut BitReader, profile: u32) -> Result<()> {
         let config = super::read_color_config(reader, profile)?;
         self.bit_depth = config.bit_depth;
         self.color_space = config.color_space;
         self.full_range = config.full_range;
+        self.subsampling_x = config.subsampling_x;
+        self.subsampling_y = config.subsampling_y;
         Ok(())
     }
 }
