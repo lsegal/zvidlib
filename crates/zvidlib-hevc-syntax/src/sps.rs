@@ -1022,8 +1022,17 @@ impl SeqParameterSet {
     /// of the (already-unescaped) RBSP body — i.e. after the two-byte
     /// NAL header has been removed (see [`crate::nal::NalUnit`]).
     pub fn parse(rbsp: &[u8]) -> Result<Self, SpsError> {
+        Self::parse_locating_vui(rbsp).map(|(sps, _)| sps)
+    }
+
+    /// [`Self::parse`], also returning the bit offset in `rbsp` of
+    /// `vui_parameters_present_flag`, where a rewrite of the §E.2.1
+    /// `vui_parameters()` body starts.
+    pub fn parse_locating_vui(rbsp: &[u8]) -> Result<(Self, usize), SpsError> {
         let mut br = BitReader::new(rbsp);
-        Self::parse_inner(&mut br, rbsp)
+        let mut vui_flag_bit = 0;
+        let sps = Self::parse_inner(&mut br, rbsp, &mut vui_flag_bit)?;
+        Ok((sps, vui_flag_bit))
     }
 
     /// Materialize the full SPS-level `short_term_ref_pic_sets[]`
@@ -1064,7 +1073,11 @@ impl SeqParameterSet {
         Ok(out)
     }
 
-    fn parse_inner(br: &mut BitReader<'_>, rbsp: &[u8]) -> Result<Self, SpsError> {
+    fn parse_inner(
+        br: &mut BitReader<'_>,
+        rbsp: &[u8],
+        vui_flag_bit: &mut usize,
+    ) -> Result<Self, SpsError> {
         let vps_id = br.u(4)? as u8;
         let max_sub_layers_minus1 = br.u(3)? as u8;
         if max_sub_layers_minus1 > 6 {
@@ -1369,6 +1382,7 @@ impl SeqParameterSet {
         let sps_temporal_mvp_enabled_flag = br.u1()? != 0;
         let strong_intra_smoothing_enabled_flag = br.u1()? != 0;
 
+        *vui_flag_bit = br.bit_pos();
         let vui_parameters_present_flag = br.u1()? != 0;
         // §E.2.1: the vui_parameters() body is decoded in full when
         // signaled, with the nested hrd_parameters( 1,
