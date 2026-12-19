@@ -62,7 +62,8 @@ pub(crate) fn extend(block: &mut BlockState, syntax: &FrameSyntax, noise: &mut D
         let mut bin = spx.begin;
         for (band, &size) in spx.band_sizes[..spx.bands].iter().enumerate() {
             // The generator's signed 32-bit output scaled to ±1.
-            let noise_scale = spx.noise_blend[channel][band] * energy[band] * (-1.0 / 2_147_483_648.0);
+            let noise_scale =
+                spx.noise_blend[channel][band] * energy[band] * (-1.0 / 2_147_483_648.0);
             let signal_scale = spx.signal_blend[channel][band];
             for value in &mut coefficients[bin..bin + size] {
                 let sample = noise_scale * noise.next() as i32 as f32;

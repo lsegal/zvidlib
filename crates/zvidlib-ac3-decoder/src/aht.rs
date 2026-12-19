@@ -3,13 +3,13 @@
 //! vector or gain-adaptive quantization and turned back into the six blocks'
 //! coefficients by an inverse DCT.
 
+use crate::Result;
 use crate::bits::BitReader;
 use crate::block::{MAX_BLOCKS, codec};
 use crate::dither::Dither;
 use crate::eac3_tables::{
     GAQ_REMAP_GAIN_1, GAQ_REMAP_NEGATIVE_OFFSET, GAQ_REMAP_SLOPE, HEBAP_BITS, vector,
 };
-use crate::Result;
 use std::sync::OnceLock;
 
 /// Reads one channel's gain-adaptive quantization mode, gains and
@@ -159,7 +159,14 @@ mod tests {
         let row = |values: [i16; 6]| inverse_dct(&values.map(|value| i32::from(value) << 8));
         assert_eq!(
             hebap_4(0),
-            row([0x5903, 0x15c0, 0xe9e6_u16 as i16, 0xff64_u16 as i16, 0xfe06_u16 as i16, 0xffdf_u16 as i16])
+            row([
+                0x5903,
+                0x15c0,
+                0xe9e6_u16 as i16,
+                0xff64_u16 as i16,
+                0xfe06_u16 as i16,
+                0xffdf_u16 as i16
+            ])
         );
         assert_eq!(hebap_4(1), row([6636, -4593, 14173, -17297, -16523, 864]));
         assert_eq!(hebap_4(31), row([7788, 1462, 18395, 15296, -15763, -1131]));

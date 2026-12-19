@@ -433,18 +433,18 @@ fn spx_strategy(block: &mut BlockState, bits: &mut BitReader<'_>) -> Result<()> 
             *structure = bits.flag()?;
         }
     }
-    spx.bands = band_sizes(
-        &spx.band_structure[begin..end],
-        |_| 12,
-        &mut spx.band_sizes,
-    );
+    spx.bands = band_sizes(&spx.band_structure[begin..end], |_| 12, &mut spx.band_sizes);
     Ok(())
 }
 
 /// Groups `structure.len()` sub-bands into bands, a set flag merging a
 /// sub-band into the band before; the first sub-band always starts a band.
 /// Returns the band count, with each band's size in bins in `sizes`.
-fn band_sizes(structure: &[bool], subband_size: impl Fn(usize) -> usize, sizes: &mut [usize]) -> usize {
+fn band_sizes(
+    structure: &[bool],
+    subband_size: impl Fn(usize) -> usize,
+    sizes: &mut [usize],
+) -> usize {
     let mut bands = 0;
     for (subband, &merge) in structure.iter().enumerate() {
         if subband == 0 || !merge {
@@ -578,8 +578,9 @@ fn read_ecpl_strategy(block: &mut BlockState, bits: &mut BitReader<'_>) -> Resul
     block.ecpl_begin_code = begin_code;
     if bits.flag()? {
         // Sub-bands up to the first and up to 8 never merge, so carry no flag.
-        for subband in (begin + 1).max(9)..end {
-            block.ecpl_band_structure[subband] = bits.flag()?;
+        let first = (begin + 1).max(9).min(end);
+        for structure in &mut block.ecpl_band_structure[first..end] {
+            *structure = bits.flag()?;
         }
     }
     block.start[COUPLING] = ECPL_SUBBAND_START[begin];
@@ -690,7 +691,11 @@ fn rematrix_band_count(block: &BlockState) -> usize {
     }
 }
 
-fn read_exponents(block: &mut BlockState, bits: &mut BitReader<'_>, first_channel: usize) -> Result<()> {
+fn read_exponents(
+    block: &mut BlockState,
+    bits: &mut BitReader<'_>,
+    first_channel: usize,
+) -> Result<()> {
     for channel in first_channel..=block.last_channel {
         let strategy = block.exponent_strategy[channel];
         if strategy == REUSE {
@@ -763,20 +768,19 @@ fn read_allocation(
         } else if first || bits.flag()? {
             let coarse = (bits.read(6)? as i32 - 15) << 4;
             let mut offset = 0;
-            for channel in first_channel..=last_channel {
-                if channel == first_channel || syntax.snr_offset_strategy == 2 {
+            for (position, snr_offset) in block.snr_offset[first_channel..=last_channel]
+                .iter_mut()
+                .enumerate()
+            {
+                if position == 0 || syntax.snr_offset_strategy == 2 {
                     offset = (coarse + bits.read(4)? as i32) << 2;
                 }
-                block.snr_offset[channel] = offset;
+                *snr_offset = offset;
             }
         }
         let codes = syntax.fast_gain && bits.flag()?;
-        for channel in first_channel..=last_channel {
-            block.fast_gain[channel] = FAST_GAIN[if codes {
-                bits.read(3)? as usize
-            } else {
-                4
-            }];
+        for fast_gain in &mut block.fast_gain[first_channel..=last_channel] {
+            *fast_gain = FAST_GAIN[if codes { bits.read(3)? as usize } else { 4 }];
         }
         if syntax.independent && bits.flag()? {
             bits.skip(10)?; // convsnroffst

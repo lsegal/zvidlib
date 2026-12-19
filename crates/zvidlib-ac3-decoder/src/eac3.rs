@@ -3,7 +3,7 @@
 //! an independent substream with its dependent substreams into one program.
 
 use crate::bits::BitReader;
-use crate::block::{BlockState, FrameSyntax, MAX_BLOCKS, REUSE, codec, decode_block};
+use crate::block::{BlockState, FrameSyntax, MAX_BLOCKS, MAX_CHANNELS, REUSE, codec, decode_block};
 use crate::dither::Dither;
 use crate::eac3_tables::FRAME_EXPONENT_STRATEGY;
 use crate::frame::{BLOCK_SAMPLES, DecoderState, OUTPUT_CHANNELS, decode_frame};
@@ -257,16 +257,16 @@ fn read_audio_frame(bits: &mut BitReader<'_>, header: &Eac3FrameHeader) -> Resul
     if exponent_syntax {
         for index in 0..blocks {
             let first = usize::from(!syntax.coupling_in_use[index]);
-            for channel in first..=full_bandwidth {
-                syntax.exponent_strategy[index][channel] = bits.read(2)? as u8;
+            for strategy in &mut syntax.exponent_strategy[index][first..=full_bandwidth] {
+                *strategy = bits.read(2)? as u8;
             }
         }
     } else {
         let first = usize::from(header.acmod <= 1 || coupled_blocks == 0);
         for channel in first..=full_bandwidth {
             let strategies = FRAME_EXPONENT_STRATEGY[bits.read(5)? as usize];
-            for (index, strategy) in strategies.into_iter().enumerate() {
-                syntax.exponent_strategy[index][channel] = strategy;
+            for (block, strategy) in syntax.exponent_strategy.iter_mut().zip(strategies) {
+                block[channel] = strategy;
             }
         }
     }
@@ -287,12 +287,15 @@ fn read_audio_frame(bits: &mut BitReader<'_>, header: &Eac3FrameHeader) -> Resul
             (1..MAX_BLOCKS).all(|index| syntax.exponent_strategy[index][channel] == REUSE)
         };
         let coupling_once = (1..MAX_BLOCKS).all(|index| !syntax.coupling_strategy[index]);
-        if coupled_blocks == MAX_BLOCKS && coupling_once && once(0) {
-            syntax.aht[0] = bits.flag()?;
+        let mut eligible = [false; MAX_CHANNELS];
+        eligible[0] = coupled_blocks == MAX_BLOCKS && coupling_once && once(0);
+        let last = full_bandwidth + usize::from(header.lfe);
+        for (channel, eligible) in eligible.iter_mut().enumerate().take(last + 1).skip(1) {
+            *eligible = once(channel);
         }
-        for channel in 1..=full_bandwidth + usize::from(header.lfe) {
-            if once(channel) {
-                syntax.aht[channel] = bits.flag()?;
+        for (aht, eligible) in syntax.aht[..=last].iter_mut().zip(eligible) {
+            if eligible {
+                *aht = bits.flag()?;
             }
         }
     }
@@ -309,9 +312,9 @@ fn read_audio_frame(bits: &mut BitReader<'_>, header: &Eac3FrameHeader) -> Resul
         }
     }
     if spx_attenuation {
-        for channel in 1..=full_bandwidth {
+        for attenuation in &mut syntax.spx_attenuation[1..=full_bandwidth] {
             if bits.flag()? {
-                syntax.spx_attenuation[channel] = Some(bits.read(5)? as usize);
+                *attenuation = Some(bits.read(5)? as usize);
             }
         }
     }
@@ -597,7 +600,10 @@ mod tests {
 
     #[test]
     fn coded_channels_take_their_coding_mode_locations() {
-        assert_eq!(locations(&header(7, true, None)).unwrap(), [L, C, R, LS, RS, LFE]);
+        assert_eq!(
+            locations(&header(7, true, None)).unwrap(),
+            [L, C, R, LS, RS, LFE]
+        );
         assert_eq!(locations(&header(4, false, None)).unwrap(), [L, R, CS]);
         assert_eq!(locations(&header(1, false, None)).unwrap(), [C]);
     }
@@ -608,7 +614,10 @@ mod tests {
     /// test.
     #[test]
     fn custom_channel_maps_place_channels_in_bit_order() {
-        assert_eq!(locations(&header(2, false, Some(bit(6)))).unwrap(), [LRS, RRS]);
+        assert_eq!(
+            locations(&header(2, false, Some(bit(6)))).unwrap(),
+            [LRS, RRS]
+        );
         assert_eq!(
             locations(&header(6, true, Some(bit(3) | bit(4) | bit(6) | bit(15)))).unwrap(),
             [LS, RS, LRS, RRS, LFE]

@@ -1,13 +1,13 @@
 //! Decoding one AC-3 sync frame's six audio blocks (A/52 sections 5.4.3
 //! and 7) into PCM.
 
+use crate::Result;
 use crate::bits::BitReader;
 use crate::block::{BlockState, FrameSyntax, MAX_BLOCKS, codec, decode_block};
 use crate::dither::Dither;
 use crate::header::{Ac3FrameHeader, check_crc, read_frame_header};
 use crate::tables::CHANNEL_MAP;
 use crate::transform::ChannelTransform;
-use crate::Result;
 
 /// The samples one audio block decodes to per channel.
 pub(crate) const BLOCK_SAMPLES: usize = 256;

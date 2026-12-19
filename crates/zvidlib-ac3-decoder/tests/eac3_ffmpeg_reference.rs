@@ -214,7 +214,10 @@ fn eac3_packets_of_several_frames_decode_whole() {
         let mut decoder = decoder(fixture);
         let mut start = 0;
         for group in packets.chunks(per_packet) {
-            let data: Vec<u8> = group.iter().flat_map(|&(packet, _)| packet.to_vec()).collect();
+            let data: Vec<u8> = group
+                .iter()
+                .flat_map(|&(packet, _)| packet.to_vec())
+                .collect();
             let buffer = decoder
                 .decode(
                     &EncodedAudioSample {
@@ -257,7 +260,8 @@ fn eac3_frame_headers_describe_their_streams() {
     }
     // The 7.1 stream's dependent frame: 2/2 coding Ls, Rs, Lrs and Rrs.
     let first: Eac3FrameHeader = parse_eac3_frame_header(FIXTURES[4].bytes).expect("header");
-    let dependent = parse_eac3_frame_header(&FIXTURES[4].bytes[first.frame_bytes..]).expect("header");
+    let dependent =
+        parse_eac3_frame_header(&FIXTURES[4].bytes[first.frame_bytes..]).expect("header");
     assert!(dependent.is_dependent());
     assert_eq!((dependent.acmod, dependent.channels), (6, 4));
     assert_eq!(dependent.channel_map, Some(0b0001_1010_0000_0000));
@@ -287,8 +291,7 @@ fn eac3_decoder_reports_frames_that_disagree_with_the_track() {
     // The 7.1 stream in a track that says 5.1.
     let fixture = &FIXTURES[4];
     let surround = packets(fixture.bytes);
-    let mut decoder =
-        SoftwareEac3Decoder::new(6, 48_000, Limits::default()).expect("decoder");
+    let mut decoder = SoftwareEac3Decoder::new(6, 48_000, Limits::default()).expect("decoder");
     let error = decoder
         .decode(
             &EncodedAudioSample {
@@ -318,7 +321,9 @@ fn eac3_headers_outside_the_standard_are_refused() {
     let with = |byte: usize, value: u8| {
         let mut frame = frame.clone();
         frame[byte] = value;
-        parse_eac3_frame_header(&frame).expect_err("a refused header").kind()
+        parse_eac3_frame_header(&frame)
+            .expect_err("a refused header")
+            .kind()
     };
     // `bsid` above 16, in the top five bits of the sixth byte.
     assert_eq!(with(5, (17 << 3) | (frame[5] & 7)), ErrorKind::Unsupported);
@@ -335,6 +340,8 @@ fn eac3_headers_outside_the_standard_are_refused() {
         max_audio_channels: 2,
         ..Limits::default()
     };
-    let error = SoftwareEac3Decoder::new(6, 48_000, limits).err().expect("over the limit");
+    let error = SoftwareEac3Decoder::new(6, 48_000, limits)
+        .err()
+        .expect("over the limit");
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
 }

@@ -6,14 +6,16 @@ use crate::block::{D15, D25, D45, REUSE};
 /// Table E.2.1: the high-efficiency bit allocation pointer for each
 /// allocation address, used in place of the AC-3 table for AHT channels.
 pub(crate) const HEBAP: [u8; 64] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13,
-    13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 18,
-    18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12,
+    13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18,
+    18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19,
 ];
 
 /// Table E.2.2: the bits a vector index (hebap 1 to 7, for all six blocks)
 /// or one block's mantissa (hebap 8 to 19) takes.
-pub(crate) const HEBAP_BITS: [u32; 20] = [0, 2, 3, 4, 5, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+pub(crate) const HEBAP_BITS: [u32; 20] = [
+    0, 2, 3, 4, 5, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16,
+];
 
 /// Table E.2.6, gain 1: the remapping slope `a` for hebap 8 to 19, as a
 /// 16-bit fraction.

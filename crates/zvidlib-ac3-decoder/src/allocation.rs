@@ -86,7 +86,11 @@ pub(crate) fn allocate(
     let mask = masking_curve(parameters, channel, &band_psd)?;
 
     // Bit allocation pointers.
-    let table = if channel.high_efficiency { &HEBAP } else { &BAP };
+    let table = if channel.high_efficiency {
+        &HEBAP
+    } else {
+        &BAP
+    };
     let floor = parameters.floor;
     let mut bin = start;
     let mut band = usize::from(BIN_TO_BAND[start]);

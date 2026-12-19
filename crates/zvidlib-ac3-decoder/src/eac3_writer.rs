@@ -188,7 +188,10 @@ pub(crate) fn write_frames(config: &Config, frames: usize, random: &mut Random) 
                         return frame;
                     }
                     Err(Retry::TooLong) => {
-                        assert!(config.frame_bytes < 4096, "frame does not fit in 4096 bytes");
+                        assert!(
+                            config.frame_bytes < 4096,
+                            "frame does not fit in 4096 bytes"
+                        );
                         *random = start;
                         config.frame_bytes += 256;
                     }
@@ -327,19 +330,22 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
         for channel in first..=full_bandwidth {
             let code = if config.aht { 0 } else { random.below(32) };
             w.put(5, code);
-            for (index, strategy) in FRAME_EXPONENT_STRATEGY[code as usize].into_iter().enumerate() {
-                strategies[index][channel] = strategy;
+            for (block, strategy) in strategies
+                .iter_mut()
+                .zip(FRAME_EXPONENT_STRATEGY[code as usize])
+            {
+                block[channel] = strategy;
             }
         }
     } else {
         for (index, strategies) in strategies[..blocks].iter_mut().enumerate() {
-            for channel in usize::from(!coupled)..=full_bandwidth {
+            for strategy_slot in &mut strategies[usize::from(!coupled)..=full_bandwidth] {
                 let strategy = if index == 0 {
                     [D15, D25, D45][random.below(3) as usize]
                 } else {
                     [REUSE, REUSE, D15, D25, D45][random.below(5) as usize]
                 };
-                strategies[channel] = strategy;
+                *strategy_slot = strategy;
                 w.put(2, u32::from(strategy));
             }
         }
@@ -451,21 +457,37 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
             spx_in_use = w.flag(config.spx.is_some());
             if spx_in_use {
                 let spx = config.spx.expect("spectral extension");
-                for (channel, used) in in_spx.iter_mut().enumerate().take(full_bandwidth + 1).skip(1) {
+                for (channel, used) in in_spx
+                    .iter_mut()
+                    .enumerate()
+                    .take(full_bandwidth + 1)
+                    .skip(1)
+                {
                     *used = config.acmod == 1 || w.flag(channel != 2 || everything);
                 }
                 w.put(2, spx.copy);
                 w.put(3, spx.begin);
                 w.put(3, spx.end);
-                let begin = if spx.begin < 6 { spx.begin + 2 } else { spx.begin * 2 - 3 } as usize;
-                let end = if spx.end < 3 { spx.end + 5 } else { spx.end * 2 + 3 } as usize;
+                let begin = if spx.begin < 6 {
+                    spx.begin + 2
+                } else {
+                    spx.begin * 2 - 3
+                } as usize;
+                let end = if spx.end < 3 {
+                    spx.end + 5
+                } else {
+                    spx.end * 2 + 3
+                } as usize;
                 spx_begin = begin * 12 + 25;
                 if w.flag(!first || random.chance(50)) {
                     for structure in &mut spx_structure[begin + 1..end] {
                         *structure = w.flag(random.chance(50));
                     }
                 }
-                spx_bands = 1 + spx_structure[begin + 1..end].iter().filter(|&&merge| !merge).count();
+                spx_bands = 1 + spx_structure[begin + 1..end]
+                    .iter()
+                    .filter(|&&merge| !merge)
+                    .count();
             }
         }
         if spx_in_use {
@@ -491,7 +513,12 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
             let (begin, end) = config.coupling.expect("coupling");
             w.flag(config.enhanced_coupling);
             if config.acmod != 2 {
-                for (channel, coupled) in in_coupling.iter_mut().enumerate().take(full_bandwidth + 1).skip(1) {
+                for (channel, coupled) in in_coupling
+                    .iter_mut()
+                    .enumerate()
+                    .take(full_bandwidth + 1)
+                    .skip(1)
+                {
                     *coupled = w.flag(channel != 2);
                 }
             } else {
@@ -507,8 +534,8 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                     3..13 => begin + 2,
                     _ => begin * 2 - 10,
                 } as usize;
-                let end_subband = if config.spx.is_some() {
-                    let code = config.spx.expect("spectral extension").begin;
+                let end_subband = if let Some(spx) = config.spx {
+                    let code = spx.begin;
                     (if code < 6 { code + 5 } else { code * 2 }) as usize
                 } else {
                     w.put(4, end);
@@ -520,7 +547,8 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                 coupling_bands = (begin_subband..end_subband)
                     .filter(|&subband| {
                         subband == begin_subband
-                            || !(subband > 8 && crate::eac3_tables::DEFAULT_ECPL_BAND_STRUCTURE[subband])
+                            || !(subband > 8
+                                && crate::eac3_tables::DEFAULT_ECPL_BAND_STRUCTURE[subband])
                     })
                     .count();
             } else {
@@ -539,7 +567,8 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                 coupling_bands = 1;
                 if w.flag(true) {
                     for _ in begin as usize + 1..end_subband {
-                        coupling_bands += usize::from(!w.flag(!config.no_dither && random.chance(50)));
+                        coupling_bands +=
+                            usize::from(!w.flag(!config.no_dither && random.chance(50)));
                     }
                 }
             }
@@ -560,7 +589,10 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                         (true, later)
                     } else {
                         let parameters = w.flag(coupling_strategy[index] || random.chance(50));
-                        (parameters, later && w.flag(!config.no_dither && random.chance(50)))
+                        (
+                            parameters,
+                            later && w.flag(!config.no_dither && random.chance(50)),
+                        )
                     };
                     if parameters {
                         for _ in 0..coupling_bands {
@@ -584,7 +616,9 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                     if !in_coupling[channel] {
                         continue;
                     }
-                    if first_coupling[channel] || w.flag(coupling_strategy[index] || random.chance(50)) {
+                    if first_coupling[channel]
+                        || w.flag(coupling_strategy[index] || random.chance(50))
+                    {
                         first_coupling[channel] = false;
                         any = true;
                         let unit = config.no_dither;
@@ -632,12 +666,25 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
         for channel in first_channel..=last {
             let strategy = strategies[index][channel];
             if strategy != REUSE {
-                write_exponents(&mut w, random, &mut channels[channel], channel, strategy, channel == lfe);
+                write_exponents(
+                    &mut w,
+                    random,
+                    &mut channels[channel],
+                    channel,
+                    strategy,
+                    channel == lfe,
+                );
             }
         }
 
         if bit_allocation && w.flag(first || random.chance(40)) {
-            let codes = [random.below(4), random.below(4), random.below(4), random.below(4), random.below(7)];
+            let codes = [
+                random.below(4),
+                random.below(4),
+                random.below(4),
+                random.below(4),
+                random.below(7),
+            ];
             parameters.slow_decay = SLOW_DECAY[codes[0] as usize];
             parameters.fast_decay = FAST_DECAY[codes[1] as usize];
             parameters.slow_gain = SLOW_GAIN[codes[2] as usize];
@@ -649,32 +696,30 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
         }
         if fast_gain {
             w.put(1, 1);
-            for channel in first_channel..=last {
+            for state in &mut channels[first_channel..=last] {
                 let code = random.below(8);
-                channels[channel].fast_gain = FAST_GAIN[code as usize];
+                state.fast_gain = FAST_GAIN[code as usize];
                 w.put(3, code);
             }
         }
         if independent && w.flag(everything) {
             w.put(10, random.below(1024));
         }
-        if coupled {
-            if first_leak || w.flag(random.chance(50)) {
-                first_leak = false;
-                parameters.coupling_fast_leak = random.below(8) as i32;
-                parameters.coupling_slow_leak = random.below(8) as i32;
-                w.put(3, parameters.coupling_fast_leak as u32);
-                w.put(3, parameters.coupling_slow_leak as u32);
-            }
+        if coupled && (first_leak || w.flag(random.chance(50))) {
+            first_leak = false;
+            parameters.coupling_fast_leak = random.below(8) as i32;
+            parameters.coupling_slow_leak = random.below(8) as i32;
+            w.put(3, parameters.coupling_fast_leak as u32);
+            w.put(3, parameters.coupling_slow_leak as u32);
         }
         if delta && w.flag(true) {
-            for channel in first_channel..=full_bandwidth {
+            for state in &mut channels[first_channel..=full_bandwidth] {
                 let mode = if random.chance(50) { 1 } else { 2 };
-                channels[channel].delta.mode = mode;
+                state.delta.mode = mode;
                 w.put(2, u32::from(mode));
             }
-            for channel in first_channel..=full_bandwidth {
-                let delta = &mut channels[channel].delta;
+            for state in &mut channels[first_channel..=full_bandwidth] {
+                let delta = &mut state.delta;
                 if delta.mode == 1 {
                     delta.segments = 1 + random.below(2) as usize;
                     w.put(3, delta.segments as u32 - 1);
@@ -717,9 +762,23 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
         let mut groups = [0_u32; 3];
         let mut coupling_written = false;
         for channel in 1..=last {
-            write_mantissas(&mut w, random, &channels[channel], aht[channel], index, &mut groups);
+            write_mantissas(
+                &mut w,
+                random,
+                &channels[channel],
+                aht[channel],
+                index,
+                &mut groups,
+            );
             if coupled && in_coupling[channel] && !coupling_written {
-                write_mantissas(&mut w, random, &channels[COUPLING], aht[COUPLING], index, &mut groups);
+                write_mantissas(
+                    &mut w,
+                    random,
+                    &channels[COUPLING],
+                    aht[COUPLING],
+                    index,
+                    &mut groups,
+                );
                 coupling_written = true;
             }
         }
@@ -748,7 +807,12 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
     Ok(w.bytes)
 }
 
-fn rematrix_bands(coupled: bool, config: &Config, spx_begin: usize, coupling_start: usize) -> usize {
+fn rematrix_bands(
+    coupled: bool,
+    config: &Config,
+    spx_begin: usize,
+    coupling_start: usize,
+) -> usize {
     if coupled && config.enhanced_coupling {
         let code = config.coupling.expect("coupling").0 as usize;
         match code {
@@ -784,12 +848,20 @@ fn write_exponents(
     let (groups, mut previous, mut position) = if channel == COUPLING {
         let absolute = 3 + random.below(4);
         w.put(4, absolute);
-        ((state.end - state.start) / group_size, absolute as i32 * 2, state.start)
+        (
+            (state.end - state.start) / group_size,
+            absolute as i32 * 2,
+            state.start,
+        )
     } else {
         let absolute = 2 + random.below(6);
         w.put(4, absolute);
         state.exponents[0] = absolute as i8;
-        ((state.end + group_size - 4) / group_size, absolute as i32, 1)
+        (
+            (state.end + group_size - 4) / group_size,
+            absolute as i32,
+            1,
+        )
     };
     for _ in 0..groups {
         let mut packed = 0;
@@ -842,7 +914,14 @@ fn write_mantissas(
     }
 }
 
-fn grouped(w: &mut BitWriter, random: &mut Random, pending: &mut u32, width: u32, codes: u32, rest: u32) {
+fn grouped(
+    w: &mut BitWriter,
+    random: &mut Random,
+    pending: &mut u32,
+    width: u32,
+    codes: u32,
+    rest: u32,
+) {
     if *pending > 0 {
         *pending -= 1;
     } else {
@@ -855,7 +934,10 @@ fn write_aht_mantissas(w: &mut BitWriter, random: &mut Random, hebaps: &[u8]) {
     let mode = random.below(4);
     w.put(2, mode);
     let end = if mode < 2 { 12 } else { 17 };
-    let gained: Vec<bool> = hebaps.iter().map(|&h| mode != 0 && (8..end).contains(&h)).collect();
+    let gained: Vec<bool> = hebaps
+        .iter()
+        .map(|&h| mode != 0 && (8..end).contains(&h))
+        .collect();
     let count = gained.iter().filter(|&&g| g).count();
     let mut gains = Vec::new();
     match mode {
@@ -1040,7 +1122,9 @@ mod tests {
     #[test]
     fn enhanced_coupling_decodes_like_standard_coupling() {
         use crate::SoftwareEac3Decoder;
-        use zvidlib_core::{AudioDecoder, CancellationToken, EncodedAudioSample, Limits, SampleRange};
+        use zvidlib_core::{
+            AudioDecoder, CancellationToken, EncodedAudioSample, Limits, SampleRange,
+        };
 
         for acmod in [2, 7] {
             let decode = |enhanced: bool| {
@@ -1061,7 +1145,9 @@ mod tests {
                         decoded_range: SampleRange::new(start, start + 1536).expect("range"),
                         data: frame,
                     };
-                    let buffer = decoder.decode(&sample, &CancellationToken::new()).expect("decode");
+                    let buffer = decoder
+                        .decode(&sample, &CancellationToken::new())
+                        .expect("decode");
                     pcm.extend(buffer.samples);
                 }
                 pcm
