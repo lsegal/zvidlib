@@ -1,15 +1,19 @@
 //! Fractional sample interpolation (clause 8.4.2.2) and weighted sample
 //! prediction (clause 8.4.2.3).
 
+use crate::picture::Sample;
+
 /// A reference plane: a frame plane, or one field of it (every other line
 /// from `offset`, with twice the frame's stride).
 #[derive(Clone, Copy)]
 pub(crate) struct RefPlane<'a> {
-    pub(crate) samples: &'a [u8],
+    pub(crate) samples: &'a [Sample],
     pub(crate) offset: usize,
     pub(crate) stride: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// The sample bit depth.
+    pub(crate) depth: u32,
 }
 
 impl RefPlane<'_> {
@@ -26,9 +30,10 @@ impl RefPlane<'_> {
     }
 }
 
+/// `Clip1` of a sample at `depth` bits.
 #[inline]
-fn clip(value: i32) -> i32 {
-    value.clamp(0, 255)
+fn clip(value: i32, depth: u32) -> i32 {
+    value.clamp(0, (1 << depth) - 1)
 }
 
 #[inline]
@@ -74,6 +79,7 @@ pub(crate) fn luma(
             }
         }
     }
+    let depth = plane.depth;
     let g = |r: usize, c: usize| win[(r + 2) * PAD + c + 2];
     // Unclipped horizontal half-sample value b1 at row r (relative, may be
     // -2..h+3) between columns c and c+1.
@@ -101,8 +107,8 @@ pub(crate) fn luma(
             win[(r + 5) * PAD + col],
         )
     };
-    let b = |r: usize, c: usize| clip((b1(r as isize, c) + 16) >> 5);
-    let hh = |r: usize, c: usize| clip((h1(r, c as isize) + 16) >> 5);
+    let b = |r: usize, c: usize| clip((b1(r as isize, c) + 16) >> 5, depth);
+    let hh = |r: usize, c: usize| clip((h1(r, c as isize) + 16) >> 5, depth);
     let j = |r: usize, c: usize| {
         let j1 = tap(
             b1(r as isize - 2, c),
@@ -112,7 +118,7 @@ pub(crate) fn luma(
             b1(r as isize + 2, c),
             b1(r as isize + 3, c),
         );
-        clip((j1 + 512) >> 10)
+        clip((j1 + 512) >> 10, depth)
     };
     for r in 0..h {
         for c in 0..w {
@@ -209,8 +215,9 @@ pub(crate) fn combine(
     w: usize,
     h: usize,
     stride: usize,
-    dst: &mut [u8],
+    dst: &mut [Sample],
     dst_stride: usize,
+    depth: u32,
 ) {
     for r in 0..h {
         for c in 0..w {
@@ -230,7 +237,7 @@ pub(crate) fn combine(
                 }
                 (None, None, _) => 0,
             };
-            dst[r * dst_stride + c] = clip(value) as u8;
+            dst[r * dst_stride + c] = clip(value, depth) as Sample;
         }
     }
 }

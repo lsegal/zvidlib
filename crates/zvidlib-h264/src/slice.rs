@@ -248,7 +248,7 @@ impl SliceHeader {
             cabac_init_idc = r.ue_max(2, "cabac_init_idc")?;
         }
         let slice_qp = pps.pic_init_qp + r.se()?;
-        if !(0..=51).contains(&slice_qp) {
+        if !(-sps.qp_bd_offset()..=51).contains(&slice_qp) {
             return Err(malformed(format!("SliceQPY {slice_qp} is out of range")));
         }
         let mut disable_deblocking_filter_idc = 0;

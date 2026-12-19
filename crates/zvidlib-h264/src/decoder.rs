@@ -19,8 +19,11 @@ use crate::transform::{LevelScale4, LevelScale8, level_scale4, level_scale8};
 pub struct DecodedPicture {
     pub width: u32,
     pub height: u32,
+    /// The sample bit depth of every plane, 8 to 10.
+    pub bit_depth: u32,
     /// Y, Cb and Cr planes, tightly packed; chroma is `width.div_ceil(2)` x
-    /// `height.div_ceil(2)`.
+    /// `height.div_ceil(2)`. 8-bit samples take one byte each; deeper
+    /// samples take two, little-endian (FFmpeg's `yuv420p10le` layout).
     pub planes: [Vec<u8>; 3],
     /// `PicOrderCnt` of the picture within its coded video sequence.
     pub poc: i32,
@@ -360,7 +363,7 @@ impl H264Decoder {
                 self.next_id = self.next_id.wrapping_add(1) & 0x1FFF_FFFF;
                 (
                     id,
-                    Frame::new(width, height),
+                    Frame::new(width, height, [sps.bit_depth; 2]),
                     vec![MbMotion::default(); mb_count],
                     false,
                 )
@@ -1218,12 +1221,18 @@ fn crop(frame: &Frame, poc: i32, sps: Option<&Sps>) -> DecodedPicture {
         ),
         None => (0, 0, frame.width, frame.height, Default::default()),
     };
+    let wide = frame.depth != [8; 2];
     let plane = |index: usize, x: usize, y: usize, w: usize, h: usize| {
         let stride = frame.stride(index);
-        let mut out = Vec::with_capacity(w * h);
+        let mut out = Vec::with_capacity(w * h * if wide { 2 } else { 1 });
         for row in 0..h {
             let start = (y + row) * stride + x;
-            out.extend_from_slice(&frame.planes[index][start..start + w]);
+            let samples = &frame.planes[index][start..start + w];
+            if wide {
+                out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+            } else {
+                out.extend(samples.iter().map(|&sample| sample as u8));
+            }
         }
         out
     };
@@ -1231,6 +1240,7 @@ fn crop(frame: &Frame, poc: i32, sps: Option<&Sps>) -> DecodedPicture {
     DecodedPicture {
         width: width as u32,
         height: height as u32,
+        bit_depth: frame.depth[0],
         planes: [
             plane(0, left, top, width, height),
             plane(1, left / 2, top / 2, cw, ch),

@@ -2,11 +2,11 @@
 //! entropy coders, with the context derivations of clause 9.3.3.1.1.
 
 use crate::bitreader::BitReader;
-use crate::cabac::{CabacDecoder, init_contexts};
+use crate::cabac::{CabacDecoder, init_contexts, read_pcm_samples};
 use crate::cavlc;
 use crate::error::{Res, malformed};
 use crate::params::{Pps, Sps};
-use crate::picture::{Frame, MbInfo, MbKind, MbMotion, RefPic, Structure};
+use crate::picture::{Frame, MbInfo, MbKind, MbMotion, RefPic, Sample, Structure};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{
     BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTRA_CBP, ZIGZAG4, ZIGZAG8,
@@ -262,7 +262,7 @@ pub(crate) struct SliceDecoder<'a> {
     pub(crate) qp: i32,
     pub(crate) prev_qp_delta_nonzero: bool,
     pub(crate) coeffs: Coeffs,
-    pub(crate) pcm: [u8; 384],
+    pub(crate) pcm: [Sample; 384],
 }
 
 /// A neighboring macroblock: `None` when not available.
@@ -271,6 +271,11 @@ pub(crate) type Nb = Option<usize>;
 impl<'a> SliceDecoder<'a> {
     pub(crate) fn available(&self, addr: usize) -> bool {
         self.mbs[addr].slice == self.slice_num
+    }
+
+    /// `QpBdOffsetY`.
+    pub(crate) fn qp_bd_offset(&self) -> i32 {
+        6 * (self.frame.depth[0] as i32 - 8)
     }
 
     /// The parity of the current field picture or field macroblock.
@@ -670,7 +675,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn decode_skip(&mut self) -> Res<()> {
-        let qp = self.qp as u8;
+        let qp = self.qp as i8;
         let b_slice = self.hdr.slice_type == SliceType::B;
         let cur = self.cur();
         cur.qp = qp;
@@ -874,24 +879,28 @@ impl<'a> SliceDecoder<'a> {
         self.cur().transform8x8 = transform8x8;
         let i16 = matches!(mb_type, MbType::I16x16 { .. });
         if cbp != 0 || i16 {
+            // Clause 7.4.5: mb_qp_delta is in -(26 + QpBdOffsetY / 2) to
+            // 25 + QpBdOffsetY / 2, and QPY wraps within -QpBdOffsetY to 51.
+            let bd = self.qp_bd_offset();
+            let (min, max) = (-(26 + bd / 2), 25 + bd / 2);
             let delta = match entropy {
-                Entropy::Cavlc(r) => r.se_range(-26, 25, "mb_qp_delta")?,
+                Entropy::Cavlc(r) => r.se_range(min, max, "mb_qp_delta")?,
                 Entropy::Cabac(c) => {
                     let inc = usize::from(self.prev_qp_delta_nonzero);
                     c.mb_qp_delta(inc)?
                 }
             };
-            if !(-26..=25).contains(&delta) {
+            if !(min..=max).contains(&delta) {
                 return Err(malformed("mb_qp_delta is out of range"));
             }
             self.prev_qp_delta_nonzero = delta != 0;
-            self.qp = (self.qp + delta + 52) % 52;
-            let qp = self.qp as u8;
+            self.qp = (self.qp + delta + 52 + 2 * bd) % (52 + bd) - bd;
+            let qp = self.qp as i8;
             self.cur().qp = qp;
             self.residual(entropy, i16, cbp, transform8x8)?;
         } else {
             self.prev_qp_delta_nonzero = false;
-            let qp = self.qp as u8;
+            let qp = self.qp as i8;
             self.cur().qp = qp;
         }
 
@@ -907,15 +916,15 @@ impl<'a> SliceDecoder<'a> {
                 while !r.byte_aligned() {
                     r.skip(1)?;
                 }
-                for sample in self.pcm.iter_mut() {
-                    *sample = r.u(8)? as u8;
-                }
+                read_pcm_samples(r, &mut self.pcm, self.frame.depth)?;
             }
-            Entropy::Cabac(c) => c.read_pcm(&mut self.pcm)?,
+            Entropy::Cabac(c) => c.read_pcm(&mut self.pcm, self.frame.depth)?,
         }
+        let pcm_qp = -self.qp_bd_offset();
         let cur = &mut self.mbs[self.mb_addr];
         cur.kind = MbKind::IPcm;
-        cur.qp = 0;
+        // QP'Y is 0: QPY is -QpBdOffsetY.
+        cur.qp = pcm_qp as i8;
         cur.cbp = 0x2F;
         cur.total_coeff = [16; 24];
         cur.cbf_dc = 7;

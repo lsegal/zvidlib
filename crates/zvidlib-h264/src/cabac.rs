@@ -2,7 +2,9 @@
 //! context initialization (clause 9.3.1.1) and the binarizations that do not
 //! depend on neighboring macroblocks.
 
+use crate::bitreader::BitReader;
 use crate::error::{Res, malformed};
+use crate::picture::Sample;
 use crate::tables::{CABAC_INIT_I, CABAC_INIT_PB, RANGE_TAB_LPS};
 
 /// `transIdxLPS` of Table 9-45.
@@ -174,13 +176,14 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
-    pub(crate) fn read_pcm(&mut self, out: &mut [u8; 384]) -> Res<()> {
+    pub(crate) fn read_pcm(&mut self, out: &mut [Sample; 384], depth: [u32; 2]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
-        let end = byte + out.len();
+        // 256 luma and 128 chroma samples always fill whole bytes.
+        let end = byte + (256 * depth[0] as usize + 128 * depth[1] as usize) / 8;
         if end > self.data.len() {
             return Err(malformed("I_PCM samples run past the end of the slice"));
         }
-        out.copy_from_slice(&self.data[byte..end]);
+        read_pcm_samples(&mut BitReader::new(&self.data[byte..end]), out, depth)?;
         self.next_byte = end;
         self.cache = 0;
         self.cache_bits = 0;
@@ -526,4 +529,17 @@ mod tests {
         let contexts = init_contexts(26, None);
         assert_eq!(contexts[0], 46 << 1);
     }
+}
+
+/// Reads the `pcm_sample_luma` and `pcm_sample_chroma` of an I_PCM
+/// macroblock, each `BitDepthY` or `BitDepthC` bits.
+pub(crate) fn read_pcm_samples(
+    reader: &mut BitReader<'_>,
+    out: &mut [Sample; 384],
+    depth: [u32; 2],
+) -> Res<()> {
+    for (index, sample) in out.iter_mut().enumerate() {
+        *sample = reader.u(depth[usize::from(index >= 256)])? as Sample;
+    }
+    Ok(())
 }

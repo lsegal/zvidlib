@@ -96,6 +96,18 @@ pub(crate) const CHROMA_QP: [u8; 52] = [
     39, 39,
 ];
 
+/// `QPC` for the unclipped `QPY + qPOffset`, at `QpBdOffsetC` `bd`
+/// (clause 8.5.8): `qPI` is clipped to `-bd..=51` and only values from 30 up
+/// map through Table 8-15.
+pub(crate) fn chroma_qp(qpi: i32, bd: i32) -> i32 {
+    let qpi = qpi.clamp(-bd, 51);
+    if qpi < 0 {
+        qpi
+    } else {
+        i32::from(CHROMA_QP[qpi as usize])
+    }
+}
+
 /// `coded_block_pattern` for each `me(v)` codeNum, intra (Intra_4x4 and
 /// Intra_8x8) column of Table 9-4.
 pub(crate) const GOLOMB_TO_INTRA_CBP: [u8; 48] = [

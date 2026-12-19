@@ -3,27 +3,40 @@
 
 use std::sync::Arc;
 
+/// One decoded sample. Every bit depth the decoder supports (8 to 10) is
+/// stored in 16 bits so one set of kernels serves them all.
+pub(crate) type Sample = u16;
+
 /// A decoded 4:2:0 frame, uncropped: `planes[0]` is `width` x `height` luma,
 /// `planes[1]` and `planes[2]` half that in each direction.
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) planes: [Vec<u8>; 3],
+    /// `BitDepthY` and `BitDepthC`.
+    pub(crate) depth: [u32; 2],
+    pub(crate) planes: [Vec<Sample>; 3],
 }
 
 impl Frame {
-    pub(crate) fn new(width: usize, height: usize) -> Self {
+    pub(crate) fn new(width: usize, height: usize, depth: [u32; 2]) -> Self {
         let chroma = (width / 2) * (height / 2);
+        let gray = 1 << (depth[1] - 1);
         Self {
             width,
             height,
+            depth,
             planes: [
                 vec![0; width * height],
-                vec![128; chroma],
-                vec![128; chroma],
+                vec![gray; chroma],
+                vec![gray; chroma],
             ],
         }
+    }
+
+    /// The bit depth of `plane`.
+    pub(crate) fn depth(&self, plane: usize) -> u32 {
+        self.depth[usize::from(plane != 0)]
     }
 
     pub(crate) fn stride(&self, plane: usize) -> usize {
@@ -96,7 +109,9 @@ pub(crate) struct MbInfo {
     pub(crate) transform8x8: bool,
     /// `coded_block_pattern`: luma in bits 0-3, chroma in bits 4-5.
     pub(crate) cbp: u8,
-    pub(crate) qp: u8,
+    /// `QPY`, which is negative below 0 at high bit depths, and 0 for
+    /// I_PCM macroblocks.
+    pub(crate) qp: i8,
     pub(crate) chroma_pred_mode: u8,
     /// Intra 4x4/8x8 prediction modes per 4x4 block, in raster order.
     pub(crate) intra_modes: [u8; 16],
