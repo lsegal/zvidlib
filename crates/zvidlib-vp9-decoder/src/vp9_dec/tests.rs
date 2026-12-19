@@ -198,6 +198,10 @@ const BBB_256X144: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_256x144.
 const BBB_250X142: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_250x142.mp4");
 const BBB_160X90_10BIT: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_10bit.mp4");
 const BBB_160X90_12BIT: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_12bit.webm");
+const BBB_160X90_444: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_444.mp4");
+const BBB_160X90_10BIT_422: &[u8] =
+    include_bytes!("../../tests/fixtures/vp9_bbb_160x90_10bit_422.mp4");
+const BBB_160X90_RGB: &[u8] = include_bytes!("../../tests/fixtures/vp9_bbb_160x90_rgb.webm");
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
@@ -675,9 +679,193 @@ fn the_inspector_refuses_a_frame_referencing_another_bit_depth() {
     assert_eq!(error.kind(), ErrorKind::MalformedMedia);
     assert!(error.message().contains("bit depth"), "{error:?}");
 
-    // Profiles 1 and 3 are refused as the decoder refuses them.
-    for marker in [0xa0u8, 0xb0] {
-        let error = inspector.inspect(&[marker, 0, 0]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{marker:#x}");
+    // The same with a 4:4:4 key frame (#884): the intra-only frame makes the
+    // stream 4:2:0 and the inter frame names one of the 4:4:4 slots.
+    let mut inspector = ChunkInspector::default();
+    let key = inspector
+        .inspect(&mp4_samples(BBB_160X90_444)[0].data)
+        .unwrap()
+        .unwrap();
+    assert!(!key.subsampling_x && !key.subsampling_y);
+    assert_eq!(inspector.inspect(&intra_only).unwrap(), None);
+    let error = inspector.inspect(&low[1].data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    assert!(error.message().contains("subsampling"), "{error:?}");
+
+    // Profile 1 and 3 key frames (#884) whose color configuration names
+    // 4:2:0, or sets the reserved bit, are refused by the inspector and the
+    // decoder alike; the same header naming 4:4:4 is read.
+    let key_frame = |profile: u32, subsampling: u32, reserved: u32| {
+        let mut fields = vec![
+            (2, 2),            // frame_marker
+            (profile & 1, 1),  // profile_low_bit
+            (profile >> 1, 1), // profile_high_bit
+        ];
+        if profile == 3 {
+            fields.push((0, 1)); // reserved_zero
+        }
+        fields.extend([
+            (0, 1), // show_existing_frame
+            (0, 1), // frame_type: key frame
+            (1, 1), // show_frame
+            (0, 1), // error_resilient_mode
+            (0x49_83_42, 24),
+        ]);
+        if profile == 3 {
+            fields.push((0, 1)); // ten_or_twelve_bit: 10
+        }
+        fields.extend([
+            (1, 3),           // color_space: BT.601
+            (0, 1),           // color_range
+            (subsampling, 2), // subsampling_x, subsampling_y
+            (reserved, 1),    // reserved_zero
+            (159, 16),        // frame_width_minus_1
+            (89, 16),         // frame_height_minus_1
+            (0, 1),           // render_and_frame_size_different
+            (0, 32),
+        ]);
+        pack(&fields)
+    };
+    for profile in [1, 3] {
+        for (subsampling, reserved) in [(0b11, 0), (0b00, 1)] {
+            let frame = key_frame(profile, subsampling, reserved);
+            let error = ChunkInspector::default().inspect(&frame).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "profile {profile}");
+            let error = Decoder::new(Limits::default())
+                .decode_chunk(&frame)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "profile {profile}");
+        }
+        let shape = ChunkInspector::default()
+            .inspect(&key_frame(profile, 0b00, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (shape.subsampling_x, shape.subsampling_y, shape.bit_depth),
+            (false, false, if profile == 3 { 10 } else { 8 })
+        );
     }
+}
+
+/// Issue #884: the profile 1 and 3 fixtures, encoded by libvpx from the
+/// bundled sample, decode to exactly the samples libvpx decodes them to: an
+/// 8-bit 4:4:4 MP4 and a 10-bit 4:2:2 MP4, both two-pass encodes whose
+/// superframes carry hidden alternate reference frames, and an 8-bit RGB
+/// WebM. The libvpx test vectors cover 4:4:0 and the other bit depths. See
+/// `tests/fixtures/README.md`.
+#[test]
+fn profile_1_and_3_fixtures_decode_bit_exactly_against_libvpx() {
+    let samples = |mp4| {
+        mp4_samples(mp4)
+            .into_iter()
+            .map(|sample| sample.data)
+            .collect::<Vec<_>>()
+    };
+    let rgb = webm_frames(BBB_160X90_RGB)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    for (name, chunks, expected, bit_depth, subsampling, color_space) in [
+        (
+            "4:4:4",
+            samples(BBB_160X90_444),
+            include_str!("../../tests/fixtures/vp9_bbb_160x90_444_yuv.sha256"),
+            8,
+            (false, false),
+            0,
+        ),
+        (
+            "10-bit 4:2:2",
+            samples(BBB_160X90_10BIT_422),
+            include_str!("../../tests/fixtures/vp9_bbb_160x90_10bit_422_yuv.sha256"),
+            10,
+            (true, false),
+            0,
+        ),
+        (
+            "RGB",
+            rgb,
+            include_str!("../../tests/fixtures/vp9_bbb_160x90_rgb_yuv.sha256"),
+            8,
+            (false, false),
+            zvidlib_vp9_syntax::CS_RGB,
+        ),
+    ] {
+        let expected = sha256_lines(expected);
+        assert_eq!(chunks.len(), expected.len(), "{name}");
+        assert_eq!(chunk_full_range(&chunks[0]), Some(name == "RGB"), "{name}");
+        let mut decoder = Decoder::new(Limits::default());
+        let mut inspector = ChunkInspector::default();
+        let mut superframes_with_hidden_frames = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if superframe_index(chunk)
+                .unwrap()
+                .is_some_and(|sizes| sizes.len() > 1)
+            {
+                superframes_with_hidden_frames += 1;
+            }
+            let shape = inspector.inspect(chunk).unwrap();
+            let picture = decoder.decode_chunk(chunk).unwrap().unwrap();
+            assert_eq!(shape, Some(shape_of(&picture)), "{name} frame {index}");
+            assert_eq!((picture.width, picture.height), (160, 90));
+            assert_eq!(picture.bit_depth, bit_depth);
+            assert_eq!(
+                (picture.subsampling_x, picture.subsampling_y),
+                subsampling
+            );
+            assert_eq!(picture.color_space, color_space);
+            let bytes = usize::from(bit_depth > 8) + 1;
+            let chroma_width = if subsampling.0 { 80 } else { 160 };
+            assert_eq!(picture.planes[1].len(), chroma_width * 90 * bytes);
+            assert_eq!(
+                planes_sha256(&picture),
+                expected[index],
+                "{name} frame {index}"
+            );
+        }
+        if name != "RGB" {
+            assert!(superframes_with_hidden_frames > 0, "{name}");
+        }
+    }
+}
+
+/// An RGB picture's planes are G, B and R, which convert to `Rgba8` as they
+/// are, whatever range the conversion is asked for.
+#[test]
+fn rgb_pictures_convert_their_planes_unchanged() {
+    let chunks = webm_frames(BBB_160X90_RGB);
+    let picture = Decoder::new(Limits::default())
+        .decode_chunk(chunks[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(picture.color_space, zvidlib_vp9_syntax::CS_RGB);
+    assert!(picture.full_range);
+    let frame = crate::picture_to_rgba(&picture, &Limits::default()).unwrap();
+    assert_eq!(frame.color_range, crate::ColorRange::Full);
+    let rgba = &frame.planes[0].data;
+    for index in 0..160 * 90 {
+        let [g, b, r] = std::array::from_fn(|plane| picture.planes[plane][index]);
+        assert_eq!(&rgba[4 * index..4 * index + 4], &[r, g, b, 255], "{index}");
+    }
+}
+
+/// A frame may only reference frames of its own chroma subsampling, as
+/// libvpx's `valid_ref_frame_img_fmt` requires (#884): a 4:4:4 inter frame
+/// whose slots hold 4:2:0 frames is refused, and the next key frame decodes
+/// again. `the_inspector_refuses_a_frame_referencing_another_bit_depth`
+/// checks the inspector.
+#[test]
+fn a_frame_referencing_another_chroma_subsampling_is_refused() {
+    let full = mp4_samples(BBB_160X90_444);
+    let low = mp4_samples(BBB_256X144);
+    let mut low_decoder = Decoder::new(Limits::default());
+    low_decoder.decode_chunk(&low[0].data).unwrap();
+    let mut decoder = Decoder::new(Limits::default());
+    decoder.decode_chunk(&full[0].data).unwrap().unwrap();
+    decoder.refs = low_decoder.refs.clone();
+    let error = decoder.decode_chunk(&full[1].data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+    assert!(error.message().contains("subsampling"), "{error:?}");
+    let picture = decoder.decode_chunk(&full[0].data).unwrap().unwrap();
+    assert!(!picture.subsampling_x && !picture.subsampling_y);
 }
