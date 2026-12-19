@@ -258,6 +258,12 @@ mod platform {
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
         }
+        // The input is converted with BT.601 and the encoders are not asked
+        // to write a VUI, so a stream that has to signal its color is left to
+        // the native encoder, which `Prefer` falls back to.
+        if c.color_description.is_some() {
+            return Err("Media Foundation HEVC encoding cannot signal a color description".into());
+        }
         let settings = Settings {
             format: OutputFormat::Hevc,
             width: c.coded_dimensions.width,

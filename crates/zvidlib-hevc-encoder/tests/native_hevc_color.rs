@@ -390,3 +390,34 @@ fn hardware_output_signals_the_color_description() {
         );
     }
 }
+
+/// `Prefer` always yields an encoder that signals the color description:
+/// a hardware one that can, or the native one where the platform encoder
+/// cannot (Media Foundation) or the host has none.
+#[test]
+fn a_preferred_encoder_always_signals_the_color_description() {
+    let limits = Limits::default();
+    let mut rate = 2_000_000_u32.to_be_bytes().to_vec();
+    rate.extend_from_slice(&30_u32.to_be_bytes());
+    let configuration = VideoEncoderConfig {
+        codec: Codec::Hevc,
+        profile: CodecProfile::HevcMain,
+        coded_dimensions: VideoDimensions::new(256, 144, &limits).unwrap(),
+        input_format: PixelFormat::Rgba8,
+        color_range: ColorRange::Limited,
+        hardware: HardwarePreference::Prefer,
+        timescale: 30,
+        frame_duration: 1,
+        configuration: rate,
+        color_description: Some(ColorDescription::HDR10),
+    };
+    let encoder = native_hevc_video_encoder_factory()
+        .create(&configuration, &limits)
+        .unwrap();
+    assert_eq!(
+        sps_color(&encoder.config().decoder_config),
+        Some((9, 16, 9, false)),
+        "{}",
+        encoder.backend_name()
+    );
+}
