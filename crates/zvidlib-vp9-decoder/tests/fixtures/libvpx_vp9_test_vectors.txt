@@ -303,3 +303,12 @@ vp90-2-22-svc_1280x720_1.webm
 vp90-2-22-svc_1280x720_3.ivf
 vp92-2-20-10bit-yuv420.webm
 vp92-2-20-12bit-yuv420.webm
+vp91-2-04-yuv422.webm
+vp91-2-04-yuv440.webm
+vp91-2-04-yuv444.webm
+vp93-2-20-10bit-yuv422.webm
+vp93-2-20-12bit-yuv422.webm
+vp93-2-20-10bit-yuv440.webm
+vp93-2-20-12bit-yuv440.webm
+vp93-2-20-10bit-yuv444.webm
+vp93-2-20-12bit-yuv444.webm
