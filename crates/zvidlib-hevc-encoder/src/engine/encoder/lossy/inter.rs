@@ -49,7 +49,7 @@ use crate::engine::binarization::{InterPredIdc, PartMode};
 use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
-use crate::engine::encoder::rdcost::{sad, satd};
+use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::recon::ReconstructedPicture;
 use crate::engine::inter_pred::{
     InterPredGeometry, InterPrediction, ListPrediction, RefPlane, interp_luma_block,
@@ -70,12 +70,16 @@ const SEARCH_RANGE: i32 = 64;
 /// The padding around the integer-search copy of the reference: enough for a
 /// block displaced by the whole search range past either edge.
 const PAD: usize = SEARCH_RANGE as usize + CTB;
-/// The shift of the §8.5.3.3.4.2 uni-prediction path at 8-bit depth
-/// (`shift1 = 14 - bitDepth`).
-const UNI_SHIFT: i32 = 6;
-/// The shift of the §8.5.3.3.4.2 bi-prediction average at 8-bit depth
-/// (`shift2 = 15 - bitDepth`).
-const BI_SHIFT: i32 = 7;
+/// The shift of the §8.5.3.3.4.2 uni-prediction path
+/// (`shift1 = 14 - bitDepth`): 6 at 8 bits, 4 at 10.
+fn uni_shift<S: Sample>() -> i32 {
+    14 - i32::from(S::BIT_DEPTH)
+}
+/// The shift of the §8.5.3.3.4.2 bi-prediction average
+/// (`shift2 = 15 - bitDepth`): 7 at 8 bits, 5 at 10.
+fn bi_shift<S: Sample>() -> i32 {
+    15 - i32::from(S::BIT_DEPTH)
+}
 /// The eight neighbors of a square search pattern.
 const SQUARE: [(i32, i32); 8] = [
     (-1, -1),
@@ -90,27 +94,27 @@ const SQUARE: [(i32, i32); 8] = [
 
 /// One reference picture, in the forms the search and the decoder's
 /// interpolation read it in.
-pub(crate) struct InterReference {
+pub(crate) struct InterReference<S = u8> {
     width: usize,
     height: usize,
     luma: Vec<i32>,
     cb: Vec<i32>,
     cr: Vec<i32>,
     /// Luma with `PAD` replicated samples on every side.
-    padded: Vec<u8>,
+    padded: Vec<S>,
     stride: usize,
     /// `PicOrderCntVal` of the reference picture.
     poc: i32,
 }
 
-impl InterReference {
+impl<S: Sample> InterReference<S> {
     /// Wrap `reference`, a picture after the in-loop filters, whose
     /// `PicOrderCntVal` is `poc`.
-    pub(crate) fn new(reference: &ReconstructedPicture, poc: i32) -> Self {
+    pub(crate) fn new(reference: &ReconstructedPicture<S>, poc: i32) -> Self {
         let (width, height) = (reference.width, reference.height);
-        let widen = |plane: &[u8]| plane.iter().map(|&v| i32::from(v)).collect::<Vec<i32>>();
+        let widen = |plane: &[S]| plane.iter().map(|&v| v.to_i32()).collect::<Vec<i32>>();
         let stride = width + 2 * PAD;
-        let mut padded = vec![0u8; stride * (height + 2 * PAD)];
+        let mut padded = vec![S::default(); stride * (height + 2 * PAD)];
         for (row, line) in padded.chunks_exact_mut(stride).enumerate() {
             let sy = row.saturating_sub(PAD).min(height - 1);
             let src = &reference.y[sy * width..(sy + 1) * width];
@@ -157,26 +161,27 @@ impl InterReference {
             mv[1] & 3,
             w,
             h,
-            8,
+            S::BIT_DEPTH,
         )
         .expect("encoder-sized prediction block")
     }
 
     /// Uni-predicted luma only, as 8-bit samples, for the sub-sample search.
-    fn predict_luma(&self, x: usize, y: usize, w: usize, h: usize, mv: Mv) -> Vec<u8> {
-        let offset = 1 << (UNI_SHIFT - 1);
+    fn predict_luma(&self, x: usize, y: usize, w: usize, h: usize, mv: Mv) -> Vec<S> {
+        let shift = uni_shift::<S>();
+        let offset = 1 << (shift - 1);
         self.interp_luma(x, y, w, h, mv)
             .iter()
-            .map(|&v| ((v + offset) >> UNI_SHIFT).clamp(0, 255) as u8)
+            .map(|&v| S::clip((v + offset) >> shift))
             .collect()
     }
 
     /// Luma SAD of the block at integer displacement `(dx, dy)`, read from
     /// the padded copy. The displacement must keep the block inside it.
-    fn integer_sad(&self, src: &[u8], src_stride: usize, rect: Rect, dx: i32, dy: i32) -> u32 {
+    fn integer_sad(&self, src: &[S], src_stride: usize, rect: Rect, dx: i32, dy: i32) -> u32 {
         let px = (rect.x as i32 + dx + PAD as i32) as usize;
         let py = (rect.y as i32 + dy + PAD as i32) as usize;
-        sad(
+        S::sad(
             src,
             src_stride,
             &self.padded[py * self.stride + px..],
@@ -202,23 +207,23 @@ impl InterReference {
 /// The reference picture lists of the picture being coded: one picture in
 /// list 0, and for a B picture one in list 1.
 #[derive(Clone, Copy)]
-pub(crate) struct References<'a> {
+pub(crate) struct References<'a, S = u8> {
     /// `PicOrderCntVal` of the picture being coded.
     pub poc: i32,
     /// `RefPicList0[ 0 ]`.
-    pub l0: &'a InterReference,
+    pub l0: &'a InterReference<S>,
     /// `RefPicList1[ 0 ]`, for a B picture.
-    pub l1: Option<&'a InterReference>,
+    pub l1: Option<&'a InterReference<S>>,
 }
 
-impl<'a> References<'a> {
+impl<'a, S: Sample> References<'a, S> {
     /// A P picture at `poc` predicted from `l0`.
-    pub(crate) fn p(poc: i32, l0: &'a InterReference) -> Self {
+    pub(crate) fn p(poc: i32, l0: &'a InterReference<S>) -> Self {
         Self { poc, l0, l1: None }
     }
 
     /// A B picture at `poc` predicted from `l0` and `l1`.
-    pub(crate) fn b(poc: i32, l0: &'a InterReference, l1: &'a InterReference) -> Self {
+    pub(crate) fn b(poc: i32, l0: &'a InterReference<S>, l1: &'a InterReference<S>) -> Self {
         Self {
             poc,
             l0,
@@ -239,7 +244,7 @@ impl<'a> References<'a> {
         self.l0.height
     }
 
-    fn list(&self, x: usize) -> &'a InterReference {
+    fn list(&self, x: usize) -> &'a InterReference<S> {
         if x == 0 {
             self.l0
         } else {
@@ -266,7 +271,7 @@ impl<'a> References<'a> {
         h: usize,
         motion: PuMotion,
     ) -> InterPrediction {
-        let list = |reference: &'a InterReference, used: bool, mv: Mv| {
+        let list = |reference: &'a InterReference<S>, used: bool, mv: Mv| {
             let (luma, cb, cr) = reference.planes();
             let mv = if used { mv } else { [0, 0] };
             ListPrediction {
@@ -293,15 +298,15 @@ impl<'a> References<'a> {
                 n_pb_w: w,
                 n_pb_h: h,
                 chroma_array_type: 1,
-                bit_depth_luma: 8,
-                bit_depth_chroma: 8,
+                bit_depth_luma: S::BIT_DEPTH,
+                bit_depth_chroma: S::BIT_DEPTH,
             },
         )
         .expect("encoder-sized prediction block")
     }
 
     /// Luma prediction only, as 8-bit samples, for the search.
-    fn predict_luma(&self, rect: Rect, motion: PuMotion) -> Vec<u8> {
+    fn predict_luma(&self, rect: Rect, motion: PuMotion) -> Vec<S> {
         let Rect { x, y, w, h } = rect;
         match (motion.pred_flag_l0, motion.pred_flag_l1) {
             (true, true) => bi_average(
@@ -315,11 +320,12 @@ impl<'a> References<'a> {
 }
 
 /// The §8.5.3.3.4.2 default weighted average of two 14-bit list predictions.
-fn bi_average(a: &[i32], b: &[i32]) -> Vec<u8> {
-    let offset = 1 << (BI_SHIFT - 1);
+fn bi_average<S: Sample>(a: &[i32], b: &[i32]) -> Vec<S> {
+    let shift = bi_shift::<S>();
+    let offset = 1 << (shift - 1);
     a.iter()
         .zip(b)
-        .map(|(&p, &q)| ((p + q + offset) >> BI_SHIFT).clamp(0, 255) as u8)
+        .map(|(&p, &q)| S::clip((p + q + offset) >> shift))
         .collect()
 }
 
@@ -411,15 +417,15 @@ fn amvp_motion(idc: InterPredIdc, mv: [Mv; 2]) -> PuMotion {
 /// The motion state of the inter picture being coded: its [`MotionField`]
 /// and the per-CTB modes the §6.4.2 availability and `cu_skip_flag` contexts
 /// read.
-pub(super) struct InterPicture<'a> {
-    pub refs: References<'a>,
+pub(super) struct InterPicture<'a, S = u8> {
+    pub refs: References<'a, S>,
     pub field: MotionField,
     ctbs_x: usize,
     intra: Vec<bool>,
 }
 
-impl<'a> InterPicture<'a> {
-    pub fn new(refs: References<'a>) -> Self {
+impl<'a, S: Sample> InterPicture<'a, S> {
+    pub fn new(refs: References<'a, S>) -> Self {
         let ctbs_x = refs.width() / CTB;
         let total = ctbs_x * (refs.height() / CTB);
         Self {
@@ -691,21 +697,21 @@ pub(super) fn part_mode_bins(part_mode: PartMode) -> u32 {
 }
 
 /// The source block and rate multiplier one prediction unit's search reads.
-struct SearchBlock<'s> {
-    src: &'s [u8],
+struct SearchBlock<'s, S> {
+    src: &'s [S],
     stride: usize,
     rect: Rect,
     lambda: u64,
 }
 
-impl SearchBlock<'_> {
+impl<S: Sample> SearchBlock<'_, S> {
     fn rate(&self, bins: u32) -> u64 {
         u64::from(bins) * self.lambda / 256
     }
 
-    fn satd(&self, pred: &[u8]) -> u64 {
+    fn satd(&self, pred: &[S]) -> u64 {
         let Rect { w, h, .. } = self.rect;
-        u64::from(satd(self.src, self.stride, pred, w, w, h))
+        u64::from(S::satd(self.src, self.stride, pred, w, w, h))
     }
 
     /// The AMVP predictor of `mvps` that codes `mv` in fewer bins, and those
@@ -722,7 +728,12 @@ impl SearchBlock<'_> {
     /// Search one list's uni-predicted vector from `reference`: integer SAD
     /// around `starts`, then half and quarter samples on SATD. Returns the
     /// vector and its SATD plus the bins of its difference.
-    fn search_list(&self, reference: &InterReference, mvps: &[Mv; 2], starts: &[Mv]) -> (Mv, u64) {
+    fn search_list(
+        &self,
+        reference: &InterReference<S>,
+        mvps: &[Mv; 2],
+        starts: &[Mv],
+    ) -> (Mv, u64) {
         let rect = self.rect;
         let int_cost = |d: [i32; 2]| -> u64 {
             u64::from(reference.integer_sad(self.src, self.stride, rect, d[0], d[1]))
@@ -783,7 +794,7 @@ impl SearchBlock<'_> {
     /// differences.
     fn refine_bi(
         &self,
-        refs: &References<'_>,
+        refs: &References<'_, S>,
         mvps: &[[Mv; 2]; 2],
         start: [Mv; 2],
     ) -> ([Mv; 2], u64) {
@@ -819,9 +830,9 @@ impl SearchBlock<'_> {
 /// Search one prediction unit and return its cheapest signaling with the
 /// motion it resolves to. `lambda_satd_q8` is the SATD-domain multiplier.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn search_pu(
-    pic: &InterPicture<'_>,
-    src_y: &[u8],
+pub(super) fn search_pu<S: Sample>(
+    pic: &InterPicture<'_, S>,
+    src_y: &[S],
     addr: usize,
     part_mode: PartMode,
     part_idx: usize,
@@ -856,7 +867,7 @@ pub(super) fn search_pu(
         let mut mvp = [0u8; 2];
         let mut mvd = [[0, 0]; 2];
         for x in (0..2).filter(|&x| uses_list(idc, x)) {
-            let (flag, _) = SearchBlock::amvp_bins(&mvps[x], mv[x]);
+            let (flag, _) = SearchBlock::<S>::amvp_bins(&mvps[x], mv[x]);
             let p = mvps[x][usize::from(flag)];
             mvp[x] = flag;
             mvd[x] = [mv[x][0] - p[0], mv[x][1] - p[1]];
