@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.999 - 2026-12-19
+
 ## 0.5.998 - 2026-12-19
 - The pure-Rust H.264 decoder decodes High 4:2:2 and High 4:2:2 Intra streams (8- to 10-bit 4:2:2 camera footage such as XAVC and AVC-Intra), reported as `CodecProfile::H264High422`. They decode to `Rgba8`, or, for 10-bit streams, to the new `PixelFormat::Yuv422p10` with the samples unchanged; like High 10, they always decode in software (issue #900).
 
