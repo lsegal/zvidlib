@@ -14,6 +14,11 @@
 //! - Matroska `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE`
 //!   tracks, whose `BitDepth` gives the sample size.
 //!
+//! ITU-T G.711 A-law and μ-law, 8-bit companded PCM, read the same way: from
+//! QuickTime `alaw` and `ulaw` sound descriptions, and from Matroska
+//! `A_MS/ACM` tracks whose `WAVEFORMATEX` format tag is `0x0006` (A-law) or
+//! `0x0007` (μ-law).
+//!
 //! Each reads into one [`PcmConfig`], which a [`crate::Track`] carries as its
 //! decoder configuration in the form [`PcmConfig::to_bytes`] writes. Every
 //! packet is a whole number of interleaved frames, so a packet's decoded
@@ -45,6 +50,102 @@ pub enum PcmSampleFormat {
     Unsigned,
     /// IEEE 754 binary floating point.
     Float,
+    /// ITU-T G.711 A-law: 8-bit codes, each expanding to a 13-bit linear
+    /// sample (QuickTime `alaw`, `WAVEFORMATEX` tag `0x0006`).
+    ALaw,
+    /// ITU-T G.711 μ-law: 8-bit codes, each expanding to a 14-bit linear
+    /// sample (QuickTime `ulaw`, `WAVEFORMATEX` tag `0x0007`).
+    MuLaw,
+}
+
+/// The `WAVEFORMATEX` `wFormatTag` of G.711 A-law.
+const WAVE_FORMAT_ALAW: u16 = 0x0006;
+/// The `WAVEFORMATEX` `wFormatTag` of G.711 μ-law.
+const WAVE_FORMAT_MULAW: u16 = 0x0007;
+
+/// The 16-bit linear value of each G.711 A-law code, per ITU-T G.711
+/// Table 1a: the code's even bits are inverted, then its sign bit (set for
+/// positive), 3-bit segment and 4-bit step give `(2 * step + 33) << (segment
+/// - 1)` for segments 1 to 7 and `2 * step + 1` for segment 0, scaled by 8.
+const ALAW_TO_LINEAR: [i16; 256] = {
+    let mut table = [0_i16; 256];
+    let mut code = 0;
+    while code < 256 {
+        let value = code as u8 ^ 0x55;
+        let step = (value & 0x0f) as i16;
+        let segment = ((value >> 4) & 0x07) as u32;
+        let magnitude = if segment == 0 {
+            (2 * step + 1) << 3
+        } else {
+            (2 * step + 33) << (segment + 2)
+        };
+        table[code] = if value & 0x80 != 0 {
+            magnitude
+        } else {
+            -magnitude
+        };
+        code += 1;
+    }
+    table
+};
+
+/// The 16-bit linear value of each G.711 μ-law code, per ITU-T G.711
+/// Table 2a: the code is inverted, then its sign bit (set for negative),
+/// 3-bit segment and 4-bit step give `((2 * step + 33) << segment) - 33`,
+/// scaled by 4.
+const MULAW_TO_LINEAR: [i16; 256] = {
+    let mut table = [0_i16; 256];
+    let mut code = 0;
+    while code < 256 {
+        let value = !(code as u8);
+        let step = (value & 0x0f) as i16;
+        let segment = ((value >> 4) & 0x07) as u32;
+        let magnitude = (((2 * step + 33) << segment) - 33) << 2;
+        table[code] = if value & 0x80 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        code += 1;
+    }
+    table
+};
+
+/// The G.711 A-law code of a 16-bit linear sample: the inverse of
+/// [`ALAW_TO_LINEAR`], rounding toward zero to the code below as ITU-T
+/// G.711's encoder decision levels do.
+fn linear_to_alaw(sample: i16) -> u8 {
+    // The 13-bit magnitude, and the sign bit, set for positive samples.
+    let (sign, magnitude) = if sample >= 0 {
+        (0x80, (sample >> 3) as u16)
+    } else {
+        (0x00, ((-i32::from(sample) - 1) >> 3) as u16)
+    };
+    let code = if magnitude < 32 {
+        magnitude >> 1
+    } else {
+        // The segment is how far the magnitude's top bit is past bit 4.
+        let segment = (15 - magnitude.leading_zeros()) - 4;
+        ((segment as u16) << 4) | ((magnitude >> segment) & 0x0f)
+    };
+    (sign | code as u8) ^ 0x55
+}
+
+/// The G.711 μ-law code of a 16-bit linear sample: the inverse of
+/// [`MULAW_TO_LINEAR`], rounding toward zero as ITU-T G.711's encoder
+/// decision levels do.
+fn linear_to_mulaw(sample: i16) -> u8 {
+    // The 14-bit magnitude, biased by 33 so each segment starts at a power
+    // of two, and the sign bit, set for negative samples.
+    let (sign, magnitude) = if sample >= 0 {
+        (0x00, (sample >> 2) as u16)
+    } else {
+        (0x80, (-(i32::from(sample) >> 2)) as u16)
+    };
+    let biased = magnitude.min(8158) + 33;
+    let segment = (15 - biased.leading_zeros()) - 5;
+    let code = ((segment as u16) << 4) | ((biased >> (segment + 1)) & 0x0f);
+    !(sign | code as u8)
 }
 
 /// The format of an uncompressed PCM audio track.
@@ -93,6 +194,7 @@ impl PcmConfig {
             PcmSampleFormat::Signed => matches!(self.bits_per_sample, 8 | 16 | 24 | 32),
             PcmSampleFormat::Unsigned => self.bits_per_sample == 8,
             PcmSampleFormat::Float => matches!(self.bits_per_sample, 32 | 64),
+            PcmSampleFormat::ALaw | PcmSampleFormat::MuLaw => self.bits_per_sample == 8,
         };
         if !sized {
             return Err(unsupported(format!(
@@ -121,7 +223,8 @@ impl PcmConfig {
     }
 
     /// The configuration as a [`crate::Track`]'s `decoder_config` holds it:
-    /// a version byte (0), the format (0 signed, 1 unsigned, 2 float), the
+    /// a version byte (0), the format (0 signed, 1 unsigned, 2 float, 3
+    /// A-law, 4 μ-law), the
     /// bits per sample, a flags byte (bit 0 set for little-endian), and the
     /// channel count and sample rate as big-endian `u16` and `u32`.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -131,6 +234,8 @@ impl PcmConfig {
             PcmSampleFormat::Signed => 0,
             PcmSampleFormat::Unsigned => 1,
             PcmSampleFormat::Float => 2,
+            PcmSampleFormat::ALaw => 3,
+            PcmSampleFormat::MuLaw => 4,
         });
         bytes.push(self.bits_per_sample);
         bytes.push(u8::from(self.little_endian));
@@ -148,6 +253,8 @@ impl PcmConfig {
             0 => PcmSampleFormat::Signed,
             1 => PcmSampleFormat::Unsigned,
             2 => PcmSampleFormat::Float,
+            3 => PcmSampleFormat::ALaw,
+            4 => PcmSampleFormat::MuLaw,
             _ => return Err(malformed("PCM decoder configuration names no format")),
         };
         if bytes[3] > 1 {
@@ -189,8 +296,8 @@ impl PcmConfig {
     }
 
     /// The MP4 sample entry this configuration is written as, `ipcm` or
-    /// `fpcm`, and its complete `pcmC` box. Unsigned samples have no
-    /// ISO/IEC 23003-5 form.
+    /// `fpcm`, and its complete `pcmC` box. Unsigned and G.711 samples have
+    /// no ISO/IEC 23003-5 form.
     pub fn to_mp4(&self) -> Result<([u8; 4], Vec<u8>)> {
         let entry = match self.format {
             PcmSampleFormat::Signed => *b"ipcm",
@@ -198,6 +305,11 @@ impl PcmConfig {
             PcmSampleFormat::Unsigned => {
                 return Err(unsupported(
                     "MP4 ipcm samples are signed; unsigned PCM cannot be written to MP4",
+                ));
+            }
+            PcmSampleFormat::ALaw | PcmSampleFormat::MuLaw => {
+                return Err(unsupported(
+                    "G.711 A-law and μ-law audio cannot be written to MP4",
                 ));
             }
         };
@@ -235,10 +347,42 @@ impl PcmConfig {
         ))
     }
 
+    /// The configuration of a Matroska `A_MS/ACM` track, from its
+    /// `CodecPrivate` `WAVEFORMATEX` record: `None` unless its `wFormatTag`
+    /// is G.711 A-law (`0x0006`) or μ-law (`0x0007`), the only ones zvidlib
+    /// reads. The record's channel count and sample rate are the track's;
+    /// its samples must be 8 bits.
+    pub fn from_waveformatex(record: &[u8]) -> Option<Result<Self>> {
+        let field = |offset: usize, width: usize| -> Option<u32> {
+            let bytes = record.get(offset..offset + width)?;
+            Some(bytes.iter().rev().fold(0, |value, &byte| value << 8 | u32::from(byte)))
+        };
+        let format = match field(0, 2)? as u16 {
+            WAVE_FORMAT_ALAW => PcmSampleFormat::ALaw,
+            WAVE_FORMAT_MULAW => PcmSampleFormat::MuLaw,
+            _ => return None,
+        };
+        let (Some(channels), Some(sample_rate), Some(bits)) =
+            (field(2, 2), field(4, 4), field(14, 2))
+        else {
+            return Some(Err(malformed("A_MS/ACM WAVEFORMATEX record is truncated")));
+        };
+        if bits != 8 {
+            return Some(Err(unsupported(format!(
+                "{bits}-bit G.711 audio is unsupported"
+            ))));
+        }
+        Some(Self::new(format, 8, true, channels as u16, sample_rate))
+    }
+
     /// The Matroska `CodecID` this configuration is written as. Matroska has
-    /// no big-endian float mapping, nor a little-endian signed 8-bit one.
+    /// no big-endian float mapping, nor a little-endian signed 8-bit one;
+    /// G.711 audio is not written to Matroska.
     pub fn matroska_codec_id(&self) -> Result<&'static str> {
         match (self.format, self.little_endian || self.bits_per_sample == 8) {
+            (PcmSampleFormat::ALaw | PcmSampleFormat::MuLaw, _) => Err(unsupported(
+                "G.711 A-law and μ-law audio cannot be written to Matroska",
+            )),
             (PcmSampleFormat::Unsigned, _) => Ok("A_PCM/INT/LIT"),
             (PcmSampleFormat::Signed, _) if self.bits_per_sample == 8 => Ok("A_PCM/INT/BIG"),
             (PcmSampleFormat::Signed, true) => Ok("A_PCM/INT/LIT"),
@@ -252,7 +396,7 @@ impl PcmConfig {
 
     /// The WebCodecs codec string for this format, when the registry has
     /// one: little-endian `pcm-u8`, `pcm-s16`, `pcm-s24`, `pcm-s32` and
-    /// `pcm-f32`.
+    /// `pcm-f32`, and `alaw` and `ulaw`.
     pub fn webcodecs_codec(&self) -> Option<&'static str> {
         if !self.little_endian && self.bits_per_sample > 8 {
             return None;
@@ -263,6 +407,8 @@ impl PcmConfig {
             (PcmSampleFormat::Signed, 24) => Some("pcm-s24"),
             (PcmSampleFormat::Signed, 32) => Some("pcm-s32"),
             (PcmSampleFormat::Float, 32) => Some("pcm-f32"),
+            (PcmSampleFormat::ALaw, 8) => Some("alaw"),
+            (PcmSampleFormat::MuLaw, 8) => Some("ulaw"),
             _ => None,
         }
     }
@@ -301,6 +447,8 @@ impl PcmConfig {
     /// An integer sample of `n` bits becomes `value / 2^(n - 1)`, exactly for
     /// up to 24 bits; an unsigned 8-bit sample is first offset by -128. A
     /// 32-bit float is copied, and a 64-bit one rounded to the nearest `f32`.
+    /// A G.711 code expands to its 16-bit linear value per ITU-T G.711,
+    /// which then becomes `value / 2^15` exactly.
     /// Fails unless `packet` is a whole number of frames.
     pub fn decode_into(&self, packet: &[u8], output: &mut Vec<f32>) -> Result<()> {
         self.frames_in(packet.len() as u64)?;
@@ -311,6 +459,16 @@ impl PcmConfig {
         match (self.format, width) {
             (PcmSampleFormat::Unsigned, 1) => {
                 output.extend(samples.map(|s| f32::from(i16::from(s[0]) - 128) / 128.0));
+            }
+            (PcmSampleFormat::ALaw, 1) => {
+                output.extend(packet.iter().map(|&code| {
+                    f32::from(ALAW_TO_LINEAR[usize::from(code)]) / 32_768.0
+                }));
+            }
+            (PcmSampleFormat::MuLaw, 1) => {
+                output.extend(packet.iter().map(|&code| {
+                    f32::from(MULAW_TO_LINEAR[usize::from(code)]) / 32_768.0
+                }));
             }
             (PcmSampleFormat::Signed, 1) => {
                 output.extend(samples.map(|s| f32::from(s[0] as i8) / 128.0));
@@ -369,7 +527,10 @@ impl PcmConfig {
     ///
     /// An integer sample is `round(sample * 2^(n - 1))` clamped to the
     /// format's range (NaN becomes zero), so samples [`Self::decode_into`]
-    /// produced convert back to the same integers.
+    /// produced convert back to the same integers. A G.711 sample is
+    /// quantized to 16 bits that way, then companded to the code whose
+    /// decision interval holds it, so decoded G.711 codes encode back to the
+    /// same codes.
     pub fn encode_into(&self, samples: &[f32], output: &mut Vec<u8>) -> Result<()> {
         self.validate()?;
         let width = self.bytes_per_sample();
@@ -385,6 +546,10 @@ impl PcmConfig {
         for &sample in samples {
             match self.format {
                 PcmSampleFormat::Unsigned => output.push((quantize(sample, 8) + 128) as u8),
+                PcmSampleFormat::ALaw => output.push(linear_to_alaw(quantize(sample, 16) as i16)),
+                PcmSampleFormat::MuLaw => {
+                    output.push(linear_to_mulaw(quantize(sample, 16) as i16));
+                }
                 PcmSampleFormat::Signed => {
                     let value = quantize(sample, self.bits_per_sample);
                     let bytes = (value as i32).to_le_bytes();
@@ -438,7 +603,16 @@ const LPCM_SIGNED: u32 = 4;
 pub(crate) fn is_quicktime_pcm(entry: &[u8; 4]) -> bool {
     matches!(
         entry,
-        b"sowt" | b"twos" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" | b"lpcm"
+        b"sowt"
+            | b"twos"
+            | b"raw "
+            | b"in24"
+            | b"in32"
+            | b"fl32"
+            | b"fl64"
+            | b"lpcm"
+            | b"alaw"
+            | b"ulaw"
     )
 }
 
@@ -487,6 +661,10 @@ impl QuickTimeSound {
             b"sowt" => (PcmSampleFormat::Signed, self.integer_size()?, true),
             b"twos" => (PcmSampleFormat::Signed, self.integer_size()?, false),
             b"raw " => (PcmSampleFormat::Unsigned, 8, true),
+            // A G.711 entry's `samplesize` is commonly the 16 bits it
+            // expands to; every code is one byte whatever it says.
+            b"alaw" => (PcmSampleFormat::ALaw, 8, true),
+            b"ulaw" => (PcmSampleFormat::MuLaw, 8, true),
             b"in24" => big(24),
             b"in32" => big(32),
             b"fl32" => (
