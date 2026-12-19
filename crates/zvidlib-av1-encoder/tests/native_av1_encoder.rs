@@ -186,6 +186,7 @@ fn native_av1_output_decodes_with_independent_ffmpeg() {
         timescale: 30,
         frame_duration: 1,
         configuration: Vec::new(),
+        color_description: None,
     };
     let factory = native_av1_video_encoder_factory();
     let mut encoder = factory.create(&configuration, &limits).unwrap();
@@ -262,6 +263,7 @@ fn nonlossless_ffmpeg_psnr(width: u32, height: u32, base_q_idx: u8, pixels: &[u8
         timescale: 30,
         frame_duration: 1,
         configuration: vec![base_q_idx],
+        color_description: None,
     };
     let factory = native_av1_video_encoder_factory();
     let mut encoder = factory.create(&configuration, &limits).unwrap();
@@ -409,6 +411,7 @@ fn native_av1_passes_the_shared_encoder_conformance_runner() {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         },
         decoder_configuration: VideoDecoderConfig {
             codec: Codec::Av1,
@@ -459,6 +462,7 @@ fn native_av1_round_trips_through_the_native_decoder() {
         timescale: 30,
         frame_duration: 1,
         configuration: Vec::new(),
+        color_description: None,
     };
     let mut encoder = native_av1_video_encoder_factory()
         .create(&encoder_configuration, &limits)

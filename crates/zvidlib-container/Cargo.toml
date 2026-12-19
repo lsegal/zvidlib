@@ -17,6 +17,7 @@ zvidlib-opus-syntax = { workspace = true }
 zvidlib-vorbis-syntax = { workspace = true }
 zvidlib-flac-syntax = { workspace = true }
 zvidlib-av1-syntax = { workspace = true }
+zvidlib-hevc-syntax = { workspace = true }
 
 [dev-dependencies]
 zvidlib-av1-decoder = { path = "../zvidlib-av1-decoder" }

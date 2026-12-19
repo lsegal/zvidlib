@@ -89,6 +89,7 @@ fn record(profile: CodecProfile, configuration: Vec<u8>) -> Vec<u8> {
                     timescale: RATE,
                     frame_duration: 1,
                     configuration,
+                    color_description: None,
                 },
                 &limits,
             )

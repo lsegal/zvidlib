@@ -15,7 +15,8 @@
 //! through as S/PDIF, and the N editions none - falls back, like every other
 //! target, to zvidlib's pure-Rust AC-3 decoder, which
 //! `tests/software_ac3_decoder.rs` holds to FFmpeg, and skips the PCM
-//! comparisons here; creating an E-AC-3 decoder there reports `Unsupported`.
+//! comparisons here, and so does E-AC-3, to the pure-Rust E-AC-3 decoder
+//! `tests/software_eac3_decoder.rs` holds to FFmpeg.
 
 #![cfg(all(feature = "ac3-decoder", not(target_arch = "wasm32")))]
 // Most of the harness compares PCM, which only macOS and Windows decode.
@@ -228,8 +229,7 @@ fn assert_matches_reference(
 /// Windows when its Media Foundation has a Dolby MFT that decodes rather than
 /// only passing the stream through. Where it does not, an AC-3 decoder falls
 /// back to the pure-Rust decoder, which `tests/software_ac3_decoder.rs`
-/// checks, and creating an E-AC-3 decoder reports `Unsupported` and nothing
-/// else.
+/// checks, and so does E-AC-3.
 #[cfg(any(target_os = "macos", windows))]
 fn host_decodes() -> bool {
     if cfg!(target_os = "macos") {
@@ -246,11 +246,10 @@ fn host_decodes() -> bool {
         .find(|fixture| fixture.codec == Codec::Eac3)
         .expect("an E-AC-3 fixture");
     let (track, _) = open(&enhanced);
-    let Err(error) = NativeAc3Decoder::for_track(&track, Limits::default()) else {
-        panic!("an E-AC-3 decoder without the platform's");
-    };
-    assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{error}");
-    eprintln!("skipping the PCM comparison: {error}");
+    let decoder = NativeAc3Decoder::for_track(&track, Limits::default())
+        .unwrap_or_else(|error| panic!("an E-AC-3 decoder: {error}"));
+    assert!(decoder.is_software());
+    eprintln!("skipping the PCM comparison: the platform decoder refuses AC-3");
     false
 }
 
@@ -323,32 +322,17 @@ fn ac3_random_access_matches_ffmpeg() {
     }
 }
 
-/// Without a platform decoder, an AC-3 decoder runs the pure-Rust decoder,
-/// and creating an E-AC-3 decoder reports `Unsupported` rather than decoding
-/// wrongly.
+/// Without a platform decoder, AC-3 and E-AC-3 decoders run the pure-Rust
+/// decoders, which `tests/software_ac3_decoder.rs` and
+/// `tests/software_eac3_decoder.rs` hold to FFmpeg.
 #[cfg(not(any(target_os = "macos", windows)))]
 #[test]
-fn ac3_decoder_without_a_platform_decoder_is_software_and_e_ac3_unsupported() {
+fn ac3_decoder_without_a_platform_decoder_is_software() {
     for fixture in fixtures() {
         let (track, _) = open(&fixture);
-        let decoder = NativeAc3Decoder::for_track(&track, Limits::default());
-        if fixture.codec == Codec::Ac3 {
-            let decoder = decoder.unwrap_or_else(|error| panic!("{}: {error}", fixture.name));
-            assert!(decoder.is_software(), "{}", fixture.name);
-            continue;
-        }
-        let Err(error) = decoder else {
-            panic!(
-                "{}: an E-AC-3 decoder without a platform decoder",
-                fixture.name
-            );
-        };
-        assert_eq!(
-            error.kind(),
-            zvidlib::ErrorKind::Unsupported,
-            "{}",
-            fixture.name
-        );
+        let decoder = NativeAc3Decoder::for_track(&track, Limits::default())
+            .unwrap_or_else(|error| panic!("{}: {error}", fixture.name));
+        assert!(decoder.is_software(), "{}", fixture.name);
     }
 }
 

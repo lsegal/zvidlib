@@ -5054,8 +5054,8 @@ mod tests {
     /// opens and lists the track whether or not the browser decodes it.
     /// `decoderConfig()` gives WebCodecs codec `ac-3` or `ec-3`, and
     /// `getRange()` decodes through WebCodecs where the browser supports it,
-    /// through the crate's pure-Rust decoder for AC-3 where it does not
-    /// (#809), and otherwise rejects with `UNSUPPORTED`.
+    /// through the crate's pure-Rust decoders where it does not (#809, #883),
+    /// and without the `ac3-decoder` feature rejects with `UNSUPPORTED`.
     #[wasm_bindgen_test(async)]
     async fn an_input_ac3_track_opens_and_decodes_or_reports_unsupported() {
         use crate::web_audio_decoder::tests::{

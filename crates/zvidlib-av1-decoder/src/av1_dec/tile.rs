@@ -687,8 +687,14 @@ impl<'a> TileDecoder<'a> {
         if self.palette_size_y > 0 || self.palette_size_uv > 0 {
             tools |= coverage::PALETTE;
         }
+        if self.palette_size_uv > 0 {
+            tools |= coverage::CHROMA_PALETTE;
+        }
         if self.use_intrabc {
             tools |= coverage::INTRA_BLOCK_COPY;
+        }
+        if !self.is_inter && !self.use_intrabc && self.uv_mode == UV_CFL_PRED {
+            tools |= coverage::CHROMA_FROM_LUMA;
         }
         if self.use_filter_intra {
             tools |= coverage::FILTER_INTRA;

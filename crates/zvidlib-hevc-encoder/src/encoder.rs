@@ -15,12 +15,14 @@ use super::engine::{
     nal::collect_nal_units,
     sps::SeqParameterSet,
 };
+use crate::video_signal::{VideoSignal, matrix_weights, rgba_to_yuv420_with, with_video_signal};
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
     Limits, PixelFormat, Result, SampleDependency, VideoEncoder, VideoEncoderConfig,
     VideoEncoderFactory, VideoEncoderFormat,
 };
+use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 
 /// Returns the HEVC Main and Main 10 encoder factory.
 ///
@@ -64,6 +66,14 @@ use crate::{
 /// all ten bits, and the target-bitrate point may pick a `SliceQpY` as fine
 /// as -12. There is no platform Main 10 encoder yet, so `Prefer` is the
 /// software encoder and `Require` is unavailable.
+///
+/// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
+/// with the configuration's range, and RGB input is converted with its
+/// matrix: BT.601 (or unspecified), BT.709 or BT.2020 non-constant
+/// luminance, any other being an invalid configuration. VideoToolbox signals
+/// BT.709 or BT.2020 primaries and the BT.709, PQ or HLG transfer; Media
+/// Foundation signals none, so a configuration with one falls back from it
+/// to the native encoder. `None` leaves the stream unsignaled.
 pub fn native_hevc_video_encoder_factory() -> impl VideoEncoderFactory {
     HevcEncoderFactory
 }
@@ -148,6 +158,14 @@ fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
     if parse_operating_point(&c.configuration).is_none() {
         return invalid(OPERATING_POINT_HELP);
     }
+    if let Some(color) = c.color_description
+        && matrix_weights(color.matrix_coefficients).is_none()
+    {
+        return invalid(
+            "native HEVC encoding converts RGBA8 input only with the BT.601, BT.709 or BT.2020 \
+             non-constant-luminance matrix coefficients",
+        );
+    }
     if c.timescale == 0 || c.frame_duration == 0 {
         return invalid("native HEVC encoding requires nonzero timescale and frame duration");
     }
@@ -223,7 +241,13 @@ fn create_native<S: EncoderSample>(
         config: EncoderConfig {
             codec: Codec::Hevc,
             timescale: c.timescale,
-            decoder_config: hvcc_box(&au)?,
+            decoder_config: hvcc_box_signaling(
+                &au,
+                c.color_description.map(|color| VideoSignal {
+                    color,
+                    range: c.color_range,
+                }),
+            )?,
         },
         next_index: 0,
         next_decode: 0,
@@ -291,6 +315,12 @@ mod platform {
         };
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
+        }
+        // The input is converted with BT.601 and the encoders are not asked
+        // to write a VUI, so a stream that has to signal its color is left to
+        // the native encoder, which `Prefer` falls back to.
+        if c.color_description.is_some() {
+            return Err("Media Foundation HEVC encoding cannot signal a color description".into());
         }
         let settings = Settings {
             format: OutputFormat::Hevc,
@@ -383,6 +413,14 @@ mod platform {
         }
         if c.coded_dimensions.width % 2 != 0 || c.coded_dimensions.height % 2 != 0 {
             return Err("VideoToolbox HEVC encoding requires even dimensions");
+        }
+        if let Some(color) = c.color_description
+            && !videotoolbox_encoder::supports_color_description(color)
+        {
+            return Err(
+                "VideoToolbox HEVC encoding signals only BT.709 or BT.2020 primaries, the \
+                 BT.709, PQ or HLG transfer, and the BT.601, BT.709 or BT.2020 matrix",
+            );
         }
         let keyframe_interval = match keyframe_interval {
             // One second, rounded up to a whole frame.
@@ -542,7 +580,12 @@ impl<S: EncoderSample> VideoEncoder for HevcEncoder<S> {
                     "HEVC input frame does not match the configured limited-range format",
                 ));
             }
-            let planes = S::planes(frame, source.orientation)?;
+            // The configured matrix, for RGB input; `None` is BT.601.
+            let weights = self
+                .configuration
+                .color_description
+                .and_then(|color| matrix_weights(color.matrix_coefficients).flatten());
+            let planes = S::planes(frame, source.orientation, weights)?;
             self.next_index += 1;
             let mut order = Vec::new();
             if index.0 % self.keyframe_interval == 0 {
@@ -1005,8 +1048,13 @@ trait EncoderSample: Sample {
     /// parameter sets with.
     fn blank_planes(w: usize, h: usize) -> Planes<Self>;
 
-    /// `frame` as planar 4:2:0 samples at this depth.
-    fn planes(frame: &crate::VideoFrame, orientation: crate::Orientation) -> Result<Planes<Self>>;
+    /// `frame` as planar 4:2:0 samples at this depth, RGB input converted
+    /// with the luma weights `weights` (`kr`, `kb`), or BT.601 for `None`.
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<Self>>;
 
     /// The picture a decoder holds after a PCM access unit coded from `src`.
     fn pcm_reconstruction(
@@ -1020,8 +1068,15 @@ impl EncoderSample for u8 {
         blank_planes(w, h)
     }
 
-    fn planes(frame: &crate::VideoFrame, orientation: crate::Orientation) -> Result<Planes<u8>> {
-        rgba_to_yuv420(frame, orientation)
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<u8>> {
+        match weights {
+            Some(weights) => Ok(rgba_to_yuv420_with(frame, orientation, weights)),
+            None => rgba_to_yuv420(frame, orientation),
+        }
     }
 
     fn pcm_reconstruction(
@@ -1045,11 +1100,19 @@ impl EncoderSample for u16 {
         (vec![64; w * h], vec![512; w * h / 4], vec![512; w * h / 4])
     }
 
-    fn planes(frame: &crate::VideoFrame, orientation: crate::Orientation) -> Result<Planes<u16>> {
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<u16>> {
+        let rgb = |order| match weights {
+            Some(weights) => rgba_to_yuv420_10_with(frame, orientation, order, weights),
+            None => rgba_to_yuv420_10(frame, orientation, order),
+        };
         match frame.pixel_format {
             PixelFormat::Yuv420p10 => yuv420p10_planes(frame, orientation),
-            PixelFormat::Rgba8 => Ok(rgba_to_yuv420_10(frame, orientation, [0, 1, 2])),
-            PixelFormat::Bgra8 => Ok(rgba_to_yuv420_10(frame, orientation, [2, 1, 0])),
+            PixelFormat::Rgba8 => Ok(rgb([0, 1, 2])),
+            PixelFormat::Bgra8 => Ok(rgb([2, 1, 0])),
             _ => Err(invalid_input(
                 "native HEVC Main 10 encoding requires Yuv420p10, RGBA8 or BGRA8 input",
             )),
@@ -1166,6 +1229,76 @@ fn rgba_to_yuv420_10(
     }
     (y, cb, cr)
 }
+
+/// [`rgba_to_yuv420_10`] with the luma weights `kr` and `kb` of a configured
+/// matrix: the 10-bit form of the 8-bit `rgba_to_yuv420_with`, luma on 64
+/// through 940 and chroma on 64 through 960 around 512.
+fn rgba_to_yuv420_10_with(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+    order: [usize; 3],
+    (kr, kb): (f32, f32),
+) -> Planes<u16> {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let p = &frame.planes[0];
+    let row = |y: usize| {
+        let y = match orientation {
+            crate::Orientation::TopLeft => y,
+            crate::Orientation::BottomLeft => h - 1 - y,
+        };
+        &p.data[y * p.stride..][..w * 4]
+    };
+    let rgb = |px: &[u8]| {
+        (
+            f32::from(px[order[0]]),
+            f32::from(px[order[1]]),
+            f32::from(px[order[2]]),
+        )
+    };
+    let kg = 1.0 - kr - kb;
+    let luma = |r: f32, g: f32, b: f32| kr * r + kg * g + kb * b;
+    let mut y = Vec::with_capacity(w * h);
+    for py in 0..h {
+        y.extend(row(py).chunks_exact(4).map(|px| {
+            let (r, g, b) = rgb(px);
+            (64.0 + luma(r, g, b) * 876.0 / 255.0)
+                .round()
+                .clamp(64.0, 940.0) as u16
+        }));
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    let mut cb = Vec::with_capacity(cw * ch);
+    let mut cr = Vec::with_capacity(cw * ch);
+    let scale = 896.0 / 255.0;
+    for cy in 0..ch {
+        let (top, bottom) = (row(cy * 2), row(cy * 2 + 1));
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for line in [top, bottom] {
+                for px in line[cx * 8..cx * 8 + 8].chunks_exact(4) {
+                    let (pr, pg, pb) = rgb(px);
+                    r += pr;
+                    g += pg;
+                    b += pb;
+                }
+            }
+            let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
+            let value = luma(r, g, b);
+            cb.push(
+                (512.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
+                    .round()
+                    .clamp(64.0, 960.0) as u16,
+            );
+            cr.push(
+                (512.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
+                    .round()
+                    .clamp(64.0, 960.0) as u16,
+            );
+        }
+    }
+    (y, cb, cr)
+}
 /// Converts an interleaved RGBA8 frame to planar 8-bit YUV 4:2:0.
 ///
 /// The per-row arithmetic runs through [`super::engine::encoder::colorconv`], which
@@ -1215,6 +1348,11 @@ fn coded(unit: &super::engine::nal::NalUnit) -> Vec<u8> {
 /// bitstream with the encoder's own writer rather than a fixture.
 #[doc(hidden)]
 pub fn hvcc_box(annexb: &[u8]) -> Result<Vec<u8>> {
+    hvcc_box_signaling(annexb, None)
+}
+
+/// [`hvcc_box`] with its SPS carrying `signal` in a VUI, when there is one.
+fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<u8>> {
     let units = collect_nal_units(annexb)
         .map_err(|e| invalid_input(format!("invalid generated HEVC parameter sets: {e}")))?;
     // The SPS's own depth: Main at 8 bits, Main 10 at 10, as the parameter
@@ -1259,7 +1397,15 @@ pub fn hvcc_box(annexb: &[u8]) -> Result<Vec<u8>> {
             .iter()
             .find(|u| u.header.nal_unit_type == kind)
             .ok_or_else(|| invalid_input("generated HEVC access unit omitted a parameter set"))?;
-        let n = coded(u);
+        let n = match signal {
+            Some(signal) if kind == 33 => {
+                let rbsp = with_video_signal(&u.rbsp, signal).ok_or_else(|| {
+                    invalid_input("generated HEVC SPS cannot carry a color description")
+                })?;
+                nal_unit(kind, 0, 0, &rbsp)
+            }
+            _ => coded(u),
+        };
         p.push(0x80 | kind);
         p.extend_from_slice(&1_u16.to_be_bytes());
         p.extend_from_slice(&(n.len() as u16).to_be_bytes());
@@ -1395,6 +1541,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
         let vector = VideoEncoderConformanceVector {
             name: "native hevc pcm idr".into(),
@@ -1453,6 +1600,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
 
         let scalar =
@@ -1508,6 +1656,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration,
+            color_description: None,
         }
     }
 

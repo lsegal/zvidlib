@@ -145,6 +145,7 @@ fn encode_stream(
                 timescale: 30,
                 frame_duration: 1,
                 configuration: Vec::new(),
+                color_description: None,
             },
             &limits,
         )

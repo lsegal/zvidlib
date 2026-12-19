@@ -559,6 +559,7 @@ mod tests {
             timescale: 30,
             frame_duration: 1,
             configuration: vec![30],
+            color_description: None,
         };
         crate::native_hevc_video_encoder_factory()
             .create(&config, &limits)

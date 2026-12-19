@@ -69,6 +69,7 @@ fn configuration(profile: CodecProfile) -> VideoEncoderConfig {
         timescale: FPS,
         frame_duration: 1,
         configuration,
+        color_description: None,
     }
 }
 
