@@ -136,3 +136,63 @@ fn inverse_dct(input: &[i32; MAX_BLOCKS]) -> [f32; MAX_BLOCKS] {
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads one bin of hebap 4, gain mode 0, coded as vector `index`.
+    fn hebap_4(index: u8) -> [f32; MAX_BLOCKS] {
+        // Two bits of gain mode 0, then the 5-bit index.
+        let data = [index << 1, 0];
+        let mut bits = BitReader::new(&data);
+        let mut out = [[0.0; MAX_BLOCKS]];
+        read_mantissas(&mut bits, &mut Dither::from_frame(&data), &[4], &mut out).unwrap();
+        out[0]
+    }
+
+    /// Hebap 4's vectors are Table E.3.4's, from its first row to its last.
+    /// FFmpeg 9.1's copy of the table lacks the first row, so it decodes
+    /// index `i` as row `i + 1` and index 31 as zeros.
+    #[test]
+    fn hebap_4_vectors_follow_table_e_3_4() {
+        let row = |values: [i16; 6]| inverse_dct(&values.map(|value| i32::from(value) << 8));
+        assert_eq!(
+            hebap_4(0),
+            row([0x5903, 0x15c0, 0xe9e6_u16 as i16, 0xff64_u16 as i16, 0xfe06_u16 as i16, 0xffdf_u16 as i16])
+        );
+        assert_eq!(hebap_4(1), row([6636, -4593, 14173, -17297, -16523, 864]));
+        assert_eq!(hebap_4(31), row([7788, 1462, 18395, 15296, -15763, -1131]));
+    }
+
+    /// The inverse DCT of a lone coefficient is the scaled cosine the
+    /// standard's equation gives.
+    #[test]
+    fn inverse_dct_follows_section_e_2_4_5() {
+        let dc = inverse_dct(&[1 << 20, 0, 0, 0, 0, 0]);
+        assert!(dc.iter().all(|&value| value == (1 << 20) as f32));
+        let third = inverse_dct(&[0, 0, 0, 1 << 20, 0, 0]);
+        let expected = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
+        for (value, sign) in third.iter().zip(expected) {
+            assert!((value - sign * (1 << 20) as f32).abs() < 1.0, "{third:?}");
+        }
+    }
+
+    /// A gained mantissa equal to the tag is followed by a large mantissa.
+    #[test]
+    fn gaq_tag_introduces_a_large_mantissa() {
+        // hebap 8: 3 bits; gain 2 makes the small mantissa 2 bits, whose
+        // tag is 0b10, and the large one 2 bits too.
+        let data = [0b1001_0000];
+        let mut bits = BitReader::new(&data);
+        let large = gaq_mantissa(&mut bits, 8, 3, 1).unwrap();
+        // The large mantissa 0b01 is +0.5, remapped by Table E.2.6.
+        let x = 1 << 22;
+        let slope = i64::from(GAQ_REMAP_SLOPE[0][0]);
+        assert_eq!(large, x + ((slope * i64::from(x)) >> 15) as i32 + (1 << 22));
+        let data = [0b0100_0000];
+        let small = gaq_mantissa(&mut BitReader::new(&data), 8, 3, 1).unwrap();
+        // 0b01 at 2 bits is +0.5, attenuated by the gain to +0.25.
+        assert_eq!(small, 1 << 21);
+    }
+}

@@ -279,18 +279,17 @@ impl WebAudioDecodeSession {
             ),
             #[cfg(not(feature = "pcm-decoder"))]
             Codec::Pcm => (None, crate::PCM_PREROLL_PACKETS),
-            // AC-3 falls back to the crate's pure-Rust decoder; E-AC-3 has no
-            // software decoder, so it decodes only through WebCodecs.
+            // AC-3 and E-AC-3 fall back to the crate's pure-Rust decoders
+            // where the browser's WebCodecs has no `ac-3` or `ec-3`.
             #[cfg(feature = "ac3-decoder")]
-            Codec::Ac3 => (
+            Codec::Ac3 | Codec::Eac3 => (
                 Some(Box::new(crate::NativeAc3Decoder::for_track(
                     &track, *limits,
                 )?)),
                 AC3_PREROLL_PACKETS,
             ),
             #[cfg(not(feature = "ac3-decoder"))]
-            Codec::Ac3 => (None, AC3_PREROLL_PACKETS),
-            Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
+            Codec::Ac3 | Codec::Eac3 => (None, AC3_PREROLL_PACKETS),
             #[cfg(feature = "aac-decoder")]
             Codec::Aac => (
                 Some(Box::new(crate::NativeAacDecoder::new(

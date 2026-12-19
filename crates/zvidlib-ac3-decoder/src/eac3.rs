@@ -568,3 +568,68 @@ fn decode_ac3_program(state: &mut Eac3State, data: &[u8]) -> Result<(usize, Opti
         }),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::location::*;
+    use super::*;
+
+    fn header(acmod: u8, lfe: bool, channel_map: Option<u16>) -> Eac3FrameHeader {
+        let channels = (FULL_BANDWIDTH_CHANNELS[usize::from(acmod)] + usize::from(lfe)) as u16;
+        Eac3FrameHeader {
+            stream_type: u8::from(channel_map.is_some()),
+            substream_id: 0,
+            frame_bytes: 0,
+            sample_rate: 48_000,
+            blocks: 6,
+            bsid: 16,
+            acmod,
+            lfe,
+            channels,
+            channel_map,
+        }
+    }
+
+    /// Location bit `index` of Table E.1.4, from the most significant.
+    fn bit(index: u16) -> u16 {
+        1 << (15 - index)
+    }
+
+    #[test]
+    fn coded_channels_take_their_coding_mode_locations() {
+        assert_eq!(locations(&header(7, true, None)).unwrap(), [L, C, R, LS, RS, LFE]);
+        assert_eq!(locations(&header(4, false, None)).unwrap(), [L, R, CS]);
+        assert_eq!(locations(&header(1, false, None)).unwrap(), [C]);
+    }
+
+    /// A custom channel map places the coded channels in its bit order, pairs
+    /// taking two; FFmpeg 9.1 misplaces the side pair of a 5.1 program whose
+    /// dependent substream codes only the back pair, so this is the layout's
+    /// test.
+    #[test]
+    fn custom_channel_maps_place_channels_in_bit_order() {
+        assert_eq!(locations(&header(2, false, Some(bit(6)))).unwrap(), [LRS, RRS]);
+        assert_eq!(
+            locations(&header(6, true, Some(bit(3) | bit(4) | bit(6) | bit(15)))).unwrap(),
+            [LS, RS, LRS, RRS, LFE]
+        );
+        assert_eq!(
+            locations(&header(3, false, Some(bit(5) | bit(7)))).unwrap(),
+            [LC, RC, CS]
+        );
+        assert_eq!(
+            locations(&header(7, true, Some(bit(8) | bit(11) | bit(12) | bit(13)))).unwrap(),
+            [TS, VHL, VHR, VHC, LTS, RTS]
+        );
+    }
+
+    #[test]
+    fn channel_maps_without_wave_positions_or_matching_counts_are_refused() {
+        // Lw/Rw has no WAVE position.
+        let error = locations(&header(2, false, Some(bit(10)))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        // Three locations for two coded channels.
+        let error = locations(&header(2, false, Some(bit(5) | bit(7)))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Codec);
+    }
+}

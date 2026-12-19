@@ -209,6 +209,11 @@ path = "tests/software_ac3_decoder.rs"
 required-features = ["ac3-decoder"]
 
 [[test]]
+name = "software_eac3_decoder"
+path = "tests/software_eac3_decoder.rs"
+required-features = ["ac3-decoder"]
+
+[[test]]
 name = "flac_decode"
 path = "tests/flac_decode.rs"
 required-features = ["flac-decoder"]

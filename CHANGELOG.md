@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- E-AC-3 (Dolby Digital Plus) audio now decodes on Linux, other native targets, Windows editions without a Dolby decoder (Windows Server, N editions) and in browsers whose WebCodecs lacks `ec-3`, through a new pure-Rust decoder, `SoftwareEac3Decoder`, covering spectral extension, enhanced coupling, the adaptive hybrid transform and up to 7.1 from dependent substreams; it no longer reports `Unsupported` there (issue #883).
 
 ## 0.5.990 - 2026-12-18
 

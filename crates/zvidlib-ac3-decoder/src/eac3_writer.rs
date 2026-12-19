@@ -105,7 +105,8 @@ pub(crate) struct Config {
     /// The frame's coarse SNR offset, which sets how many mantissa bits it
     /// takes.
     pub(crate) coarse_snr: u32,
-    /// No dither at all, so that decodes of different frames can be equal.
+    /// No dither, unit coupling coordinates, and the same random draws for
+    /// standard and enhanced coupling, so that the two decode alike.
     pub(crate) no_dither: bool,
 }
 
@@ -538,7 +539,7 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                 coupling_bands = 1;
                 if w.flag(true) {
                     for _ in begin as usize + 1..end_subband {
-                        coupling_bands += usize::from(!w.flag(random.chance(50)));
+                        coupling_bands += usize::from(!w.flag(!config.no_dither && random.chance(50)));
                     }
                 }
             }
@@ -559,7 +560,7 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                         (true, later)
                     } else {
                         let parameters = w.flag(coupling_strategy[index] || random.chance(50));
-                        (parameters, later && w.flag(random.chance(50)))
+                        (parameters, later && w.flag(!config.no_dither && random.chance(50)))
                     };
                     if parameters {
                         for _ in 0..coupling_bands {
@@ -570,11 +571,11 @@ fn write_frame(config: &Config, random: &mut Random) -> Result<Vec<u8>, Retry> {
                     }
                     if reserved {
                         for _ in 0..9 * (coupling_bands - 1) {
-                            w.put(1, random.below(2));
+                            w.put(1, u32::from(!config.no_dither && random.chance(50)));
                         }
                     }
                     if later {
-                        w.put(1, random.below(2));
+                        w.put(1, u32::from(!config.no_dither && random.chance(50)));
                     }
                 }
             } else {
@@ -1029,6 +1030,45 @@ mod tests {
         let directory = std::env::var("ZVIDLIB_EAC3_FIXTURES").expect("ZVIDLIB_EAC3_FIXTURES");
         for (name, bytes) in fixture_streams() {
             std::fs::write(std::path::Path::new(&directory).join(name), bytes).expect("write");
+        }
+    }
+
+    /// Enhanced coupling, which FFmpeg cannot decode, against standard
+    /// coupling over the same range: with unit coordinates and amplitudes and
+    /// no dither, both rebuild each coupled channel as the coupling channel
+    /// itself, so the two streams decode to the same samples.
+    #[test]
+    fn enhanced_coupling_decodes_like_standard_coupling() {
+        use crate::SoftwareEac3Decoder;
+        use zvidlib_core::{AudioDecoder, CancellationToken, EncodedAudioSample, Limits, SampleRange};
+
+        for acmod in [2, 7] {
+            let decode = |enhanced: bool| {
+                let mut config = Config::new(acmod, false);
+                config.no_dither = true;
+                config.enhanced_coupling = enhanced;
+                // Standard coupling from bin 37 to 133 is enhanced coupling's
+                // sub-bands 4 to 12.
+                config.coupling = Some((if enhanced { 2 } else { 0 }, 2));
+                let frames = write_frames(&config, 4, &mut Random::new(7));
+                let channels = FULL_BANDWIDTH_CHANNELS[usize::from(acmod)] as u16;
+                let mut decoder =
+                    SoftwareEac3Decoder::new(channels, 48_000, Limits::default()).expect("decoder");
+                let mut pcm = Vec::new();
+                for (index, frame) in frames.into_iter().enumerate() {
+                    let start = index as u64 * 1536;
+                    let sample = EncodedAudioSample {
+                        decoded_range: SampleRange::new(start, start + 1536).expect("range"),
+                        data: frame,
+                    };
+                    let buffer = decoder.decode(&sample, &CancellationToken::new()).expect("decode");
+                    pcm.extend(buffer.samples);
+                }
+                pcm
+            };
+            let standard = decode(false);
+            assert!(standard.iter().any(|&sample| sample != 0.0));
+            assert_eq!(decode(true), standard, "acmod {acmod}");
         }
     }
 

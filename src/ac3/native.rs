@@ -10,16 +10,16 @@ use crate::{
     AudioBuffer, AudioDecoder, CancellationToken, Codec, EncodedAudioSample, Error, ErrorKind,
     Limits, Result, Track,
 };
-use zvidlib_ac3_decoder::SoftwareAc3Decoder;
+use zvidlib_ac3_decoder::{SoftwareAc3Decoder, SoftwareEac3Decoder};
 
 /// AC-3 and E-AC-3 decoder: AudioToolbox on macOS, Media Foundation's Dolby
-/// decoder on Windows, and zvidlib's own pure-Rust AC-3 decoder on every
-/// other target and wherever the platform's decoder refuses an AC-3 stream.
+/// decoder on Windows, and zvidlib's own pure-Rust AC-3 and E-AC-3 decoders
+/// on every other target and wherever the platform's decoder refuses a
+/// stream, as Windows Server and N editions without a Dolby MFT do.
 ///
 /// Decodes a track's main program, its dependent substreams' extra channels
 /// included, at the stream's own sample rate and channel count, up to 5.1 for
-/// AC-3 and 7.1 for E-AC-3. E-AC-3 decodes only through a platform decoder,
-/// so elsewhere creating an E-AC-3 decoder reports [`ErrorKind::Unsupported`].
+/// AC-3 and 7.1 for E-AC-3.
 pub struct NativeAc3Decoder {
     backend: Backend,
     sample_rate: u32,
@@ -34,6 +34,7 @@ enum Backend {
     #[cfg(any(target_os = "macos", windows))]
     Platform(Box<dyn PlatformDecoder>),
     Software(SoftwareAc3Decoder),
+    SoftwareEnhanced(SoftwareEac3Decoder),
 }
 
 /// The platform decoder [`NativeAc3Decoder`] drives: AudioToolbox's or Media
@@ -98,10 +99,13 @@ impl NativeAc3Decoder {
         self.sample_rate
     }
 
-    /// Whether this decoder runs zvidlib's pure-Rust AC-3 decoder rather
-    /// than the platform's.
+    /// Whether this decoder runs zvidlib's pure-Rust AC-3 or E-AC-3 decoder
+    /// rather than the platform's.
     pub fn is_software(&self) -> bool {
-        matches!(self.backend, Backend::Software(_))
+        matches!(
+            self.backend,
+            Backend::Software(_) | Backend::SoftwareEnhanced(_)
+        )
     }
 
     fn create(enhanced: bool, sample_rate: u32, channels: u16, limits: Limits) -> Result<Self> {
@@ -141,7 +145,7 @@ impl NativeAc3Decoder {
     }
 
     /// The platform's decoder where it takes the stream, and the pure-Rust
-    /// decoder for AC-3 otherwise.
+    /// decoder otherwise.
     fn backend(
         #[cfg(any(target_os = "macos", windows))] platform: PlatformFactory,
         enhanced: bool,
@@ -150,18 +154,15 @@ impl NativeAc3Decoder {
         limits: Limits,
     ) -> Result<Backend> {
         #[cfg(any(target_os = "macos", windows))]
-        let platform = match platform(enhanced, sample_rate, channels) {
-            Ok(decoder) => return Ok(Backend::Platform(decoder)),
-            Err(error) => error,
-        };
-        #[cfg(not(any(target_os = "macos", windows)))]
-        let platform = Error::new(
-            ErrorKind::Unsupported,
-            "E-AC-3 decodes only on macOS, through AudioToolbox, and on Windows, through Media \
-             Foundation",
-        );
+        if let Ok(decoder) = platform(enhanced, sample_rate, channels) {
+            return Ok(Backend::Platform(decoder));
+        }
         if enhanced {
-            return Err(platform);
+            return Ok(Backend::SoftwareEnhanced(SoftwareEac3Decoder::new(
+                channels,
+                sample_rate,
+                limits,
+            )?));
         }
         Ok(Backend::Software(SoftwareAc3Decoder::new(
             channels,
@@ -215,6 +216,7 @@ impl AudioDecoder for NativeAc3Decoder {
                 )
             }
             Backend::Software(decoder) => decoder.decode(sample, cancellation),
+            Backend::SoftwareEnhanced(decoder) => decoder.decode(sample, cancellation),
         }
     }
 
@@ -223,6 +225,7 @@ impl AudioDecoder for NativeAc3Decoder {
             #[cfg(any(target_os = "macos", windows))]
             Backend::Platform(decoder) => decoder.reset(),
             Backend::Software(decoder) => decoder.reset(),
+            Backend::SoftwareEnhanced(decoder) => decoder.reset(),
         }
     }
 }
@@ -352,11 +355,10 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{error}");
     }
 
-    /// When the platform refuses a stream, AC-3 falls back to the pure-Rust
-    /// decoder, which then decodes and resets, and E-AC-3 reports the
-    /// platform's refusal.
+    /// When the platform refuses a stream, AC-3 and E-AC-3 fall back to the
+    /// pure-Rust decoders, which then decode and reset.
     #[test]
-    fn platform_refusal_falls_back_for_ac3_only() {
+    fn platform_refusal_falls_back_to_software() {
         let mut decoder =
             NativeAc3Decoder::create_with(refusing, false, 48_000, 2, Limits::default()).unwrap();
         assert!(decoder.is_software());
@@ -368,10 +370,14 @@ mod tests {
             "the pure-Rust decoder handles the packet"
         );
         decoder.reset().unwrap();
-        let error = NativeAc3Decoder::create_with(refusing, true, 48_000, 6, Limits::default())
-            .err()
-            .expect("an E-AC-3 decoder the platform refused");
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-        assert!(error.to_string().contains("stand-in refusal"), "{error}");
+        let mut decoder =
+            NativeAc3Decoder::create_with(refusing, true, 48_000, 6, Limits::default()).unwrap();
+        assert!(decoder.is_software());
+        let refused = decoder.decode(&packet(0), &CancellationToken::new());
+        assert!(
+            refused.is_err_and(|error| !error.to_string().contains("stand-in")),
+            "the pure-Rust decoder handles the packet"
+        );
+        decoder.reset().unwrap();
     }
 }
