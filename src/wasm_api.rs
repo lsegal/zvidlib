@@ -3759,9 +3759,12 @@ mod tests {
         );
     }
 
-    const MAIN10_WIDTH: u32 = 64;
-    const MAIN10_HEIGHT: u32 = 64;
-    const MAIN10_FRAMES: u64 = 10;
+    const MAIN10_WIDTH: u32 = 32;
+    const MAIN10_HEIGHT: u32 = 32;
+    // Small and short, since the software fallback encodes in the browser
+    // test run's shared time budget; four frames still take the encoder's
+    // B-picture reordering.
+    const MAIN10_FRAMES: u64 = 4;
 
     /// A 10-bit limited-range frame for the HEVC Main 10 tests: luma ramps
     /// from black (64) at the left edge to white (940) at the right, with
@@ -3807,7 +3810,7 @@ mod tests {
 
     /// Checks that `bytes` is an MP4 whose one HEVC track carries
     /// `MAIN10_FRAMES` samples under an `hvcC` reporting Main 10, and that
-    /// frame 5 decodes (through `WebCodecs` or zvidlib's software decoder) to
+    /// frame 2 decodes (through `WebCodecs` or zvidlib's software decoder) to
     /// the left-to-right ramp `main10_test_frame` drew.
     async fn assert_decodable_main10_mp4(bytes: Vec<u8>) {
         let source = MemorySource::new(bytes.clone());
@@ -3833,7 +3836,7 @@ mod tests {
         .await
         .unwrap();
         let video = input.video(0).unwrap();
-        let frame = JsFuture::from(video.get(BigInt::from(5_u64).into(), None))
+        let frame = JsFuture::from(video.get(BigInt::from(2_u64).into(), None))
             .await
             .expect("HEVC Main 10 decodes through WebCodecs or the software fallback");
         let pixels = Reflect::get(&frame, &JsValue::from_str("pixels"))
