@@ -345,6 +345,11 @@ impl NvDecoderCore {
         let mut infos = Vec::with_capacity(frames.len());
         for frame in &frames {
             let info = inspector.inspect_frame(frame)?;
+            if !(info.shape.subsampling_x && info.shape.subsampling_y) {
+                return Err(unsupported(
+                    "VP9 frame is not 4:2:0, which the NVDEC decoder does not decode",
+                ));
+            }
             if info.shape.bit_depth != *bit_depth {
                 return Err(unsupported(format!(
                     "VP9 frame is {}-bit, but the track's configuration and the NVDEC decoder are \

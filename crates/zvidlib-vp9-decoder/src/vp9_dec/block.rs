@@ -182,6 +182,9 @@ pub struct FrameDecoder<'a, P: Pixel = u8> {
     above_context: [Vec<u8>; 3],
     above_partition: Vec<u8>,
     masks: Vec<LoopFilterMask>,
+    /// Every 8x8 position's block, which the loop filter of 4:2:2 and 4:4:0
+    /// chroma reads; empty for the other layouts.
+    lf_blocks: Vec<MaskBlock>,
     lf_levels: [[[u8; 2]; 4]; 8],
     y_dequant: [[i32; 2]; 8],
     uv_dequant: [[i32; 2]; 8],
@@ -217,6 +220,8 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         let sb_cols = mi_cols.div_ceil(8);
 
         let bit_depth = frame.bit_depth;
+        let (ss_x, _) = frame.subsampling;
+        let lf_needs_blocks = loopfilter::FrameLayout::needs_blocks(frame.subsampling);
         // vp9_dc_quant/vp9_ac_quant: one table per bit depth.
         let (dc_lookup, ac_lookup) = match bit_depth {
             8 => (&DC_QLOOKUP, &AC_QLOOKUP),
@@ -269,11 +274,16 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             mi: vec![ModeInfo::default(); mi_rows * mi_cols],
             above_context: [
                 vec![0; aligned_cols * 2],
-                vec![0; aligned_cols],
-                vec![0; aligned_cols],
+                vec![0; (aligned_cols * 2) >> ss_x],
+                vec![0; (aligned_cols * 2) >> ss_x],
             ],
             above_partition: vec![0; aligned_cols],
             masks: vec![LoopFilterMask::default(); sb_rows * sb_cols],
+            lf_blocks: if header.filter_level != 0 && lf_needs_blocks {
+                vec![MaskBlock::default(); mi_rows * mi_cols]
+            } else {
+                Vec::new()
+            },
             lf_levels,
             y_dequant,
             uv_dequant,
@@ -371,8 +381,12 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             loopfilter::filter_frame_at_depth(
                 &mut planes,
                 &mut self.masks,
-                self.mi_rows,
-                self.mi_cols,
+                loopfilter::FrameLayout {
+                    mi_rows: self.mi_rows,
+                    mi_cols: self.mi_cols,
+                    subsampling: self.frame.subsampling,
+                    blocks: &self.lf_blocks,
+                },
                 self.header.sharpness,
                 self.bit_depth,
             );
@@ -531,8 +545,11 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             bmode_blocks_wl,
             bmode_blocks_hl,
         };
-        if bsize >= BLOCK_8X8 && SS_SIZE_LOOKUP[usize::from(bsize)][1][1] == BLOCK_INVALID {
-            return Err(malformed("VP9 block size is invalid for 4:2:0"));
+        let (ss_x, ss_y) = self.frame.subsampling;
+        if bsize >= BLOCK_8X8 && SS_SIZE_LOOKUP[usize::from(bsize)][ss_x][ss_y] == BLOCK_INVALID {
+            return Err(malformed(
+                "VP9 block size is invalid for the chroma subsampling",
+            ));
         }
 
         let mut mi = self.read_mode_info(tile, &ctx)?;
@@ -542,10 +559,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         }
         if !mi.is_inter() {
             for plane in 0..3 {
-                let ss = usize::from(plane > 0);
                 let tx_size = self.plane_tx_size(&mi, plane);
                 let step = 1usize << tx_size;
-                let (max_wide, max_high) = max_blocks(&ctx, ss);
+                let (max_wide, max_high) = max_blocks(&ctx, self.ss(plane));
                 let mut row = 0;
                 while row < max_high {
                     let mut col = 0;
@@ -563,10 +579,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             if !mi.skip {
                 let mut eob_total = 0;
                 for plane in 0..3 {
-                    let ss = usize::from(plane > 0);
                     let tx_size = self.plane_tx_size(&mi, plane);
                     let step = 1usize << tx_size;
-                    let (max_wide, max_high) = max_blocks(&ctx, ss);
+                    let (max_wide, max_high) = max_blocks(&ctx, self.ss(plane));
                     let mut row = 0;
                     while row < max_high {
                         let mut col = 0;
@@ -594,40 +609,57 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             let filter_level = self.lf_levels[usize::from(mi.segment_id)]
                 [mi.ref_frame[0].max(0) as usize][mode_class];
             let sb_cols = self.mi_cols.div_ceil(8);
+            let block = MaskBlock {
+                sb_type: mi.sb_type,
+                tx_size: mi.tx_size,
+                skip_inter: mi.skip && mi.is_inter(),
+                filter_level,
+            };
             loopfilter::build_mask(
                 &mut self.masks[(mi_row >> 3) * sb_cols + (mi_col >> 3)],
-                &MaskBlock {
-                    sb_type: mi.sb_type,
-                    tx_size: mi.tx_size,
-                    skip_inter: mi.skip && mi.is_inter(),
-                    filter_level,
-                },
+                &block,
                 mi_row,
                 mi_col,
                 bw,
                 bh,
             );
+            if !self.lf_blocks.is_empty() {
+                for y in 0..y_mis {
+                    let start = (mi_row + y) * self.mi_cols + mi_col;
+                    self.lf_blocks[start..start + x_mis].fill(block);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The chroma subsampling of a plane, 1 or 0 for each direction.
+    fn ss(&self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            self.frame.subsampling
+        }
     }
 
     fn plane_tx_size(&self, mi: &ModeInfo, plane: usize) -> u8 {
         if plane == 0 {
             mi.tx_size
         } else {
-            UV_TXSIZE_LOOKUP[usize::from(mi.sb_type)][usize::from(mi.tx_size)][1][1]
+            let (ss_x, ss_y) = self.frame.subsampling;
+            UV_TXSIZE_LOOKUP[usize::from(mi.sb_type)][usize::from(mi.tx_size)][ss_x][ss_y]
         }
     }
 
     /// `dec_reset_skip_context`.
     fn reset_skip_context(&mut self, tile: &mut Tile, ctx: &BlockContext) {
         for plane in 0..3 {
-            let ss = usize::from(plane > 0);
-            let n4_w = (ctx.bw << 1) >> ss;
-            let n4_h = (ctx.bh << 1) >> ss;
-            let above = (ctx.mi_col * 2) >> ss;
+            let (ss_x, ss_y) = self.ss(plane);
+            let n4_w = (ctx.bw << 1) >> ss_x;
+            let n4_h = (ctx.bh << 1) >> ss_y;
+            let above = (ctx.mi_col * 2) >> ss_x;
             self.above_context[plane][above..above + n4_w].fill(0);
-            let left = ((ctx.mi_row * 2) & 15) >> ss;
+            let left = ((ctx.mi_row * 2) & 15) >> ss_y;
             tile.left_context[plane][left..left + n4_h].fill(0);
         }
     }
@@ -1544,9 +1576,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         row: usize,
         tx_size: u8,
     ) -> usize {
-        let ss = usize::from(plane > 0);
-        let above_index = ((ctx.mi_col * 2) >> ss) + col;
-        let left_index = (((ctx.mi_row * 2) & 15) >> ss) + row;
+        let (ss_x, ss_y) = self.ss(plane);
+        let above_index = ((ctx.mi_col * 2) >> ss_x) + col;
+        let left_index = (((ctx.mi_row * 2) & 15) >> ss_y) + row;
         let n = 1usize << tx_size;
         let above_any = self.above_context[plane][above_index..above_index + n]
             .iter()
@@ -1572,7 +1604,7 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
 
         // The context entries past the frame edge are cleared
         // (`get_ctx_shift`).
-        let (max_wide, max_high) = max_blocks(ctx, ss);
+        let (max_wide, max_high) = max_blocks(ctx, (ss_x, ss_y));
         let flag = u8::from(eob > 0);
         for i in 0..n {
             let inside_wide = ctx.mb_to_right_edge >= 0 || col + i < max_wide;
@@ -1718,16 +1750,16 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         col: usize,
         tx_size: u8,
     ) -> Result<()> {
-        let ss = usize::from(plane > 0);
+        let (ss_x, ss_y) = self.ss(plane);
         let mut mode = if plane == 0 { mi.mode } else { mi.uv_mode };
         if mi.sb_type < BLOCK_8X8 && plane == 0 {
             mode = mi.sub_modes[(row << 1) + col];
         }
-        let x = ((ctx.mi_col * 8) >> ss) + 4 * col;
-        let y = ((ctx.mi_row * 8) >> ss) + 4 * row;
+        let x = ((ctx.mi_col * 8) >> ss_x) + 4 * col;
+        let y = ((ctx.mi_row * 8) >> ss_y) + 4 * row;
         let bs = 4usize << tx_size;
         // vp9_predict_intra_block
-        let n4_wl = ctx.bwl - ss;
+        let n4_wl = ctx.bwl - ss_x;
         let have_top = row > 0 || ctx.above.is_some();
         let have_left = col > 0 || ctx.left.is_some();
         let have_right = col + (1 << tx_size) < (1 << n4_wl);
@@ -1799,9 +1831,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         let scan = scan_order(tx_size, recon::DCT_DCT);
         let eob = self.decode_block_tokens(tile, ctx, mi, plane, scan, col, row, tx_size);
         if eob > 0 {
-            let ss = usize::from(plane > 0);
-            let x = ((ctx.mi_col * 8) >> ss) + 4 * col;
-            let y = ((ctx.mi_row * 8) >> ss) + 4 * row;
+            let (ss_x, ss_y) = self.ss(plane);
+            let x = ((ctx.mi_col * 8) >> ss_x) + 4 * col;
+            let y = ((ctx.mi_row * 8) >> ss_y) + 4 * row;
             let plane_buffer = &mut self.frame.planes[plane];
             let stride = plane_buffer.stride;
             let start = plane_buffer.index(x, y);
@@ -1840,15 +1872,15 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             }
             let is_scaled = scale.is_scaled();
             for plane in 0..3 {
-                let ss = usize::from(plane > 0);
-                let n4w = (ctx.bw << 1) >> ss;
-                let n4h = (ctx.bh << 1) >> ss;
+                let (ss_x, ss_y) = self.ss(plane);
+                let n4w = (ctx.bw << 1) >> ss_x;
+                let n4h = (ctx.bh << 1) >> ss_y;
                 let (bw, bh) = (4 * n4w, 4 * n4h);
                 if ctx.sb_type < BLOCK_8X8 {
                     let mut block = 0;
                     for y in 0..n4h {
                         for x in 0..n4w {
-                            let mv = average_split_mvs(plane, mi, reference, block);
+                            let mv = average_split_mvs((ss_x, ss_y), mi, reference, block);
                             block += 1;
                             self.build_inter_predictor(
                                 ctx,
@@ -1910,7 +1942,7 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
         is_scaled: bool,
         reference: usize,
     ) {
-        let ss = i32::from(plane > 0);
+        let (ss_x, ss_y) = self.ss(plane);
         let reference_plane = &ref_frame.planes[plane];
         let frame_width = reference_plane.crop_width as i32;
         let frame_height = reference_plane.crop_height as i32;
@@ -1920,9 +1952,9 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
 
         let (mut x0, mut y0, mut x0_16, mut y0_16, scaled_row, scaled_col, xs, ys);
         if is_scaled {
-            let mv_q4 = clamp_mv_to_umv_border(ctx, mv, bw as i32, bh as i32, ss);
-            let x_start = (-ctx.mb_to_left_edge) >> (3 + ss);
-            let y_start = (-ctx.mb_to_top_edge) >> (3 + ss);
+            let mv_q4 = clamp_mv_to_umv_border(ctx, mv, bw as i32, bh as i32, (ss_x, ss_y));
+            let x_start = (-ctx.mb_to_left_edge) >> (3 + ss_x);
+            let y_start = (-ctx.mb_to_top_edge) >> (3 + ss_y);
             x0_16 = scale.scale_x((x_start + x) << 4);
             y0_16 = scale.scale_y((y_start + y) << 4);
             x0 = scale.scale_x(x_start + x);
@@ -1935,12 +1967,12 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
             xs = scale.x_step_q4;
             ys = scale.y_step_q4;
         } else {
-            x0 = ((-ctx.mb_to_left_edge) >> (3 + ss)) + x;
-            y0 = ((-ctx.mb_to_top_edge) >> (3 + ss)) + y;
+            x0 = ((-ctx.mb_to_left_edge) >> (3 + ss_x)) + x;
+            y0 = ((-ctx.mb_to_top_edge) >> (3 + ss_y)) + y;
             x0_16 = x0 << 4;
             y0_16 = y0 << 4;
-            scaled_row = i32::from(mv.row) * (1 << (1 - ss));
-            scaled_col = i32::from(mv.col) * (1 << (1 - ss));
+            scaled_row = i32::from(mv.row) * (1 << (1 - ss_y));
+            scaled_col = i32::from(mv.col) * (1 << (1 - ss_x));
             xs = 16;
             ys = 16;
         }
@@ -1953,8 +1985,8 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
 
         let dest_plane_stride = self.frame.planes[plane].stride;
         let dest_start = self.frame.planes[plane].index(
-            ((ctx.mi_col * 8) >> ss) + x as usize,
-            ((ctx.mi_row * 8) >> ss) + y as usize,
+            ((ctx.mi_col * 8) >> ss_x) + x as usize,
+            ((ctx.mi_row * 8) >> ss_y) + y as usize,
         );
         let filter = recon::ConvolveFilter {
             kernel,
@@ -2042,20 +2074,20 @@ impl<'a, P: Pixel> FrameDecoder<'a, P> {
 
 /// `max_blocks_wide`/`max_blocks_high` of a plane, in 4x4 units: the part
 /// of the block inside the frame.
-fn max_blocks(ctx: &BlockContext, ss: usize) -> (usize, usize) {
-    let n4_w = ((ctx.bw << 1) >> ss) as i32;
-    let n4_h = ((ctx.bh << 1) >> ss) as i32;
+fn max_blocks(ctx: &BlockContext, (ss_x, ss_y): (usize, usize)) -> (usize, usize) {
+    let n4_w = ((ctx.bw << 1) >> ss_x) as i32;
+    let n4_h = ((ctx.bh << 1) >> ss_y) as i32;
     let wide = n4_w
         + if ctx.mb_to_right_edge >= 0 {
             0
         } else {
-            ctx.mb_to_right_edge >> (5 + ss)
+            ctx.mb_to_right_edge >> (5 + ss_x)
         };
     let high = n4_h
         + if ctx.mb_to_bottom_edge >= 0 {
             0
         } else {
-            ctx.mb_to_bottom_edge >> (5 + ss)
+            ctx.mb_to_bottom_edge >> (5 + ss_y)
         };
     (wide.max(0) as usize, high.max(0) as usize)
 }
@@ -2253,37 +2285,63 @@ fn clamp_mv(mv: &mut Mv, min_col: i32, max_col: i32, min_row: i32, max_row: i32)
 
 /// `clamp_mv_to_umv_border_sb`, returning the vector in 1/16 pixel units
 /// of the plane as (row, col).
-fn clamp_mv_to_umv_border(ctx: &BlockContext, mv: Mv, bw: i32, bh: i32, ss: i32) -> (i32, i32) {
+fn clamp_mv_to_umv_border(
+    ctx: &BlockContext,
+    mv: Mv,
+    bw: i32,
+    bh: i32,
+    (ss_x, ss_y): (usize, usize),
+) -> (i32, i32) {
     let spel_left = (4 + bw) << 4;
     let spel_right = spel_left - 16;
     let spel_top = (4 + bh) << 4;
     let spel_bottom = spel_top - 16;
-    let row = i32::from((i32::from(mv.row) * (1 << (1 - ss))) as i16);
-    let col = i32::from((i32::from(mv.col) * (1 << (1 - ss))) as i16);
-    let factor = 1 << (1 - ss);
+    let factor_x = 1 << (1 - ss_x);
+    let factor_y = 1 << (1 - ss_y);
+    let row = i32::from((i32::from(mv.row) * factor_y) as i16);
+    let col = i32::from((i32::from(mv.col) * factor_x) as i16);
     (
         row.clamp(
-            ctx.mb_to_top_edge * factor - spel_top,
-            ctx.mb_to_bottom_edge * factor + spel_bottom,
+            ctx.mb_to_top_edge * factor_y - spel_top,
+            ctx.mb_to_bottom_edge * factor_y + spel_bottom,
         ),
         col.clamp(
-            ctx.mb_to_left_edge * factor - spel_left,
-            ctx.mb_to_right_edge * factor + spel_right,
+            ctx.mb_to_left_edge * factor_x - spel_left,
+            ctx.mb_to_right_edge * factor_x + spel_right,
         ),
     )
 }
 
-/// `average_split_mvs` for 4:2:0: chroma averages the four luma vectors.
-fn average_split_mvs(plane: usize, mi: &ModeInfo, reference: usize, block: usize) -> Mv {
-    if plane == 0 {
-        return mi.sub_mvs[block][reference];
-    }
+/// `average_split_mvs`: a plane at full resolution uses each sub-block's
+/// vector, one subsampled in one direction averages two of them (`block`
+/// and the next one across it, as libvpx pairs them), and a 4:2:0 chroma
+/// plane averages all four.
+fn average_split_mvs(
+    (ss_x, ss_y): (usize, usize),
+    mi: &ModeInfo,
+    reference: usize,
+    block: usize,
+) -> Mv {
+    let average = |blocks: &[usize], round: fn(i32) -> i32| {
+        let sum = |f: fn(&Mv) -> i16| -> i32 {
+            blocks
+                .iter()
+                .map(|&b| i32::from(f(&mi.sub_mvs[b][reference])))
+                .sum()
+        };
+        Mv {
+            row: round(sum(|m| m.row)) as i16,
+            col: round(sum(|m| m.col)) as i16,
+        }
+    };
+    // `round_mv_comp_q2` and `round_mv_comp_q4`.
+    let round_q2 = |value: i32| (if value < 0 { value - 1 } else { value + 1 }) / 2;
     let round_q4 = |value: i32| (if value < 0 { value - 2 } else { value + 2 }) / 4;
-    let sum =
-        |f: fn(&Mv) -> i16| -> i32 { mi.sub_mvs.iter().map(|m| i32::from(f(&m[reference]))).sum() };
-    Mv {
-        row: round_q4(sum(|m| m.row)) as i16,
-        col: round_q4(sum(|m| m.col)) as i16,
+    match (ss_x, ss_y) {
+        (0, 0) => mi.sub_mvs[block][reference],
+        (0, _) => average(&[block, block + 2], round_q2),
+        (_, 0) => average(&[block, block + 1], round_q2),
+        _ => average(&[0, 1, 2, 3], round_q4),
     }
 }
 
