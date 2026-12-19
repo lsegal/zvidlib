@@ -223,7 +223,7 @@ fn filter_edge(
     }
     if chroma_edge {
         let cview = view.chroma();
-        for comp in 0..2 {
+        for comp in 0..params.chroma_planes {
             let offset = params.chroma_qp_offset[comp];
             let e = edge_params(chroma_qp(qp_p, offset), chroma_qp(q.qp, offset), params);
             for line in 0..8 {
@@ -560,7 +560,7 @@ fn filter_mixed_left(
         filter_line(&mut frame.planes[0], view.at(0, y), 1, bs[i], &e, false);
     }
     let cview = view.chroma();
-    for comp in 0..2 {
+    for comp in 0..params.chroma_planes {
         let offset = params.chroma_qp_offset[comp];
         for y in 0..8 {
             let (i, j) = chroma(y);
@@ -617,7 +617,7 @@ fn filter_frame_under_field(
         );
     }
     let cview = field_view.chroma();
-    for comp in 0..2 {
+    for comp in 0..params.chroma_planes {
         let offset = params.chroma_qp_offset[comp];
         let e = edge_params(chroma_qp(p.qp, offset), chroma_qp(q.qp, offset), params);
         for line in 0..8 {
