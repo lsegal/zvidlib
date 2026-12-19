@@ -9,26 +9,19 @@
 //! body in their place. Without a color description nothing is rewritten,
 //! so the stream is byte-for-byte what it was before.
 
+use zvidlib_color::colorconv::{chroma_row_pair_weighted, luma_row_weighted};
 use zvidlib_core::{ColorDescription, ColorRange, Orientation, VideoFrame};
-use zvidlib_hevc_syntax::SeqParameterSet;
-use zvidlib_hevc_syntax::encoder::bitwriter::BitWriter;
+use zvidlib_hevc_syntax::{VideoSignalType, sps_with_video_signal};
 
 /// §E.3.1 Table E.2: `video_format` 5, unspecified.
-const VIDEO_FORMAT_UNSPECIFIED: u32 = 5;
+const VIDEO_FORMAT_UNSPECIFIED: u8 = 5;
 
 /// The luma weights (`Kr`, `Kb`) of the H.273 `matrix_coefficients` the
 /// encoder can convert `Rgba8` input with, or `None` for a matrix it cannot.
 /// BT.601 (5 and 6) and unspecified (2) use the encoder's own BT.601
 /// conversion; BT.709 (1) and BT.2020 non-constant luminance (9) use
 /// [`rgba_to_yuv420_with`], so the samples are what the VUI says they are.
-pub(crate) fn matrix_weights(matrix_coefficients: u8) -> Option<Option<(f32, f32)>> {
-    match matrix_coefficients {
-        2 | 5 | 6 => Some(None),
-        1 => Some(Some((0.2126, 0.0722))),
-        9 => Some(Some((0.2627, 0.0593))),
-        _ => None,
-    }
-}
+pub(crate) use zvidlib_color::colorconv::matrix_weights;
 
 /// Converts an interleaved RGBA8 frame to planar studio-swing YUV 4:2:0
 /// with the luma weights `kr` and `kb`, each chroma sample from the average
@@ -37,7 +30,7 @@ pub(crate) fn matrix_weights(matrix_coefficients: u8) -> Option<Option<(f32, f32
 pub(crate) fn rgba_to_yuv420_with(
     frame: &VideoFrame,
     orientation: Orientation,
-    (kr, kb): (f32, f32),
+    weights: (f32, f32),
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let w = frame.dimensions.width as usize;
     let h = frame.dimensions.height as usize;
@@ -49,15 +42,9 @@ pub(crate) fn rgba_to_yuv420_with(
         };
         &p.data[y * p.stride..][..w * 4]
     };
-    let kg = 1.0 - kr - kb;
-    let luma = |r: f32, g: f32, b: f32| kr * r + kg * g + kb * b;
     let mut y = vec![0; w * h];
     for (py, out) in y.chunks_exact_mut(w).enumerate() {
-        for (x, sample) in out.iter_mut().enumerate() {
-            let px = &row(py)[x * 4..];
-            let value = luma(f32::from(px[0]), f32::from(px[1]), f32::from(px[2]));
-            *sample = (16.0 + value * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8;
-        }
+        luma_row_weighted(row(py), out, weights);
     }
     let chroma_w = w / 2;
     let mut cb = vec![0; chroma_w * (h / 2)];
@@ -67,26 +54,7 @@ pub(crate) fn rgba_to_yuv420_with(
         .zip(cr.chunks_exact_mut(chroma_w))
         .enumerate()
     {
-        let (top, bottom) = (row(cy * 2), row(cy * 2 + 1));
-        for (x, (u, v)) in u.iter_mut().zip(v.iter_mut()).enumerate() {
-            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
-            for source in [top, bottom] {
-                for px in source[x * 8..x * 8 + 8].chunks_exact(4) {
-                    r += f32::from(px[0]);
-                    g += f32::from(px[1]);
-                    b += f32::from(px[2]);
-                }
-            }
-            let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
-            let value = luma(r, g, b);
-            let scale = 224.0 / 255.0;
-            *u = (128.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
-                .round()
-                .clamp(16.0, 240.0) as u8;
-            *v = (128.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
-                .round()
-                .clamp(16.0, 240.0) as u8;
-        }
+        chroma_row_pair_weighted(row(cy * 2), row(cy * 2 + 1), u, v, weights);
     }
     (y, cb, cr)
 }
@@ -99,59 +67,29 @@ pub(crate) struct VideoSignal {
 }
 
 /// Returns `sps_rbsp` with a §E.2.1 `vui_parameters()` body signaling
-/// `signal`, or `None` when `sps_rbsp` is not an SPS this can rewrite: one
-/// that does not parse, already has a VUI or an extension, or does not end
-/// in the trailing bits its writer emits.
+/// `signal`, or `None` when `sps_rbsp` is not an SPS that parses. The
+/// encoder's own SPS has no VUI, so it gains one carrying only the video
+/// signal type.
 pub(crate) fn with_video_signal(sps_rbsp: &[u8], signal: VideoSignal) -> Option<Vec<u8>> {
-    let sps = SeqParameterSet::parse(sps_rbsp).ok()?;
-    if sps.vui_parameters_present_flag || sps.sps_extension_present_flag {
-        return None;
-    }
-    // §7.3.2.11 `rbsp_trailing_bits()`: the last 1 bit is the stop bit,
-    // and the two flags just checked are the two bits before it.
-    let last = sps_rbsp.iter().rposition(|&b| b != 0)?;
-    let stop = last * 8 + 7 - sps_rbsp[last].trailing_zeros() as usize;
-    let body_bits = stop.checked_sub(2)?;
-    let bit = |i: usize| (sps_rbsp[i / 8] >> (7 - i % 8)) & 1;
-    if bit(body_bits) != 0 || bit(body_bits + 1) != 0 {
-        return None;
-    }
-    let mut w = BitWriter::new();
-    for i in 0..body_bits {
-        w.put_bit(bit(i));
-    }
-    w.put_bit(1); // vui_parameters_present_flag
-    write_vui(&mut w, signal);
-    w.put_bit(0); // sps_extension_present_flag
-    w.rbsp_trailing_bits();
-    Some(w.finish())
-}
-
-/// §E.2.1 `vui_parameters()` carrying only the video signal type.
-fn write_vui(w: &mut BitWriter, signal: VideoSignal) {
-    w.put_bit(0); // aspect_ratio_info_present_flag
-    w.put_bit(0); // overscan_info_present_flag
-    w.put_bit(1); // video_signal_type_present_flag
-    w.put_bits(VIDEO_FORMAT_UNSPECIFIED, 3); // video_format
-    w.put_bit(u8::from(signal.range == ColorRange::Full)); // video_full_range_flag
-    w.put_bit(1); // color_description_present_flag
-    w.put_bits(u32::from(signal.color.color_primaries), 8);
-    w.put_bits(u32::from(signal.color.transfer_characteristics), 8);
-    w.put_bits(u32::from(signal.color.matrix_coefficients), 8);
-    w.put_bit(0); // chroma_loc_info_present_flag
-    w.put_bit(0); // neutral_chroma_indication_flag
-    w.put_bit(0); // field_seq_flag
-    w.put_bit(0); // frame_field_info_present_flag
-    w.put_bit(0); // default_display_window_flag
-    w.put_bit(0); // vui_timing_info_present_flag
-    w.put_bit(0); // bitstream_restriction_flag
+    sps_with_video_signal(
+        sps_rbsp,
+        VideoSignalType {
+            video_format: VIDEO_FORMAT_UNSPECIFIED,
+            video_full_range_flag: signal.range == ColorRange::Full,
+            color_description: Some(zvidlib_hevc_syntax::ColorDescription {
+                color_primaries: signal.color.color_primaries,
+                transfer_characteristics: signal.color.transfer_characteristics,
+                matrix_coeffs: signal.color.matrix_coefficients,
+            }),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::encoder::pcm::encode_idr_pcm_au;
-    use zvidlib_hevc_syntax::collect_nal_units;
+    use zvidlib_hevc_syntax::{SeqParameterSet, collect_nal_units};
 
     fn sps_rbsp() -> Vec<u8> {
         let (y, c) = (vec![16; 32 * 32], vec![128; 16 * 16]);
@@ -235,13 +173,20 @@ mod tests {
     }
 
     #[test]
-    fn an_sps_that_already_has_a_vui_is_not_rewritten() {
-        let signal = VideoSignal {
-            color: ColorDescription::HDR10,
+    fn rewriting_an_sps_that_already_has_a_vui_replaces_its_video_signal() {
+        let signal = |color| VideoSignal {
+            color,
             range: ColorRange::Limited,
         };
-        let once = with_video_signal(&sps_rbsp(), signal).unwrap();
-        assert_eq!(with_video_signal(&once, signal), None);
-        assert_eq!(with_video_signal(&[], signal), None);
+        let hdr10 = with_video_signal(&sps_rbsp(), signal(ColorDescription::HDR10)).unwrap();
+        assert_eq!(
+            with_video_signal(&hdr10, signal(ColorDescription::HDR10)).as_ref(),
+            Some(&hdr10)
+        );
+        assert_eq!(
+            with_video_signal(&hdr10, signal(ColorDescription::HLG)),
+            with_video_signal(&sps_rbsp(), signal(ColorDescription::HLG))
+        );
+        assert_eq!(with_video_signal(&[], signal(ColorDescription::HDR10)), None);
     }
 }

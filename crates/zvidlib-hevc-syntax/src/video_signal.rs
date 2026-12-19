@@ -86,3 +86,83 @@ fn write_video_signal(w: &mut BitWriter, signal: VideoSignalType) {
         None => w.put_bit(0),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vui::ColorDescription;
+
+    /// x265's SPS for a 16x16 stream: a VUI with a square sample aspect
+    /// ratio, a video signal type without a color description, and 25 fps
+    /// timing info (the `parses_tiny_fixture_sps` fixture).
+    const X265_SPS_RBSP: &[u8] = &[
+        0x01, 0x04, 0x08, 0x00, 0x00, 0x00, 0x9F, 0xA8, 0x00, 0x00, 0x00, 0x00, 0x1E, 0xA0, 0x88,
+        0x45, 0x96, 0xEA, 0xAF, 0x2B, 0xC0, 0x5A, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x32, 0x10,
+    ];
+
+    fn hdr10(full_range: bool) -> VideoSignalType {
+        VideoSignalType {
+            video_format: 5,
+            video_full_range_flag: full_range,
+            color_description: Some(ColorDescription {
+                color_primaries: 9,
+                transfer_characteristics: 16,
+                matrix_coeffs: 9,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_existing_vui_keeps_every_field_but_its_video_signal_type() {
+        let before = SeqParameterSet::parse(X265_SPS_RBSP).unwrap();
+        for signal in [hdr10(false), hdr10(true)] {
+            let rewritten = sps_with_video_signal(X265_SPS_RBSP, signal).unwrap();
+            let mut after = SeqParameterSet::parse(&rewritten).unwrap();
+            let vui = after.vui_parameters.as_mut().unwrap();
+            assert_eq!(vui.video_signal_type, Some(signal));
+            assert_eq!(vui.timing_info.as_ref().unwrap().time_scale, 25);
+            vui.video_signal_type = before.vui_parameters.as_ref().unwrap().video_signal_type;
+            assert_eq!(after, before);
+            // Rewriting again is a no-op, and a different signal replaces
+            // the one written before.
+            assert_eq!(
+                sps_with_video_signal(&rewritten, signal).as_ref(),
+                Some(&rewritten)
+            );
+            let hlg = VideoSignalType {
+                color_description: Some(ColorDescription {
+                    transfer_characteristics: 18,
+                    ..signal.color_description.unwrap()
+                }),
+                ..signal
+            };
+            assert_eq!(
+                sps_with_video_signal(&rewritten, hlg),
+                sps_with_video_signal(X265_SPS_RBSP, hlg)
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_signal_without_a_color_description_round_trips() {
+        let signal = VideoSignalType {
+            video_format: 2,
+            video_full_range_flag: true,
+            color_description: None,
+        };
+        let colored = sps_with_video_signal(X265_SPS_RBSP, hdr10(false)).unwrap();
+        let plain = sps_with_video_signal(&colored, signal).unwrap();
+        let sps = SeqParameterSet::parse(&plain).unwrap();
+        assert_eq!(sps.vui_parameters.unwrap().video_signal_type, Some(signal));
+    }
+
+    #[test]
+    fn what_does_not_parse_is_not_rewritten() {
+        assert_eq!(sps_with_video_signal(&[], hdr10(false)), None);
+        assert_eq!(
+            sps_with_video_signal(&X265_SPS_RBSP[..8], hdr10(false)),
+            None
+        );
+    }
+}
