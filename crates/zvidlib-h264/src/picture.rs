@@ -70,21 +70,31 @@ macro_rules! with_planes {
 }
 pub(crate) use with_planes;
 
-/// A decoded 4:2:0 frame, uncropped: `planes[0]` is `width` x `height` luma,
-/// `planes[1]` and `planes[2]` half that in each direction. A 4:0:0 picture
-/// leaves its chroma planes at their initial neutral 128.
+/// A decoded 4:2:0 or 4:2:2 frame, uncropped: `planes[0]` is `width` x
+/// `height` luma, `planes[1]` and `planes[2]` half its width and, for 4:2:0,
+/// half its height. A 4:0:0 picture is stored as 4:2:0 and leaves its chroma
+/// planes at their initial neutral value.
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub(crate) width: usize,
     pub(crate) height: usize,
     /// `BitDepthY` and `BitDepthC`.
     pub(crate) depth: [u32; 2],
+    /// log2 of `SubHeightC`: 1 for 4:2:0, 0 for 4:2:2.
+    pub(crate) chroma_shift_y: usize,
     pub(crate) planes: Planes,
 }
 
 impl Frame {
-    pub(crate) fn new(width: usize, height: usize, depth: [u32; 2]) -> Self {
-        let chroma = (width / 2) * (height / 2);
+    /// A frame of `chroma_format_idc` 1 (4:2:0) or 2 (4:2:2).
+    pub(crate) fn new(
+        width: usize,
+        height: usize,
+        depth: [u32; 2],
+        chroma_format_idc: u32,
+    ) -> Self {
+        let chroma_shift_y = usize::from(chroma_format_idc != 2);
+        let chroma = (width / 2) * (height >> chroma_shift_y);
         let gray = 1 << (depth[1] - 1);
         let planes = if depth == [8; 2] {
             Planes::Narrow([
@@ -103,6 +113,7 @@ impl Frame {
             width,
             height,
             depth,
+            chroma_shift_y,
             planes,
         }
     }
@@ -117,6 +128,15 @@ impl Frame {
             self.width
         } else {
             self.width / 2
+        }
+    }
+
+    /// The height of `plane` in samples.
+    pub(crate) fn plane_height(&self, plane: usize) -> usize {
+        if plane == 0 {
+            self.height
+        } else {
+            self.height >> self.chroma_shift_y
         }
     }
 }
@@ -188,8 +208,10 @@ pub(crate) struct MbInfo {
     pub(crate) chroma_pred_mode: u8,
     /// Intra 4x4/8x8 prediction modes per 4x4 block, in raster order.
     pub(crate) intra_modes: [u8; 16],
-    /// `TotalCoeff` per 4x4 block: 16 luma (raster), then Cb and Cr 2x2.
-    pub(crate) total_coeff: [u8; 24],
+    /// `TotalCoeff` per 4x4 block: 16 luma (raster), then Cb and Cr, each
+    /// eight chroma blocks in raster order of their 2-wide grid (the first
+    /// four for 4:2:0).
+    pub(crate) total_coeff: [u8; 32],
     /// `coded_block_flag` of the DC blocks: bit 0 luma, bits 1-2 Cb, Cr.
     pub(crate) cbf_dc: u8,
     /// Luma 4x4 blocks (raster bits) whose transform block has coefficients,
@@ -212,7 +234,7 @@ impl Default for MbInfo {
             qp: 0,
             chroma_pred_mode: 0,
             intra_modes: [2; 16],
-            total_coeff: [0; 24],
+            total_coeff: [0; 32],
             cbf_dc: 0,
             nonzero: 0,
             mvd: [[[0; 2]; 16]; 2],

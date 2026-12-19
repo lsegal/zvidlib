@@ -175,10 +175,12 @@ impl<'a> CabacDecoder<'a> {
     /// Reads the `pcm_sample`s of an I_PCM macroblock that follow a
     /// terminating bin, then restarts the engine after them (clause
     /// 9.3.1.2).
+    /// `out` holds 256 luma samples, then none (4:0:0), 128 (4:2:0) or 256
+    /// (4:2:2) chroma samples.
     pub(crate) fn read_pcm(&mut self, out: &mut [u16], depth: [u32; 2]) -> Res<()> {
         let byte = self.bit_pos().div_ceil(8);
-        // 256 luma samples, and 128 chroma ones unless the stream is 4:0:0,
-        // always fill whole bytes.
+        // 256 luma samples and every chroma format's chroma samples always
+        // fill whole bytes.
         let chroma = out.len().saturating_sub(256);
         let end = byte + (256 * depth[0] as usize + chroma * depth[1] as usize) / 8;
         if end > self.data.len() {
@@ -445,7 +447,9 @@ impl<'a> CabacDecoder<'a> {
         while i < last_index {
             let (sig_inc, last_inc) = match cat {
                 3 => {
-                    let inc = i.min(2);
+                    // Min(numDecodAbsLevel / NumC8x8, 2), with NumC8x8 1 for
+                    // 4:2:0 (4 levels) and 2 for 4:2:2 (8 levels).
+                    let inc = (i / (max_coeff / 4)).min(2);
                     (inc, inc)
                 }
                 5 => (usize::from(sig_8x8[i]), usize::from(LAST_8X8[i])),

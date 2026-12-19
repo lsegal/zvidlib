@@ -6,8 +6,9 @@ use crate::bitreader::BitReader;
 use crate::error::{Res, malformed};
 use crate::tables::{
     CHROMA_DC_COEFF_TOKEN_BITS, CHROMA_DC_COEFF_TOKEN_LEN, CHROMA_DC_TOTAL_ZEROS_BITS,
-    CHROMA_DC_TOTAL_ZEROS_LEN, COEFF_TOKEN_BITS, COEFF_TOKEN_LEN, RUN_BITS, RUN_LEN,
-    TOTAL_ZEROS_BITS, TOTAL_ZEROS_LEN,
+    CHROMA_DC_TOTAL_ZEROS_LEN, CHROMA_DC422_COEFF_TOKEN_BITS, CHROMA_DC422_COEFF_TOKEN_LEN,
+    CHROMA_DC422_TOTAL_ZEROS_BITS, CHROMA_DC422_TOTAL_ZEROS_LEN, COEFF_TOKEN_BITS, COEFF_TOKEN_LEN,
+    RUN_BITS, RUN_LEN, TOTAL_ZEROS_BITS, TOTAL_ZEROS_LEN,
 };
 
 /// A prefix-code lookup table: indexed by the next `bits` bits, each entry is
@@ -48,8 +49,10 @@ impl Vlc {
 struct Tables {
     coeff_token: [Vlc; 4],
     chroma_dc_coeff_token: Vlc,
+    chroma_dc422_coeff_token: Vlc,
     total_zeros: Vec<Vlc>,
     chroma_dc_total_zeros: Vec<Vlc>,
+    chroma_dc422_total_zeros: Vec<Vlc>,
     run_before: Vec<Vlc>,
 }
 
@@ -58,6 +61,10 @@ fn tables() -> &'static Tables {
     TABLES.get_or_init(|| Tables {
         coeff_token: std::array::from_fn(|i| Vlc::new(&COEFF_TOKEN_LEN[i], &COEFF_TOKEN_BITS[i])),
         chroma_dc_coeff_token: Vlc::new(&CHROMA_DC_COEFF_TOKEN_LEN, &CHROMA_DC_COEFF_TOKEN_BITS),
+        chroma_dc422_coeff_token: Vlc::new(
+            &CHROMA_DC422_COEFF_TOKEN_LEN,
+            &CHROMA_DC422_COEFF_TOKEN_BITS,
+        ),
         total_zeros: (0..15)
             .map(|i| Vlc::new(&TOTAL_ZEROS_LEN[i], &TOTAL_ZEROS_BITS[i]))
             .collect(),
@@ -66,6 +73,14 @@ fn tables() -> &'static Tables {
                 Vlc::new(
                     &CHROMA_DC_TOTAL_ZEROS_LEN[i],
                     &CHROMA_DC_TOTAL_ZEROS_BITS[i],
+                )
+            })
+            .collect(),
+        chroma_dc422_total_zeros: (0..7)
+            .map(|i| {
+                Vlc::new(
+                    &CHROMA_DC422_TOTAL_ZEROS_LEN[i],
+                    &CHROMA_DC422_TOTAL_ZEROS_BITS[i],
                 )
             })
             .collect(),
@@ -78,7 +93,7 @@ fn tables() -> &'static Tables {
 /// Decodes one `residual_block_cavlc()` into `coeffs`, indexed by scan
 /// position from `start` (so the first coded coefficient lands at
 /// `coeffs[start]`). `n_c` is the coeff_token table selector, -1 for 4:2:0
-/// chroma DC. Returns `TotalCoeff`.
+/// chroma DC and -2 for 4:2:2 chroma DC. Returns `TotalCoeff`.
 pub(crate) fn residual_block(
     reader: &mut BitReader<'_>,
     n_c: i32,
@@ -88,7 +103,11 @@ pub(crate) fn residual_block(
     coeffs: &mut [i32],
 ) -> Res<u32> {
     let tables = tables();
-    let token = if n_c < 0 {
+    let token = if n_c == -2 {
+        tables
+            .chroma_dc422_coeff_token
+            .read(reader, "coeff_token")?
+    } else if n_c < 0 {
         tables.chroma_dc_coeff_token.read(reader, "coeff_token")?
     } else {
         let table = match n_c {
@@ -162,7 +181,9 @@ pub(crate) fn residual_block(
         }
     }
     let mut zeros_left = if total_coeff < coded {
-        let table = if max_coeff == 4 {
+        let table = if n_c == -2 {
+            &tables.chroma_dc422_total_zeros[total_coeff - 1]
+        } else if max_coeff == 4 {
             &tables.chroma_dc_total_zeros[total_coeff - 1]
         } else {
             &tables.total_zeros[total_coeff - 1]
