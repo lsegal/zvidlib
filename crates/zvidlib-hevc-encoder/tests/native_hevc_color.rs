@@ -346,3 +346,47 @@ fn a_matrix_the_encoder_cannot_convert_with_is_an_invalid_configuration() {
     ));
     assert!(factory.create(&configuration, &limits).is_err());
 }
+
+/// A hardware encoder `Require` selects signals the color description too,
+/// where the host has one; elsewhere this skips.
+#[test]
+fn hardware_output_signals_the_color_description() {
+    let limits = Limits::default();
+    let (width, height) = (256, 144);
+    for (name, color) in [
+        ("hdr10", ColorDescription::HDR10),
+        ("hlg", ColorDescription::HLG),
+    ] {
+        let mut rate = 2_000_000_u32.to_be_bytes().to_vec();
+        rate.extend_from_slice(&30_u32.to_be_bytes());
+        let configuration = VideoEncoderConfig {
+            codec: Codec::Hevc,
+            profile: CodecProfile::HevcMain,
+            coded_dimensions: VideoDimensions::new(width, height, &limits).unwrap(),
+            input_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Require,
+            timescale: 30,
+            frame_duration: 1,
+            configuration: rate,
+            color_description: Some(color),
+        };
+        let factory = native_hevc_video_encoder_factory();
+        if factory.capability(&configuration) == CodecSupport::HardwareUnavailable {
+            eprintln!("skipping: hardware HEVC encoding unavailable");
+            return;
+        }
+        let encoder = factory.create(&configuration, &limits).unwrap();
+        assert_eq!(
+            sps_color(&encoder.config().decoder_config),
+            Some((
+                color.color_primaries,
+                color.transfer_characteristics,
+                color.matrix_coefficients,
+                false
+            )),
+            "{name} from {}",
+            encoder.backend_name()
+        );
+    }
+}

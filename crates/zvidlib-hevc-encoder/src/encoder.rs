@@ -350,6 +350,14 @@ mod platform {
         if c.coded_dimensions.width % 2 != 0 || c.coded_dimensions.height % 2 != 0 {
             return Err("VideoToolbox HEVC encoding requires even dimensions");
         }
+        if let Some(color) = c.color_description
+            && !videotoolbox_encoder::supports_color_description(color)
+        {
+            return Err(
+                "VideoToolbox HEVC encoding signals only BT.709 or BT.2020 primaries, the \
+                 BT.709, PQ or HLG transfer, and the BT.601, BT.709 or BT.2020 matrix",
+            );
+        }
         let keyframe_interval = match keyframe_interval {
             // One second, rounded up to a whole frame.
             0 => c.timescale.div_ceil(c.frame_duration).max(1),

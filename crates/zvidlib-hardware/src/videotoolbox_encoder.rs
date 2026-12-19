@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex};
 
 use super::annexb::{NalCodec, ParameterSets, reframe_length_prefixed};
 use crate::{
-    Codec, CodecImplementation, CodecProfile, ColorRange, EncodedSample, EncoderConfig,
-    EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation, PixelFormat,
-    Result, SampleDependency, VideoDimensions, VideoEncoder, VideoEncoderConfig,
+    Codec, CodecImplementation, CodecProfile, ColorDescription, ColorRange, EncodedSample,
+    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation,
+    PixelFormat, Result, SampleDependency, VideoDimensions, VideoEncoder, VideoEncoderConfig,
     VideoEncoderFormat, VideoFrame,
 };
 
@@ -134,6 +134,13 @@ unsafe extern "C" {
     static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_2100_HLG: CFStringRef;
     fn CVPixelBufferPoolCreatePixelBuffer(
         allocator: *const c_void,
         pool: CVPixelBufferPoolRef,
@@ -195,6 +202,8 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+    static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+    static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
     static kVTCompressionPropertyKey_PixelTransferProperties: CFStringRef;
     static kVTPixelTransferPropertyKey_DestinationYCbCrMatrix: CFStringRef;
     static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
@@ -248,6 +257,40 @@ unsafe extern "C" {
         until: CMTime,
     ) -> OSStatus;
     fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+}
+
+/// The CoreVideo color primaries, transfer function and YCbCr matrix a color description names,
+/// or `None` when one of its code points has no CoreVideo constant this encoder sets.
+fn color_properties(color: ColorDescription) -> Option<[CFStringRef; 3]> {
+    // SAFETY: the constants are immutable framework statics.
+    unsafe {
+        let primaries = match color.color_primaries {
+            1 => kCVImageBufferColorPrimaries_ITU_R_709_2,
+            9 => kCVImageBufferColorPrimaries_ITU_R_2020,
+            _ => return None,
+        };
+        let transfer = match color.transfer_characteristics {
+            1 => kCVImageBufferTransferFunction_ITU_R_709_2,
+            16 => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            18 => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            _ => return None,
+        };
+        let matrix = match color.matrix_coefficients {
+            1 => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            6 => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+            9 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
+            _ => return None,
+        };
+        Some([primaries, transfer, matrix])
+    }
+}
+
+/// Whether VideoToolbox can signal `color`: BT.709 or BT.2020 primaries, the BT.709, PQ or HLG
+/// transfer, and the BT.601, BT.709 or BT.2020 non-constant-luminance matrix, which the encoder
+/// also converts its RGB input with.
+#[doc(hidden)]
+pub fn supports_color_description(color: ColorDescription) -> bool {
+    color_properties(color).is_some()
 }
 
 /// What the HEVC, H.264 or VP9 factory resolved from a configuration for the hardware path.
@@ -478,13 +521,26 @@ impl VideoToolboxEncoder {
             let interval = number_i32(keyframe_interval);
             let rate = number_f64(frame_rate);
             let quality = settings.quality.map(number_f64);
+            // An HEVC configuration's color description is signaled in the stream's VUI, and
+            // its matrix is the one the input is converted with.
+            let color = match (
+                self.configuration.codec,
+                self.configuration.color_description,
+            ) {
+                (Codec::Hevc, Some(color)) => Some(color_properties(color).ok_or_else(|| {
+                    unsupported(format!(
+                        "VideoToolbox cannot signal the {label} color description {color:?}"
+                    ))
+                })?),
+                _ => None,
+            };
+            let matrix = color.map_or(kCVImageBufferYCbCrMatrix_ITU_R_601_4, |[_, _, m]| m);
             // The BGRA-to-YCbCr conversion VideoToolbox runs on the way in takes its matrix from
             // here, not from `YCbCrMatrix`, and defaults to BT.709. The crate's decoders convert
-            // back with BT.601, so anything else shifts color on a round trip.
-            let transfer = dictionary(&[(
-                kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
-                kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-            )]);
+            // back with BT.601, so without a color description anything else shifts color on a
+            // round trip.
+            let transfer =
+                dictionary(&[(kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, matrix)]);
             let mut required = vec![
                 (
                     kVTCompressionPropertyKey_AllowFrameReordering,
@@ -509,13 +565,32 @@ impl VideoToolboxEncoder {
             ];
             // Hints the encoder may decline. The matrix signaled in the stream matches the one
             // the conversion above used.
-            let mut hints = vec![
-                (kVTCompressionPropertyKey_ExpectedFrameRate, rate.0),
-                (
+            let mut hints = vec![(kVTCompressionPropertyKey_ExpectedFrameRate, rate.0)];
+            match color {
+                // A requested color description is required, so the stream never silently
+                // signals something else.
+                Some([primaries, transfer_function, matrix]) => required.extend([
+                    (
+                        kVTCompressionPropertyKey_ColorPrimaries,
+                        primaries,
+                        "color primaries",
+                    ),
+                    (
+                        kVTCompressionPropertyKey_TransferFunction,
+                        transfer_function,
+                        "transfer function",
+                    ),
+                    (
+                        kVTCompressionPropertyKey_YCbCrMatrix,
+                        matrix,
+                        "YCbCr matrix",
+                    ),
+                ]),
+                None => hints.push((
                     kVTCompressionPropertyKey_YCbCrMatrix,
                     kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                ),
-            ];
+                )),
+            }
             let profile = match (self.configuration.codec, self.configuration.profile) {
                 (Codec::Hevc, _) => Some(kVTProfileLevel_HEVC_Main_AutoLevel),
                 (Codec::H264, CodecProfile::H264Baseline) => {
