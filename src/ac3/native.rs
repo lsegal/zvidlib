@@ -381,3 +381,18 @@ mod tests {
         decoder.reset().unwrap();
     }
 }
+
+#[cfg(test)]
+mod accessor_tests {
+    use super::*;
+
+    /// A decoder reports the stream's own sample rate and channel count,
+    /// whichever backend took the stream.
+    #[test]
+    fn decoder_reports_the_stream_rate_and_channels() {
+        let decoder = NativeAc3Decoder::create(false, 44_100, 2, Limits::default()).unwrap();
+        assert_eq!((decoder.sample_rate(), decoder.channels()), (44_100, 2));
+        let decoder = NativeAc3Decoder::create(true, 32_000, 6, Limits::default()).unwrap();
+        assert_eq!((decoder.sample_rate(), decoder.channels()), (32_000, 6));
+    }
+}
