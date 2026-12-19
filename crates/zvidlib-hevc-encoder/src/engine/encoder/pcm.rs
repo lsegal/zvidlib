@@ -28,6 +28,7 @@ use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
 use crate::engine::encoder::nal::{annexb, nal_unit};
+use crate::engine::encoder::sample::Sample;
 
 /// The fixed CTB / coding-block / PCM-block log2 size of this encoder.
 const CTB_LOG2: u32 = 4;
@@ -182,20 +183,30 @@ fn level_idc_for_tiles(cols: u32, rows: u32) -> u8 {
 
 /// §7.3.3 `profile_tier_level( 1, 0 )` — Main profile, Main tier.
 pub(crate) fn write_ptl(w: &mut BitWriter, level_idc: u8) {
+    write_ptl_at(w, level_idc, 8);
+}
+
+/// [`write_ptl`] for a stream of `bit_depth` samples: Main at 8 bits and,
+/// at 10, Main 10 (§A.3.3).
+pub(crate) fn write_ptl_at(w: &mut BitWriter, level_idc: u8, bit_depth: u8) {
+    let main10 = bit_depth > 8;
     w.put_bits(0, 2); // general_profile_space
     w.put_bit(0); // general_tier_flag
-    w.put_bits(1, 5); // general_profile_idc = 1 (Main)
-    // general_profile_compatibility_flag[0..32]: Main (1) is also
-    // decodable by Main 10 (2) decoders.
+    // general_profile_idc = 1 (Main) or 2 (Main 10)
+    w.put_bits(if main10 { 2 } else { 1 }, 5);
+    // general_profile_compatibility_flag[0..32]: a Main stream is also
+    // decodable by Main 10 (2) decoders; a Main 10 stream is only Main 10.
     let mut compat: u32 = 0;
-    compat |= 1 << (31 - 1); // flag[1] — Main
+    if !main10 {
+        compat |= 1 << (31 - 1); // flag[1] — Main
+    }
     compat |= 1 << (31 - 2); // flag[2] — Main 10
     w.put_bits(compat, 32);
     w.put_bit(1); // general_progressive_source_flag
     w.put_bit(0); // general_interlaced_source_flag
     w.put_bit(1); // general_non_packed_constraint_flag
     w.put_bit(1); // general_frame_only_constraint_flag
-    // Main profile: general_reserved_zero_43bits.
+    // Main and Main 10 profiles: general_reserved_zero_43bits.
     w.put_bits(0, 32);
     w.put_bits(0, 11);
     // Profile 1: general_inbld_flag = 0.
@@ -217,6 +228,22 @@ pub(crate) fn write_vps_cfg(
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
 ) -> Vec<u8> {
+    write_vps_cfg_at(
+        level_idc,
+        max_dec_pic_buffering_minus1,
+        max_num_reorder_pics,
+        8,
+    )
+}
+
+/// [`write_vps_cfg`] for a stream of `bit_depth` samples, whose
+/// `profile_tier_level( )` [`write_ptl_at`] writes.
+pub(crate) fn write_vps_cfg_at(
+    level_idc: u8,
+    max_dec_pic_buffering_minus1: u32,
+    max_num_reorder_pics: u32,
+    bit_depth: u8,
+) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // vps_video_parameter_set_id
     w.put_bit(1); // vps_base_layer_internal_flag
@@ -225,7 +252,7 @@ pub(crate) fn write_vps_cfg(
     w.put_bits(0, 3); // vps_max_sub_layers_minus1
     w.put_bit(1); // vps_temporal_id_nesting_flag
     w.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
-    write_ptl(&mut w, level_idc);
+    write_ptl_at(&mut w, level_idc, bit_depth);
     w.put_bit(1); // vps_sub_layer_ordering_info_present_flag
     w.ue(max_dec_pic_buffering_minus1); // vps_max_dec_pic_buffering_minus1[0]
     w.ue(max_num_reorder_pics); // vps_max_num_reorder_pics[0]
@@ -276,18 +303,47 @@ pub(crate) fn write_sps_with_dpb(
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
 ) -> Vec<u8> {
+    write_sps_with_dpb_at(
+        width,
+        height,
+        level_idc,
+        sao_enabled,
+        pcm_loop_filter_disabled,
+        max_transform_hierarchy_depth_inter,
+        max_dec_pic_buffering_minus1,
+        max_num_reorder_pics,
+        8,
+    )
+}
+
+/// [`write_sps_with_dpb`] for `bit_depth` samples: `BitDepthY`, `BitDepthC`
+/// and the PCM sample depths are all `bit_depth`, and the profile is Main 10
+/// above 8 bits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_sps_with_dpb_at(
+    width: usize,
+    height: usize,
+    level_idc: u8,
+    sao_enabled: bool,
+    pcm_loop_filter_disabled: bool,
+    max_transform_hierarchy_depth_inter: u32,
+    max_dec_pic_buffering_minus1: u32,
+    max_num_reorder_pics: u32,
+    bit_depth: u8,
+) -> Vec<u8> {
+    let depth_minus8 = u32::from(bit_depth) - 8;
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // sps_video_parameter_set_id
     w.put_bits(0, 3); // sps_max_sub_layers_minus1
     w.put_bit(1); // sps_temporal_id_nesting_flag
-    write_ptl(&mut w, level_idc);
+    write_ptl_at(&mut w, level_idc, bit_depth);
     w.ue(0); // sps_seq_parameter_set_id
     w.ue(1); // chroma_format_idc = 4:2:0
     w.ue(width as u32); // pic_width_in_luma_samples
     w.ue(height as u32); // pic_height_in_luma_samples
     w.put_bit(0); // conformance_window_flag
-    w.ue(0); // bit_depth_luma_minus8
-    w.ue(0); // bit_depth_chroma_minus8
+    w.ue(depth_minus8); // bit_depth_luma_minus8
+    w.ue(depth_minus8); // bit_depth_chroma_minus8
     w.ue(4); // log2_max_pic_order_cnt_lsb_minus4
     w.put_bit(1); // sps_sub_layer_ordering_info_present_flag
     w.ue(max_dec_pic_buffering_minus1); // sps_max_dec_pic_buffering_minus1[0]
@@ -306,8 +362,9 @@ pub(crate) fn write_sps_with_dpb(
     w.put_bit(0); // amp_enabled_flag
     w.put_bit(u8::from(sao_enabled)); // sample_adaptive_offset_enabled_flag
     w.put_bit(1); // pcm_enabled_flag
-    w.put_bits(7, 4); // pcm_sample_bit_depth_luma_minus1 (8-bit)
-    w.put_bits(7, 4); // pcm_sample_bit_depth_chroma_minus1
+    // PCM samples carry the full depth, so a PCM block is lossless.
+    w.put_bits(u32::from(bit_depth) - 1, 4); // pcm_sample_bit_depth_luma_minus1
+    w.put_bits(u32::from(bit_depth) - 1, 4); // pcm_sample_bit_depth_chroma_minus1
     w.ue(CTB_LOG2 - 3); // log2_min_pcm_luma_coding_block_size_minus3 (16)
     w.ue(0); // log2_diff_max_min_pcm_luma_coding_block_size
     w.put_bit(u8::from(pcm_loop_filter_disabled)); // pcm_loop_filter_disabled_flag
@@ -427,10 +484,10 @@ pub(crate) fn write_pps_full(
 /// `end_of_slice_segment_flag == 1`, §9.3.2.5 synchronization at the
 /// next dependent segment's start) — each segment gets a fresh
 /// §9.3.5.2 arithmetic engine over the shared context state.
-fn write_idr_slice_segments(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn write_idr_slice_segments<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     opts: &PcmAuOptions,
@@ -575,13 +632,13 @@ fn write_idr_slice_segments(
 /// `pcm_alignment_zero_bit` run, the raw §7.3.8.7 samples (luma then
 /// Cb, Cr), and the §9.3.5.2 engine re-initialization.
 #[allow(clippy::too_many_arguments)]
-fn write_pcm_ctu(
+fn write_pcm_ctu<S: Sample>(
     w: &mut BitWriter,
     cabac: &mut CabacEncoder,
     ctxs: &mut SliceContexts,
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     x0: usize,
     y0: usize,
@@ -590,18 +647,18 @@ fn write_pcm_ctu(
     cabac.encode_decision(w, &mut ctxs.part_mode[0], 1);
     cabac.encode_terminate(w, 1);
     w.align_zero();
-    // `pcm_alignment_zero_bit` above leaves the writer byte-aligned and the
-    // samples are 8-bit, so each CTB row is a contiguous byte run the writer
-    // can copy in bulk instead of pushing through the bit accumulator.
+    // `pcm_alignment_zero_bit` above leaves the writer byte-aligned, so at
+    // 8 bits each CTB row is a contiguous byte run the writer can copy in
+    // bulk instead of pushing through the bit accumulator.
     for j in 0..CTB {
         let row = (y0 + j) * width + x0;
-        w.put_bytes(&y[row..row + CTB]);
+        S::put_pcm_row(w, &y[row..row + CTB]);
     }
     let (cx, cy) = (x0 / 2, y0 / 2);
     for plane in [cb, cr] {
         for j in 0..CTB / 2 {
             let row = (cy + j) * cw + cx;
-            w.put_bytes(&plane[row..row + CTB / 2]);
+            S::put_pcm_row(w, &plane[row..row + CTB / 2]);
         }
     }
     cabac.reinit();
@@ -636,10 +693,10 @@ fn escaped_len(bytes: &[u8], mut zero_run: u32) -> (usize, u32) {
 /// after every tile but the last, and the §7.4.7.1
 /// `entry_point_offset_minus1[]` block (offsets in CODED bytes,
 /// emulation-prevention included) in the slice header.
-fn write_tiled_idr_slice(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn write_tiled_idr_slice<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     opts: &PcmAuOptions,
@@ -748,10 +805,10 @@ fn write_tiled_idr_slice(
 /// # Errors
 /// [`PcmEncodeError`] when the dimensions are not nonzero multiples of
 /// 16 or a plane buffer has the wrong length.
-pub fn encode_idr_pcm_au(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_pcm_au<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>, PcmEncodeError> {
@@ -768,10 +825,10 @@ pub fn encode_idr_pcm_au(
 /// [`PcmEncodeError`] as for [`encode_idr_pcm_au`], or
 /// [`PcmEncodeError::BadDimensions`] when `segments` is 0 or exceeds
 /// the picture's CTB count.
-pub fn encode_idr_pcm_au_segmented(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_pcm_au_segmented<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     segments: usize,
@@ -794,10 +851,10 @@ pub fn encode_idr_pcm_au_segmented(
 ///
 /// # Errors
 /// [`PcmEncodeError`] as for [`encode_idr_pcm_au_segmented`].
-pub fn encode_idr_pcm_au_opts(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_pcm_au_opts<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     opts: PcmAuOptions,
@@ -805,10 +862,10 @@ pub fn encode_idr_pcm_au_opts(
     encode_au(y, cb, cr, width, height, opts)
 }
 
-fn encode_au(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn encode_au<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     opts: PcmAuOptions,
@@ -848,7 +905,7 @@ fn encode_au(
             return Err(PcmEncodeError::BadDimensions { width, height });
         }
     }
-    let check = |plane: &'static str, buf: &[u8], expected: usize| {
+    let check = |plane: &'static str, buf: &[S], expected: usize| {
         if buf.len() != expected {
             Err(PcmEncodeError::PlaneSize {
                 plane,
@@ -870,18 +927,21 @@ fn encode_au(
     let dependent_mode = opts.independent_slices.is_empty() && segments > 1;
     let sao = opts.sao_luma_band || opts.sao_luma_eo_vertical;
     let mut units = vec![
-        nal_unit(32, 0, 0, &write_vps(level_idc)), // VPS_NUT
+        nal_unit(32, 0, 0, &write_vps_cfg_at(level_idc, 1, 0, S::BIT_DEPTH)), // VPS_NUT
         nal_unit(
             33,
             0,
             0,
-            &write_sps(
+            &write_sps_with_dpb_at(
                 width,
                 height,
                 level_idc,
                 sao,
                 opts.pcm_loop_filter_disabled,
                 0,
+                1,
+                0,
+                S::BIT_DEPTH,
             ),
         ), // SPS_NUT
         nal_unit(

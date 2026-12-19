@@ -181,16 +181,18 @@ use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
 use crate::engine::encoder::nal::{annexb, nal_unit};
 use crate::engine::encoder::pcm::{
-    PcmEncodeError, level_idc_for, write_pps, write_sps_with_dpb, write_vps_cfg,
+    PcmEncodeError, level_idc_for, write_pps, write_sps_with_dpb_at, write_vps_cfg_at,
 };
 use crate::engine::encoder::rdo::{
-    DistortionBackend, intra_mode_bit_cost, lambda_q8, lambda_satd_q8, residual_rate_bits,
+    DistortionBackend, intra_mode_bit_cost, lambda_q8, lambda_q8_at, lambda_satd_q8_at,
+    residual_rate_bits,
     shortlist_intra_luma_modes,
 };
 use crate::engine::encoder::recon::{
-    ReconstructedPicture, SAO_LAMBDA_BAND, SAO_OFFSET_MAX, SourcePlanes, deblock_reconstruction,
-    deblock_reconstruction_with_motion, grid_bins, sao_reconstruction,
+    ReconstructedPicture, SAO_LAMBDA_BAND, SourcePlanes, deblock_reconstruction,
+    deblock_reconstruction_with_motion, grid_bins, sao_offset_max, sao_reconstruction,
 };
+use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::residual::{
     EngineResidualBinSink, ResidualWriteParams, has_coded_levels, write_residual_coding,
 };
@@ -300,8 +302,8 @@ impl LoopFilter {
 
 /// One color component's geometry inside the picture being coded.
 #[derive(Clone, Copy)]
-struct Plane<'a> {
-    source: &'a [u8],
+struct Plane<'a, S = u8> {
+    source: &'a [S],
     width: usize,
     height: usize,
 }
@@ -318,14 +320,14 @@ struct Plane<'a> {
 /// [`PcmEncodeError::BadDimensions`] when the dimensions are not nonzero
 /// multiples of 16 or `qp` is out of range, and [`PcmEncodeError::PlaneSize`]
 /// when a plane buffer has the wrong length.
-pub fn encode_idr_residual_au(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_residual_au<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::Rdo)
 }
 
@@ -343,14 +345,14 @@ pub fn encode_idr_residual_au(
 ///
 /// # Errors
 /// As [`encode_idr_residual_au`].
-pub fn encode_idr_residual_au_rate_constrained(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_residual_au_rate_constrained<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::RateDistortion)
 }
 
@@ -372,16 +374,16 @@ pub fn encode_idr_residual_au_rate_constrained(
 /// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when
 /// `reference` is not the same size as the frame or `poc` is not positive.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_p_residual_au(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_p_residual_au<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
-    reference: &ReconstructedPicture,
+    reference: &ReconstructedPicture<S>,
     poc: i32,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     let prediction = Prediction::previous(reference, poc);
     encode_inter_residual_au(y, cb, cr, width, height, qp, false, poc, prediction)
 }
@@ -393,16 +395,16 @@ pub fn encode_p_residual_au(
 /// # Errors
 /// As [`encode_p_residual_au`].
 #[allow(clippy::too_many_arguments)]
-pub fn encode_p_residual_au_rate_constrained(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_p_residual_au_rate_constrained<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
-    reference: &ReconstructedPicture,
+    reference: &ReconstructedPicture<S>,
     poc: i32,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     let prediction = Prediction::previous(reference, poc);
     encode_inter_residual_au(y, cb, cr, width, height, qp, true, poc, prediction)
 }
@@ -410,33 +412,33 @@ pub fn encode_p_residual_au_rate_constrained(
 /// A picture an inter picture predicts from: its reconstruction as a decoder
 /// holds it, in-loop filters applied, and its `PicOrderCntVal`.
 #[derive(Clone, Copy, Debug)]
-pub struct ReferencePicture<'a> {
+pub struct ReferencePicture<'a, S = u8> {
     /// What [`encode_idr_residual_au`], [`encode_inter_residual_au`] or one of
     /// their siblings returned for the picture.
-    pub picture: &'a ReconstructedPicture,
+    pub picture: &'a ReconstructedPicture<S>,
     /// `PicOrderCntVal` of the picture, counted from its IDR picture at 0.
     pub poc: i32,
 }
 
 /// What an inter picture is predicted from.
 #[derive(Clone, Copy, Debug)]
-pub enum Prediction<'a> {
+pub enum Prediction<'a, S = u8> {
     /// A P picture: list 0 holds one picture before it in output order.
-    P(ReferencePicture<'a>),
+    P(ReferencePicture<'a, S>),
     /// A B picture: list 0 holds `past`, before it in output order, and
     /// list 1 holds `future`, after it. The picture is coded as a sub-layer
     /// non-reference `TRAIL_N` picture: nothing may predict from it.
     B {
         /// `RefPicList0[ 0 ]`.
-        past: ReferencePicture<'a>,
+        past: ReferencePicture<'a, S>,
         /// `RefPicList1[ 0 ]`.
-        future: ReferencePicture<'a>,
+        future: ReferencePicture<'a, S>,
     },
 }
 
-impl<'a> Prediction<'a> {
+impl<'a, S: Sample> Prediction<'a, S> {
     /// The P picture at `poc` predicted from the picture right before it.
-    fn previous(reference: &'a ReconstructedPicture, poc: i32) -> Self {
+    fn previous(reference: &'a ReconstructedPicture<S>, poc: i32) -> Self {
         Self::P(ReferencePicture {
             picture: reference,
             poc: poc - 1,
@@ -468,17 +470,17 @@ impl<'a> Prediction<'a> {
 /// picture's reference does not precede it, or a B picture is not between
 /// its references in output order.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_inter_residual_au(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_inter_residual_au<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     rate_constrained: bool,
     poc: i32,
-    prediction: Prediction<'_>,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    prediction: Prediction<'_, S>,
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     let search = if rate_constrained {
         ModeSearch::RateDistortion
     } else {
@@ -508,16 +510,16 @@ pub fn encode_inter_residual_au(
 /// As [`encode_idr_residual_au`], and [`PcmEncodeError::BadDimensions`] when
 /// `b_pictures` exceeds [`MAX_B_PICTURES`].
 #[allow(clippy::too_many_arguments)]
-pub fn encode_idr_residual_au_reordered(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+pub fn encode_idr_residual_au_reordered<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     rate_constrained: bool,
     b_pictures: u32,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     let search = if rate_constrained {
         ModeSearch::RateDistortion
     } else {
@@ -542,14 +544,14 @@ pub const MAX_B_PICTURES: u32 = 3;
 
 /// Which picture [`encode_residual_au_at`] codes.
 #[derive(Clone, Copy)]
-enum PictureKind<'a> {
+enum PictureKind<'a, S = u8> {
     /// An IDR picture opening a stream with up to `b_pictures` B pictures
     /// between anchors.
     Idr { b_pictures: u32 },
     /// An inter picture at `PicOrderCntVal` `poc`.
     Inter {
         poc: i32,
-        prediction: Prediction<'a>,
+        prediction: Prediction<'a, S>,
     },
 }
 
@@ -564,7 +566,7 @@ enum SliceType {
 impl SliceType {
     /// The slice type an inter picture with `refs` (or an I picture, with
     /// none) is coded as.
-    fn of(refs: Option<References<'_>>) -> Self {
+    fn of<S: Sample>(refs: Option<References<'_, S>>) -> Self {
         match refs {
             None => Self::I,
             Some(refs) if refs.is_b() => Self::B,
@@ -577,15 +579,15 @@ impl SliceType {
 /// emits (`log2_max_pic_order_cnt_lsb_minus4 == 4`).
 const MAX_POC_LSB: i32 = 256;
 
-fn encode_idr_residual_au_at(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn encode_idr_residual_au_at<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     search: ModeSearch,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     encode_residual_au_at(
         y,
         cb,
@@ -601,24 +603,24 @@ fn encode_idr_residual_au_at(
 /// The body every operating point shares: validate the request, run the coding
 /// loop under `search`, and wrap an IDR slice in the parameter sets.
 #[allow(clippy::too_many_arguments)]
-fn encode_residual_au_at(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn encode_residual_au_at<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     search: ModeSearch,
-    picture: PictureKind<'_>,
-) -> Result<(Vec<u8>, ReconstructedPicture), PcmEncodeError> {
+    picture: PictureKind<'_, S>,
+) -> Result<(Vec<u8>, ReconstructedPicture<S>), PcmEncodeError> {
     let bad = PcmEncodeError::BadDimensions { width, height };
     if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
         return Err(bad);
     }
-    if !QP_RANGE.contains(&qp) {
+    if !(S::MIN_QP..=MAX_QP).contains(&qp) {
         return Err(bad);
     }
-    let check = |plane: &'static str, buf: &[u8], expected: usize| {
+    let check = |plane: &'static str, buf: &[S], expected: usize| {
         if buf.len() == expected {
             Ok(())
         } else {
@@ -637,7 +639,7 @@ fn encode_residual_au_at(
     let b_pictures = match picture {
         PictureKind::Idr { b_pictures } => b_pictures,
         PictureKind::Inter { poc, prediction } => {
-            let fits = |r: &ReferencePicture<'_>| {
+            let fits = |r: &ReferencePicture<'_, S>| {
                 r.picture.width == width && r.picture.height == height && r.poc >= 0
             };
             let valid = poc > 0
@@ -690,12 +692,12 @@ fn encode_residual_au_at(
     // for output are held beside it.
     let (dpb_minus1, reorder) = (b_pictures + 1, b_pictures);
     let units = vec![
-        nal_unit(32, 0, 0, &write_vps_cfg(level_idc, dpb_minus1, reorder)), // VPS_NUT
+        nal_unit(32, 0, 0, &write_vps_cfg_at(level_idc, dpb_minus1, reorder, S::BIT_DEPTH)), // VPS_NUT
         nal_unit(
             33,
             0,
             0,
-            &write_sps_with_dpb(
+            &write_sps_with_dpb_at(
                 width,
                 height,
                 level_idc,
@@ -704,6 +706,7 @@ fn encode_residual_au_at(
                 1,
                 dpb_minus1,
                 reorder,
+                S::BIT_DEPTH,
             ),
         ), // SPS_NUT
         nal_unit(34, 0, 0, &write_pps(false, true, None)),                  // PPS_NUT
@@ -744,29 +747,29 @@ struct CtbRecord {
 /// slope the SAO decision is taken against, and the bitstream pass and the
 /// in-loop filters are no part of that measurement.
 #[allow(clippy::too_many_arguments)]
-fn run_decision_pass(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn run_decision_pass<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     search: ModeSearch,
-    inter: Option<References<'_>>,
-) -> (Vec<CtbRecord>, ReconstructedPicture, Option<MotionField>) {
+    inter: Option<References<'_, S>>,
+) -> (Vec<CtbRecord>, ReconstructedPicture<S>, Option<MotionField>) {
     let (cw, ch) = (width / 2, height / 2);
     let mut recon = ReconstructedPicture {
-        y: vec![0u8; width * height],
-        cb: vec![0u8; cw * ch],
-        cr: vec![0u8; cw * ch],
+        y: vec![S::default(); width * height],
+        cb: vec![S::default(); cw * ch],
+        cr: vec![S::default(); cw * ch],
         width,
         height,
     };
 
     // §8.6.1: the luma and Table 8-10 chroma `qP` derivations, with the PPS
     // and slice chroma QP offsets this writer emits (both 0).
-    let qp_luma = luma_qp(qp, BIT_DEPTH);
-    let qp_chroma = chroma_qp(qp, 0, BIT_DEPTH, CHROMA_ARRAY_TYPE);
+    let qp_luma = luma_qp(qp, S::BIT_DEPTH);
+    let qp_chroma = chroma_qp(qp, 0, S::BIT_DEPTH, CHROMA_ARRAY_TYPE);
 
     let ctbs_x = width / CTB;
     let ctbs_y = height / CTB;
@@ -855,7 +858,7 @@ fn run_decision_pass(
                 + 3 // cbf_cb, cbf_cr, cbf_luma
                 + coded_rate(&blocks);
             let intra_cost = blocks_sse(src, x0, y0, &blocks)
-                .saturating_add(bins * u64::from(lambda_q8(qp)) / 256);
+                .saturating_add(bins * u64::from(lambda_q8_at(qp, S::BIT_DEPTH)) / 256);
             let (inter_cost, cu, inter_blocks) =
                 decide_inter_cu(pic, src, addr, x0, y0, qp, qp_luma, qp_chroma, search);
             if inter_cost < intra_cost {
@@ -885,7 +888,7 @@ fn run_decision_pass(
 }
 
 /// The bins the three blocks' residual codes.
-fn coded_rate(blocks: &[CodedBlock; 3]) -> u64 {
+fn coded_rate<S: Sample>(blocks: &[CodedBlock<S>; 3]) -> u64 {
     blocks
         .iter()
         .enumerate()
@@ -901,7 +904,7 @@ fn coded_rate(blocks: &[CodedBlock; 3]) -> u64 {
 }
 
 /// Squared error of one coding unit's three reconstructed blocks.
-fn blocks_sse(src: SourcePlanes<'_>, x0: usize, y0: usize, blocks: &[CodedBlock; 3]) -> u64 {
+fn blocks_sse<S: Sample>(src: SourcePlanes<'_, S>, x0: usize, y0: usize, blocks: &[CodedBlock<S>; 3]) -> u64 {
     let (cw, ch) = (src.width / 2, src.height / 2);
     let planes = [
         (src.y, src.width, src.height, x0, y0, CTB),
@@ -947,9 +950,9 @@ fn blocks_sse(src: SourcePlanes<'_>, x0: usize, y0: usize, blocks: &[CodedBlock;
 /// for the picture that QP gives, so inter prediction is allowed to make that
 /// picture cheaper but not worse.
 #[allow(clippy::too_many_arguments)]
-fn decide_inter_cu(
-    pic: &mut InterPicture<'_>,
-    src: SourcePlanes<'_>,
+fn decide_inter_cu<S: Sample>(
+    pic: &mut InterPicture<'_, S>,
+    src: SourcePlanes<'_, S>,
     addr: usize,
     x0: usize,
     y0: usize,
@@ -957,23 +960,23 @@ fn decide_inter_cu(
     qp_luma: u32,
     qp_chroma: u32,
     search: ModeSearch,
-) -> (u64, InterCu, [CodedBlock; 3]) {
-    let lambda = u64::from(lambda_q8(qp));
-    let lambda_satd = lambda_satd_q8(qp);
+) -> (u64, InterCu, [CodedBlock<S>; 3]) {
+    let lambda = u64::from(lambda_q8_at(qp, S::BIT_DEPTH));
+    let lambda_satd = lambda_satd_q8_at(qp, S::BIT_DEPTH);
     let rd = |sse: u64, bins: u64| sse.saturating_add(bins * lambda / 256);
     let (cw, ch) = (src.width / 2, src.height / 2);
     let (cx, cy) = (x0 / 2, y0 / 2);
-    let mut best: Option<(u64, InterCu, [CodedBlock; 3])> = None;
-    let mut consider = |cost: u64, cu: InterCu, blocks: [CodedBlock; 3]| {
+    let mut best: Option<(u64, InterCu, [CodedBlock<S>; 3])> = None;
+    let mut consider = |cost: u64, cu: InterCu, blocks: [CodedBlock<S>; 3]| {
         if best.as_ref().is_none_or(|(c, ..)| cost < *c) {
             best = Some((cost, cu, blocks));
         }
     };
-    let uncoded = |samples: Vec<u8>| CodedBlock {
+    let uncoded = |samples: Vec<S>| CodedBlock {
         levels: vec![0; samples.len()],
         samples,
     };
-    let narrow = |v: &[i32]| v.iter().map(|&s| s as u8).collect::<Vec<u8>>();
+    let narrow = |v: &[i32]| v.iter().map(|&s| S::clip(s)).collect::<Vec<S>>();
 
     let plane_y = Plane {
         source: src.y,
@@ -1152,16 +1155,16 @@ fn decide_inter_cu(
 /// reconstructed alongside it, and the luma intra mode coded for each CTB in
 /// coding order.
 #[allow(clippy::too_many_arguments)]
-fn write_idr_residual_slice(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn write_idr_residual_slice<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     search: ModeSearch,
     filter: LoopFilter,
-) -> (Vec<u8>, ReconstructedPicture, Vec<u8>) {
+) -> (Vec<u8>, ReconstructedPicture<S>, Vec<u8>) {
     write_residual_slice(y, cb, cr, width, height, qp, search, filter, None)
 }
 
@@ -1169,17 +1172,17 @@ fn write_idr_residual_slice(
 /// is `None`, and otherwise a P or B slice predicted from the references it
 /// carries, with the picture's `slice_pic_order_cnt_lsb` beside them.
 #[allow(clippy::too_many_arguments)]
-fn write_residual_slice(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
+fn write_residual_slice<S: Sample>(
+    y: &[S],
+    cb: &[S],
+    cr: &[S],
     width: usize,
     height: usize,
     qp: i32,
     search: ModeSearch,
     filter: LoopFilter,
-    inter: Option<(References<'_>, i32)>,
-) -> (Vec<u8>, ReconstructedPicture, Vec<u8>) {
+    inter: Option<(References<'_, S>, i32)>,
+) -> (Vec<u8>, ReconstructedPicture<S>, Vec<u8>) {
     let ctbs_x = width / CTB;
     let reference = inter.map(|(refs, _)| refs);
     let slice_type = SliceType::of(reference);
@@ -1210,7 +1213,7 @@ fn write_residual_slice(
     // The slice data as it stands without SAO. If the decision keeps the
     // pass, the coded grid's own replaces it — either way what the decision
     // measured is what the access unit carries, byte for byte.
-    let mut slice_data = code_slice_data(&records, None, qp, ctbs_x, slice_type);
+    let mut slice_data = code_slice_data::<S>(&records, None, qp, ctbs_x, slice_type);
     let mut sao_kept = false;
     if filter.sao() {
         let deblocked = recon.clone();
@@ -1258,13 +1261,17 @@ fn write_residual_slice(
         let (mut grid, mut gain, mut coded, mut sao_bits);
         loop {
             recon = deblocked.clone();
-            grid = sao_reconstruction(&mut recon, planes, search_lambda);
+            grid = sao_reconstruction(
+                &mut recon,
+                planes,
+                search_lambda.saturating_mul(1 << S::DISTORTION_SHIFT),
+            );
             gain = base.sse.saturating_sub(picture_sse(&recon, y, cb, cr));
             // What the grid costs, read off the coded slice rather than
             // counted beside it: the same slice data with the `sao( )`
             // structures in front of each CTB, against the same slice data
             // without them.
-            coded = code_slice_data(&records, Some(&grid), qp, ctbs_x, slice_type);
+            coded = code_slice_data::<S>(&records, Some(&grid), qp, ctbs_x, slice_type);
             sao_bits = (coded.len() as u64 * 8).saturating_sub(base.bits);
             let spent = sao_spent_lambda_q8(fine, coarse, qp, sao_bits, finer);
             if spent <= search_lambda {
@@ -1350,7 +1357,9 @@ fn write_residual_slice(
 /// `cMax` of the Table 9-43 truncated-Rice `sao_offset_abs` binarization —
 /// the same §7.4.9.3 bound [`estimate_sao`] clamps its offsets to, so the
 /// writer can never be handed a magnitude the binarization cannot carry.
-const SAO_OFFSET_ABS_CMAX: u32 = SAO_OFFSET_MAX as u32;
+fn sao_offset_abs_cmax<S: Sample>() -> u32 {
+    sao_offset_max(S::BIT_DEPTH) as u32
+}
 
 /// Which Table 9-48 context a context-coded §7.3.8.3 bin uses.
 #[derive(Clone, Copy)]
@@ -1368,6 +1377,8 @@ enum SaoCtx {
 /// rather than counted alongside it, so a cost model and the writer have no
 /// way to disagree in the first place.
 struct SaoWriter<'a> {
+    /// `cMax` of `sao_offset_abs` at the picture's bit depth.
+    offset_cmax: u32,
     writer: &'a mut BitWriter,
     cabac: &'a mut CabacEncoder,
     contexts: &'a mut SliceContexts,
@@ -1466,11 +1477,12 @@ fn code_sao(sink: &mut SaoWriter<'_>, grid: &[ResolvedSao], addr: usize, ctbs_x:
 /// `sao_offset_abs`, Table 9-43 TR with `cMax == 7` and `cRiceParam == 0` —
 /// truncated unary, every bin bypass (Table 9-48).
 fn code_sao_offset_abs(sink: &mut SaoWriter<'_>, value: u32) {
-    let value = value.min(SAO_OFFSET_ABS_CMAX);
+    let c_max = sink.offset_cmax;
+    let value = value.min(c_max);
     for _ in 0..value {
         sink.bypass(1);
     }
-    if value < SAO_OFFSET_ABS_CMAX {
+    if value < c_max {
         sink.bypass(0);
     }
 }
@@ -1616,7 +1628,7 @@ fn write_transform_unit(
 /// far cheaper than a bit each, while the `sao( )` structure's are nearly all
 /// bypass, so a slope measured in bins and spent in bins compares two
 /// different currencies.
-fn code_slice_data(
+fn code_slice_data<S: Sample>(
     records: &[CtbRecord],
     sao: Option<&[ResolvedSao]>,
     qp: i32,
@@ -1633,6 +1645,7 @@ fn code_slice_data(
         if let Some(grid) = sao {
             code_sao(
                 &mut SaoWriter {
+                    offset_cmax: sao_offset_abs_cmax::<S>(),
                     writer: &mut w,
                     cabac: &mut cabac,
                     contexts: &mut ctxs,
@@ -1688,18 +1701,18 @@ struct CurvePoint {
 /// is the decision pass and the deblocking filter only — no bitstream pass
 /// and no §8.7.3 — so it is not a second encode of the picture, and the
 /// recursion a probe of a probe would be cannot arise.
-fn curve_point(src: SourcePlanes<'_>, qp: i32, search: ModeSearch, deblocking: bool) -> CurvePoint {
+fn curve_point<S: Sample>(src: SourcePlanes<'_, S>, qp: i32, search: ModeSearch, deblocking: bool) -> CurvePoint {
     curve_point_with(src, qp, search, deblocking, None)
 }
 
 /// [`curve_point`] for either slice type, as [`write_residual_slice`] takes
 /// it: a P picture's curve is measured on P pictures.
-fn curve_point_with(
-    src: SourcePlanes<'_>,
+fn curve_point_with<S: Sample>(
+    src: SourcePlanes<'_, S>,
     qp: i32,
     search: ModeSearch,
     deblocking: bool,
-    inter: Option<References<'_>>,
+    inter: Option<References<'_, S>>,
 ) -> CurvePoint {
     let (records, mut recon, field) = run_decision_pass(
         src.y, src.cb, src.cr, src.width, src.height, qp, search, inter,
@@ -1709,7 +1722,7 @@ fn curve_point_with(
     }
     CurvePoint {
         sse: picture_sse(&recon, src.y, src.cb, src.cr),
-        bits: code_slice_data(&records, None, qp, src.width / CTB, SliceType::of(inter)).len()
+        bits: code_slice_data::<S>(&records, None, qp, src.width / CTB, SliceType::of(inter)).len()
             as u64
             * 8,
     }
@@ -1719,8 +1732,8 @@ fn curve_point_with(
 /// picture, and for a P picture the same driver over the picture's motion
 /// field and each coding unit's partitioning, so prediction-block edges and
 /// the §8.7.2.4 motion boundary strengths are what the decoder derives.
-fn deblock_coded(
-    recon: &mut ReconstructedPicture,
+fn deblock_coded<S: Sample>(
+    recon: &mut ReconstructedPicture<S>,
     qp: i32,
     records: &[CtbRecord],
     field: Option<&MotionField>,
@@ -1930,8 +1943,8 @@ fn sao_spent_lambda_q8(
 
 /// The two points of this picture's own curve the SAO decisions are taken
 /// against: the writer's own coded point and [`curve_point`] one QP away.
-fn sao_curve_probe(
-    planes: SourcePlanes<'_>,
+fn sao_curve_probe<S: Sample>(
+    planes: SourcePlanes<'_, S>,
     qp: i32,
     search: ModeSearch,
     deblocking: bool,
@@ -1941,13 +1954,13 @@ fn sao_curve_probe(
 }
 
 /// [`sao_curve_probe`] for either slice type.
-fn sao_curve_probe_with(
-    planes: SourcePlanes<'_>,
+fn sao_curve_probe_with<S: Sample>(
+    planes: SourcePlanes<'_, S>,
     qp: i32,
     search: ModeSearch,
     deblocking: bool,
     base: CurvePoint,
-    inter: Option<References<'_>>,
+    inter: Option<References<'_, S>>,
 ) -> (CurvePoint, CurvePoint) {
     let point = |probe_qp| curve_point_with(planes, probe_qp, search, deblocking, inter);
     if qp > 0 {
@@ -2188,17 +2201,24 @@ fn bracketed_reachable_sse(
 
 /// The sum of squared errors between a reconstruction and the source it was
 /// coded from, over all three planes.
-fn picture_sse(recon: &ReconstructedPicture, y: &[u8], cb: &[u8], cr: &[u8]) -> u64 {
-    let plane = |a: &[u8], b: &[u8]| -> u64 {
+fn picture_sse<S: Sample>(recon: &ReconstructedPicture<S>, y: &[S], cb: &[S], cr: &[S]) -> u64 {
+    let plane = |a: &[S], b: &[S]| -> u64 {
         a.iter()
             .zip(b)
             .map(|(&p, &q)| {
-                let d = i64::from(p) - i64::from(q);
+                let d = i64::from(p.to_i32()) - i64::from(q.to_i32());
                 (d * d) as u64
             })
             .sum()
     };
-    plane(&recon.y, y) + plane(&recon.cb, cb) + plane(&recon.cr, cr)
+    let sse = plane(&recon.y, y) + plane(&recon.cb, cb) + plane(&recon.cr, cr);
+    // In 8-bit units, which is the scale the closed-form `lambda_q8` and the
+    // curve the SAO decision reads are both on: a deeper sample's squared
+    // error is `4 ^ ( BitDepth - 8 )` times its 8-bit one.
+    match S::DISTORTION_SHIFT {
+        0 => sse,
+        shift => (sse + (1 << (shift - 1))) >> shift,
+    }
 }
 
 /// Pick the luma intra mode for one coding unit and return it with the block
@@ -2213,19 +2233,19 @@ fn picture_sse(recon: &ReconstructedPicture, y: &[u8], cb: &[u8], cr: &[u8]) -> 
 /// job at a given QP is the closest picture, and a better prediction shrinks
 /// the residual on its own. At [`ModeSearch::RateDistortion`] the residual's
 /// own estimated bins join it, which is the cost a rate-controlled encoder
-/// has to minimize. The winner's `CodedBlock` is the one the caller commits,
+/// has to minimize. The winner's `CodedBlock<S>` is the one the caller commits,
 /// so the mode that is coded is the mode that was measured.
 #[allow(clippy::too_many_arguments)]
-fn decide_luma_mode(
-    plane: Plane<'_>,
-    recon: &[u8],
+fn decide_luma_mode<S: Sample>(
+    plane: Plane<'_, S>,
+    recon: &[S],
     x0: usize,
     y0: usize,
     qp: i32,
     qp_luma: u32,
     candidates: [u8; 3],
     search: ModeSearch,
-) -> (u8, CodedBlock) {
+) -> (u8, CodedBlock<S>) {
     let refs = reference_samples(recon, plane.width, plane.height, x0, y0, CTB);
     let code = |mode: u8| {
         code_block(
@@ -2235,7 +2255,7 @@ fn decide_luma_mode(
             CTB,
             qp_luma,
             TfComponent::Luma,
-            &predict(&refs, mode, TfComponent::Luma),
+            &predict(&refs, mode, TfComponent::Luma, S::BIT_DEPTH),
             PredMode::Intra,
         )
     };
@@ -2253,10 +2273,10 @@ fn decide_luma_mode(
         qp,
         DistortionBackend::Dispatched,
         MODE_SHORTLIST,
-        |mode| predict(&refs, mode, TfComponent::Luma),
+        |mode| predict(&refs, mode, TfComponent::Luma, S::BIT_DEPTH),
     );
-    let lambda = u64::from(lambda_q8(qp));
-    let mut best: Option<(u64, u8, CodedBlock)> = None;
+    let lambda = u64::from(lambda_q8_at(qp, S::BIT_DEPTH));
+    let mut best: Option<(u64, u8, CodedBlock<S>)> = None;
     for candidate in &shortlist {
         let coded = code(candidate.mode);
         let bits = u64::from(intra_mode_bit_cost(candidate.mode, candidates))
@@ -2285,16 +2305,16 @@ fn decide_luma_mode(
 /// matters here because the luma mode is chosen on luma alone and the chroma
 /// planes need not share its orientation.
 #[allow(clippy::too_many_arguments)]
-fn decide_chroma_mode(
-    planes: [(Plane<'_>, TfComponent); 2],
-    recon: [&[u8]; 2],
+fn decide_chroma_mode<S: Sample>(
+    planes: [(Plane<'_, S>, TfComponent); 2],
+    recon: [&[S]; 2],
     cx: usize,
     cy: usize,
     qp: i32,
     qp_chroma: u32,
     luma_mode: u8,
     search: ModeSearch,
-) -> (u8, [CodedBlock; 2]) {
+) -> (u8, [CodedBlock<S>; 2]) {
     let n_tbs = CTB / 2;
     let refs: Vec<ReferenceSamples> = recon
         .iter()
@@ -2302,7 +2322,7 @@ fn decide_chroma_mode(
         .collect();
     let code = |signaled: u8| {
         let mode = derive_intra_pred_mode_c(signaled, luma_mode, false);
-        let coded: Vec<CodedBlock> = planes
+        let coded: Vec<CodedBlock<S>> = planes
             .iter()
             .zip(&refs)
             .map(|(&(plane, component), refs)| {
@@ -2313,12 +2333,12 @@ fn decide_chroma_mode(
                     n_tbs,
                     qp_chroma,
                     component,
-                    &predict(refs, mode, component),
+                    &predict(refs, mode, component, S::BIT_DEPTH),
                     PredMode::Intra,
                 )
             })
             .collect();
-        let [cb, cr]: [CodedBlock; 2] = coded.try_into().ok().expect("two chroma blocks");
+        let [cb, cr]: [CodedBlock<S>; 2] = coded.try_into().ok().expect("two chroma blocks");
         [cb, cr]
     };
     #[cfg(test)]
@@ -2327,8 +2347,8 @@ fn decide_chroma_mode(
     }
     let _ = search;
 
-    let lambda = u64::from(lambda_q8(qp));
-    let mut best: Option<(u64, u8, [CodedBlock; 2])> = None;
+    let lambda = u64::from(lambda_q8_at(qp, S::BIT_DEPTH));
+    let mut best: Option<(u64, u8, [CodedBlock<S>; 2])> = None;
     for signaled in 0..=CHROMA_MODE_DERIVED {
         let coded = code(signaled);
         let bits = u64::from(chroma_mode_bit_cost(signaled))
@@ -2385,10 +2405,10 @@ fn residual_rate(search: ModeSearch, levels: &[i32], log2_trafo_size: u32, is_ch
 
 /// One transform block coded against a candidate prediction: the levels the
 /// bitstream would carry and the samples a decoder would reconstruct.
-struct CodedBlock {
+struct CodedBlock<S = u8> {
     levels: Vec<i32>,
     /// `n_tbs * n_tbs` reconstructed samples, row-major.
-    samples: Vec<u8>,
+    samples: Vec<S>,
 }
 
 /// Code one transform block from the `prediction` the caller derived for a
@@ -2401,8 +2421,8 @@ struct CodedBlock {
 /// the committed samples are what a decoder will hold and the next block
 /// predicts from the same samples the decoder will.
 #[allow(clippy::too_many_arguments)]
-fn code_block(
-    plane: Plane<'_>,
+fn code_block<S: Sample>(
+    plane: Plane<'_, S>,
     x0: usize,
     y0: usize,
     n_tbs: usize,
@@ -2410,11 +2430,11 @@ fn code_block(
     component: TfComponent,
     prediction: &[i32],
     pred_mode: PredMode,
-) -> CodedBlock {
+) -> CodedBlock<S> {
     let mut residual = vec![0i32; n_tbs * n_tbs];
     for row in 0..n_tbs {
         for col in 0..n_tbs {
-            let source = i32::from(plane.source[(y0 + row) * plane.width + x0 + col]);
+            let source = plane.source[(y0 + row) * plane.width + x0 + col].to_i32();
             residual[row * n_tbs + col] = source - prediction[row * n_tbs + col];
         }
     }
@@ -2426,7 +2446,7 @@ fn code_block(
             q_p,
             component,
             pred_mode,
-            bit_depth: BIT_DEPTH,
+            bit_depth: S::BIT_DEPTH,
             extended_precision: false,
         },
     )
@@ -2444,7 +2464,7 @@ fn code_block(
                 q_p,
                 component,
                 pred_mode,
-                bit_depth: BIT_DEPTH,
+                bit_depth: S::BIT_DEPTH,
                 extended_precision: false,
                 transquant_bypass: false,
                 transform_skip: false,
@@ -2456,14 +2476,21 @@ fn code_block(
         vec![0i32; n_tbs * n_tbs]
     };
     let samples = (0..n_tbs * n_tbs)
-        .map(|i| clip1(prediction[i] + reconstructed[i], BIT_DEPTH) as u8)
+        .map(|i| S::clip(prediction[i] + reconstructed[i]))
         .collect();
     CodedBlock { levels, samples }
 }
 
 /// Commit a coded block's reconstructed samples into the picture the next
 /// block predicts from.
-fn write_back(recon: &mut [u8], width: usize, x0: usize, y0: usize, n_tbs: usize, samples: &[u8]) {
+fn write_back<S: Sample>(
+    recon: &mut [S],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    n_tbs: usize,
+    samples: &[S],
+) {
     for row in 0..n_tbs {
         let start = (y0 + row) * width + x0;
         recon[start..start + n_tbs].copy_from_slice(&samples[row * n_tbs..(row + 1) * n_tbs]);
@@ -2472,12 +2499,18 @@ fn write_back(recon: &mut [u8], width: usize, x0: usize, y0: usize, n_tbs: usize
 
 /// Squared error between a coded block's reconstruction and the source it was
 /// coded from — the distortion half of the second RDO pass.
-fn sum_squared_error(plane: Plane<'_>, x0: usize, y0: usize, n_tbs: usize, samples: &[u8]) -> u64 {
+fn sum_squared_error<S: Sample>(
+    plane: Plane<'_, S>,
+    x0: usize,
+    y0: usize,
+    n_tbs: usize,
+    samples: &[S],
+) -> u64 {
     let mut sse = 0u64;
     for row in 0..n_tbs {
         for col in 0..n_tbs {
-            let source = i64::from(plane.source[(y0 + row) * plane.width + x0 + col]);
-            let d = source - i64::from(samples[row * n_tbs + col]);
+            let source = i64::from(plane.source[(y0 + row) * plane.width + x0 + col].to_i32());
+            let d = source - i64::from(samples[row * n_tbs + col].to_i32());
             sse += (d * d) as u64;
         }
     }
@@ -2494,15 +2527,15 @@ fn sum_squared_error(plane: Plane<'_>, x0: usize, y0: usize, n_tbs: usize, sampl
 /// exists when the block is not at the top edge, and extends `nTbS` samples to
 /// the right as long as those stay inside the picture, because the
 /// above-right block was coded on the previous CTB row.
-fn reference_samples(
-    recon: &[u8],
+fn reference_samples<S: Sample>(
+    recon: &[S],
     width: usize,
     height: usize,
     x0: usize,
     y0: usize,
     n_tbs: usize,
 ) -> ReferenceSamples {
-    let sample = |x: usize, y: usize| i32::from(recon[y * width + x]);
+    let sample = |x: usize, y: usize| recon[y * width + x].to_i32();
     let has_left = x0 > 0;
     let has_top = y0 > 0;
     let left: Vec<(i32, bool)> = (0..2 * n_tbs)
@@ -2532,14 +2565,14 @@ fn reference_samples(
     };
     let marked = MarkedReferenceSamples::new(n_tbs, corner, left, top)
         .expect("encoder-sized reference array");
-    substitute_reference_samples(&marked, BIT_DEPTH).expect("encoder-sized reference array")
+    substitute_reference_samples(&marked, S::BIT_DEPTH).expect("encoder-sized reference array")
 }
 
 /// §8.4.4.2.1 steps 1 and 2 — the prediction one mode produces from an
 /// already-substituted reference array. The SPS this writer emits leaves
 /// `intra_smoothing_disabled_flag` and `strong_intra_smoothing_enabled_flag`
 /// both 0, which is what these parameters mirror.
-fn predict(p: &ReferenceSamples, mode: u8, component: TfComponent) -> Vec<i32> {
+fn predict(p: &ReferenceSamples, mode: u8, component: TfComponent, bit_depth: u8) -> Vec<i32> {
     intra_predict(
         p,
         &IntraPredParams {
@@ -2549,8 +2582,8 @@ fn predict(p: &ReferenceSamples, mode: u8, component: TfComponent) -> Vec<i32> {
                 TfComponent::Cb => IpComponent::Cb,
                 TfComponent::Cr => IpComponent::Cr,
             },
-            bit_depth: BIT_DEPTH,
-            bit_depth_luma: BIT_DEPTH,
+            bit_depth,
+            bit_depth_luma: bit_depth,
             intra_smoothing_disabled: false,
             strong_intra_smoothing_enabled: false,
             chroma_array_type_3: false,
