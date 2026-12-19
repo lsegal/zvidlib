@@ -2,8 +2,9 @@
 //!
 //! It decodes 4:2:0 streams of the Constrained Baseline, Main and High
 //! profiles, the 9- and 10-bit streams of the High 10 and High 10 Intra
-//! profiles, and monochrome (4:0:0) streams of those profiles as gray:
-//! CAVLC and CABAC entropy coding, I, P and B slices
+//! profiles, the 8- to 10-bit 4:2:2 streams of the High 4:2:2 and High
+//! 4:2:2 Intra profiles, and monochrome (4:0:0) streams of those profiles as
+//! gray: CAVLC and CABAC entropy coding, I, P and B slices
 //! with multiple references, B-frame reordering, spatial and temporal direct
 //! prediction, explicit and implicit weighted prediction, the 8x8 transform
 //! and scaling matrices, long-term references and memory management
@@ -17,7 +18,8 @@
 //! [`H264Decoder`] works on NAL units; [`create_video_decoder`] wraps it as a
 //! [`VideoDecoder`] fed from an MP4 track's `avcC` record and length-prefixed
 //! samples, converting its pictures to RGBA, or for 10-bit streams
-//! returning their samples unchanged as `Yuv420p10`.
+//! returning their samples unchanged as `Yuv420p10` (4:2:0) or `Yuv422p10`
+//! (4:2:2).
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib).
 //! Depend on `zvidlib` rather than on this crate directly.
@@ -84,21 +86,25 @@ fn validate(configuration: &VideoDecoderConfig) -> Result<(usize, Vec<Vec<u8>>)>
     }
     match configuration.output_format {
         PixelFormat::Rgba8 => {}
-        PixelFormat::Yuv420p10 => {
+        format @ (PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10) => {
             // The format carries 10-bit samples unchanged; widening 8- or
             // 9-bit samples would misrepresent them.
             let record = AvcConfigurationRecord::parse(&configuration.configuration)?;
-            if (record.bit_depth_luma, record.bit_depth_chroma) != (10, 10) {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "Yuv420p10 output requires a 10-bit H.264 High 10 stream",
-                ));
+            let (chroma_format_idc, name) = if format == PixelFormat::Yuv420p10 {
+                (1, "Yuv420p10 output requires a 10-bit 4:2:0 H.264 stream")
+            } else {
+                (2, "Yuv422p10 output requires a 10-bit 4:2:2 H.264 stream")
+            };
+            if (record.bit_depth_luma, record.bit_depth_chroma) != (10, 10)
+                || record.chroma_format_idc != chroma_format_idc
+            {
+                return Err(Error::new(ErrorKind::InvalidInput, name));
             }
         }
         _ => {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "the H.264 software decoder outputs RGBA8, or Yuv420p10 for 10-bit streams",
+                "the H.264 software decoder outputs RGBA8, or Yuv420p10 or Yuv422p10 for 10-bit streams",
             ));
         }
     }
@@ -177,7 +183,7 @@ impl SoftwareDecoder {
             })?;
             if self.output_wanted {
                 let frame = match self.output_format {
-                    PixelFormat::Yuv420p10 => {
+                    PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10 => {
                         picture_to_yuv420p10(&picture, self.color_range, &self.limits)?
                     }
                     _ => picture_to_rgba(&picture, &self.limits)?,
@@ -293,33 +299,56 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
         plane_samples(picture, 2),
     );
     let mut rgba = vec![0u8; length];
-    if picture.bit_depth == 8 {
-        color_convert::convert_yuv420_to_rgba(
-            &luma,
-            width,
-            &cb,
-            &cr,
-            width.div_ceil(2),
-            width,
-            height,
-            &mut rgba,
-            stride,
+    let chroma_width = width.div_ceil(2);
+    // Converts `rows` rows from row `first`; 4:2:2 has a chroma row per luma
+    // row, so it converts one row at a time.
+    let mut convert = |first: usize, rows: usize| {
+        let chroma_first = if picture.chroma_format_idc == 2 {
+            first
+        } else {
+            first / 2
+        };
+        let (luma, cb, cr, out) = (
+            &luma[first * width..],
+            &cb[chroma_first * chroma_width..],
+            &cr[chroma_first * chroma_width..],
+            &mut rgba[first * stride..],
         );
+        if picture.bit_depth == 8 {
+            color_convert::convert_yuv420_to_rgba(
+                luma,
+                width,
+                cb,
+                cr,
+                chroma_width,
+                width,
+                rows,
+                out,
+                stride,
+            );
+        } else {
+            let depth = picture.bit_depth as u8;
+            color_convert::convert_high_bit_depth_yuv420_to_rgba(
+                luma,
+                width,
+                depth,
+                cb,
+                cr,
+                chroma_width,
+                depth,
+                width,
+                rows,
+                out,
+                stride,
+            );
+        }
+    };
+    if picture.chroma_format_idc == 2 {
+        for row in 0..height {
+            convert(row, 1);
+        }
     } else {
-        let depth = picture.bit_depth as u8;
-        color_convert::convert_high_bit_depth_yuv420_to_rgba(
-            &luma,
-            width,
-            depth,
-            &cb,
-            &cr,
-            width.div_ceil(2),
-            depth,
-            width,
-            height,
-            &mut rgba,
-            stride,
-        );
+        convert(0, height);
     }
     VideoFrame::new(
         VideoDimensions::new(picture.width, picture.height, limits)?,
@@ -330,9 +359,10 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
     )
 }
 
-/// Returns a 10-bit picture's samples unchanged as a `Yuv420p10` frame of
-/// `range`: each sample a little-endian 16-bit word in tightly packed rows,
-/// the layout [`DecodedPicture::planes`] already has.
+/// Returns a 10-bit picture's samples unchanged as a `Yuv420p10` frame (a
+/// `Yuv422p10` frame for 4:2:2) of `range`: each sample a little-endian
+/// 16-bit word in tightly packed rows, the layout [`DecodedPicture::planes`]
+/// already has.
 pub fn picture_to_yuv420p10(
     picture: &DecodedPicture,
     range: ColorRange,
@@ -354,9 +384,14 @@ pub fn picture_to_yuv420p10(
     let width = picture.width as usize;
     let chroma_stride = width.div_ceil(2) * 2;
     let [luma, cb, cr] = picture.planes.clone();
+    let format = if picture.chroma_format_idc == 2 {
+        PixelFormat::Yuv422p10
+    } else {
+        PixelFormat::Yuv420p10
+    };
     VideoFrame::new(
         VideoDimensions::new(picture.width, picture.height, limits)?,
-        PixelFormat::Yuv420p10,
+        format,
         range,
         vec![
             Plane {

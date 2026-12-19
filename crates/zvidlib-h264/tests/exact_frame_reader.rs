@@ -17,7 +17,9 @@
 //! `fixtures/long_gop_high10_160x96.mp4` is the same kind of stream at 10
 //! bits (High 10, CABAC, four references, a B-pyramid and weighted
 //! prediction), hashed with `-pix_fmt yuv420p10le`, and is read both as RGBA
-//! and as unchanged `Yuv420p10` samples.
+//! and as unchanged `Yuv420p10` samples. `fixtures/long_gop_high422p10_160x96.mp4`
+//! is the same at 10-bit 4:2:2 (High 4:2:2), hashed with `-pix_fmt
+//! yuv422p10le` and read as RGBA and as unchanged `Yuv422p10` samples.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::Future;
@@ -73,6 +75,15 @@ const HIGH10: Case = Case {
     mp4: include_bytes!("fixtures/long_gop_high10_160x96.mp4"),
     ffmpeg: include_str!("fixtures/long_gop_high10_160x96.sha256"),
     profile: CodecProfile::H264High10,
+    monochrome: false,
+    frames: 96,
+};
+
+const HIGH422P10: Case = Case {
+    name: "long-GOP H.264 High 4:2:2 10-bit with B-frames",
+    mp4: include_bytes!("fixtures/long_gop_high422p10_160x96.mp4"),
+    ffmpeg: include_str!("fixtures/long_gop_high422p10_160x96.sha256"),
+    profile: CodecProfile::H264High422,
     monochrome: false,
     frames: 96,
 };
@@ -243,6 +254,53 @@ fn exact_frame_reader_returns_every_yuv420p10_frame_of_a_long_gop_high10_stream(
         })
         .collect();
     verify_exact_frames(&HIGH10, PixelFormat::Yuv420p10, &expected);
+}
+
+#[test]
+fn exact_frame_reader_returns_every_rgba_frame_of_a_long_gop_high422_10_bit_stream() {
+    let limits = Limits::default();
+    let pictures = reference_pictures(&HIGH422P10, &limits);
+    assert!(
+        pictures
+            .iter()
+            .all(|p| p.chroma_format_idc == 2 && p.bit_depth == 10)
+    );
+    verify_exact_frames(
+        &HIGH422P10,
+        PixelFormat::Rgba8,
+        &rgba_digests(&pictures, &limits),
+    );
+}
+
+#[test]
+fn exact_frame_reader_returns_every_yuv422p10_frame_of_a_long_gop_high422_10_bit_stream() {
+    let limits = Limits::default();
+    let expected: Vec<FrameDigest> = reference_pictures(&HIGH422P10, &limits)
+        .iter()
+        .map(|picture| {
+            let frame = picture_to_yuv420p10(picture, ColorRange::Limited, &limits).unwrap();
+            assert_eq!(frame.pixel_format, PixelFormat::Yuv422p10);
+            // The frame's planes are FFmpeg's yuv422p10le samples unchanged.
+            let planes: Vec<u8> = frame.planes.iter().flat_map(|p| p.data.clone()).collect();
+            assert_eq!(planes, picture.planes.concat());
+            FrameDigest::from_frame(&frame).unwrap()
+        })
+        .collect();
+    verify_exact_frames(&HIGH422P10, PixelFormat::Yuv422p10, &expected);
+}
+
+#[test]
+fn yuv_10_bit_output_formats_must_match_the_chroma_format() {
+    let limits = Limits::default();
+    let source = MemorySource::new(HIGH422P10.mp4.to_vec());
+    let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let mut configuration =
+        configuration(&limits, CodecProfile::H264High422, PixelFormat::Yuv420p10);
+    configuration.configuration = movie.track(1).unwrap().decoder_config.clone();
+    let error = zvidlib_h264::supports(&configuration).unwrap_err();
+    assert_eq!(error.kind(), zvidlib_core::ErrorKind::InvalidInput);
+    configuration.output_format = PixelFormat::Yuv422p10;
+    zvidlib_h264::supports(&configuration).unwrap();
 }
 
 #[test]

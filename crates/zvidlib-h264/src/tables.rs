@@ -2,6 +2,44 @@
 
 pub(crate) use crate::tables_gen::*;
 
+/// The 4:2:2 chroma DC scan (8-330): the scan index of each raster
+/// position of the 2-wide, 4-high matrix `c`.
+pub(crate) const CHROMA_DC422_SCAN: [u8; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
+
+/// `coeff_token` for 4:2:2 chroma DC (Table 9-5, nC equal to -2): code
+/// lengths and values indexed by `TotalCoeff * 4 + TrailingOnes`.
+pub(crate) const CHROMA_DC422_COEFF_TOKEN_LEN: [u8; 36] = [
+    1, 0, 0, 0, 7, 2, 0, 0, 7, 7, 3, 0, 9, 7, 7, 5, 9, 9, 7, 6, 10, 10, 9, 7, 11, 11, 10, 7, 12,
+    12, 11, 10, 13, 12, 12, 11,
+];
+
+pub(crate) const CHROMA_DC422_COEFF_TOKEN_BITS: [u8; 36] = [
+    1, 0, 0, 0, 15, 1, 0, 0, 14, 13, 1, 0, 7, 12, 11, 1, 6, 5, 10, 1, 7, 6, 4, 9, 7, 6, 5, 8, 7, 6,
+    5, 4, 7, 5, 4, 4,
+];
+
+/// `total_zeros` for 4:2:2 chroma DC (Table 9-9b), per `TotalCoeff` 1..=7:
+/// code lengths and values indexed by `total_zeros`.
+pub(crate) const CHROMA_DC422_TOTAL_ZEROS_LEN: [[u8; 8]; 7] = [
+    [1, 3, 3, 4, 4, 4, 5, 5],
+    [3, 2, 3, 3, 3, 3, 3, 0],
+    [3, 3, 2, 2, 3, 3, 0, 0],
+    [3, 2, 2, 2, 3, 0, 0, 0],
+    [2, 2, 2, 2, 0, 0, 0, 0],
+    [2, 2, 1, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0],
+];
+
+pub(crate) const CHROMA_DC422_TOTAL_ZEROS_BITS: [[u8; 8]; 7] = [
+    [1, 2, 3, 2, 3, 1, 1, 0],
+    [0, 1, 1, 4, 5, 6, 7, 0],
+    [0, 1, 1, 2, 6, 7, 0, 0],
+    [6, 0, 1, 2, 7, 0, 0, 0],
+    [0, 1, 2, 3, 0, 0, 0, 0],
+    [0, 1, 1, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+];
+
 /// The 4x4 frame zigzag scan (Table 8-13): the raster position of each scan
 /// index.
 pub(crate) const ZIGZAG4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];

@@ -145,6 +145,8 @@ pub(crate) struct Sps {
     pub(crate) id: u32,
     /// `BitDepthY`, which equals `BitDepthC` (8 to 10).
     pub(crate) bit_depth: u32,
+    /// `chroma_format_idc`: 0 for 4:0:0, 1 for 4:2:0, 2 for 4:2:2.
+    pub(crate) chroma_format_idc: u32,
     pub(crate) scaling: Option<ScalingMatrix>,
     pub(crate) log2_max_frame_num: u32,
     pub(crate) poc_type: u32,
@@ -190,11 +192,12 @@ impl Sps {
         let mut scaling = None;
         let mut bit_depth = 8;
         let mut monochrome = false;
+        let mut chroma_format_idc = 1;
         if matches!(
             profile_idc,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
         ) {
-            let chroma_format_idc = r.ue_max(3, "chroma_format_idc")?;
+            chroma_format_idc = r.ue_max(3, "chroma_format_idc")?;
             if chroma_format_idc == 3 {
                 r.flag()?; // separate_color_plane_flag
             }
@@ -202,15 +205,10 @@ impl Sps {
             let bit_depth_chroma = r.ue_max(6, "bit_depth_chroma_minus8")? + 8;
             let transform_bypass = r.flag()?;
             monochrome = chroma_format_idc == 0;
-            if chroma_format_idc > 1 {
-                let name = if chroma_format_idc == 2 {
-                    "4:2:2"
-                } else {
-                    "4:4:4"
-                };
-                return Err(unsupported(format!(
-                    "{name} chroma is not supported; only 4:2:0 and 4:0:0 are"
-                )));
+            if chroma_format_idc == 3 {
+                return Err(unsupported(
+                    "4:4:4 chroma is not supported; only 4:0:0, 4:2:0 and 4:2:2 are",
+                ));
             }
             // 4:0:0 has no chroma samples, so only its luma depth matters.
             if (bit_depth_luma != bit_depth_chroma && !monochrome) || bit_depth_luma > 10 {
@@ -260,11 +258,21 @@ impl Sps {
         let direct_8x8_inference = r.flag()?;
         let mut crop = [0u32; 4];
         if r.flag()? {
-            // CropUnitX is 2 for 4:2:0 and 1 for 4:0:0; CropUnitY equals it
-            // for frames and is twice it when fields can be coded (equations
-            // 7-19 to 7-22).
+            // CropUnitX is 2 for 4:2:0 and 4:2:2 and 1 for 4:0:0; CropUnitY
+            // is SubHeightC (2 for 4:2:0, 1 for 4:2:2 and 4:0:0) for frames
+            // and twice that when fields can be coded (equations 7-19 to
+            // 7-22).
             let unit_x = if monochrome { 1 } else { 2 };
-            let unit_y = if frame_mbs_only { unit_x } else { 2 * unit_x };
+            let sub_height = if monochrome || chroma_format_idc == 2 {
+                1
+            } else {
+                2
+            };
+            let unit_y = if frame_mbs_only {
+                sub_height
+            } else {
+                2 * sub_height
+            };
             for (k, value) in crop.iter_mut().enumerate() {
                 let unit = if k < 2 { unit_x } else { unit_y };
                 *value = r.ue_max(8192, "frame_crop_offset")? * unit;
@@ -279,6 +287,7 @@ impl Sps {
             level_idc,
             id,
             bit_depth,
+            chroma_format_idc,
             scaling,
             log2_max_frame_num,
             poc_type,
@@ -370,6 +379,12 @@ impl Sps {
 
     pub(crate) fn coded_height(&self) -> u32 {
         self.height_mbs * 16
+    }
+
+    /// `MbHeightC`: the chroma rows of a macroblock, 8 for 4:2:0 and 16
+    /// for 4:2:2.
+    pub(crate) fn mb_height_c(&self) -> usize {
+        if self.chroma_format_idc == 2 { 16 } else { 8 }
     }
 
     pub(crate) fn display_width(&self) -> u32 {

@@ -9,8 +9,8 @@ use crate::params::{Pps, Sps};
 use crate::picture::{Frame, MbInfo, MbKind, MbMotion, Pixel, RefPic, Structure, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::tables::{
-    BLK_XY, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTER_CBP_GRAY,
-    GOLOMB_TO_INTRA_CBP, GOLOMB_TO_INTRA_CBP_GRAY, ZIGZAG4, ZIGZAG8,
+    BLK_XY, CHROMA_DC422_SCAN, FIELD_SCAN4, FIELD_SCAN8, GOLOMB_TO_INTER_CBP,
+    GOLOMB_TO_INTER_CBP_GRAY, GOLOMB_TO_INTRA_CBP, GOLOMB_TO_INTRA_CBP_GRAY, ZIGZAG4, ZIGZAG8,
 };
 use crate::transform::{LevelScale4, LevelScale8};
 
@@ -154,8 +154,12 @@ pub(crate) struct Coeffs {
     pub(crate) luma: [[i32; 16]; 16],
     pub(crate) luma8: [[i32; 64]; 4],
     pub(crate) luma_dc: [i32; 16],
-    pub(crate) chroma_dc: [[i32; 4]; 2],
-    pub(crate) chroma_ac: [[[i32; 16]; 4]; 2],
+    /// The chroma DC levels of each component in raster order of its
+    /// `c` matrix: 2x2 for 4:2:0, 2 wide by 4 high for 4:2:2.
+    pub(crate) chroma_dc: [[i32; 8]; 2],
+    /// The chroma AC levels of each 4x4 block, 4 (4:2:0) or 8 (4:2:2) per
+    /// component in raster order of their 2-wide grid.
+    pub(crate) chroma_ac: [[[i32; 16]; 8]; 2],
     /// Raster 4x4 luma blocks with levels (AC levels for Intra_16x16).
     pub(crate) luma_nz: u16,
     pub(crate) luma8_nz: u8,
@@ -170,8 +174,8 @@ impl Coeffs {
             luma: [[0; 16]; 16],
             luma8: [[0; 64]; 4],
             luma_dc: [0; 16],
-            chroma_dc: [[0; 4]; 2],
-            chroma_ac: [[[0; 16]; 4]; 2],
+            chroma_dc: [[0; 8]; 2],
+            chroma_ac: [[[0; 16]; 8]; 2],
             luma_nz: 0,
             luma8_nz: 0,
             luma_dc_nz: false,
@@ -196,9 +200,9 @@ impl Coeffs {
         }
         for c in 0..2 {
             if self.chroma_dc_nz[c] {
-                self.chroma_dc[c] = [0; 4];
+                self.chroma_dc[c] = [0; 8];
             }
-            for b in 0..4 {
+            for b in 0..8 {
                 if self.chroma_ac_nz[c] & (1 << b) != 0 {
                     self.chroma_ac[c][b] = [0; 16];
                 }
@@ -263,7 +267,8 @@ pub(crate) struct SliceDecoder<'a> {
     pub(crate) qp: i32,
     pub(crate) prev_qp_delta_nonzero: bool,
     pub(crate) coeffs: Coeffs,
-    pub(crate) pcm: [u16; 384],
+    /// I_PCM samples: 256 luma, then up to 128 per chroma component.
+    pub(crate) pcm: [u16; 512],
 }
 
 /// A neighboring macroblock: `None` when not available.
@@ -308,7 +313,17 @@ impl<'a> SliceDecoder<'a> {
     /// The same for the chroma planes.
     pub(crate) fn chroma_view(&self) -> (usize, usize, usize, usize) {
         let (offset, stride, x, y) = self.luma_view();
-        (offset / 2, stride / 2, x / 2, y / 2)
+        (
+            offset / 2,
+            stride / 2,
+            x / 2,
+            y >> self.frame.chroma_shift_y,
+        )
+    }
+
+    /// `MbHeightC`: 8 for 4:2:0, 16 for 4:2:2.
+    pub(crate) fn mb_height_c(&self) -> usize {
+        self.sps.mb_height_c()
     }
 
     /// The reference list `list` as the current macroblock indexes it: an
@@ -334,12 +349,17 @@ impl<'a> SliceDecoder<'a> {
         yn: isize,
         chroma: bool,
     ) -> Option<(usize, usize, usize)> {
-        let size: isize = if chroma { 8 } else { 16 };
+        let width_c: isize = if chroma { 8 } else { 16 };
+        let size: isize = if chroma {
+            self.mb_height_c() as isize
+        } else {
+            16
+        };
         let width = self.width_mbs as isize;
         let (dx, xw) = if xn < 0 {
-            (-1, xn + size)
-        } else if xn >= size {
-            (1, xn - size)
+            (-1, xn + width_c)
+        } else if xn >= width_c {
+            (1, xn - width_c)
         } else {
             (0, xn)
         };
@@ -425,9 +445,11 @@ impl<'a> SliceDecoder<'a> {
             .map(|(addr, xw, yw)| (addr, (yw / 4) * 4 + xw / 4))
     }
 
-    /// The same for the 2x2 chroma blocks (x and y in -1..=1).
+    /// The same for the chroma 4x4 blocks, 2 wide and 2 (4:2:0) or 4
+    /// (4:2:2) high (x in -1..=1, y in -1 to the last row).
     fn nb_chroma(&self, x: isize, y: isize) -> Option<(usize, usize)> {
-        if (0..2).contains(&x) && (0..2).contains(&y) {
+        let rows = (self.mb_height_c() / 4) as isize;
+        if (0..2).contains(&x) && (0..rows).contains(&y) {
             return Some((self.mb_addr, (y * 2 + x) as usize));
         }
         if x >= 2 || (x < 0 && y < 0) {
@@ -917,7 +939,12 @@ impl<'a> SliceDecoder<'a> {
     fn pcm(&mut self, entropy: &mut Entropy<'_>) -> Res<()> {
         // A 4:0:0 macroblock codes only its 256 luma samples.
         let monochrome = self.sps.monochrome;
-        let samples = if monochrome { 256 } else { 384 };
+        let height_c = self.mb_height_c();
+        let samples = if monochrome {
+            256
+        } else {
+            256 + 2 * 8 * height_c
+        };
         match entropy {
             Entropy::Cavlc(r) => {
                 while !r.byte_aligned() {
@@ -933,7 +960,7 @@ impl<'a> SliceDecoder<'a> {
         // QP'Y is 0: QPY is -QpBdOffsetY.
         cur.qp = pcm_qp as i8;
         cur.cbp = 0x2F;
-        cur.total_coeff = [16; 24];
+        cur.total_coeff = [16; 32];
         cur.cbf_dc = 7;
         cur.nonzero = 0xFFFF;
         // The QP prediction continues from the previous macroblock's QP:
@@ -954,9 +981,9 @@ impl<'a> SliceDecoder<'a> {
             // A 4:0:0 picture keeps its neutral chroma planes.
             let (offset, cstride, x, y) = chroma;
             for c in 0..if monochrome { 0 } else { 2 } {
-                for row in 0..8 {
+                for row in 0..height_c {
                     let start = offset + (y + row) * cstride + x;
-                    let src = &pcm[256 + c * 64 + row * 8..][..8];
+                    let src = &pcm[256 + c * 8 * height_c + row * 8..][..8];
                     for (sample, &value) in planes[1 + c][start..start + 8].iter_mut().zip(src) {
                         *sample = Pixel::from_clipped(i32::from(value));
                     }
@@ -1142,7 +1169,7 @@ impl<'a> SliceDecoder<'a> {
             let index = if comp == 0 {
                 blk
             } else {
-                16 + (comp - 1) * 4 + blk
+                16 + (comp - 1) * 8 + blk
             };
             Some(i32::from(self.mbs[addr].total_coeff[index]))
         };
@@ -1175,7 +1202,7 @@ impl<'a> SliceDecoder<'a> {
             let set = match cat {
                 0 => mb.cbf_dc & 1 != 0,
                 3 => mb.cbf_dc & (2 << (comp - 1)) != 0,
-                4 => mb.total_coeff[16 + (comp - 1) * 4 + blk] != 0,
+                4 => mb.total_coeff[16 + (comp - 1) * 8 + blk] != 0,
                 _ => mb.total_coeff[blk] != 0,
             };
             usize::from(set)
@@ -1208,6 +1235,8 @@ impl<'a> SliceDecoder<'a> {
         match entropy {
             Entropy::Cavlc(r) => {
                 let n_c = match cat {
+                    // Chroma DC: -1 for 4:2:0 (four levels), -2 for 4:2:2.
+                    3 if max_coeff == 8 => -2,
                     3 => -1,
                     0..=2 => self.n_c(0, x, y),
                     _ => self.n_c(comp, x, y),
@@ -1315,25 +1344,37 @@ impl<'a> SliceDecoder<'a> {
             }
         }
         let chroma = cbp >> 4;
+        // NumC8x8 4x4 blocks of chroma DC per 8x8 chroma block: one 8x8
+        // block for 4:2:0, two stacked for 4:2:2.
+        let blocks = self.mb_height_c() / 2;
         if chroma != 0 {
             for comp in 1..3 {
-                scan[..4].fill(0);
-                let count = self.block(entropy, 3, comp, 0, 0, 4, &mut scan[..4])?;
+                scan[..blocks].fill(0);
+                let count = self.block(entropy, 3, comp, 0, 0, blocks, &mut scan[..blocks])?;
                 if count > 0 {
                     self.coeffs.chroma_dc_nz[comp - 1] = true;
-                    self.coeffs.chroma_dc[comp - 1].copy_from_slice(&scan[..4]);
+                    let dc = &mut self.coeffs.chroma_dc[comp - 1];
+                    if blocks == 8 {
+                        // The 4:2:2 chroma DC scan (8-330), into raster order
+                        // of the 2x4 matrix `c`.
+                        for (raster, &k) in CHROMA_DC422_SCAN.iter().enumerate() {
+                            dc[raster] = scan[usize::from(k)];
+                        }
+                    } else {
+                        dc[..4].copy_from_slice(&scan[..4]);
+                    }
                     self.cur().cbf_dc |= 2 << (comp - 1);
                 }
             }
         }
         if chroma == 2 {
             for comp in 1..3 {
-                for blk in 0..4 {
+                for blk in 0..blocks {
                     let x = (blk % 2) as isize;
                     let y = (blk / 2) as isize;
                     scan[..15].fill(0);
                     let count = self.block(entropy, 4, comp, x, y, 15, &mut scan[..15])?;
-                    self.mbs[self.mb_addr].total_coeff[16 + (comp - 1) * 4 + blk] = count as u8;
+                    self.mbs[self.mb_addr].total_coeff[16 + (comp - 1) * 8 + blk] = count as u8;
                     if count > 0 {
                         let block = &mut self.coeffs.chroma_ac[comp - 1][blk];
                         for k in 0..15 {

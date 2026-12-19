@@ -99,6 +99,38 @@ pub(crate) fn chroma_dc(dc: &mut [i32; 4], scale: &LevelScale4, qp: i32) {
     }
 }
 
+/// Inverse-transforms and scales the 2x4 4:2:2 chroma DC levels (raster
+/// order of the 2-wide, 4-high matrix `c`) in place (8.5.11.1, 8.5.11.2),
+/// with `qp` equal to QP'C; the DC uses QP'C + 3.
+pub(crate) fn chroma_dc422(dc: &mut [i32; 8], scale: &LevelScale4, qp: i32) {
+    // f = A * c * B, A the 4x4 and B the 2x2 Hadamard matrices.
+    let mut f = [0i32; 8];
+    for col in 0..2 {
+        let c: [i32; 4] = std::array::from_fn(|row| dc[row * 2 + col]);
+        let rows = [
+            c[0] + c[1] + c[2] + c[3],
+            c[0] + c[1] - c[2] - c[3],
+            c[0] - c[1] - c[2] + c[3],
+            c[0] - c[1] + c[2] - c[3],
+        ];
+        for (row, value) in rows.into_iter().enumerate() {
+            f[row * 2 + col] = value;
+        }
+    }
+    let qp_dc = qp + 3;
+    let level = scale[(qp_dc % 6) as usize][0];
+    for row in 0..4 {
+        let (a, b) = (f[row * 2], f[row * 2 + 1]);
+        for (col, value) in [a + b, a - b].into_iter().enumerate() {
+            dc[row * 2 + col] = if qp_dc >= 36 {
+                (value * level) << (qp_dc / 6 - 6)
+            } else {
+                (value * level + (1 << (5 - qp_dc / 6))) >> (6 - qp_dc / 6)
+            };
+        }
+    }
+}
+
 /// `Clip1` of a sample at `depth` bits.
 #[inline]
 fn clip_pixel<T: Pixel>(value: i32, depth: u32) -> T {
