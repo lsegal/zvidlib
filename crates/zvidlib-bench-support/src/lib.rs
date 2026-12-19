@@ -381,6 +381,7 @@ pub fn software_rgba8_encoder_config(
         timescale,
         frame_duration,
         configuration: Vec::new(),
+        color_description: None,
     }
 }
 

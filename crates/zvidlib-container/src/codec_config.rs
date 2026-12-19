@@ -33,15 +33,20 @@ pub fn derive_codec_string(codec: Codec, decoder_config: &[u8]) -> Result<Derive
     match codec {
         Codec::Hevc => derive_hevc(decoder_config),
         // `avc1.PPCCLL` from the `avcC` record; only the profiles a decoder
-        // here can output are given a profile, so a High 10 or 4:4:4 track
-        // is refused here rather than on its first frame.
+        // here can output are given a profile, so a 4:2:2 or 4:4:4 track is
+        // refused here rather than on its first frame.
         Codec::H264 => {
             let record = zvidlib_core::AvcConfigurationRecord::parse(decoder_config)?;
             let profile = record.codec_profile()?;
-            if !record.is_8bit_420() {
+            let decodable = if profile == CodecProfile::H264High10 {
+                record.is_high10_420()
+            } else {
+                record.is_8bit_420()
+            };
+            if !decodable {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "H.264 decoding supports 8-bit 4:2:0 streams only",
+                    "H.264 decoding supports 4:2:0 streams of 8 bits, or up to 10 bits in High 10, only",
                 ));
             }
             Ok(DerivedCodecString {
@@ -399,6 +404,17 @@ mod tests {
         let error = derive_codec_string(Codec::H264, &avcc(122, &[0xbe])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         let error = derive_codec_string(Codec::H264, &avcc(100, &[0xbe])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+        // `1 010 011 011 0 0`: High 10 with chroma_format_idc 1 and 10-bit
+        // luma and chroma, which only the pure-Rust decoder takes.
+        let high10 = avcc(110, &[0xa6, 0xc8, 0x00, 0x50]);
+        let derived = derive_codec_string(Codec::H264, &high10).unwrap();
+        assert_eq!(derived.codec_string, "avc1.6E001F");
+        assert_eq!(derived.profile, CodecProfile::H264High10);
+        // `1 011 011 011 0 0`: High 10's bit depth at 4:2:2 is refused.
+        let error =
+            derive_codec_string(Codec::H264, &avcc(110, &[0xb6, 0xc8, 0x00, 0x50])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
 
         let error = derive_codec_string(Codec::H264, &boxed(b"avcC", &[1])).unwrap_err();

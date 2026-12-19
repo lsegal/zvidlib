@@ -14,13 +14,14 @@ use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions, derive_codec_string};
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
-    CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange,
-    CpuFrameSource, EncodedSample, ExactFrameReader, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig, VideoDimensions, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorDescription,
+    ColorRange, CpuFrameSource, EncodedSample, ExactFrameReader, FrameIndex, FrameSource,
+    HardwarePreference, Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig,
+    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::engine::hvcc::parse_hvcc;
+use zvidlib_hevc_encoder::engine::sps::SeqParameterSet;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -50,6 +51,7 @@ fn config(
         timescale: 30,
         frame_duration: 1,
         configuration,
+        color_description: None,
     }
 }
 
@@ -516,4 +518,52 @@ fn rgba_and_bgra_input_encode_to_main10() {
             }
         }
     }
+}
+
+/// Main 10 is what HDR10 is carried in: a color description is written into
+/// the SPS VUI beside the Main 10 profile and depth, and RGB input is
+/// converted with the described matrix at 10 bits rather than with BT.601.
+#[test]
+fn main10_signals_a_color_description_and_converts_rgb_with_its_matrix() {
+    let (width, height) = (32u32, 32u32);
+    let mut red = rgb_frame(width, height, 0, PixelFormat::Rgba8);
+    for px in red.planes[0].data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    let mut c = config(width, height, PixelFormat::Rgba8, Vec::new());
+    c.color_description = Some(ColorDescription::HDR10);
+    let mp4 = encode_to_mp4(&c, std::slice::from_ref(&red));
+    let source = MemorySource::new(mp4.clone());
+    let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let record = parse_hvcc(&demuxer.tracks[0].decoder_config[8..]).unwrap();
+    let sps_unit = record
+        .nal_units
+        .iter()
+        .find(|unit| unit.header.nal_unit_type == 33)
+        .unwrap();
+    let sps = SeqParameterSet::parse(&sps_unit.rbsp).unwrap();
+    assert_eq!(sps.ptl.general_profile_idc, 2);
+    assert_eq!(sps.bit_depth_luma_minus8, 2);
+    let described = sps
+        .vui_parameters
+        .and_then(|vui| vui.video_signal_type)
+        .and_then(|signal| signal.color_description)
+        .expect("the SPS VUI describes the color");
+    assert_eq!(
+        (
+            described.color_primaries,
+            described.transfer_characteristics,
+            described.matrix_coeffs
+        ),
+        (9, 16, 9)
+    );
+    // Lossless, so the decoded samples are the conversion itself: BT.2020's
+    // red weight of 0.2627 puts pure red at 64 + 0.2627 * 876 = 294, where
+    // BT.601's would put it at 327.
+    let decoded = decode_mp4(&mp4, c.coded_dimensions, 1);
+    assert!(
+        decoded[0][0].iter().all(|&y| y == 294),
+        "{:?}",
+        &decoded[0][0][..4]
+    );
 }

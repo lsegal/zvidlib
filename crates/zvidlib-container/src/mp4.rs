@@ -716,6 +716,15 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
     body.extend_from_slice(&0x0018_u16.to_be_bytes());
     body.extend_from_slice(&u16::MAX.to_be_bytes());
     body.extend_from_slice(&track.config.encoder.decoder_config);
+    // ISO/IEC 14496-15 §8.4.1: an HEVC sample entry may carry a `colr` box
+    // beside its `hvcC`; write one whenever the SPS signals a color
+    // description, so the container agrees with the bitstream.
+    if track.config.encoder.codec == Codec::Hevc
+        && let Some((color, range)) =
+            crate::colr::hevc_signaled_color(&track.config.encoder.decoder_config)
+    {
+        body.extend_from_slice(&crate::colr::nclx_box(color, range));
+    }
     make_box(
         match track.config.encoder.codec {
             Codec::UncompressedVideo => {

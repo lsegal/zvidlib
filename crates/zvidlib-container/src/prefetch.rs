@@ -881,6 +881,8 @@ mod tests {
             sample_rate: None,
             language: None,
             decoder_config: Vec::new(),
+            color_description: None,
+            color_range: None,
             edits: Vec::new(),
             presentation_order: (0..sizes.len()).collect(),
             samples,

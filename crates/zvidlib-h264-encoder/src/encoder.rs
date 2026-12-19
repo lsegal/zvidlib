@@ -553,6 +553,7 @@ mod tests {
             timescale: 30,
             frame_duration: 1,
             configuration,
+            color_description: None,
         }
     }
 

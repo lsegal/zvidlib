@@ -413,6 +413,8 @@ mod tests {
             sample_rate: None,
             language: None,
             decoder_config,
+            color_description: None,
+            color_range: None,
             edits: Vec::new(),
             samples: vec![TrackSample {
                 offset: 0,

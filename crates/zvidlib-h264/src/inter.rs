@@ -1,18 +1,22 @@
 //! Fractional sample interpolation (clause 8.4.2.2) and weighted sample
 //! prediction (clause 8.4.2.3).
 
+use crate::picture::Pixel;
+
 /// A reference plane: a frame plane, or one field of it (every other line
 /// from `offset`, with twice the frame's stride).
 #[derive(Clone, Copy)]
-pub(crate) struct RefPlane<'a> {
-    pub(crate) samples: &'a [u8],
+pub(crate) struct RefPlane<'a, T> {
+    pub(crate) samples: &'a [T],
     pub(crate) offset: usize,
     pub(crate) stride: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// The sample bit depth.
+    pub(crate) depth: u32,
 }
 
-impl RefPlane<'_> {
+impl<T: Pixel> RefPlane<'_, T> {
     #[inline]
     fn index(&self, x: usize, y: usize) -> usize {
         self.offset + y * self.stride + x
@@ -22,13 +26,8 @@ impl RefPlane<'_> {
     fn at(&self, x: isize, y: isize) -> i32 {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
-        i32::from(self.samples[self.index(x, y)])
+        self.samples[self.index(x, y)].get()
     }
-}
-
-#[inline]
-fn clip(value: i32) -> i32 {
-    value.clamp(0, 255)
 }
 
 #[inline]
@@ -38,8 +37,8 @@ fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
 
 /// Predicts a `w`x`h` luma block whose top-left full-sample position is
 /// (`x`, `y`) displaced by `mv` (quarter samples), into `out` (stride 16).
-pub(crate) fn luma(
-    plane: RefPlane<'_>,
+pub(crate) fn luma<T: Pixel>(
+    plane: RefPlane<'_, T>,
     x: isize,
     y: isize,
     mv: [i32; 2],
@@ -66,7 +65,7 @@ pub(crate) fn luma(
         if inside {
             let base = plane.index((x_int - 2) as usize, sy as usize);
             for c in 0..ww {
-                win[r * PAD + c] = i32::from(plane.samples[base + c]);
+                win[r * PAD + c] = plane.samples[base + c].get();
             }
         } else {
             for c in 0..ww {
@@ -74,6 +73,7 @@ pub(crate) fn luma(
             }
         }
     }
+    let depth = plane.depth;
     let g = |r: usize, c: usize| win[(r + 2) * PAD + c + 2];
     // Unclipped horizontal half-sample value b1 at row r (relative, may be
     // -2..h+3) between columns c and c+1.
@@ -101,8 +101,8 @@ pub(crate) fn luma(
             win[(r + 5) * PAD + col],
         )
     };
-    let b = |r: usize, c: usize| clip((b1(r as isize, c) + 16) >> 5);
-    let hh = |r: usize, c: usize| clip((h1(r, c as isize) + 16) >> 5);
+    let b = |r: usize, c: usize| T::clip((b1(r as isize, c) + 16) >> 5, depth).get();
+    let hh = |r: usize, c: usize| T::clip((h1(r, c as isize) + 16) >> 5, depth).get();
     let j = |r: usize, c: usize| {
         let j1 = tap(
             b1(r as isize - 2, c),
@@ -112,7 +112,7 @@ pub(crate) fn luma(
             b1(r as isize + 2, c),
             b1(r as isize + 3, c),
         );
-        clip((j1 + 512) >> 10)
+        T::clip((j1 + 512) >> 10, depth).get()
     };
     for r in 0..h {
         for c in 0..w {
@@ -141,8 +141,8 @@ pub(crate) fn luma(
 
 /// Predicts a `w`x`h` 4:2:0 chroma block at chroma position (`x`, `y`)
 /// displaced by the luma `mv` (eighth chroma samples), into `out` (stride 8).
-pub(crate) fn chroma(
-    plane: RefPlane<'_>,
+pub(crate) fn chroma<T: Pixel>(
+    plane: RefPlane<'_, T>,
     x: isize,
     y: isize,
     mv: [i32; 2],
@@ -164,10 +164,10 @@ pub(crate) fn chroma(
             let (a, b, cc, d) = if inside {
                 let i = plane.index(px as usize, py as usize);
                 (
-                    i32::from(plane.samples[i]),
-                    i32::from(plane.samples[i + 1]),
-                    i32::from(plane.samples[i + plane.stride]),
-                    i32::from(plane.samples[i + plane.stride + 1]),
+                    plane.samples[i].get(),
+                    plane.samples[i + 1].get(),
+                    plane.samples[i + plane.stride].get(),
+                    plane.samples[i + plane.stride + 1].get(),
                 )
             } else {
                 (
@@ -202,15 +202,16 @@ pub(crate) enum Weighting {
 }
 
 /// Combines one or two predictions into final samples (8.4.2.3).
-pub(crate) fn combine(
+pub(crate) fn combine<T: Pixel>(
     p0: Option<&[i32]>,
     p1: Option<&[i32]>,
     weighting: Weighting,
     w: usize,
     h: usize,
     stride: usize,
-    dst: &mut [u8],
+    dst: &mut [T],
     dst_stride: usize,
+    depth: u32,
 ) {
     for r in 0..h {
         for c in 0..w {
@@ -230,7 +231,7 @@ pub(crate) fn combine(
                 }
                 (None, None, _) => 0,
             };
-            dst[r * dst_stride + c] = clip(value) as u8;
+            dst[r * dst_stride + c] = T::clip(value, depth);
         }
     }
 }

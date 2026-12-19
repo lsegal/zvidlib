@@ -99,19 +99,21 @@ impl AvcConfigurationRecord {
         )
     }
 
-    /// The normalized profile: Baseline (constrained or not), Main or High.
+    /// The normalized profile: Baseline (constrained or not), Main, High or
+    /// High 10 (which includes High 10 Intra).
     ///
-    /// Every other profile - Extended, and the High 10, 4:2:2 and 4:4:4
-    /// profiles none of zvidlib's decoders output - is reported unsupported.
+    /// Every other profile - Extended, and the 4:2:2 and 4:4:4 profiles none
+    /// of zvidlib's decoders output - is reported unsupported.
     pub fn codec_profile(&self) -> Result<CodecProfile> {
         match self.profile_idc {
             66 => Ok(CodecProfile::H264Baseline),
             77 => Ok(CodecProfile::H264Main),
             100 => Ok(CodecProfile::H264High),
+            110 => Ok(CodecProfile::H264High10),
             other => Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "H.264 profile_idc {other} is unsupported; only Baseline (66), Main (77) and High (100) are"
+                    "H.264 profile_idc {other} is unsupported; only Baseline (66), Main (77), High (100) and High 10 (110) are"
                 ),
             )),
         }
@@ -121,6 +123,14 @@ impl AvcConfigurationRecord {
     /// decoders' NV12 output carries.
     pub fn is_8bit_420(&self) -> bool {
         self.chroma_format_idc == 1 && self.bit_depth_luma == 8 && self.bit_depth_chroma == 8
+    }
+
+    /// Whether the stream is 4:2:0 at 8 to 10 bits, with luma and chroma at
+    /// the same depth: what the pure-Rust decoder takes for High 10.
+    pub fn is_high10_420(&self) -> bool {
+        self.chroma_format_idc == 1
+            && (8..=10).contains(&self.bit_depth_luma)
+            && self.bit_depth_luma == self.bit_depth_chroma
     }
 }
 
@@ -408,10 +418,8 @@ mod tests {
             (1, 10, 10)
         );
         assert!(!parsed.is_8bit_420());
-        assert_eq!(
-            parsed.codec_profile().unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
+        assert!(parsed.is_high10_420());
+        assert_eq!(parsed.codec_profile().unwrap(), CodecProfile::H264High10);
 
         // High 4:4:4 Predictive: chroma_format_idc 3 carries a
         // separate_color_plane_flag before the bit depths.
@@ -428,6 +436,7 @@ mod tests {
         assert_eq!(parsed.chroma_format_idc, 3);
         assert_eq!((parsed.bit_depth_luma, parsed.bit_depth_chroma), (8, 8));
         assert!(!parsed.is_8bit_420());
+        assert!(!parsed.is_high10_420());
     }
 
     #[test]
