@@ -187,6 +187,9 @@ mod tests {
             with_video_signal(&hdr10, signal(ColorDescription::HLG)),
             with_video_signal(&sps_rbsp(), signal(ColorDescription::HLG))
         );
-        assert_eq!(with_video_signal(&[], signal(ColorDescription::HDR10)), None);
+        assert_eq!(
+            with_video_signal(&[], signal(ColorDescription::HDR10)),
+            None
+        );
     }
 }

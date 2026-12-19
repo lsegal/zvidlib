@@ -61,8 +61,9 @@ use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 /// matrix: BT.601 (or unspecified), BT.709 or BT.2020 non-constant
 /// luminance, any other being an invalid configuration. VideoToolbox signals
 /// BT.709 or BT.2020 primaries and the BT.709, PQ or HLG transfer; Media
-/// Foundation signals none, so a configuration with one falls back from it
-/// to the native encoder. `None` leaves the stream unsignaled.
+/// Foundation signals any primaries and transfer, rewriting the SPS VUI its
+/// encoder writes, with the same three matrices. `None` leaves the stream
+/// unsignaled.
 pub fn native_hevc_video_encoder_factory() -> impl VideoEncoderFactory {
     HevcEncoderFactory
 }
@@ -266,12 +267,6 @@ mod platform {
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
         }
-        // The input is converted with BT.601 and the encoders are not asked
-        // to write a VUI, so a stream that has to signal its color is left to
-        // the native encoder, which `Prefer` falls back to.
-        if c.color_description.is_some() {
-            return Err("Media Foundation HEVC encoding cannot signal a color description".into());
-        }
         let settings = Settings {
             format: OutputFormat::Hevc,
             width: c.coded_dimensions.width,
@@ -286,6 +281,7 @@ mod platform {
                 0 => c.timescale.div_ceil(c.frame_duration.max(1)).max(1),
                 frames => frames,
             },
+            color_description: c.color_description,
         };
         match settings.unsupported_reason() {
             Some(reason) => Err(reason),

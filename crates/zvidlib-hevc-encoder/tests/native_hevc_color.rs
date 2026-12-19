@@ -18,7 +18,7 @@ use zvidlib_core::{
     CancellationToken, Codec, CodecProfile, CodecSupport, ColorDescription, ColorRange,
     CpuFrameSource, EncodedSample, EncoderConfig, ExactFrameReader, FrameIndex, FrameSource,
     HardwarePreference, Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig,
-    VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
@@ -39,9 +39,9 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn frame(index: u64) -> VideoFrame {
+fn frame(index: u64, width: u32, height: u32) -> VideoFrame {
     let limits = Limits::default();
-    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let (w, h) = (width as usize, height as usize);
     let shift = index as usize * 4;
     let data = (0..h)
         .flat_map(|y| {
@@ -56,7 +56,7 @@ fn frame(index: u64) -> VideoFrame {
         })
         .collect();
     VideoFrame::new(
-        VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap(),
+        VideoDimensions::new(width, height, &limits).unwrap(),
         PixelFormat::Rgba8,
         ColorRange::Limited,
         vec![Plane {
@@ -86,9 +86,15 @@ fn encode(color: Option<ColorDescription>) -> (EncoderConfig, Vec<EncodedSample>
     let mut encoder = native_hevc_video_encoder_factory()
         .create(&configuration, &limits)
         .unwrap();
+    let samples = encode_frames(encoder.as_mut(), WIDTH, HEIGHT);
+    (encoder.config().clone(), samples)
+}
+
+/// [`FRAMES`] frames of `width` by `height` through `encoder`.
+fn encode_frames(encoder: &mut dyn VideoEncoder, width: u32, height: u32) -> Vec<EncodedSample> {
     let mut samples = Vec::new();
     for index in 0..FRAMES {
-        let frame = frame(index);
+        let frame = frame(index, width, height);
         samples.extend(
             block_on(encoder.encode(
                 FrameIndex(index),
@@ -101,10 +107,19 @@ fn encode(color: Option<ColorDescription>) -> (EncoderConfig, Vec<EncodedSample>
         );
     }
     samples.extend(block_on(encoder.finish()).unwrap());
-    (encoder.config().clone(), samples)
+    samples
 }
 
 fn mux(config: &EncoderConfig, samples: &[EncodedSample]) -> Vec<u8> {
+    mux_sized(config, samples, WIDTH, HEIGHT)
+}
+
+fn mux_sized(
+    config: &EncoderConfig,
+    samples: &[EncodedSample],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
     let limits = Limits::default();
     block_on(async {
         let mut muxer = Mp4Muxer::new(
@@ -112,7 +127,7 @@ fn mux(config: &EncoderConfig, samples: &[EncodedSample]) -> Vec<u8> {
             vec![Mp4TrackConfig {
                 encoder: config.clone(),
                 format: Mp4TrackFormat::Video(
-                    VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap(),
+                    VideoDimensions::new(width, height, &limits).unwrap(),
                 ),
             }],
             1_000,
@@ -155,6 +170,10 @@ fn sps_color(hvcc_box: &[u8]) -> Option<(u8, u8, u8, bool)> {
 
 /// Every frame decodes through zvidlib's own decoder, which parses the VUI.
 fn decode_all(source: &MemorySource, track: &Track) {
+    decode_all_sized(source, track, WIDTH, HEIGHT);
+}
+
+fn decode_all_sized(source: &MemorySource, track: &Track, width: u32, height: u32) {
     let limits = Limits::default();
     let encoded = block_on(track.to_encoded_video_samples(source, &limits)).unwrap();
     let mut reader = ExactFrameReader::new(
@@ -162,7 +181,7 @@ fn decode_all(source: &MemorySource, track: &Track) {
         VideoDecoderConfig {
             codec: Codec::Hevc,
             profile: CodecProfile::HevcMain,
-            coded_dimensions: VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap(),
+            coded_dimensions: VideoDimensions::new(width, height, &limits).unwrap(),
             output_format: PixelFormat::Rgba8,
             color_range: ColorRange::Limited,
             hardware: HardwarePreference::Avoid,
@@ -253,40 +272,57 @@ fn hdr10_and_hlg_reach_the_sps_the_colr_box_ffmpeg_and_zvidlib() {
         ("hlg", ColorDescription::HLG, "arib-std-b67"),
     ] {
         let (config, samples) = encode(Some(color));
-        assert_eq!(
-            sps_color(&config.decoder_config),
-            Some((
-                color.color_primaries,
-                color.transfer_characteristics,
-                color.matrix_coefficients,
-                false
-            ))
-        );
-        let bytes = mux(&config, &samples);
-        let (source, track) = demux(&bytes);
-        assert_eq!(track.color_description, Some(color), "{name}");
-        assert_eq!(track.color_range, Some(ColorRange::Limited), "{name}");
-        decode_all(&source, &track);
+        check_signaled(name, color, transfer, &config, &samples, WIDTH, HEIGHT);
+    }
+}
 
-        if !tool_available("ffprobe") {
-            eprintln!("skipping the ffprobe check because ffprobe is unavailable");
-            continue;
-        }
-        let expected = [
-            "color_range=tv".to_owned(),
-            "color_space=bt2020nc".to_owned(),
-            format!("color_transfer={transfer}"),
-            "color_primaries=bt2020".to_owned(),
-        ];
-        let mp4 = temp_path(name, "mp4");
-        std::fs::write(&mp4.0, &bytes).unwrap();
-        let elementary = temp_path(name, "hevc");
-        std::fs::write(&elementary.0, annexb(&config, &samples)).unwrap();
-        for (path, format) in [(&mp4.0, None), (&elementary.0, Some("hevc"))] {
-            let report = ffprobe_color(path, format);
-            for line in &expected {
-                assert!(report.contains(line), "{name}: {line} not in {report:?}");
-            }
+/// Checks that `config` and `samples`, encoded signaling `color`, carry it
+/// in the `hvcC` SPS VUI and the MP4 `colr` box, that zvidlib reads it back
+/// and decodes every frame, and that `ffprobe` reports it for the MP4 and
+/// for a raw Annex B stream with no container.
+fn check_signaled(
+    name: &str,
+    color: ColorDescription,
+    transfer: &str,
+    config: &EncoderConfig,
+    samples: &[EncodedSample],
+    width: u32,
+    height: u32,
+) {
+    assert_eq!(
+        sps_color(&config.decoder_config),
+        Some((
+            color.color_primaries,
+            color.transfer_characteristics,
+            color.matrix_coefficients,
+            false
+        )),
+        "{name}"
+    );
+    let bytes = mux_sized(config, samples, width, height);
+    let (source, track) = demux(&bytes);
+    assert_eq!(track.color_description, Some(color), "{name}");
+    assert_eq!(track.color_range, Some(ColorRange::Limited), "{name}");
+    decode_all_sized(&source, &track, width, height);
+
+    if !tool_available("ffprobe") {
+        eprintln!("skipping the ffprobe check because ffprobe is unavailable");
+        return;
+    }
+    let expected = [
+        "color_range=tv".to_owned(),
+        "color_space=bt2020nc".to_owned(),
+        format!("color_transfer={transfer}"),
+        "color_primaries=bt2020".to_owned(),
+    ];
+    let mp4 = temp_path(name, "mp4");
+    std::fs::write(&mp4.0, &bytes).unwrap();
+    let elementary = temp_path(name, "hevc");
+    std::fs::write(&elementary.0, annexb(config, samples)).unwrap();
+    for (path, format) in [(&mp4.0, None), (&elementary.0, Some("hevc"))] {
+        let report = ffprobe_color(path, format);
+        for line in &expected {
+            assert!(report.contains(line), "{name}: {line} not in {report:?}");
         }
     }
 }
@@ -348,14 +384,16 @@ fn a_matrix_the_encoder_cannot_convert_with_is_an_invalid_configuration() {
 }
 
 /// A hardware encoder `Require` selects signals the color description too,
-/// where the host has one that can (VideoToolbox); elsewhere this skips.
+/// where the host has one (VideoToolbox, or a Media Foundation MFT), and on
+/// Windows so does Microsoft's software HEVC MFT where the HEVC Video
+/// Extensions are installed. A host with neither skips.
 #[test]
 fn hardware_output_signals_the_color_description() {
     let limits = Limits::default();
     let (width, height) = (256, 144);
-    for (name, color) in [
-        ("hdr10", ColorDescription::HDR10),
-        ("hlg", ColorDescription::HLG),
+    for (name, color, transfer) in [
+        ("hdr10", ColorDescription::HDR10, "smpte2084"),
+        ("hlg", ColorDescription::HLG, "arib-std-b67"),
     ] {
         let mut rate = 2_000_000_u32.to_be_bytes().to_vec();
         rate.extend_from_slice(&30_u32.to_be_bytes());
@@ -371,32 +409,63 @@ fn hardware_output_signals_the_color_description() {
             configuration: rate,
             color_description: Some(color),
         };
+        let mut encoders = platform_encoders(&configuration);
         let factory = native_hevc_video_encoder_factory();
-        // Media Foundation cannot signal a color description, so on Windows
-        // `Require` reports an invalid configuration rather than an encoder.
         let support = factory.capability(&configuration);
-        if !support.is_supported() {
-            eprintln!("skipping: no hardware HEVC encoder signals color here: {support:?}");
-            return;
+        if support.is_supported() {
+            encoders.push(factory.create(&configuration, &limits).unwrap());
+        } else {
+            eprintln!("no hardware HEVC encoder here: {support:?}");
         }
-        let encoder = factory.create(&configuration, &limits).unwrap();
-        assert_eq!(
-            sps_color(&encoder.config().decoder_config),
-            Some((
-                color.color_primaries,
-                color.transfer_characteristics,
-                color.matrix_coefficients,
-                false
-            )),
-            "{name} from {}",
-            encoder.backend_name()
-        );
+        for mut encoder in encoders {
+            let label = format!("{name} from {}", encoder.backend_name());
+            let samples = encode_frames(encoder.as_mut(), width, height);
+            check_signaled(
+                &label,
+                color,
+                transfer,
+                encoder.config(),
+                &samples,
+                width,
+                height,
+            );
+        }
     }
 }
 
+/// Microsoft's software HEVC MFT, which `Require` never selects, where it
+/// is installed.
+#[cfg(windows)]
+fn platform_encoders(c: &VideoEncoderConfig) -> Vec<Box<dyn VideoEncoder>> {
+    use zvidlib_hardware::windows_mf_encoder::{self, MftClass, OutputFormat, Settings};
+    let settings = Settings {
+        format: OutputFormat::Hevc,
+        width: c.coded_dimensions.width,
+        height: c.coded_dimensions.height,
+        input_format: c.input_format,
+        timescale: c.timescale,
+        frame_duration: c.frame_duration,
+        bits_per_second: 2_000_000,
+        quality: None,
+        keyframe_interval: 30,
+        color_description: c.color_description,
+    };
+    match windows_mf_encoder::create(settings, MftClass::Software, &Limits::default()) {
+        Ok(encoder) => vec![encoder],
+        Err(error) => {
+            eprintln!("no software HEVC MFT here: {error}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn platform_encoders(_: &VideoEncoderConfig) -> Vec<Box<dyn VideoEncoder>> {
+    Vec::new()
+}
+
 /// `Prefer` always yields an encoder that signals the color description:
-/// a hardware one that can, or the native one where the platform encoder
-/// cannot (Media Foundation) or the host has none.
+/// a hardware one, or the native one where the host has none.
 #[test]
 fn a_preferred_encoder_always_signals_the_color_description() {
     let limits = Limits::default();

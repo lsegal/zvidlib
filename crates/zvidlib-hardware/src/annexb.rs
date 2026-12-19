@@ -462,6 +462,46 @@ impl ParameterSets {
         avcc_box(&refs(&self.sps), &refs(&self.pps))
     }
 
+    /// These HEVC parameter sets with every SPS rewritten to signal `color`
+    /// and `range` in its VUI, as an encoder that does not write them itself
+    /// needs for its `hvcC`. Any VUI the encoder wrote keeps its other fields.
+    /// `None` for H.264, or when an SPS cannot be rewritten.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn with_hevc_color(
+        &self,
+        color: crate::ColorDescription,
+        range: crate::ColorRange,
+    ) -> Option<Self> {
+        if self.codec != NalCodec::Hevc {
+            return None;
+        }
+        let signal = zvidlib_hevc_syntax::VideoSignalType {
+            // §E.3.1 Table E.2: unspecified.
+            video_format: 5,
+            video_full_range_flag: range == crate::ColorRange::Full,
+            color_description: Some(zvidlib_hevc_syntax::ColorDescription {
+                color_primaries: color.color_primaries,
+                transfer_characteristics: color.transfer_characteristics,
+                matrix_coeffs: color.matrix_coefficients,
+            }),
+        };
+        let sps = self
+            .sps
+            .iter()
+            .map(|nal| {
+                let header = nal.get(..2)?;
+                let body = zvidlib_hevc_syntax::sps_with_video_signal(&rbsp(nal)[2..], signal)?;
+                let mut out = header.to_vec();
+                out.extend(zvidlib_hevc_syntax::encoder::nal::escape_rbsp(&body));
+                Some(out)
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            sps,
+            ..self.clone()
+        })
+    }
+
     /// The track's decoder configuration: `hvcC` or `avcC`.
     pub fn decoder_config(&self) -> Option<Vec<u8>> {
         match self.codec {
