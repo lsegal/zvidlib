@@ -183,16 +183,8 @@ fn convert_row_scalar(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8], star
 /// Converts a whole 4:2:0 picture with 9- to 11-bit samples to RGBA (issue
 /// #508), for HEVC Main 10.
 ///
-/// The matrix is the 8-bit kernel's. Only the scaling in front of it changes:
-/// the 8-bit kernel's `8·Y` is `Y` at 11 bits, so a `BitDepth`-bit sample is
-/// shifted up by `11 - BitDepth` instead and keeps every bit it was decoded
-/// with rather than being rounded to 8 bits first. The offsets stay `128` and
-/// `1024`, which are 16 and 128 at 11 bits. Each component is scaled by its own
-/// bit depth, since Main 10 lets luma and chroma differ.
-///
-/// This runs on the scalar path only. Main 10 reaches the software decoder as
-/// a fallback, and a vector kernel for it can follow if that ever becomes a
-/// throughput path.
+/// This is [`convert_high_bit_depth_yuv_to_rgba`] with both chroma planes
+/// subsampled in both directions; see it for the scaling.
 ///
 /// # Panics
 /// Panics if either bit depth is outside `8..=11`, or if any plane or the
@@ -212,19 +204,103 @@ pub fn convert_high_bit_depth_yuv420_to_rgba(
     rgba_stride: usize,
 ) {
     assert!((8..=11).contains(&luma_bit_depth) && (8..=11).contains(&chroma_bit_depth));
-    let luma_shift = 11 - luma_bit_depth;
-    let chroma_shift = 11 - chroma_bit_depth;
-    let chroma_width = width.div_ceil(2);
+    convert_high_bit_depth_yuv_to_rgba(
+        luma,
+        luma_stride,
+        luma_bit_depth,
+        Some(ChromaPlanes {
+            cb,
+            cr,
+            stride: chroma_stride,
+            bit_depth: chroma_bit_depth,
+            subsampled_x: true,
+            subsampled_y: true,
+        }),
+        width,
+        height,
+        rgba,
+        rgba_stride,
+    );
+}
+
+/// The two chroma planes of a picture [`convert_high_bit_depth_yuv_to_rgba`]
+/// converts, and how they are subsampled against luma.
+#[derive(Clone, Copy, Debug)]
+pub struct ChromaPlanes<'a> {
+    pub cb: &'a [i32],
+    pub cr: &'a [i32],
+    /// The row stride of both planes, in samples.
+    pub stride: usize,
+    pub bit_depth: u8,
+    /// Whether a chroma sample covers two luma columns (4:2:0 and 4:2:2).
+    pub subsampled_x: bool,
+    /// Whether a chroma sample covers two luma rows (4:2:0).
+    pub subsampled_y: bool,
+}
+
+/// Converts a whole picture in any chroma format, with 8- to 16-bit samples,
+/// to RGBA (issues #508 and #887): 4:2:0, 4:2:2 and 4:4:4 when `chroma` is
+/// given, and monochrome with neutral chroma when it is `None`.
+///
+/// The matrix is the 8-bit kernel's. Only the scaling in front of it changes:
+/// the 8-bit kernel's `8·Y` is `Y` at 11 bits, so a sample of up to 11 bits is
+/// shifted up by `11 - BitDepth` and keeps every bit it was decoded with rather
+/// than being rounded to 8 bits first, and a 12- to 16-bit sample is rounded
+/// down to 11 bits. The offsets stay `128` and `1024`, which are 16 and 128 at
+/// 11 bits. Each component is scaled by its own bit depth, since HEVC lets luma
+/// and chroma differ. Subsampled chroma is repeated over the luma samples it
+/// covers, as the 4:2:0 kernels do.
+///
+/// This runs on the scalar path only: these formats reach the software
+/// decoders as fallbacks, and a vector kernel for them can follow if that ever
+/// becomes a throughput path.
+///
+/// # Panics
+/// Panics if either bit depth is outside `8..=16`, or if any plane or the
+/// destination is too small for the dimensions.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_high_bit_depth_yuv_to_rgba(
+    luma: &[i32],
+    luma_stride: usize,
+    luma_bit_depth: u8,
+    chroma: Option<ChromaPlanes<'_>>,
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+    rgba_stride: usize,
+) {
+    assert!((8..=16).contains(&luma_bit_depth));
+    if let Some(chroma) = &chroma {
+        assert!((8..=16).contains(&chroma.bit_depth));
+    }
+    let chroma_width = chroma.as_ref().map_or(0, |chroma| {
+        if chroma.subsampled_x {
+            width.div_ceil(2)
+        } else {
+            width
+        }
+    });
     for y in 0..height {
         let luma_row = &luma[y * luma_stride..y * luma_stride + width];
-        let chroma_base = (y / 2) * chroma_stride;
-        let cb_row = &cb[chroma_base..chroma_base + chroma_width];
-        let cr_row = &cr[chroma_base..chroma_base + chroma_width];
+        let chroma_rows = chroma.as_ref().map(|chroma| {
+            let base = if chroma.subsampled_y { y / 2 } else { y } * chroma.stride;
+            (
+                &chroma.cb[base..base + chroma_width],
+                &chroma.cr[base..base + chroma_width],
+                chroma.bit_depth,
+                usize::from(chroma.subsampled_x),
+            )
+        });
         let out_row = &mut rgba[y * rgba_stride..y * rgba_stride + width * 4];
         for x in 0..width {
-            let y_scaled = (luma_row[x] << luma_shift) - 128;
-            let u_scaled = (cb_row[x / 2] << chroma_shift) - 1024;
-            let v_scaled = (cr_row[x / 2] << chroma_shift) - 1024;
+            let y_scaled = to_11_bits(luma_row[x], luma_bit_depth) - 128;
+            let (u_scaled, v_scaled) = match chroma_rows {
+                Some((cb_row, cr_row, bit_depth, shift)) => (
+                    to_11_bits(cb_row[x >> shift], bit_depth) - 1024,
+                    to_11_bits(cr_row[x >> shift], bit_depth) - 1024,
+                ),
+                None => (0, 0),
+            };
             let y_term = multiply_high(y_scaled, Y_COEFF);
             let at = x * 4;
             out_row[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, V_TO_R)));
@@ -236,6 +312,17 @@ pub fn convert_high_bit_depth_yuv420_to_rgba(
             out_row[at + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, U_TO_B)));
             out_row[at + 3] = 255;
         }
+    }
+}
+
+/// A `bit_depth`-bit sample on the 11-bit scale the matrix works at: shifted
+/// up when it has fewer bits, and rounded to nearest when it has more.
+fn to_11_bits(sample: i32, bit_depth: u8) -> i32 {
+    if bit_depth <= 11 {
+        sample << (11 - bit_depth)
+    } else {
+        let shift = bit_depth - 11;
+        (sample + (1 << (shift - 1))) >> shift
     }
 }
 
@@ -574,6 +661,99 @@ mod tests {
         );
         assert_ne!(rgba, reference);
         assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+
+    /// Issue #887: 4:2:2 and 4:4:4 chroma repeated out of the same 4:2:0 content convert to the
+    /// 4:2:0 kernel's pixels, a 12-bit sample rounds to the 11-bit scale the 10-bit one shifts
+    /// to, and monochrome converts with neutral chroma.
+    #[test]
+    fn every_chroma_format_converts_like_the_4_2_0_content_it_repeats() {
+        let (width, height) = (9, 3);
+        let (luma, cb, cr, chroma_width) = planes(width, height);
+        let reference = convert(Isa::Scalar, width, height);
+        let convert_with = |luma: &[i32], luma_bit_depth, chroma: Option<ChromaPlanes<'_>>| {
+            let mut rgba = vec![0_u8; width * height * 4];
+            convert_high_bit_depth_yuv_to_rgba(
+                luma,
+                width,
+                luma_bit_depth,
+                chroma,
+                width,
+                height,
+                &mut rgba,
+                width * 4,
+            );
+            rgba
+        };
+        // Each 4:2:0 chroma sample repeated over the columns and rows it covers.
+        let repeat = |plane: &[i32], subsampled_y: bool| {
+            let rows = if subsampled_y {
+                height.div_ceil(2)
+            } else {
+                height
+            };
+            let mut out = Vec::with_capacity(width * rows);
+            for row in 0..rows {
+                let source = if subsampled_y { row } else { row / 2 };
+                for column in 0..width {
+                    out.push(plane[source * chroma_width + column / 2]);
+                }
+            }
+            out
+        };
+        let (cb_444, cr_444) = (repeat(&cb, false), repeat(&cr, false));
+        let full = ChromaPlanes {
+            cb: &cb_444,
+            cr: &cr_444,
+            stride: width,
+            bit_depth: 8,
+            subsampled_x: false,
+            subsampled_y: false,
+        };
+        assert_eq!(convert_with(&luma, 8, Some(full)), reference, "4:4:4");
+        let (cb_422, cr_422) = (
+            (0..height)
+                .flat_map(|row| cb[(row / 2) * chroma_width..][..chroma_width].to_vec())
+                .collect::<Vec<_>>(),
+            (0..height)
+                .flat_map(|row| cr[(row / 2) * chroma_width..][..chroma_width].to_vec())
+                .collect::<Vec<_>>(),
+        );
+        let horizontal = ChromaPlanes {
+            cb: &cb_422,
+            cr: &cr_422,
+            stride: chroma_width,
+            bit_depth: 8,
+            subsampled_x: true,
+            subsampled_y: false,
+        };
+        assert_eq!(convert_with(&luma, 8, Some(horizontal)), reference, "4:2:2");
+
+        let widen =
+            |plane: &[i32], factor: i32| plane.iter().map(|v| v * factor).collect::<Vec<_>>();
+        let (cb_12, cr_12) = (widen(&cb_444, 16), widen(&cr_444, 16));
+        let twelve = ChromaPlanes {
+            cb: &cb_12,
+            cr: &cr_12,
+            bit_depth: 12,
+            ..full
+        };
+        assert_eq!(
+            convert_with(&widen(&luma, 16), 12, Some(twelve)),
+            reference,
+            "12-bit"
+        );
+
+        let neutral = vec![128; width * height];
+        let gray = ChromaPlanes {
+            cb: &neutral,
+            cr: &neutral,
+            ..full
+        };
+        assert_eq!(
+            convert_with(&luma, 8, None),
+            convert_with(&luma, 8, Some(gray))
+        );
     }
 
     #[test]

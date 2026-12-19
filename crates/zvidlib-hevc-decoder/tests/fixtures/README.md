@@ -101,3 +101,42 @@ for f in bbb_hevc_main_128x72 bbb_hevc_main10_128x72; do
   ffmpeg -i "$f.mp4" -c copy "$f.mkv"
 done
 ```
+
+`bbb_hevc_main422_10_128x72.mp4`, `bbb_hevc_main444_128x72.mp4`,
+`bbb_hevc_main444_12_128x72.mp4` and `bbb_hevc_monochrome_128x72.mp4` are HEVC
+Range Extensions tracks (issue #887): 36 frames of 10-bit 4:2:2, the
+camera-style Long-GOP case with B-frames and a key frame every 12 frames, and
+12 frames each of 8-bit 4:4:4, 12-bit 4:4:4 and 8-bit monochrome. Their `hvcC`
+records carry `general_profile_idc` 4. They were generated offline with
+
+```sh
+gen() {
+  ffmpeg -ss 10 -i ../../../../examples/media/BigBuckBunny.mp4 -an -frames:v "$3" \
+    -vf scale=128:72 -pix_fmt "$1" -c:v libx265 -preset medium -crf 30 \
+    -x265-params "keyint=12:min-keyint=12:scenecut=0:bframes=3" \
+    -tag:v hvc1 -movflags +faststart "$2.mp4"
+}
+gen yuv422p10le bbb_hevc_main422_10_128x72 36
+gen yuv444p bbb_hevc_main444_128x72 12
+gen yuv444p12le bbb_hevc_main444_12_128x72 12
+gen gray bbb_hevc_monochrome_128x72 12
+```
+
+Each `<name>_<pix_fmt>.sha256` (`yuv422p10le`, `yuv444p`, `yuv444p12le`,
+`gray`) is the SHA-256 of each presentation frame of FFmpeg 9.1's own decode of
+that track (`ffmpeg -i <name>.mp4 -f rawvideo -pix_fmt <pix_fmt>`), the planar
+layout `Picture::to_planar_u8` and `Picture::to_planar_le16` produce. Each
+`<name>_rgba.sha256` carries the canonical `FrameDigest` of each frame's
+`Rgba8` output, computed like the Main 10 digests above: the matrix
+documented in `crates/zvidlib-color/src/color_convert.rs` applied to
+FFmpeg's decode in a separate Python script, with each sample brought to the
+matrix's 11-bit scale (shifted up from 8 or 10 bits, rounded to nearest from 12),
+subsampled chroma repeated over the luma samples it covers, and monochrome
+converted with neutral chroma.
+
+Beyond these fixtures, the engine was checked against the ITU-T HEVC RExt
+conformance bitstreams (`draft_conformance/RExt` on the ITU-T site, including
+the cross-component prediction, RDPCM, extended precision, persistent Rice
+adaptation, transform-skip context and CABAC bypass alignment streams): each
+decodes to the MD5 its package gives for HM's reconstruction. Those streams
+are not vendored here.
