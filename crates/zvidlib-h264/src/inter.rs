@@ -30,12 +30,6 @@ impl<T: Pixel> RefPlane<'_, T> {
     }
 }
 
-/// `Clip1` of a sample at `depth` bits.
-#[inline]
-fn clip(value: i32, depth: u32) -> i32 {
-    value.clamp(0, (1 << depth) - 1)
-}
-
 #[inline]
 fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
     a - 5 * b + 20 * c + 20 * d - 5 * e + f
@@ -107,8 +101,8 @@ pub(crate) fn luma<T: Pixel>(
             win[(r + 5) * PAD + col],
         )
     };
-    let b = |r: usize, c: usize| clip((b1(r as isize, c) + 16) >> 5, depth);
-    let hh = |r: usize, c: usize| clip((h1(r, c as isize) + 16) >> 5, depth);
+    let b = |r: usize, c: usize| T::clip((b1(r as isize, c) + 16) >> 5, depth).get();
+    let hh = |r: usize, c: usize| T::clip((h1(r, c as isize) + 16) >> 5, depth).get();
     let j = |r: usize, c: usize| {
         let j1 = tap(
             b1(r as isize - 2, c),
@@ -118,7 +112,7 @@ pub(crate) fn luma<T: Pixel>(
             b1(r as isize + 2, c),
             b1(r as isize + 3, c),
         );
-        clip((j1 + 512) >> 10, depth)
+        T::clip((j1 + 512) >> 10, depth).get()
     };
     for r in 0..h {
         for c in 0..w {
@@ -237,7 +231,7 @@ pub(crate) fn combine<T: Pixel>(
                 }
                 (None, None, _) => 0,
             };
-            dst[r * dst_stride + c] = T::from_clipped(clip(value, depth));
+            dst[r * dst_stride + c] = T::clip(value, depth);
         }
     }
 }

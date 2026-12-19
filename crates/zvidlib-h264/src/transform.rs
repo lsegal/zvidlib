@@ -102,7 +102,7 @@ pub(crate) fn chroma_dc(dc: &mut [i32; 4], scale: &LevelScale4, qp: i32) {
 /// `Clip1` of a sample at `depth` bits.
 #[inline]
 fn clip_pixel<T: Pixel>(value: i32, depth: u32) -> T {
-    T::from_clipped(value.clamp(0, (1 << depth) - 1))
+    T::clip(value, depth)
 }
 
 /// Inverse-transforms a scaled 4x4 block and adds it to `dst` (8.5.12.2).

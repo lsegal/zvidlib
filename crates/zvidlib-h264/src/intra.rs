@@ -18,7 +18,7 @@ use crate::picture::Pixel;
 /// `Clip1` of a sample at `depth` bits.
 #[inline]
 fn clip<T: Pixel>(value: i32, depth: u32) -> T {
-    T::from_clipped(value.clamp(0, (1 << depth) - 1))
+    T::clip(value, depth)
 }
 
 /// The mid-gray value predictions fall back to without neighbors.

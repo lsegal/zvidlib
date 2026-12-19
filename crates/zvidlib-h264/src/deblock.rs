@@ -57,8 +57,8 @@ struct EdgeParams {
     beta: i32,
     /// `tC0` for bS 1 to 3.
     tc0: [i32; 3],
-    /// The largest sample value.
-    max: i32,
+    /// The sample bit depth.
+    depth: u32,
 }
 
 /// The thresholds of an edge between macroblocks with QPs `qp_p` and `qp_q`
@@ -73,7 +73,7 @@ fn edge_params(qp_p: i32, qp_q: i32, params: &SliceParams, depth: u32) -> EdgePa
         alpha: i32::from(ALPHA[index_a]) << scale,
         beta: i32::from(BETA[index_b]) << scale,
         tc0: TC0[index_a].map(|tc0| i32::from(tc0) << scale),
-        max: (1 << depth) - 1,
+        depth,
     }
 }
 
@@ -102,8 +102,7 @@ fn filter_line<T: Pixel>(
         (at(plane, -3), at(plane, 2), at(plane, -4), at(plane, 3))
     };
     let mut set = |k: isize, value: i32| {
-        plane[(base as isize + k * step as isize) as usize] =
-            T::from_clipped(value.clamp(0, e.max));
+        plane[(base as isize + k * step as isize) as usize] = T::clip(value, e.depth);
     };
     if chroma {
         if bs < 4 {

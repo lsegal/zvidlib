@@ -10,6 +10,9 @@ pub(crate) trait Pixel: Copy + Default + 'static {
     fn get(self) -> i32;
     /// `value`, which the caller has clipped to the bit depth.
     fn from_clipped(value: i32) -> Self;
+    /// `Clip1`: `value` clipped to `depth` bits. 8-bit storage only ever
+    /// holds 8-bit samples, so it clips to a constant.
+    fn clip(value: i32, depth: u32) -> Self;
 }
 
 impl Pixel for u8 {
@@ -22,6 +25,11 @@ impl Pixel for u8 {
     fn from_clipped(value: i32) -> Self {
         value as u8
     }
+
+    #[inline(always)]
+    fn clip(value: i32, _depth: u32) -> Self {
+        value.clamp(0, 255) as u8
+    }
 }
 
 impl Pixel for u16 {
@@ -33,6 +41,11 @@ impl Pixel for u16 {
     #[inline(always)]
     fn from_clipped(value: i32) -> Self {
         value as u16
+    }
+
+    #[inline(always)]
+    fn clip(value: i32, depth: u32) -> Self {
+        value.clamp(0, (1 << depth) - 1) as u16
     }
 }
 
