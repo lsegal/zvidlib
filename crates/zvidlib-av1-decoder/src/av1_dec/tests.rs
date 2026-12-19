@@ -37,14 +37,31 @@ fn digests(text: &str) -> Vec<FrameDigest> {
         .collect()
 }
 
-/// A 10-bit picture's fingerprint: the SHA-256 of its Y, U and V samples as
-/// 16-bit little-endian words, the layout of FFmpeg's `yuv420p10le` raw video.
+/// A 10- or 12-bit picture's fingerprint: the SHA-256 of its Y, U and V
+/// samples as 16-bit little-endian words, the layout of FFmpeg's
+/// `yuv420p10le` raw video (and its 4:2:2, 4:4:4 and 12-bit siblings).
 fn yuv420p10le_digest(picture: &DecodedPicture) -> FrameDigest {
-    assert_eq!(picture.bit_depth, 10);
+    assert!(picture.bit_depth > 8);
     let mut bytes = Vec::new();
     for plane in &picture.planes {
         bytes.extend(plane.iter().flat_map(|v| v.to_le_bytes()));
     }
+    FrameDigest(crate::conformance::sha256(&bytes))
+}
+
+/// A picture's fingerprint as FFmpeg's raw planar video of its format
+/// (`yuv444p`, `yuv422p10le`, `yuv420p12le` and so on): the SHA-256 of its Y,
+/// U and V samples, one byte each at 8 bits and otherwise 16-bit
+/// little-endian words.
+fn raw_digest(picture: &DecodedPicture) -> FrameDigest {
+    if picture.bit_depth > 8 {
+        return yuv420p10le_digest(picture);
+    }
+    let bytes: Vec<u8> = picture
+        .planes
+        .iter()
+        .flat_map(|plane| plane.iter().map(|&v| v as u8))
+        .collect();
     FrameDigest(crate::conformance::sha256(&bytes))
 }
 
@@ -197,6 +214,8 @@ struct ToolFixture {
     size: (usize, usize),
     tools: u32,
     bit_depth: u8,
+    /// Chroma subsampling along x and y: `(true, true)` for 4:2:0.
+    subsampling: (bool, bool),
 }
 
 macro_rules! tool_fixture {
@@ -208,6 +227,7 @@ macro_rules! tool_fixture {
             size: $size,
             tools: $tools,
             bit_depth: 8,
+            subsampling: (true, true),
         }
     };
 }
@@ -227,6 +247,29 @@ macro_rules! main10_fixture {
             size: $size,
             tools: $tools,
             bit_depth: 10,
+            subsampling: (true, true),
+        }
+    };
+}
+
+/// A High- or Professional-profile fixture (issue #885), whose digests are of
+/// libdav1d's raw output in FFmpeg's `$format` layout (see `raw_digest`).
+macro_rules! profile_fixture {
+    ($name:literal, $format:literal, $bit_depth:expr, $subsampling:expr, $tools:expr) => {
+        ToolFixture {
+            name: $name,
+            mp4: include_bytes!(concat!("../../tests/fixtures/", $name, ".mp4")),
+            digests: include_str!(concat!(
+                "../../tests/fixtures/",
+                $name,
+                "_",
+                $format,
+                ".sha256"
+            )),
+            size: (256, 144),
+            tools: $tools,
+            bit_depth: $bit_depth,
+            subsampling: $subsampling,
         }
     };
 }
@@ -280,6 +323,97 @@ const MAIN10_PALETTE_INTRABC: ToolFixture = main10_fixture!(
 const MAIN10_SUPERRES: ToolFixture =
     main10_fixture!("av1_main10_superres", (256, 144), coverage::SUPERRES);
 
+const COMPOUND_AND_INTRA: u32 = coverage::FILTER_INTRA
+    | coverage::WEDGE_COMPOUND
+    | coverage::DIFF_WEIGHTED_COMPOUND
+    | coverage::QUANTIZER_MATRIX
+    | coverage::CHROMA_FROM_LUMA;
+const SCREEN_TOOLS: u32 = coverage::PALETTE | coverage::CHROMA_PALETTE | coverage::INTRA_BLOCK_COPY;
+
+const HIGH444_TOOLS: ToolFixture = profile_fixture!(
+    "av1_high444_tools",
+    "yuv444p",
+    8,
+    (false, false),
+    COMPOUND_AND_INTRA
+);
+const HIGH444_FILM_GRAIN: ToolFixture = profile_fixture!(
+    "av1_high444_film_grain",
+    "yuv444p",
+    8,
+    (false, false),
+    coverage::FILM_GRAIN | coverage::CHROMA_FROM_LUMA
+);
+const HIGH444_10_TOOLS: ToolFixture = profile_fixture!(
+    "av1_high444_10_tools",
+    "yuv444p10le",
+    10,
+    (false, false),
+    COMPOUND_AND_INTRA
+);
+const HIGH444_10_PALETTE_INTRABC: ToolFixture = profile_fixture!(
+    "av1_high444_10_palette_intrabc",
+    "yuv444p10le",
+    10,
+    (false, false),
+    SCREEN_TOOLS
+);
+const PROFESSIONAL422_TOOLS: ToolFixture = profile_fixture!(
+    "av1_professional422_tools",
+    "yuv422p",
+    8,
+    (true, false),
+    COMPOUND_AND_INTRA
+);
+const PROFESSIONAL422_PALETTE_INTRABC: ToolFixture = profile_fixture!(
+    "av1_professional422_palette_intrabc",
+    "yuv422p",
+    8,
+    (true, false),
+    SCREEN_TOOLS
+);
+const PROFESSIONAL422_10_FILM_GRAIN: ToolFixture = profile_fixture!(
+    "av1_professional422_10_film_grain",
+    "yuv422p10le",
+    10,
+    (true, false),
+    coverage::FILM_GRAIN | coverage::CHROMA_FROM_LUMA
+);
+const PROFESSIONAL420_12_TOOLS: ToolFixture = profile_fixture!(
+    "av1_professional420_12_tools",
+    "yuv420p12le",
+    12,
+    (true, true),
+    COMPOUND_AND_INTRA
+);
+const PROFESSIONAL422_12: ToolFixture = profile_fixture!(
+    "av1_professional422_12",
+    "yuv422p12le",
+    12,
+    (true, false),
+    coverage::CHROMA_FROM_LUMA
+);
+const PROFESSIONAL444_12_FILM_GRAIN: ToolFixture = profile_fixture!(
+    "av1_professional444_12_film_grain",
+    "yuv444p12le",
+    12,
+    (false, false),
+    coverage::FILM_GRAIN
+);
+
+const PROFILE_FIXTURES: [&ToolFixture; 10] = [
+    &HIGH444_TOOLS,
+    &HIGH444_FILM_GRAIN,
+    &HIGH444_10_TOOLS,
+    &HIGH444_10_PALETTE_INTRABC,
+    &PROFESSIONAL422_TOOLS,
+    &PROFESSIONAL422_PALETTE_INTRABC,
+    &PROFESSIONAL422_10_FILM_GRAIN,
+    &PROFESSIONAL420_12_TOOLS,
+    &PROFESSIONAL422_12,
+    &PROFESSIONAL444_12_FILM_GRAIN,
+];
+
 const TOOL_FIXTURES: [&ToolFixture; 8] = [
     &PALETTE_INTRABC,
     &FILM_GRAIN,
@@ -304,12 +438,18 @@ fn check_tool_fixture(fixture: &ToolFixture) {
             assert_eq!((picture.width, picture.height), fixture.size, "{name}");
             assert!(!picture.monochrome && !picture.full_range, "{name}");
             assert_eq!(picture.bit_depth, fixture.bit_depth, "{name}");
-            assert!(shown < expected.len(), "{name} shows too many frames");
             assert_eq!(
-                yuv_digest(&picture),
-                expected[shown],
-                "{name} frame {shown}"
+                (picture.subsampling_x, picture.subsampling_y),
+                fixture.subsampling,
+                "{name}"
             );
+            assert!(shown < expected.len(), "{name} shows too many frames");
+            let digest = if fixture.subsampling == (true, true) && fixture.bit_depth <= 10 {
+                yuv_digest(&picture)
+            } else {
+                raw_digest(&picture)
+            };
+            assert_eq!(digest, expected[shown], "{name} frame {shown}");
             shown += 1;
         }
     }
@@ -383,12 +523,25 @@ fn main10_super_resolution_decodes_bit_exactly() {
     check_tool_fixture(&MAIN10_SUPERRES);
 }
 
+/// Issue #885: every High-profile (8- and 10-bit 4:4:4) and
+/// Professional-profile (4:2:2, and 12-bit 4:2:0, 4:2:2 and 4:4:4) fixture
+/// decodes frame for frame to exactly libdav1d's samples, reaching the tools
+/// it was made for: chroma-from-luma, chroma palette and intra block copy at
+/// full-resolution and 4:2:2 chroma, and film grain on every chroma layout.
+#[test]
+fn high_and_professional_profiles_decode_bit_exactly() {
+    for fixture in PROFILE_FIXTURES {
+        check_tool_fixture(fixture);
+    }
+}
+
 /// Between them the fixtures are required to reach every tool `coverage`
 /// tracks, so none is left without a reference check.
 #[test]
 fn tool_fixtures_cover_every_tracked_tool() {
     let required = TOOL_FIXTURES
         .iter()
+        .chain(&PROFILE_FIXTURES)
         .fold(0, |tools, fixture| tools | fixture.tools);
     assert_eq!(required, coverage::ALL);
 }

@@ -732,13 +732,236 @@ mod tests {
             ErrorKind::InvalidInput
         );
 
-        // 4:4:4 (High-profile) av1C: neither subsampling bit set.
+        // A profile that is not AV1's is refused before av1C is read.
         candidate = config();
-        candidate.configuration = av1c(&[0x81, 0x20, 0x00, 0x00]);
-        assert!(matches!(
+        candidate.profile = CodecProfile::Vp9Profile0;
+        assert_eq!(
             factory.capability(&candidate),
-            CodecSupport::InvalidConfiguration { .. }
-        ));
+            CodecSupport::UnsupportedProfile
+        );
+    }
+
+    /// Issue #885: High (4:4:4) and Professional (4:2:2, 12-bit) av1C
+    /// records are decodable in software, never routed to hardware, and
+    /// combinations their profile does not allow are refused.
+    #[test]
+    fn high_and_professional_profile_configurations_are_supported_in_software() {
+        let factory = native_av1_video_decoder_factory();
+        let software = CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        };
+        let with = |profile, record: &[u8], output_format| VideoDecoderConfig {
+            profile,
+            output_format,
+            configuration: av1c(record),
+            ..config()
+        };
+        let supported = [
+            // High: 8- and 10-bit 4:4:4.
+            (CodecProfile::Av1High, [0x81, 0x20, 0x00, 0x00], None),
+            (
+                CodecProfile::Av1High,
+                [0x81, 0x20, 0x40, 0x00],
+                Some(PixelFormat::Yuv444p10),
+            ),
+            // Professional: 8- and 10-bit 4:2:2, 12-bit at every subsampling.
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x08, 0x00],
+                None,
+            ),
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x48, 0x00],
+                Some(PixelFormat::Yuv422p10),
+            ),
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x6C, 0x00],
+                Some(PixelFormat::Yuv420p12),
+            ),
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x68, 0x00],
+                Some(PixelFormat::Yuv422p12),
+            ),
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x60, 0x00],
+                Some(PixelFormat::Yuv444p12),
+            ),
+            (
+                CodecProfile::Av1Professional,
+                [0x81, 0x40, 0x7C, 0x00],
+                Some(PixelFormat::Yuv420p12),
+            ),
+        ];
+        for (profile, record, high_bit_depth_format) in supported {
+            let mut candidate = with(profile, &record, PixelFormat::Rgba8);
+            assert_eq!(factory.capability(&candidate), software, "{record:x?}");
+            candidate.hardware = HardwarePreference::Prefer;
+            assert_eq!(factory.capability(&candidate), software, "{record:x?}");
+            assert!(!hardware_available(&candidate), "{record:x?}");
+            candidate.hardware = HardwarePreference::Require;
+            assert_eq!(
+                factory.capability(&candidate),
+                CodecSupport::HardwareUnavailable,
+                "{record:x?}"
+            );
+            for format in [
+                PixelFormat::Yuv420p10,
+                PixelFormat::Yuv422p10,
+                PixelFormat::Yuv444p10,
+                PixelFormat::Yuv420p12,
+                PixelFormat::Yuv422p12,
+                PixelFormat::Yuv444p12,
+            ] {
+                let candidate = with(profile, &record, format);
+                if Some(format) == high_bit_depth_format {
+                    assert_eq!(factory.capability(&candidate), software, "{format:?}");
+                    assert!(factory.create(&candidate, &Limits::default()).is_ok());
+                } else {
+                    assert!(
+                        matches!(
+                            factory.capability(&candidate),
+                            CodecSupport::InvalidConfiguration { .. }
+                        ),
+                        "{record:x?} {format:?}"
+                    );
+                    assert_eq!(
+                        factory
+                            .create(&candidate, &Limits::default())
+                            .err()
+                            .unwrap()
+                            .kind(),
+                        ErrorKind::InvalidInput,
+                        "{record:x?} {format:?}"
+                    );
+                }
+            }
+        }
+
+        // Combinations AV1's profiles do not allow: a High-profile 4:2:0
+        // record, an 8-bit Professional 4:4:4 one, and a Professional 4:4:0.
+        for (record, message) in [
+            (
+                [0x81, 0x20, 0x0C, 0x00],
+                "8-bit 4:2:0 stream, which the AV1 High",
+            ),
+            (
+                [0x81, 0x40, 0x00, 0x00],
+                "8-bit 4:4:4 stream, which the AV1 Professional",
+            ),
+            (
+                [0x81, 0x40, 0x64, 0x00],
+                "12-bit 4:4:0 stream, which the AV1 Professional",
+            ),
+        ] {
+            let candidate = with(CodecProfile::Av1High, &record, PixelFormat::Rgba8);
+            let error = factory
+                .create(&candidate, &Limits::default())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{record:x?}");
+            assert!(error.message().contains(message), "{}", error.message());
+        }
+    }
+
+    /// Issue #885: the 16-bit output path keeps 4:4:4, 4:2:2 and 12-bit
+    /// samples, and a 12-bit monochrome picture's chroma is the neutral 2048.
+    #[test]
+    fn high_bit_depth_output_keeps_every_sample_at_any_subsampling() {
+        let limits = Limits::default();
+        let configured = |output_format| VideoDecoderConfig {
+            coded_dimensions: VideoDimensions::new(3, 3, &Limits::default()).unwrap(),
+            output_format,
+            ..config()
+        };
+        let luma: Vec<u16> = (0..9).map(|v| v * 400 + 3).collect();
+        let full: Vec<u16> = (0..9).map(|v| v * 450).collect();
+        let half: Vec<u16> = (0..6).map(|v| 4095 - v).collect();
+        for (format, bit_depth, subsampling, chroma, strides) in [
+            (PixelFormat::Yuv444p12, 12, (false, false), &full, [6, 6, 6]),
+            (PixelFormat::Yuv422p12, 12, (true, false), &half, [6, 4, 4]),
+            (PixelFormat::Yuv444p10, 10, (false, false), &full, [6, 6, 6]),
+            (PixelFormat::Yuv422p10, 10, (true, false), &half, [6, 4, 4]),
+        ] {
+            let picture = DecodedPicture {
+                planes: vec![luma.clone(), chroma.clone(), chroma.clone()],
+                bit_depth,
+                subsampling_x: subsampling.0,
+                subsampling_y: subsampling.1,
+                ..picture(10, false)
+            };
+            let frame = picture_to_yuv16(&picture, &configured(format), &limits).unwrap();
+            assert_eq!(frame.pixel_format, format);
+            assert_eq!(
+                frame.planes.iter().map(|p| p.stride).collect::<Vec<_>>(),
+                strides
+            );
+            assert_eq!(words(&frame.planes[0]), luma);
+            assert_eq!(&words(&frame.planes[1]), chroma);
+            assert_eq!(&words(&frame.planes[2]), chroma);
+            // Any other 16-bit format is refused rather than mislaid.
+            let error = picture_to_yuv16(&picture, &yuv420p10_config(), &limits).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+            // `Rgba8` converts the full-resolution or 4:2:2 chroma.
+            let rgba = picture_to_rgba(&picture, &configured(PixelFormat::Rgba8), &limits);
+            assert_eq!(rgba.unwrap().planes[0].data.len(), 3 * 3 * 4);
+        }
+
+        let monochrome = DecodedPicture {
+            bit_depth: 12,
+            ..picture(12, true)
+        };
+        let frame =
+            picture_to_yuv16(&monochrome, &configured(PixelFormat::Yuv420p12), &limits).unwrap();
+        assert_eq!(words(&frame.planes[1]), [2048; 4]);
+        assert_eq!(words(&frame.planes[2]), [2048; 4]);
+        let error =
+            picture_to_yuv16(&monochrome, &configured(PixelFormat::Rgb8), &limits).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// Issue #885: a 4:4:4 and a 12-bit 4:2:2 track decode through the
+    /// factory to the same samples the decoder crate checks against libdav1d,
+    /// both unchanged in their 16-bit format and converted to `Rgba8`.
+    #[test]
+    fn high_and_professional_tracks_decode_through_the_factory() {
+        let factory = native_av1_video_decoder_factory();
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        for (mp4, format, profile) in [
+            (
+                &include_bytes!("../tests/fixtures/av1_high444_10_tools.mp4")[..],
+                PixelFormat::Yuv444p10,
+                CodecProfile::Av1High,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/av1_professional422_12.mp4")[..],
+                PixelFormat::Yuv422p12,
+                CodecProfile::Av1Professional,
+            ),
+        ] {
+            for output_format in [format, PixelFormat::Rgba8] {
+                let (mut configuration, samples) = fixture(mp4, output_format);
+                configuration.profile = profile;
+                let mut decoder = factory.create(&configuration, &limits).unwrap();
+                let mut reference = Decoder::new(limits);
+                for sample in &samples {
+                    let outputs = decoder.submit(sample, &cancellation).unwrap();
+                    let picture = reference
+                        .decode_temporal_unit(&sample.data)
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    let expected = picture_to_frame(&picture, &configuration, &limits).unwrap();
+                    assert_eq!(outputs.len(), 1);
+                    assert_eq!(outputs[0].frame.pixel_format, output_format);
+                    assert_eq!(outputs[0].frame.planes, expected.planes);
+                }
+            }
+        }
     }
 
     #[test]
