@@ -13,7 +13,7 @@ use super::engine::{
     },
     nal::collect_nal_units,
 };
-use crate::video_signal::{VideoSignal, with_video_signal};
+use crate::video_signal::{VideoSignal, matrix_weights, rgba_to_yuv420_with, with_video_signal};
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
@@ -103,6 +103,14 @@ fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
     }
     if parse_operating_point(&c.configuration).is_none() {
         return invalid(OPERATING_POINT_HELP);
+    }
+    if let Some(color) = c.color_description
+        && matrix_weights(color.matrix_coefficients).is_none()
+    {
+        return invalid(
+            "native HEVC encoding converts RGBA8 input only with the BT.601, BT.709 or BT.2020 \
+             non-constant-luminance matrix coefficients",
+        );
     }
     if c.timescale == 0 || c.frame_duration == 0 {
         return invalid("native HEVC encoding requires nonzero timescale and frame duration");
@@ -500,7 +508,14 @@ impl VideoEncoder for HevcEncoder {
                     "HEVC input frame does not match the configured RGBA8 limited format",
                 ));
             }
-            let planes = rgba_to_yuv420(frame, source.orientation)?;
+            let planes = match self
+                .configuration
+                .color_description
+                .and_then(|color| matrix_weights(color.matrix_coefficients).flatten())
+            {
+                Some(weights) => rgba_to_yuv420_with(frame, source.orientation, weights),
+                None => rgba_to_yuv420(frame, source.orientation)?,
+            };
             self.next_index += 1;
             let mut order = Vec::new();
             if index.0 % self.keyframe_interval == 0 {

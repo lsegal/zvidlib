@@ -9,12 +9,87 @@
 //! body in their place. Without a color description nothing is rewritten,
 //! so the stream is byte-for-byte what it was before.
 
-use zvidlib_core::{ColorDescription, ColorRange};
+use zvidlib_core::{ColorDescription, ColorRange, Orientation, VideoFrame};
 use zvidlib_hevc_syntax::SeqParameterSet;
 use zvidlib_hevc_syntax::encoder::bitwriter::BitWriter;
 
 /// §E.3.1 Table E.2: `video_format` 5, unspecified.
 const VIDEO_FORMAT_UNSPECIFIED: u32 = 5;
+
+/// The luma weights (`Kr`, `Kb`) of the H.273 `matrix_coefficients` the
+/// encoder can convert `Rgba8` input with, or `None` for a matrix it cannot.
+/// BT.601 (5 and 6) and unspecified (2) use the encoder's own BT.601
+/// conversion; BT.709 (1) and BT.2020 non-constant luminance (9) use
+/// [`rgba_to_yuv420_with`], so the samples are what the VUI says they are.
+pub(crate) fn matrix_weights(matrix_coefficients: u8) -> Option<Option<(f32, f32)>> {
+    match matrix_coefficients {
+        2 | 5 | 6 => Some(None),
+        1 => Some(Some((0.2126, 0.0722))),
+        9 => Some(Some((0.2627, 0.0593))),
+        _ => None,
+    }
+}
+
+/// Converts an interleaved RGBA8 frame to planar studio-swing YUV 4:2:0
+/// with the luma weights `kr` and `kb`, each chroma sample from the average
+/// of the 2x2 block it subsamples. This is the scalar form of the encoder's
+/// BT.601 conversion for the other matrices a color description can name.
+pub(crate) fn rgba_to_yuv420_with(
+    frame: &VideoFrame,
+    orientation: Orientation,
+    (kr, kb): (f32, f32),
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let p = &frame.planes[0];
+    let row = |y: usize| {
+        let y = match orientation {
+            Orientation::TopLeft => y,
+            Orientation::BottomLeft => h - 1 - y,
+        };
+        &p.data[y * p.stride..][..w * 4]
+    };
+    let kg = 1.0 - kr - kb;
+    let luma = |r: f32, g: f32, b: f32| kr * r + kg * g + kb * b;
+    let mut y = vec![0; w * h];
+    for (py, out) in y.chunks_exact_mut(w).enumerate() {
+        for (x, sample) in out.iter_mut().enumerate() {
+            let px = &row(py)[x * 4..];
+            let value = luma(f32::from(px[0]), f32::from(px[1]), f32::from(px[2]));
+            *sample = (16.0 + value * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8;
+        }
+    }
+    let chroma_w = w / 2;
+    let mut cb = vec![0; chroma_w * (h / 2)];
+    let mut cr = vec![0; chroma_w * (h / 2)];
+    for (cy, (u, v)) in cb
+        .chunks_exact_mut(chroma_w)
+        .zip(cr.chunks_exact_mut(chroma_w))
+        .enumerate()
+    {
+        let (top, bottom) = (row(cy * 2), row(cy * 2 + 1));
+        for (x, (u, v)) in u.iter_mut().zip(v.iter_mut()).enumerate() {
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for source in [top, bottom] {
+                for px in source[x * 8..x * 8 + 8].chunks_exact(4) {
+                    r += f32::from(px[0]);
+                    g += f32::from(px[1]);
+                    b += f32::from(px[2]);
+                }
+            }
+            let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
+            let value = luma(r, g, b);
+            let scale = 224.0 / 255.0;
+            *u = (128.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
+                .round()
+                .clamp(16.0, 240.0) as u8;
+            *v = (128.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
+                .round()
+                .clamp(16.0, 240.0) as u8;
+        }
+    }
+    (y, cb, cr)
+}
 
 /// The video signal type to write into the SPS VUI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,6 +192,46 @@ mod tests {
             unchanged.vui_parameters = None;
             assert_eq!(unchanged, before);
         }
+    }
+
+    #[test]
+    fn the_matrix_conversion_maps_the_rgb_cube_to_studio_swing() {
+        let limits = zvidlib_core::Limits::default();
+        let frame = |rgb: [u8; 3]| {
+            VideoFrame::new(
+                zvidlib_core::VideoDimensions::new(2, 2, &limits).unwrap(),
+                zvidlib_core::PixelFormat::Rgba8,
+                ColorRange::Limited,
+                vec![zvidlib_core::Plane {
+                    data: [rgb[0], rgb[1], rgb[2], 255].repeat(4),
+                    stride: 8,
+                }],
+                &limits,
+            )
+            .unwrap()
+        };
+        for matrix in [1, 9] {
+            let weights = matrix_weights(matrix).unwrap().unwrap();
+            let convert = |rgb| {
+                let (y, cb, cr) = rgba_to_yuv420_with(&frame(rgb), Orientation::TopLeft, weights);
+                (y[0], cb[0], cr[0])
+            };
+            assert_eq!(convert([0, 0, 0]), (16, 128, 128));
+            assert_eq!(convert([255, 255, 255]), (235, 128, 128));
+            assert_eq!(convert([0, 0, 255]).1, 240);
+            assert_eq!(convert([255, 0, 0]).2, 240);
+            assert_eq!(convert([255, 255, 0]).1, 16);
+            assert_eq!(convert([0, 255, 255]).2, 16);
+        }
+        // BT.2020 weighs red more than BT.709 does.
+        let red = |matrix| {
+            let weights = matrix_weights(matrix).unwrap().unwrap();
+            rgba_to_yuv420_with(&frame([255, 0, 0]), Orientation::TopLeft, weights).0[0]
+        };
+        assert_eq!((red(1), red(9)), (63, 74));
+        assert_eq!(matrix_weights(5), Some(None));
+        assert_eq!(matrix_weights(0), None);
+        assert_eq!(matrix_weights(10), None);
     }
 
     #[test]

@@ -15,10 +15,10 @@ use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions, Track};
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
-    CancellationToken, Codec, CodecProfile, ColorDescription, ColorRange, CpuFrameSource,
-    EncodedSample, EncoderConfig, ExactFrameReader, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig, VideoDimensions,
-    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    CancellationToken, Codec, CodecProfile, CodecSupport, ColorDescription, ColorRange,
+    CpuFrameSource, EncodedSample, EncoderConfig, ExactFrameReader, FrameIndex, FrameSource,
+    HardwarePreference, Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig,
+    VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
@@ -302,11 +302,47 @@ fn an_unset_color_description_leaves_the_output_unsignaled() {
     assert_eq!(track.color_range, None);
     decode_all(&source, &track);
 
-    // Signaling color changes only the SPS: the coded pictures are the same.
-    let (signaled, signaled_samples) = encode(Some(ColorDescription::HDR10));
+    // Signaling the BT.601 matrix the encoder converts with anyway changes
+    // only the SPS: the coded pictures are the same.
+    let smpte170m = ColorDescription {
+        color_primaries: 6,
+        transfer_characteristics: 6,
+        matrix_coefficients: 6,
+    };
+    let (signaled, signaled_samples) = encode(Some(smpte170m));
     assert_ne!(signaled.decoder_config, plain.decoder_config);
     let data = |samples: &[EncodedSample]| -> Vec<Vec<u8>> {
         samples.iter().map(|sample| sample.data.clone()).collect()
     };
     assert_eq!(data(&signaled_samples), data(&plain_samples));
+    // The BT.2020 matrix HDR10 names converts the input differently.
+    let (_, hdr10_samples) = encode(Some(ColorDescription::HDR10));
+    assert_ne!(data(&hdr10_samples), data(&plain_samples));
+}
+
+#[test]
+fn a_matrix_the_encoder_cannot_convert_with_is_an_invalid_configuration() {
+    let limits = Limits::default();
+    let configuration = VideoEncoderConfig {
+        codec: Codec::Hevc,
+        profile: CodecProfile::HevcMain,
+        coded_dimensions: VideoDimensions::new(WIDTH, HEIGHT, &limits).unwrap(),
+        input_format: PixelFormat::Rgba8,
+        color_range: ColorRange::Limited,
+        hardware: HardwarePreference::Avoid,
+        timescale: 30,
+        frame_duration: 1,
+        configuration: vec![30],
+        color_description: Some(ColorDescription {
+            // BT.2020 constant luminance.
+            matrix_coefficients: 10,
+            ..ColorDescription::HDR10
+        }),
+    };
+    let factory = native_hevc_video_encoder_factory();
+    assert!(matches!(
+        factory.capability(&configuration),
+        CodecSupport::InvalidConfiguration { .. }
+    ));
+    assert!(factory.create(&configuration, &limits).is_err());
 }
