@@ -92,7 +92,7 @@ mod tests {
     use zvidlib_hevc_syntax::{SeqParameterSet, collect_nal_units};
 
     fn sps_rbsp() -> Vec<u8> {
-        let (y, c) = (vec![16; 32 * 32], vec![128; 16 * 16]);
+        let (y, c) = (vec![16u8; 32 * 32], vec![128u8; 16 * 16]);
         let au = encode_idr_pcm_au(&y, &c, &c, 32, 32).unwrap();
         collect_nal_units(&au)
             .unwrap()

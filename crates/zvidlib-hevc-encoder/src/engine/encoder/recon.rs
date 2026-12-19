@@ -46,6 +46,7 @@ use crate::engine::binarization::PartMode;
 use crate::engine::deblock::{DeblockCu, DeblockCuDesc, DeblockCuParams, NoFilterMap};
 use crate::engine::encoder::rdo::{BlockDecision, PictureDecision};
 use crate::engine::encoder::recon_simd::{self, BandStats, EdgeStats};
+use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::transform::{
     ForwardBlockParams, chroma_qp, luma_qp, transform_and_quantize,
 };
@@ -129,13 +130,13 @@ impl Default for ReconConfig {
 /// reconstruction can be fed straight back in as the next picture's reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct ReconstructedPicture {
+pub struct ReconstructedPicture<S = u8> {
     /// Reconstructed luma, `width * height`.
-    pub y: Vec<u8>,
+    pub y: Vec<S>,
     /// Reconstructed Cb, `(width / 2) * (height / 2)`.
-    pub cb: Vec<u8>,
+    pub cb: Vec<S>,
     /// Reconstructed Cr.
-    pub cr: Vec<u8>,
+    pub cr: Vec<S>,
     /// Luma width.
     pub width: usize,
     /// Luma height.
@@ -144,13 +145,13 @@ pub struct ReconstructedPicture {
 
 /// The source picture a frame is coded from.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SourcePlanes<'a> {
+pub(crate) struct SourcePlanes<'a, S = u8> {
     /// Source luma.
-    pub y: &'a [u8],
+    pub y: &'a [S],
     /// Source Cb.
-    pub cb: &'a [u8],
+    pub cb: &'a [S],
     /// Source Cr.
-    pub cr: &'a [u8],
+    pub cr: &'a [S],
     /// Luma width (also the luma stride).
     pub width: usize,
     /// Luma height.
@@ -235,7 +236,7 @@ pub(crate) fn reconstruct_picture(
     });
 
     if cfg.deblocking {
-        let cus = deblock_descriptors(width, height, cfg.qp);
+        let cus = deblock_descriptors(width, height, cfg.qp, BIT_DEPTH);
         crate::engine::deblock::deblock_picture_full(
             &mut pic,
             &field,
@@ -269,9 +270,9 @@ pub(crate) fn reconstruct_picture(
     }
 
     ReconstructedPicture {
-        y: plane_to_u8(&pic, Plane::Luma),
-        cb: plane_to_u8(&pic, Plane::Cb),
-        cr: plane_to_u8(&pic, Plane::Cr),
+        y: plane_to(&pic, Plane::Luma),
+        cb: plane_to(&pic, Plane::Cb),
+        cr: plane_to(&pic, Plane::Cr),
         width,
         height,
     }
@@ -571,15 +572,15 @@ fn transform_block_size(w: usize, h: usize) -> usize {
 /// picture is one slice with no tiles, so only the picture boundaries are
 /// excluded from filtering (§8.7.2.1 `filterLeftCbEdgeFlag` /
 /// `filterTopCbEdgeFlag`).
-fn deblock_descriptors(width: usize, height: usize, qp: i32) -> Vec<DeblockCuDesc> {
+fn deblock_descriptors(width: usize, height: usize, qp: i32, bit_depth: u8) -> Vec<DeblockCuDesc> {
     let params = DeblockCuParams {
         qp_y: qp,
         beta_offset_div2: 0,
         tc_offset_div2: 0,
         cb_qp_offset: 0,
         cr_qp_offset: 0,
-        bit_depth_luma: BIT_DEPTH,
-        bit_depth_chroma: BIT_DEPTH,
+        bit_depth_luma: bit_depth,
+        bit_depth_chroma: bit_depth,
         chroma_array_type: CHROMA_ARRAY_TYPE,
     };
     let mut cus = Vec::with_capacity((width / CTB) * (height / CTB));
@@ -620,25 +621,15 @@ fn deblock_descriptors(width: usize, height: usize, qp: i32) -> Vec<DeblockCuDes
 /// intra, the §8.7.2.4 boundary strength is 2 at every filtered edge and the
 /// `has_nonzero_coeff` / motion fields of the [`MotionField`] are never read —
 /// its all-intra default is the whole of what this picture's field says.
-pub(crate) fn deblock_reconstruction(recon: &mut ReconstructedPicture, qp: i32) {
+pub(crate) fn deblock_reconstruction<S: Sample>(recon: &mut ReconstructedPicture<S>, qp: i32) {
     let (width, height) = (recon.width, recon.height);
-    let mut pic = Picture::new(width, height, CHROMA_ARRAY_TYPE, BIT_DEPTH, BIT_DEPTH);
-    for (plane, samples) in [
-        (Plane::Luma, &recon.y),
-        (Plane::Cb, &recon.cb),
-        (Plane::Cr, &recon.cr),
-    ] {
-        let (buf, _) = pic.plane_mut(plane);
-        for (dst, &src) in buf.iter_mut().zip(samples) {
-            *dst = i32::from(src);
-        }
-    }
+    let mut pic = as_picture(recon);
     let field = MotionField::new(width, height);
-    let cus = deblock_descriptors(width, height, qp);
+    let cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH);
     crate::engine::deblock::deblock_picture(&mut pic, &field, &cus);
-    recon.y = plane_to_u8(&pic, Plane::Luma);
-    recon.cb = plane_to_u8(&pic, Plane::Cb);
-    recon.cr = plane_to_u8(&pic, Plane::Cr);
+    recon.y = plane_to(&pic, Plane::Luma);
+    recon.cb = plane_to(&pic, Plane::Cb);
+    recon.cr = plane_to(&pic, Plane::Cr);
 }
 
 /// §8.7.2 over a P picture's finished reconstruction, in place.
@@ -651,40 +642,37 @@ pub(crate) fn deblock_reconstruction(recon: &mut ReconstructedPicture, qp: i32) 
 /// prediction-block edges and the §8.7.2.4 boundary strengths are derived
 /// exactly as a decoder derives them. Every transform tree is still one
 /// unsplit block per coding unit.
-pub(crate) fn deblock_reconstruction_with_motion(
-    recon: &mut ReconstructedPicture,
+pub(crate) fn deblock_reconstruction_with_motion<S: Sample>(
+    recon: &mut ReconstructedPicture<S>,
     qp: i32,
     field: &MotionField,
     part_modes: &[PartMode],
 ) {
     let (width, height) = (recon.width, recon.height);
-    let mut pic = Picture::new(width, height, CHROMA_ARRAY_TYPE, BIT_DEPTH, BIT_DEPTH);
-    for (plane, samples) in [
-        (Plane::Luma, &recon.y),
-        (Plane::Cb, &recon.cb),
-        (Plane::Cr, &recon.cr),
-    ] {
-        let (buf, _) = pic.plane_mut(plane);
-        for (dst, &src) in buf.iter_mut().zip(samples) {
-            *dst = i32::from(src);
-        }
-    }
-    let mut cus = deblock_descriptors(width, height, qp);
+    let mut pic = as_picture(recon);
+    let mut cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH);
     debug_assert_eq!(cus.len(), part_modes.len());
     for (cu, &part_mode) in cus.iter_mut().zip(part_modes) {
         cu.part_mode = part_mode;
     }
     crate::engine::deblock::deblock_picture(&mut pic, field, &cus);
-    recon.y = plane_to_u8(&pic, Plane::Luma);
-    recon.cb = plane_to_u8(&pic, Plane::Cb);
-    recon.cr = plane_to_u8(&pic, Plane::Cr);
+    recon.y = plane_to(&pic, Plane::Luma);
+    recon.cb = plane_to(&pic, Plane::Cb);
+    recon.cr = plane_to(&pic, Plane::Cr);
 }
 
 /// The largest magnitude a `sao_offset_abs` can carry at 8-bit depth
 /// (§7.4.9.3: `(1 << (Min(bitDepth, 10) − 5)) − 1`), which is also the `cMax`
 /// of its Table 9-43 truncated-Rice binarization — `pub(crate)` so the writer
 /// codes against the same bound the search clamps to.
-pub(crate) const SAO_OFFSET_MAX: i32 = 7;
+pub(crate) const SAO_OFFSET_MAX: i32 = sao_offset_max(BIT_DEPTH);
+
+/// The §7.4.9.3 bound on `sao_offset_abs` at `bit_depth`,
+/// `( 1 << ( Min( bitDepth, 10 ) - 5 ) ) - 1`: 7 at 8 bits and 31 at 10.
+pub(crate) const fn sao_offset_max(bit_depth: u8) -> i32 {
+    let depth = if bit_depth < 10 { bit_depth } else { 10 };
+    (1 << (depth - 5)) - 1
+}
 
 /// §8.7.3 — estimate SAO parameters for a finished, already-deblocked
 /// reconstruction, apply them in place, and return the per-CTB grid the
@@ -699,9 +687,9 @@ pub(crate) const SAO_OFFSET_MAX: i32 = 7;
 ///
 /// `lambda_q8` is passed through to [`estimate_sao`], which is what makes the
 /// per-CTB decision charge for the syntax the caller then writes.
-pub(crate) fn sao_reconstruction(
-    recon: &mut ReconstructedPicture,
-    src: SourcePlanes<'_>,
+pub(crate) fn sao_reconstruction<S: Sample>(
+    recon: &mut ReconstructedPicture<S>,
+    src: SourcePlanes<'_, S>,
     lambda_q8: u32,
 ) -> Vec<ResolvedSao> {
     let pic = as_picture(recon);
@@ -716,20 +704,20 @@ pub(crate) fn sao_reconstruction(
         None,
         None,
     );
-    recon.y = plane_to_u8(&pic, Plane::Luma);
-    recon.cb = plane_to_u8(&pic, Plane::Cb);
-    recon.cr = plane_to_u8(&pic, Plane::Cr);
+    recon.y = plane_to(&pic, Plane::Luma);
+    recon.cb = plane_to(&pic, Plane::Cb);
+    recon.cr = plane_to(&pic, Plane::Cr);
     grid
 }
 
 /// A reconstruction's three planes as the [`Picture`] the SAO stage reads.
-fn as_picture(recon: &ReconstructedPicture) -> Picture {
+fn as_picture<S: Sample>(recon: &ReconstructedPicture<S>) -> Picture {
     let mut pic = Picture::new(
         recon.width,
         recon.height,
         CHROMA_ARRAY_TYPE,
-        BIT_DEPTH,
-        BIT_DEPTH,
+        S::BIT_DEPTH,
+        S::BIT_DEPTH,
     );
     for (plane, samples) in [
         (Plane::Luma, &recon.y),
@@ -738,7 +726,7 @@ fn as_picture(recon: &ReconstructedPicture) -> Picture {
     ] {
         let (buf, _) = pic.plane_mut(plane);
         for (dst, &src) in buf.iter_mut().zip(samples) {
-            *dst = i32::from(src);
+            *dst = src.to_i32();
         }
     }
     pic
@@ -781,9 +769,9 @@ fn as_picture(recon: &ReconstructedPicture) -> Picture {
 /// own count for the parameters that would be coded. At a zero `lambda` the
 /// test degrades to "any reduction at all", which is what a caller that codes
 /// no syntax for the decision wants.
-fn estimate_sao(
+fn estimate_sao<S: Sample>(
     pic: &Picture,
-    src: SourcePlanes<'_>,
+    src: SourcePlanes<'_, S>,
     sao_luma: bool,
     sao_chroma: bool,
     lambda_q8: u32,
@@ -821,7 +809,8 @@ fn estimate_sao(
             let left = (rx > 0).then(|| grid[addr - 1]);
             let above = (ry > 0).then(|| grid[addr - w_ctbs]);
             let score = |cell: &ResolvedSao| {
-                let (mode, band) = coding_bins(cell, left, above);
+                let (mode, band) =
+                    coding_bins_with(cell, left, above, sao_offset_max(S::BIT_DEPTH));
                 let gain = cell_gain(cell, luma.as_ref(), chroma.as_ref());
                 rd_score(gain, mode + band, lambda_q8)
             };
@@ -857,12 +846,13 @@ fn ctb_rect(pic: &Picture, plane: Plane, rx: usize, ry: usize) -> (usize, usize,
 
 /// The §9.3.3 bin count of the four `sao_offset_abs` values of one component —
 /// Table 9-43 TR with `cMax == 7` and `cRiceParam == 0`, i.e. truncated unary.
-fn offset_abs_bins(offsets: &[i32; 5]) -> u64 {
+fn offset_abs_bins(offsets: &[i32; 5], offset_max: i32) -> u64 {
+    let c_max = offset_max as u64;
     offsets[1..5]
         .iter()
         .map(|&o| {
-            let v = u64::from(o.unsigned_abs()).min(SAO_OFFSET_MAX as u64);
-            if v < SAO_OFFSET_MAX as u64 { v + 1 } else { v }
+            let v = u64::from(o.unsigned_abs()).min(c_max);
+            if v < c_max { v + 1 } else { v }
         })
         .sum()
 }
@@ -920,6 +910,12 @@ pub(crate) fn band_syntax_bins(offsets: &[i32; 5]) -> u64 {
 /// common to both sides; [`coding_bins`] is where that stops being true and
 /// the cell-level decision is taken on absolute bins.
 pub(crate) fn cell_bins(cell: &ResolvedSao) -> (u64, u64) {
+    cell_bins_with(cell, SAO_OFFSET_MAX)
+}
+
+/// [`cell_bins`] with `sao_offset_abs` bounded by `offset_max`, the
+/// [`sao_offset_max`] of the picture's bit depth.
+pub(crate) fn cell_bins_with(cell: &ResolvedSao, offset_max: i32) -> (u64, u64) {
     let (mut mode, mut band) = (0u64, 0u64);
     // `sao_type_idx_luma`, then `sao_type_idx_chroma` for the pair — §7.4.9.3
     // infers cIdx 2's type from cIdx 1, so Cr codes none of its own.
@@ -934,7 +930,7 @@ pub(crate) fn cell_bins(cell: &ResolvedSao) -> (u64, u64) {
         }
         mode += 1;
         for c in std::iter::once(component).chain(partner) {
-            mode += offset_abs_bins(&c.offset_val);
+            mode += offset_abs_bins(&c.offset_val, offset_max);
             if component.sao_type_idx == 1 {
                 // Band offset: each component signals its own signs and its
                 // own five-bin `sao_band_position`.
@@ -974,6 +970,16 @@ pub(crate) fn coding_bins(
     left: Option<ResolvedSao>,
     above: Option<ResolvedSao>,
 ) -> (u64, u64) {
+    coding_bins_with(cell, left, above, SAO_OFFSET_MAX)
+}
+
+/// [`coding_bins`] with `sao_offset_abs` bounded by `offset_max`.
+pub(crate) fn coding_bins_with(
+    cell: &ResolvedSao,
+    left: Option<ResolvedSao>,
+    above: Option<ResolvedSao>,
+    offset_max: i32,
+) -> (u64, u64) {
     let mut mode = 0u64;
     let merge_left = left == Some(*cell);
     if left.is_some() {
@@ -986,7 +992,7 @@ pub(crate) fn coding_bins(
     if merge_left || merge_up {
         return (mode, 0);
     }
-    let (structure_mode, band) = cell_bins(cell);
+    let (structure_mode, band) = cell_bins_with(cell, offset_max);
     (mode + structure_mode, band)
 }
 
@@ -1010,24 +1016,22 @@ pub(crate) fn grid_bins(grid: &[ResolvedSao], ctbs_x: usize) -> (u64, u64) {
 ///
 /// Gathered once per CTB and reused by all 32 candidate band positions, since
 /// a position only selects which four of these 32 bands are offset.
-fn band_stats(
+fn band_stats<S: Sample>(
     pic: &Picture,
     plane: Plane,
-    source: &[u8],
+    source: &[S],
     src_stride: usize,
     rect: (usize, usize, usize, usize),
 ) -> ([i64; 32], [i64; 32]) {
     let (x0, y0, x1, y1) = rect;
     let (pw, _) = pic.plane_dims(plane);
     let samples = pic.plane(plane);
-    // The kernel's band shift is fixed to this module's 8-bit geometry.
-    debug_assert_eq!(BIT_DEPTH, 8, "band classification assumes 8-bit samples");
     let mut stats = BandStats::default();
     // One dispatched call for the whole CTB rather than one per row: #382
     // measured the per-row shape's `#[target_feature]` call overhead as the
     // reason the isolated kernel win did not reach this group. See
     // [`recon_simd::band_offset_rect`].
-    recon_simd::band_offset_rect(
+    S::band_offset_rect(
         &samples[y0 * pw + x0..],
         pw,
         &source[y0 * src_stride + x0..],
@@ -1046,7 +1050,12 @@ fn band_stats(
 /// offset codes a `sao_offset_sign` per nonzero offset — so the offset is the
 /// band's mean error in whichever direction it points, clamped only to the
 /// signalable magnitude.
-fn band_offsets(sums: &[i64; 32], counts: &[i64; 32], band_position: u8) -> (i64, [i32; 5]) {
+fn band_offsets(
+    sums: &[i64; 32],
+    counts: &[i64; 32],
+    band_position: u8,
+    offset_max: i32,
+) -> (i64, [i32; 5]) {
     let mut offsets = [0i32; 5];
     let mut gain = 0i64;
     for k in 0..4usize {
@@ -1055,7 +1064,7 @@ fn band_offsets(sums: &[i64; 32], counts: &[i64; 32], band_position: u8) -> (i64
         if counts[band] == 0 {
             continue;
         }
-        let offset = div_round(sums[band], counts[band]).clamp(-SAO_OFFSET_MAX, SAO_OFFSET_MAX);
+        let offset = div_round(sums[band], counts[band]).clamp(-offset_max, offset_max);
         offsets[k + 1] = offset;
         gain += offset_gain(sums[band], counts[band], offset);
     }
@@ -1080,14 +1089,16 @@ struct PlaneStats {
     /// caller cleared the band search, which is also when no cell in the grid
     /// can carry a band component for a merge to copy.
     band: ([i64; 32], [i64; 32]),
+    /// The [`sao_offset_max`] of the plane's bit depth.
+    offset_max: i32,
 }
 
 impl PlaneStats {
     /// Gather one CTB of one plane.
-    fn gather(
+    fn gather<S: Sample>(
         pic: &Picture,
         plane: Plane,
-        source: &[u8],
+        source: &[S],
         src_stride: usize,
         rx: usize,
         ry: usize,
@@ -1103,6 +1114,7 @@ impl PlaneStats {
             } else {
                 ([0; 32], [0; 32])
             },
+            offset_max: sao_offset_max(S::BIT_DEPTH),
         }
     }
 
@@ -1177,10 +1189,14 @@ fn best_luma_component(
     let mut best_score = 0i64;
     for eo_class in 0..4u8 {
         let (sums, counts) = &stats.edge[usize::from(eo_class)];
-        let (gain, offsets) = edge_offsets(sums, counts);
+        let (gain, offsets) = edge_offsets(sums, counts, stats.offset_max);
         // One `sao_type_idx_luma` bin beyond the "off" bin, two
         // `sao_eo_class_luma` bins, and the offsets' own.
-        let score = rd_score(gain, 1 + 2 + offset_abs_bins(&offsets), lambda_q8);
+        let score = rd_score(
+            gain,
+            1 + 2 + offset_abs_bins(&offsets, stats.offset_max),
+            lambda_q8,
+        );
         if score > best_score {
             best_score = score;
             best = ResolvedSaoComponent {
@@ -1196,12 +1212,12 @@ fn best_luma_component(
     }
     let (sums, counts) = &stats.band;
     for band_position in 0..32u8 {
-        let (gain, offsets) = band_offsets(sums, counts, band_position);
+        let (gain, offsets) = band_offsets(sums, counts, band_position, stats.offset_max);
         // One `sao_type_idx_luma` bin beyond the "off" bin, then the band
         // path's own signs, position and offsets.
         let score = rd_score(
             gain,
-            1 + offset_abs_bins(&offsets) + band_syntax_bins(&offsets),
+            1 + offset_abs_bins(&offsets, stats.offset_max) + band_syntax_bins(&offsets),
             lambda_q8,
         );
         if score > best_score {
@@ -1235,12 +1251,15 @@ fn best_chroma_components(
     let mut best_score = 0i64;
     for eo_class in 0..4u8 {
         let class = usize::from(eo_class);
-        let (cb_gain, cb_offsets) = edge_offsets(&cb_stats.edge[class].0, &cb_stats.edge[class].1);
-        let (cr_gain, cr_offsets) = edge_offsets(&cr_stats.edge[class].0, &cr_stats.edge[class].1);
+        let max = cb_stats.offset_max;
+        let (cb_gain, cb_offsets) =
+            edge_offsets(&cb_stats.edge[class].0, &cb_stats.edge[class].1, max);
+        let (cr_gain, cr_offsets) =
+            edge_offsets(&cr_stats.edge[class].0, &cr_stats.edge[class].1, max);
         // One `sao_type_idx_chroma` bin beyond the "off" bin, two
         // `sao_eo_class_chroma` bins, and both components' offsets — cIdx 2
         // codes neither a type nor a class of its own.
-        let bins = 1 + 2 + offset_abs_bins(&cb_offsets) + offset_abs_bins(&cr_offsets);
+        let bins = 1 + 2 + offset_abs_bins(&cb_offsets, max) + offset_abs_bins(&cr_offsets, max);
         let score = rd_score(cb_gain + cr_gain, bins, lambda_q8);
         if score > best_score {
             best_score = score;
@@ -1267,8 +1286,8 @@ fn best_chroma_components(
     let cr = best_band_component(cr_stats, lambda_q8);
     // The shared `sao_type_idx_chroma` bin is paid once for the pair.
     let bins = 1
-        + offset_abs_bins(&cb.1)
-        + offset_abs_bins(&cr.1)
+        + offset_abs_bins(&cb.1, cb_stats.offset_max)
+        + offset_abs_bins(&cr.1, cr_stats.offset_max)
         + band_syntax_bins(&cb.1)
         + band_syntax_bins(&cr.1);
     let score = rd_score(cb.0 + cr.0, bins, lambda_q8);
@@ -1301,10 +1320,10 @@ fn best_band_component(stats: &PlaneStats, lambda_q8: u32) -> (i64, [i32; 5], u8
     let mut best = (0i64, [0i32; 5], 0u8);
     let mut best_score = i64::MIN;
     for band_position in 0..32u8 {
-        let (gain, offsets) = band_offsets(sums, counts, band_position);
+        let (gain, offsets) = band_offsets(sums, counts, band_position, stats.offset_max);
         let score = rd_score(
             gain,
-            offset_abs_bins(&offsets) + band_syntax_bins(&offsets),
+            offset_abs_bins(&offsets, stats.offset_max) + band_syntax_bins(&offsets),
             lambda_q8,
         );
         if score > best_score {
@@ -1317,10 +1336,10 @@ fn best_band_component(stats: &PlaneStats, lambda_q8: u32) -> (i64, [i32; 5], u8
 
 /// The §8.7.3.2 per-category summed and counted `source − reconstruction`
 /// error of one CTB of one plane, under one edge-offset class.
-fn edge_stats(
+fn edge_stats<S: Sample>(
     pic: &Picture,
     plane: Plane,
-    source: &[u8],
+    source: &[S],
     src_stride: usize,
     rect: (usize, usize, usize, usize),
     eo_class: u8,
@@ -1350,7 +1369,7 @@ fn edge_stats(
         let (lo, run) = (lo as usize, (hi - lo) as usize);
         let a_start = (ay as usize) * pw + (lo as i32 + h0) as usize;
         let b_start = (by as usize) * pw + (lo as i32 + h1) as usize;
-        recon_simd::edge_offset_row(
+        S::edge_offset_row(
             &samples[y * pw + lo..y * pw + lo + run],
             &samples[a_start..a_start + run],
             &samples[b_start..b_start + run],
@@ -1363,7 +1382,7 @@ fn edge_stats(
 
 /// The §7.4.9.3 offsets one edge-offset class would take from those
 /// statistics, and the SSE reduction they buy.
-fn edge_offsets(sums: &[i64; 5], counts: &[i64; 5]) -> (i64, [i32; 5]) {
+fn edge_offsets(sums: &[i64; 5], counts: &[i64; 5], offset_max: i32) -> (i64, [i32; 5]) {
     let mut offsets = [0i32; 5];
     let mut gain = 0i64;
     for category in 1..5 {
@@ -1374,9 +1393,9 @@ fn edge_offsets(sums: &[i64; 5], counts: &[i64; 5]) -> (i64, [i32; 5]) {
         // §7.4.9.3 infers the sign per category, so a mean that points the
         // other way is not signalable and the offset stays 0.
         let offset = if category <= 2 {
-            mean.clamp(0, SAO_OFFSET_MAX)
+            mean.clamp(0, offset_max)
         } else {
-            mean.clamp(-SAO_OFFSET_MAX, 0)
+            mean.clamp(-offset_max, 0)
         };
         offsets[category] = offset;
         gain += offset_gain(sums[category], counts[category], offset);
@@ -1397,11 +1416,8 @@ fn div_round(numerator: i64, denominator: i64) -> i32 {
 }
 
 /// One plane of a reconstructed [`Picture`] as 8-bit samples.
-fn plane_to_u8(pic: &Picture, plane: Plane) -> Vec<u8> {
-    pic.plane(plane)
-        .iter()
-        .map(|&v| v.clamp(0, 255) as u8)
-        .collect()
+fn plane_to<S: Sample>(pic: &Picture, plane: Plane) -> Vec<S> {
+    pic.plane(plane).iter().map(|&v| S::clip(v)).collect()
 }
 
 #[cfg(test)]
@@ -2105,7 +2121,7 @@ mod tests {
 
     #[test]
     fn every_ctb_gets_a_deblocking_descriptor_with_picture_edges_excluded() {
-        let cus = deblock_descriptors(W, H, 26);
+        let cus = deblock_descriptors(W, H, 26, BIT_DEPTH);
         assert_eq!(cus.len(), (W / CTB) * (H / CTB));
         assert!(!cus[0].filter_left && !cus[0].filter_top);
         assert!(cus[1].filter_left && !cus[1].filter_top);

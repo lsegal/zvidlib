@@ -21,6 +21,38 @@ pub fn ffmpeg_available() -> bool {
 /// # Panics
 /// When FFmpeg cannot be run, reports anything, or returns a partial frame.
 pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
+    let frame = width * height * 3 / 2;
+    decode_raw(format, stream, "yuv420p", frame)
+        .chunks(frame)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Decodes an Annex B stream with FFmpeg to cropped 10-bit 4:2:0 frames, each
+/// sample in a `u16`: the counterpart of [`ffmpeg_decode`] for Main 10 streams.
+///
+/// # Panics
+/// As [`ffmpeg_decode`].
+pub fn ffmpeg_decode_10bit(
+    format: &str,
+    stream: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<Vec<u16>> {
+    let frame = width * height * 3;
+    decode_raw(format, stream, "yuv420p10le", frame)
+        .chunks(frame)
+        .map(|bytes| {
+            bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        })
+        .collect()
+}
+
+/// `stream` decoded by FFmpeg to raw `pix_fmt` frames of `frame` bytes each.
+fn decode_raw(format: &str, stream: &[u8], pix_fmt: &str, frame: usize) -> Vec<u8> {
     let mut child = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -33,7 +65,7 @@ pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -
             "-f",
             "rawvideo",
             "-pix_fmt",
-            "yuv420p",
+            pix_fmt,
             "-",
         ])
         .stdin(Stdio::piped())
@@ -53,11 +85,10 @@ pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -
         "ffmpeg reported: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let frame = width * height * 3 / 2;
     assert_eq!(
         output.stdout.len() % frame,
         0,
         "ffmpeg returned a partial frame"
     );
-    output.stdout.chunks(frame).map(<[u8]>::to_vec).collect()
+    output.stdout
 }

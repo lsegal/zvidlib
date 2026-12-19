@@ -10,6 +10,7 @@ use crate::engine::encoder::rdcost;
 use crate::engine::encoder::residual::{
     ResidualBinSink, ResidualWriteParams, has_coded_levels, write_residual_coding,
 };
+use crate::engine::encoder::sample::Sample;
 use crate::engine::residual::ResidualElement;
 
 const CTB: usize = 16;
@@ -466,8 +467,8 @@ pub(crate) struct IntraModeDecision {
 /// shortlist on the reconstruction it will actually code, keeping
 /// [`intra_mode_bit_cost`] as the rate half of that second pass.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn shortlist_intra_luma_modes(
-    source: &[u8],
+pub(crate) fn shortlist_intra_luma_modes<S: Sample>(
+    source: &[S],
     source_stride: usize,
     n_tbs: usize,
     candidates: [u8; 3],
@@ -478,15 +479,22 @@ pub(crate) fn shortlist_intra_luma_modes(
 ) -> Vec<IntraModeDecision> {
     // The rough pass measures a sum of absolute differences, not squared
     // error, so it trades against the square root of the SSD-domain lambda.
-    let lambda = lambda_satd_q8(qp);
-    let mut pred = vec![0u8; n_tbs * n_tbs];
+    let lambda = lambda_satd_q8_at(qp, S::BIT_DEPTH);
+    let mut pred = vec![S::default(); n_tbs * n_tbs];
     let mut ranked = Vec::with_capacity(usize::from(INTRA_PRED_MODE_MAX) + 1);
     for mode in 0..=INTRA_PRED_MODE_MAX {
         let samples = predict(mode);
         for (dst, &src) in pred.iter_mut().zip(samples.iter()) {
-            *dst = src as u8;
+            *dst = S::clip(src);
         }
-        let satd = metric_satd(source, source_stride, &pred, n_tbs, n_tbs, n_tbs, backend);
+        let satd = match backend {
+            DistortionBackend::Dispatched => {
+                S::satd(source, source_stride, &pred, n_tbs, n_tbs, n_tbs)
+            }
+            DistortionBackend::Scalar => {
+                rdcost::satd_scalar(source, source_stride, &pred, n_tbs, n_tbs, n_tbs)
+            }
+        };
         let bits = u64::from(intra_mode_bit_cost(mode, candidates));
         ranked.push(IntraModeDecision {
             mode,
@@ -572,6 +580,34 @@ pub(crate) fn lambda_q8(qp: i32) -> u32 {
     let qp = qp.clamp(0, 51);
     let q = 2f64.powf((qp as f64 - 12.0) / 3.0);
     (0.57 * q * 256.0).round().max(1.0) as u32
+}
+
+/// [`lambda_q8`] for squared error measured at `bit_depth`, with `qp` the
+/// `SliceQpY` of that depth's §7.4.7.1 range, `-QpBdOffsetY..=51`.
+///
+/// A sample difference at `bit_depth` is `1 << ( bit_depth - 8 )` times the
+/// 8-bit one, so squared error grows by `4 ^ ( bit_depth - 8 )` and the
+/// multiplier that trades it against rate grows with it. At 8 bits this is
+/// [`lambda_q8`] exactly.
+pub(crate) fn lambda_q8_at(qp: i32, bit_depth: u8) -> u32 {
+    if bit_depth == 8 {
+        return lambda_q8(qp);
+    }
+    let qp_bd_offset = 6 * (i32::from(bit_depth) - 8);
+    let qp = qp.clamp(-qp_bd_offset, 51);
+    let q = 2f64.powf((qp as f64 - 12.0) / 3.0);
+    let scale = f64::from(1u32 << (2 * (u32::from(bit_depth) - 8)));
+    (0.57 * q * scale * 256.0).round().max(1.0) as u32
+}
+
+/// [`lambda_satd_q8`] for distortion measured at `bit_depth`, as
+/// [`lambda_q8_at`] is to [`lambda_q8`].
+pub(crate) fn lambda_satd_q8_at(qp: i32, bit_depth: u8) -> u32 {
+    if bit_depth == 8 {
+        return lambda_satd_q8(qp);
+    }
+    let lambda = f64::from(lambda_q8_at(qp, bit_depth)) / 256.0;
+    (lambda.sqrt() * 256.0).round().max(1.0) as u32
 }
 
 fn split_bit_cost(partitions: usize) -> u64 {
