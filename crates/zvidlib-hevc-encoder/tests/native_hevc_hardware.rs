@@ -741,3 +741,399 @@ fn an_unfinished_hardware_encoder_is_canceled_by_dropping_it() {
     assert_muxable_samples(&samples, 1);
     assert!(block_on(finished.encode(FrameIndex(1), source())).is_err());
 }
+
+/// A 10-bit 4:2:0 picture of the same moving content as [`rgba_frame`], with the gradient carried
+/// at full 10-bit precision so a stream that passed through 8 bits would lose it.
+fn yuv420p10_frame((width, height): (u32, u32), index: u32) -> VideoFrame {
+    let (w, h) = (width as usize, height as usize);
+    let square = (h / 4).max(8);
+    let left = (index as usize * 7) % (w - square);
+    let top = (index as usize * 3) % (h - square);
+    let words = |values: Vec<u16>| {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let luma = (0..w * h)
+        .map(|offset| {
+            let (x, y) = (offset % w, offset / w);
+            if (left..left + square).contains(&x) && (top..top + square).contains(&y) {
+                800
+            } else {
+                (100 + (x * 500 / w) + (y * 200 / h)) as u16
+            }
+        })
+        .collect();
+    let chroma = |base: usize, scale: usize| {
+        (0..w / 2 * (h / 2))
+            .map(|offset| (base + (offset % (w / 2)) * scale / (w / 2)) as u16)
+            .collect()
+    };
+    let limits = Limits::default();
+    VideoFrame::new(
+        VideoDimensions::new(width, height, &limits).unwrap(),
+        PixelFormat::Yuv420p10,
+        ColorRange::Limited,
+        vec![
+            Plane {
+                data: words(luma),
+                stride: w * 2,
+            },
+            Plane {
+                data: words(chroma(400, 200)),
+                stride: w,
+            },
+            Plane {
+                data: words(chroma(600, 150)),
+                stride: w,
+            },
+        ],
+        &limits,
+    )
+    .unwrap()
+}
+
+/// PSNR between two 10-bit planes of little-endian words, each `width * 2` bytes a row.
+fn plane10_psnr(expected: &Plane, actual: &[u8], actual_stride: usize, width: usize) -> f64 {
+    let rows = expected.data.len().div_ceil(expected.stride);
+    let mut squared = 0.0;
+    let mut count = 0.0;
+    for row in 0..rows {
+        let source = &expected.data[row * expected.stride..][..width * 2];
+        let decoded = &actual[row * actual_stride..][..width * 2];
+        for (a, b) in source.chunks_exact(2).zip(decoded.chunks_exact(2)) {
+            let a = f64::from(u16::from_le_bytes([a[0], a[1]]));
+            let b = f64::from(u16::from_le_bytes([b[0], b[1]]));
+            squared += (a - b) * (a - b);
+            count += 1.0;
+        }
+    }
+    if squared == 0.0 {
+        return f64::INFINITY;
+    }
+    10.0 * (1023.0 * 1023.0 / (squared / count)).log10()
+}
+
+/// The `hvcC` of a 10-bit 4:2:0 Main 10 stream.
+fn assert_main10_hvcc(hvcc: &[u8]) {
+    assert_eq!(&hvcc[4..8], b"hvcC");
+    let body = &hvcc[8..];
+    assert_eq!(body[1] & 0x1f, 2, "general_profile_idc is Main 10");
+    assert_eq!(body[16] & 0x03, 1, "chroma_format_idc is 4:2:0");
+    assert_eq!(body[17] & 0x07, 2, "10-bit luma");
+    assert_eq!(body[18] & 0x07, 2, "10-bit chroma");
+    assert_eq!(body[21] & 0x03, 3, "four-byte NAL unit lengths");
+}
+
+fn main10_configuration(
+    size: (u32, u32),
+    input_format: PixelFormat,
+    hardware: HardwarePreference,
+    configuration: Vec<u8>,
+) -> VideoEncoderConfig {
+    VideoEncoderConfig {
+        profile: CodecProfile::HevcMain10,
+        ..encoder_configuration(size, input_format, hardware, configuration)
+    }
+}
+
+fn reader_over(
+    samples: &[EncodedSample],
+    coded_dimensions: VideoDimensions,
+    hvcc: Vec<u8>,
+    output_format: PixelFormat,
+) -> ExactFrameReader {
+    ExactFrameReader::new(
+        &native_hevc_video_decoder_factory(),
+        VideoDecoderConfig {
+            profile: CodecProfile::HevcMain10,
+            output_format,
+            ..software_decoder_configuration(coded_dimensions, hvcc)
+        },
+        samples
+            .iter()
+            .map(|sample| EncodedVideoSample {
+                presentation_index: FrameIndex((sample.dts / i64::from(FRAME_DURATION)) as u64),
+                random_access: sample.is_sync,
+                data: sample.data.clone(),
+            })
+            .collect(),
+        Limits::default(),
+    )
+    .unwrap()
+}
+
+/// Main 10 has no hardware form for a configuration the platform encoders cannot take, here a
+/// fixed quantizer, so `Require` cannot be met and `Prefer` answers exactly as the pure-Rust
+/// encoder does; and on a host with no hardware Main 10 encoder at all, the same holds for the
+/// target-bitrate configuration the hardware would take.
+#[test]
+fn hevc_main10_prefer_falls_back_to_the_native_encoder_without_hardware() {
+    let factory = native_hevc_video_encoder_factory();
+    let limits = Limits::default();
+    for (configuration, hardware_form) in [(vec![30], false), (bitrate(2_000_000, None), true)] {
+        for input_format in [PixelFormat::Rgba8, PixelFormat::Yuv420p10] {
+            let at = |hardware| {
+                main10_configuration((64, 64), input_format, hardware, configuration.clone())
+            };
+            let required = factory.capability(&at(HardwarePreference::Require));
+            let hardware = required
+                == CodecSupport::Supported {
+                    implementation: CodecImplementation::Hardware,
+                };
+            if hardware_form && hardware {
+                continue;
+            }
+            assert!(!required.is_supported(), "{required:?}");
+            assert!(
+                factory
+                    .create(&at(HardwarePreference::Require), &limits)
+                    .is_err()
+            );
+            let native = factory.capability(&at(HardwarePreference::Avoid));
+            assert_eq!(
+                factory.capability(&at(HardwarePreference::Prefer)),
+                native,
+                "{input_format:?} {configuration:?}"
+            );
+            match factory.create(&at(HardwarePreference::Prefer), &limits) {
+                Ok(encoder) => {
+                    assert!(native.is_supported());
+                    assert_eq!(encoder.implementation(), CodecImplementation::Software);
+                    assert_eq!(encoder.backend_name(), "zvidlib");
+                }
+                Err(_) => assert!(!native.is_supported()),
+            }
+        }
+    }
+}
+
+/// Hardware Main 10 from `Yuv420p10` input: the stream declares a Main 10 `hvcC`, keeps the
+/// source's 10-bit precision through the software decoder, and muxes to an MP4 that FFmpeg reads
+/// as Main 10 and decodes to the same pictures.
+#[test]
+fn hardware_hevc_main10_round_trips_10_bit_input_through_zvidlib_and_ffmpeg() {
+    let size = (640, 360);
+    let frame_count = 15_u32;
+    let configuration = main10_configuration(
+        size,
+        PixelFormat::Yuv420p10,
+        HardwarePreference::Require,
+        bitrate(8_000_000, Some(10)),
+    );
+    if !hardware_encoder_available(&configuration) {
+        return;
+    }
+    let limits = Limits::default();
+    let frames: Vec<VideoFrame> = (0..frame_count)
+        .map(|index| yuv420p10_frame(size, index))
+        .collect();
+    let mut encoder = native_hevc_video_encoder_factory()
+        .create(&configuration, &limits)
+        .unwrap();
+    assert_eq!(encoder.implementation(), CodecImplementation::Hardware);
+    assert_eq!(encoder.format().pixel_format, PixelFormat::Yuv420p10);
+    let encoder_config = encoder.config().clone();
+    assert_main10_hvcc(&encoder_config.decoder_config);
+    let samples = encode_all(encoder.as_mut(), &frames, Orientation::TopLeft);
+    assert_muxable_samples(&samples, u64::from(frame_count));
+
+    let mut reader = reader_over(
+        &samples,
+        configuration.coded_dimensions,
+        encoder_config.decoder_config.clone(),
+        PixelFormat::Yuv420p10,
+    );
+    let cancellation = CancellationToken::new();
+    for sample in &samples {
+        let index = (sample.dts / i64::from(FRAME_DURATION)) as usize;
+        let decoded = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+        for (plane, width) in [(0, size.0), (1, size.0 / 2), (2, size.0 / 2)] {
+            let psnr = plane10_psnr(
+                &frames[index].planes[plane],
+                &decoded.planes[plane].data,
+                decoded.planes[plane].stride,
+                width as usize,
+            );
+            assert!(
+                psnr >= 40.0,
+                "frame {index} plane {plane} decoded at {psnr:.2} dB"
+            );
+        }
+    }
+
+    let muxed = block_on(async {
+        let mut muxer = Mp4Muxer::new(
+            MemorySink::new(),
+            vec![Mp4TrackConfig {
+                encoder: encoder_config.clone(),
+                format: Mp4TrackFormat::Video(configuration.coded_dimensions),
+            }],
+            1024,
+        )
+        .await
+        .unwrap();
+        for sample in samples.clone() {
+            muxer.write_sample(0, sample).await.unwrap();
+        }
+        muxer.finish().await.unwrap().into_inner()
+    });
+    let tool = |name: &str| {
+        std::process::Command::new(name)
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    if !tool("ffmpeg") || !tool("ffprobe") {
+        eprintln!("skipping the FFmpeg decode because ffmpeg/ffprobe is unavailable");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "zvidlib-hevc-main10-hardware-{}.mp4",
+        std::process::id()
+    ));
+    std::fs::write(&path, &muxed).unwrap();
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,profile,pix_fmt",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let decode = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let report = String::from_utf8_lossy(&probe.stdout);
+    for expected in ["codec_name=hevc", "profile=Main 10", "pix_fmt=yuv420p10le"] {
+        assert!(
+            report.lines().any(|line| line == expected),
+            "{expected} not in:\n{report}"
+        );
+    }
+    assert!(
+        decode.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&decode.stderr)
+    );
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let picture = width * height * 3;
+    assert_eq!(decode.stdout.len(), picture * frame_count as usize);
+    for (frame, decoded) in frames.iter().zip(decode.stdout.chunks_exact(picture)) {
+        let (luma, chroma) = decoded.split_at(width * height * 2);
+        let (cb, cr) = chroma.split_at(width * height / 2);
+        for (plane, data, width) in [(0, luma, width), (1, cb, width / 2), (2, cr, width / 2)] {
+            let psnr = plane10_psnr(&frame.planes[plane], data, width * 2, width);
+            assert!(psnr >= 40.0, "FFmpeg plane {plane} decoded at {psnr:.2} dB");
+        }
+    }
+}
+
+/// Hardware Main 10 from RGBA input, which the media engine converts straight to 10-bit YCbCr,
+/// and a bottom-up `Yuv420p10` source, which is flipped on the way in.
+#[test]
+fn hardware_hevc_main10_accepts_rgba_and_bottom_up_10_bit_input() {
+    let size = (320, 240);
+    let frame_count = 6_u32;
+    let limits = Limits::default();
+    let rgba = main10_configuration(
+        size,
+        PixelFormat::Rgba8,
+        HardwarePreference::Require,
+        bitrate(4_000_000, None),
+    );
+    if !hardware_encoder_available(&rgba) {
+        return;
+    }
+    let sources: Vec<Vec<u8>> = (0..frame_count)
+        .map(|index| rgba_frame(size, index))
+        .collect();
+    let frames: Vec<VideoFrame> = sources
+        .iter()
+        .map(|data| video_frame(size, PixelFormat::Rgba8, data.clone()))
+        .collect();
+    let mut encoder = native_hevc_video_encoder_factory()
+        .create(&rgba, &limits)
+        .unwrap();
+    let hvcc = encoder.config().decoder_config.clone();
+    assert_main10_hvcc(&hvcc);
+    let samples = encode_all(encoder.as_mut(), &frames, Orientation::TopLeft);
+    assert_muxable_samples(&samples, u64::from(frame_count));
+    let mut reader = reader_over(&samples, rgba.coded_dimensions, hvcc, PixelFormat::Rgba8);
+    let cancellation = CancellationToken::new();
+    for sample in &samples {
+        let index = (sample.dts / i64::from(FRAME_DURATION)) as usize;
+        let decoded = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+        let psnr = rgba_psnr(&sources[index], &decoded);
+        assert!(psnr >= 28.0, "RGBA frame {index} decoded at {psnr:.2} dB");
+    }
+
+    let yuv = main10_configuration(
+        size,
+        PixelFormat::Yuv420p10,
+        HardwarePreference::Require,
+        bitrate(4_000_000, None),
+    );
+    let frames: Vec<VideoFrame> = (0..frame_count)
+        .map(|index| yuv420p10_frame(size, index))
+        .collect();
+    let flipped: Vec<VideoFrame> = frames
+        .iter()
+        .map(|frame| {
+            let planes = frame
+                .planes
+                .iter()
+                .map(|plane| Plane {
+                    data: plane
+                        .data
+                        .chunks_exact(plane.stride)
+                        .rev()
+                        .flatten()
+                        .copied()
+                        .collect(),
+                    stride: plane.stride,
+                })
+                .collect();
+            VideoFrame::new(
+                frame.dimensions,
+                PixelFormat::Yuv420p10,
+                ColorRange::Limited,
+                planes,
+                &limits,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut encoder = native_hevc_video_encoder_factory()
+        .create(&yuv, &limits)
+        .unwrap();
+    let hvcc = encoder.config().decoder_config.clone();
+    let samples = encode_all(encoder.as_mut(), &flipped, Orientation::BottomLeft);
+    assert_muxable_samples(&samples, u64::from(frame_count));
+    let mut reader = reader_over(&samples, yuv.coded_dimensions, hvcc, PixelFormat::Yuv420p10);
+    for sample in &samples {
+        let index = (sample.dts / i64::from(FRAME_DURATION)) as usize;
+        let decoded = reader.get(FrameIndex(index as u64), &cancellation).unwrap();
+        let psnr = plane10_psnr(
+            &frames[index].planes[0],
+            &decoded.planes[0].data,
+            decoded.planes[0].stride,
+            size.0 as usize,
+        );
+        assert!(
+            psnr >= 40.0,
+            "bottom-up frame {index} decoded at {psnr:.2} dB"
+        );
+    }
+}
