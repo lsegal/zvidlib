@@ -20,10 +20,15 @@
 #[allow(unused_imports)]
 use zvidlib_core::*;
 
+mod aht;
 mod allocation;
 mod bits;
+mod block;
+mod dither;
+mod eac3_tables;
 mod frame;
 mod header;
+mod spx;
 mod tables;
 mod transform;
 
