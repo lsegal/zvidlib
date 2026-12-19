@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.996 - 2026-12-19
 - The pure-Rust AV1 decoder decodes High-profile (8- and 10-bit 4:4:4) and Professional-profile (8- and 10-bit 4:2:2, and 12-bit 4:2:0, 4:2:2, 4:4:4 and monochrome) streams, such as AV1 screen captures, frame for frame equal to libdav1d. High-bit-depth streams can be decoded to the new `Yuv422p10`, `Yuv444p10`, `Yuv420p12`, `Yuv422p12` and `Yuv444p12` pixel formats as well as `Rgba8` (issue #885).
 - The pure-Rust H.264 decoder decodes High 10 and High 10 Intra streams (9- and 10-bit 4:2:0), reported as `CodecProfile::H264High10`. They decode to `Rgba8` from their full-precision samples, or, for 10-bit streams, to `Yuv420p10` with the samples unchanged; the hardware backends stay 8-bit, so High 10 always decodes in software (issue #899).
 - The pure-Rust H.264 decoder no longer fails, or outputs pictures out of order, on streams whose decoded picture buffer is full of reference frames when a non-reference picture arrives, such as x264 streams with a single B-frame between P-frames.
