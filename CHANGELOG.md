@@ -4,6 +4,11 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - E-AC-3 (Dolby Digital Plus) audio now decodes on Linux, other native targets, Windows editions without a Dolby decoder (Windows Server, N editions) and in browsers whose WebCodecs lacks `ec-3`, through a new pure-Rust decoder, `SoftwareEac3Decoder`, covering spectral extension, enhanced coupling, the adaptive hybrid transform and up to 7.1 from dependent substreams; it no longer reports `Unsupported` there (issue #883).
+
+## 0.5.993 - 2026-12-19
+- The VP9 decoder now decodes profiles 1 and 3: 8-, 10- and 12-bit video with 4:2:2, 4:4:0 or 4:4:4 chroma, including RGB, such as screen recordings and graphics encoded with libvpx `--profile=1`. These always decode in software and match libvpx bit for bit (issue #884).
+
+## 0.5.992 - 2026-12-19
 - G.711 A-law and μ-law audio now decodes, natively and in the browser build: QuickTime/MOV `alaw` and `ulaw` tracks and Matroska `A_MS/ACM` tracks open with their audio instead of without it (issue #888).
 
 ## 0.5.991 - 2026-12-19
