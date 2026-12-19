@@ -10,6 +10,7 @@ mod aac_config;
 pub mod ac3;
 pub mod alac;
 pub mod codec_config;
+mod colr;
 pub mod conformance;
 pub mod container;
 pub mod cover;

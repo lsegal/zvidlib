@@ -228,6 +228,7 @@ jobs:
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-av1-decoder:
@@ -256,6 +257,7 @@ jobs:
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-av1-syntax:
@@ -275,6 +277,7 @@ jobs:
               - 'crates/zvidlib-color/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
               - 'crates/zvidlib-vp9-decoder/tests/fixtures/vp9_bbb_256x144.mp4'
@@ -288,6 +291,7 @@ jobs:
               - 'crates/zvidlib-flac-decoder/**'
               - 'crates/zvidlib-flac-encoder/**'
               - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-h264-decoder:
@@ -311,6 +315,7 @@ jobs:
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-syntax/**'
               - 'crates/zvidlib-h264-encoder/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-hardware:
@@ -382,6 +387,7 @@ jobs:
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
               - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-syntax/**'
@@ -398,6 +404,7 @@ jobs:
               - 'crates/zvidlib-bench-support/**'
               - 'crates/zvidlib-container/**'
               - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-hevc-syntax/**'
               - 'crates/zvidlib-opus-syntax/**'
               - 'crates/zvidlib-vorbis-decoder/**'
               - 'crates/zvidlib-vorbis-encoder/**'

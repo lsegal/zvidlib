@@ -1894,6 +1894,8 @@ pub(crate) fn build_track(
         sample_rate,
         language: None,
         decoder_config: track.decoder_config,
+        color_description: None,
+        color_range: None,
         edits: Vec::new(),
         samples,
         presentation_order,
