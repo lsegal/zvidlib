@@ -5,9 +5,10 @@
 //! `A_AC3` and `A_EAC3` tracks and MP4 `mp4a` entries with an AC-3 or
 //! E-AC-3 `esds` object type do.
 //!
-//! zvidlib has no AC-3 or E-AC-3 decoder: these tracks are demuxed and
-//! listed with their codec, channels and sample rate, and decoding them
-//! reports [`ErrorKind::Unsupported`].
+//! This crate demuxes these tracks and lists their codec, channels and
+//! sample rate; zvidlib's `ac3-decoder` feature decodes them. E-AC-3's
+//! reduced sample rates (`fscod` 3, which ETSI TS 102 366 now reserves)
+//! report [`ErrorKind::Unsupported`].
 
 use crate::{Codec, Error, ErrorKind, Result};
 

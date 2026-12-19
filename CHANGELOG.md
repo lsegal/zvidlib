@@ -4,6 +4,7 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust HEVC encoder encodes HEVC Main 10 (`CodecProfile::HevcMain10`): 10-bit 4:2:0 from `Yuv420p10` input, or from `Rgba8` and `Bgra8` input converted to 10-bit, losslessly, at a fixed QP or at a target bitrate, with I, P and B pictures. Its streams declare Main 10 and 10-bit samples in their parameter sets and `hvcC` (issue #895).
+- E-AC-3 (Dolby Digital Plus) audio now decodes on Linux, other native targets, Windows editions without a Dolby decoder (Windows Server, N editions) and in browsers whose WebCodecs lacks `ec-3`, through a new pure-Rust decoder, `SoftwareEac3Decoder`, covering spectral extension, enhanced coupling, the adaptive hybrid transform and up to 7.1 from dependent substreams; it no longer reports `Unsupported` there (issue #883).
 
 ## 0.5.994 - 2026-12-19
 
