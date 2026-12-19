@@ -217,8 +217,6 @@ const CTB_LOG2: u32 = 4;
 const MAX_QP: i32 = 51;
 /// `CtbSizeY`.
 const CTB: usize = 1 << CTB_LOG2;
-/// `BitDepthY` / `BitDepthC`.
-const BIT_DEPTH: u8 = 8;
 /// `ChromaArrayType` — 4:2:0, the only format this writer emits.
 const CHROMA_ARRAY_TYPE: u8 = 1;
 /// `INTRA_DC` (Table 8-1 mode 1) — the §8.4.2 substitute for an unavailable
@@ -232,8 +230,6 @@ const MODE_SHORTLIST: usize = 4;
 /// Table 9-46 value 4 — `intra_chroma_pred_mode` deriving chroma from the
 /// coding unit's own luma mode.
 const CHROMA_MODE_DERIVED: u8 = 4;
-/// The valid `SliceQpY` range at 8-bit depth (`QpBdOffsetY == 0`).
-const QP_RANGE: core::ops::RangeInclusive<i32> = 0..=51;
 
 /// Which intra modes the writer is allowed to code, and what the decision that
 /// picks between them optimizes — the operating point.
@@ -309,11 +305,15 @@ struct Plane<'a, S = u8> {
     height: usize,
 }
 
-/// Encode one 4:2:0 8-bit frame as a self-contained IDR access unit whose
+/// Encode one 4:2:0 frame as a self-contained IDR access unit whose
 /// coding units carry quantized residual, and return it together with the
 /// picture a conforming decoder reconstructs from it.
 ///
-/// `qp` is `SliceQpY`, in 0..=51. At `qp == 0` the quantizer is at its finest
+/// The sample type `S` sets the depth: `u8` codes an 8-bit HEVC Main picture
+/// and `u16` a 10-bit Main 10 one, with the parameter sets to match.
+///
+/// `qp` is `SliceQpY`, in `-QpBdOffsetY..=51`: 0..=51 at 8 bits and -12..=51
+/// at 10. At the bottom of that range the quantizer is at its finest
 /// step and the reconstruction is close to — but, unlike the PCM writer's,
 /// not identical to — the source.
 ///
@@ -357,7 +357,7 @@ pub fn encode_idr_residual_au_rate_constrained<S: Sample>(
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::RateDistortion)
 }
 
-/// Encode one 4:2:0 8-bit frame as a P picture predicted from `reference`,
+/// Encode one 4:2:0 frame as a P picture predicted from `reference`,
 /// and return the access unit (its one `TRAIL_R` slice NAL unit, since the
 /// parameter sets travel with the IDR picture that opened the sequence)
 /// together with the picture a conforming decoder reconstructs from it.
@@ -447,7 +447,7 @@ impl<'a, S: Sample> Prediction<'a, S> {
     }
 }
 
-/// Encode one 4:2:0 8-bit frame as an inter picture at `PicOrderCntVal`
+/// Encode one 4:2:0 frame as an inter picture at `PicOrderCntVal`
 /// `poc`, predicted as `prediction` says, and return its access unit (one
 /// slice NAL unit: `TRAIL_R` for a P picture, `TRAIL_N` for a B picture)
 /// with the picture a conforming decoder reconstructs from it.
@@ -1367,7 +1367,8 @@ fn write_residual_slice<S: Sample>(
 
 /// `cMax` of the Table 9-43 truncated-Rice `sao_offset_abs` binarization —
 /// the same §7.4.9.3 bound [`estimate_sao`] clamps its offsets to, so the
-/// writer can never be handed a magnitude the binarization cannot carry.
+/// writer can never be handed a magnitude the binarization cannot carry:
+/// `( 1 << ( Min( bitDepth, 10 ) - 5 ) ) - 1`.
 fn sao_offset_abs_cmax<S: Sample>() -> u32 {
     sao_offset_max(S::BIT_DEPTH) as u32
 }
@@ -1485,7 +1486,8 @@ fn code_sao(sink: &mut SaoWriter<'_>, grid: &[ResolvedSao], addr: usize, ctbs_x:
     }
 }
 
-/// `sao_offset_abs`, Table 9-43 TR with `cMax == 7` and `cRiceParam == 0` —
+/// `sao_offset_abs`, Table 9-43 TR with the depth's `cMax` (7 at 8 bits, 31
+/// at 10) and `cRiceParam == 0` —
 /// truncated unary, every bin bypass (Table 9-48).
 fn code_sao_offset_abs(sink: &mut SaoWriter<'_>, value: u32) {
     let c_max = sink.offset_cmax;

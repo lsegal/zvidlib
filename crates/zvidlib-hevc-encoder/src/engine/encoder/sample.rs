@@ -48,7 +48,7 @@ pub trait Sample:
     ) -> u32;
 
     /// Hadamard-transformed difference over a `w` by `h` block, as
-    /// [`rdcost::satd`] defines it.
+    /// `rdcost::satd` defines it.
     fn satd(
         src: &[Self],
         src_stride: usize,
@@ -58,10 +58,10 @@ pub trait Sample:
         h: usize,
     ) -> u32;
 
-    /// [`recon_simd::edge_offset_row`] over source samples of this type.
+    /// `recon_simd::edge_offset_row` over source samples of this type.
     fn edge_offset_row(here: &[i32], a: &[i32], b: &[i32], src: &[Self], stats: &mut EdgeStats);
 
-    /// [`recon_simd::band_offset_rect`] over source samples of this type.
+    /// `recon_simd::band_offset_rect` over source samples of this type.
     #[allow(clippy::too_many_arguments)]
     fn band_offset_rect(
         here: &[i32],
