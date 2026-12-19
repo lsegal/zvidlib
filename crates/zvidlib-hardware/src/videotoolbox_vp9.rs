@@ -262,6 +262,11 @@ impl VideoDecoder for Vp9Decoder {
         let mut infos = Vec::with_capacity(frames.len());
         for frame in &frames {
             let info = self.inspector.inspect_frame(frame)?;
+            if !(info.shape.subsampling_x && info.shape.subsampling_y) {
+                return Err(unsupported(
+                    "VP9 frame is not 4:2:0, which the VideoToolbox decoder does not decode",
+                ));
+            }
             if info.shape.bit_depth != self.bit_depth {
                 return Err(unsupported(format!(
                     "VP9 frame is {}-bit, but the track's configuration and the VideoToolbox \
@@ -328,6 +333,8 @@ impl VideoDecoder for Vp9Decoder {
             color_space: shape.color_space,
             full_range: shape.full_range,
             bit_depth: shape.bit_depth,
+            subsampling_x: true,
+            subsampling_y: true,
         };
         Ok(vec![DecodedVideoFrame {
             presentation_index: sample.presentation_index,

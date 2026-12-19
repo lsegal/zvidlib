@@ -1,13 +1,19 @@
 //! The loop filter (section 8.8 of the VP9 specification), in the form of
-//! libvpx's 4:2:0 implementation: per-superblock edge masks built as each
-//! block is decoded (`vp9_build_mask`), adjusted at the frame edges
+//! libvpx's implementation: per-superblock edge masks built as each block
+//! is decoded (`vp9_build_mask`), adjusted at the frame edges
 //! (`vp9_adjust_mask`), then applied a superblock at a time, vertical
 //! edges before horizontal ones and luma before chroma
-//! (`vp9_filter_block_plane_ss00`/`_ss11`). The order matters because
-//! neighboring edges' filters overlap, so it is kept exactly.
+//! (`vp9_filter_block_plane_ss00`/`_ss11`). 4:4:4 chroma planes reuse the
+//! luma masks, and 4:2:2 and 4:4:0 ones build theirs from each block's mode
+//! info as they are filtered (`vp9_filter_block_plane_non420`). The order
+//! matters because neighboring edges' filters overlap, so it is kept
+//! exactly.
 
 use super::pixel::{FilterTaps, Pixel};
-use super::tables::UV_TXSIZE_LOOKUP;
+use super::tables::{
+    NUM_4X4_BLOCKS_HIGH_LOOKUP, NUM_4X4_BLOCKS_WIDE_LOOKUP, NUM_8X8_BLOCKS_HIGH_LOOKUP,
+    NUM_8X8_BLOCKS_WIDE_LOOKUP, UV_TXSIZE_LOOKUP,
+};
 use crate::vp9_simd::{self, SimdIsa};
 
 /// The edge masks of one 64x64 superblock (`LOOP_FILTER_MASK`): one bit per
@@ -101,6 +107,7 @@ const ABOVE_BORDER_UV: u16 = 0x000f;
 
 /// The facts about one decoded block the masks are built from.
 #[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MaskBlock {
     pub sb_type: u8,
     pub tx_size: u8,
@@ -632,19 +639,56 @@ pub fn filter_frame(
     mi_cols: usize,
     sharpness: u8,
 ) {
-    filter_frame_at_depth(planes, masks, mi_rows, mi_cols, sharpness, 8);
+    filter_frame_at_depth(
+        planes,
+        masks,
+        FrameLayout {
+            mi_rows,
+            mi_cols,
+            subsampling: (1, 1),
+            blocks: &[],
+        },
+        sharpness,
+        8,
+    );
 }
 
-/// [`filter_frame`] for samples of `bit_depth` bits.
+/// The shape of the frame being filtered.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct FrameLayout<'a> {
+    pub mi_rows: usize,
+    pub mi_cols: usize,
+    /// The chroma subsampling, 1 or 0 for each direction.
+    pub subsampling: (usize, usize),
+    /// For 4:2:2 and 4:4:0 frames, every 8x8 position's block, row by row
+    /// (`mi_cols` to a row); the other layouts filter from the masks alone
+    /// and leave it empty.
+    pub blocks: &'a [MaskBlock],
+}
+
+impl FrameLayout<'_> {
+    /// Whether the chroma planes take the slow path,
+    /// `vp9_filter_block_plane_non420`.
+    pub fn needs_blocks(subsampling: (usize, usize)) -> bool {
+        subsampling.0 != subsampling.1
+    }
+}
+
+/// [`filter_frame`] for samples of `bit_depth` bits and any chroma
+/// subsampling.
 #[doc(hidden)]
 pub fn filter_frame_at_depth<P: Pixel>(
     planes: &mut [FilterPlane<'_, P>; 3],
     masks: &mut [LoopFilterMask],
-    mi_rows: usize,
-    mi_cols: usize,
+    layout: FrameLayout<'_>,
     sharpness: u8,
     bit_depth: u8,
 ) {
+    let FrameLayout {
+        mi_rows, mi_cols, ..
+    } = layout;
+    let (ss_x, ss_y) = layout.subsampling;
     let thresholds = thresholds(sharpness);
     let isa = vp9_simd::active_isa();
     let sb_cols = mi_cols.div_ceil(8);
@@ -654,12 +698,9 @@ pub fn filter_frame_at_depth<P: Pixel>(
             adjust_mask(lfm, mi_row, mi_col, mi_rows, mi_cols);
             let lfm = *lfm;
             for (index, plane) in planes.iter_mut().enumerate() {
-                let subsampled = index > 0;
-                let (x, y) = if subsampled {
-                    (mi_col * 4, mi_row * 4)
-                } else {
-                    (mi_col * 8, mi_row * 8)
-                };
+                let (plane_ss_x, plane_ss_y) = if index > 0 { (ss_x, ss_y) } else { (0, 0) };
+                let x = (mi_col * 8) >> plane_ss_x;
+                let y = (mi_row * 8) >> plane_ss_y;
                 let start = (plane.origin + y * plane.stride + x) as isize;
                 let mut pixels = Pixels {
                     data: &mut *plane.data,
@@ -667,13 +708,213 @@ pub fn filter_frame_at_depth<P: Pixel>(
                     isa,
                     bit_depth,
                 };
-                if subsampled {
-                    filter_plane_ss11(&mut pixels, start, &lfm, mi_row, mi_rows, &thresholds);
-                } else {
-                    filter_plane_ss00(&mut pixels, start, &lfm, mi_row, mi_rows, &thresholds);
+                match (plane_ss_x, plane_ss_y) {
+                    (0, 0) => {
+                        filter_plane_ss00(&mut pixels, start, &lfm, mi_row, mi_rows, &thresholds)
+                    }
+                    (1, 1) => {
+                        filter_plane_ss11(&mut pixels, start, &lfm, mi_row, mi_rows, &thresholds)
+                    }
+                    subsampling => filter_plane_non420(
+                        &mut pixels,
+                        start,
+                        &layout,
+                        subsampling,
+                        mi_row,
+                        mi_col,
+                        &thresholds,
+                    ),
                 }
             }
         }
+    }
+}
+
+/// `filter_selectively_vert`: the vertical edges of one row of 8x8 blocks.
+#[allow(clippy::too_many_arguments)]
+fn filter_selectively_vert<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
+    start: isize,
+    mut mask_16x16: u32,
+    mut mask_8x8: u32,
+    mut mask_4x4: u32,
+    mut mask_4x4_int: u32,
+    thresholds: &[Thresholds; 64],
+    lfl: &[u8],
+) {
+    let pitch = pixels.stride as isize;
+    let mut s = start;
+    let mut lfl_index = 0;
+    let mut mask = mask_16x16 | mask_8x8 | mask_4x4 | mask_4x4_int;
+    while mask != 0 {
+        let lfi = thresholds[usize::from(lfl[lfl_index])];
+        if mask & 1 != 0 {
+            if mask_16x16 & 1 != 0 {
+                pixels.lpf16(s, 1, pitch, 8, lfi);
+            } else if mask_8x8 & 1 != 0 {
+                pixels.lpf8(s, 1, pitch, 8, lfi);
+            } else if mask_4x4 & 1 != 0 {
+                pixels.lpf4(s, 1, pitch, 8, lfi);
+            }
+        }
+        if mask_4x4_int & 1 != 0 {
+            pixels.lpf4(s + 4, 1, pitch, 8, lfi);
+        }
+        s += 8;
+        lfl_index += 1;
+        mask_16x16 >>= 1;
+        mask_8x8 >>= 1;
+        mask_4x4 >>= 1;
+        mask_4x4_int >>= 1;
+        mask >>= 1;
+    }
+}
+
+/// `vp9_filter_block_plane_non420`: a 4:2:2 or 4:4:0 chroma plane of one
+/// superblock, its edge masks built from the blocks' mode info.
+#[allow(clippy::too_many_arguments)]
+fn filter_plane_non420<P: Pixel>(
+    pixels: &mut Pixels<'_, P>,
+    start: isize,
+    layout: &FrameLayout<'_>,
+    (ss_x, ss_y): (usize, usize),
+    mi_row: usize,
+    mi_col: usize,
+    thresholds: &[Thresholds; 64],
+) {
+    let FrameLayout {
+        mi_rows,
+        mi_cols,
+        blocks,
+        ..
+    } = *layout;
+    let pitch = pixels.stride as isize;
+    let row_step = 1 << ss_y;
+    let col_step = 1 << ss_x;
+    let mut mask_16x16 = [0u32; 8];
+    let mut mask_8x8 = [0u32; 8];
+    let mut mask_4x4 = [0u32; 8];
+    let mut mask_4x4_int = [0u32; 8];
+    let mut lfl = [0u8; 64];
+
+    let mut row_start = start;
+    let mut r = 0;
+    while r < 8 && mi_row + r < mi_rows {
+        let mut mask_16x16_c = 0u32;
+        let mut mask_8x8_c = 0u32;
+        let mut mask_4x4_c = 0u32;
+        let mut c = 0;
+        while c < 8 && mi_col + c < mi_cols {
+            let block = &blocks[(mi_row + r) * mi_cols + mi_col + c];
+            let sb_type = usize::from(block.sb_type);
+            let skip_this = block.skip_inter;
+            // A unit's left or top edge on a block or partition edge is
+            // filtered even when the block is skipped.
+            let block_edge_left = NUM_4X4_BLOCKS_WIDE_LOOKUP[sb_type] <= 1
+                || c & (usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[sb_type]) - 1) == 0;
+            let skip_this_c = skip_this && !block_edge_left;
+            let block_edge_above = NUM_4X4_BLOCKS_HIGH_LOOKUP[sb_type] <= 1
+                || r & (usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[sb_type]) - 1) == 0;
+            let skip_this_r = skip_this && !block_edge_above;
+            // get_uv_tx_size
+            let tx_size = if block.sb_type < 3 {
+                0
+            } else {
+                UV_TXSIZE_LOOKUP[sb_type][usize::from(block.tx_size)][ss_x][ss_y]
+            };
+            let skip_border_4x4_c = ss_x == 1 && mi_col + c == mi_cols - 1;
+            let skip_border_4x4_r = ss_y == 1 && mi_row + r == mi_rows - 1;
+
+            lfl[(r << 3) + (c >> ss_x)] = block.filter_level;
+            if block.filter_level == 0 {
+                c += col_step;
+                continue;
+            }
+            let bit = 1u32 << (c >> ss_x);
+            match tx_size {
+                3 | 2 => {
+                    // TX_32X32 and TX_16X16: an edge every 32 or 16 pixels.
+                    let period = if tx_size == 3 { 3 } else { 1 };
+                    if !skip_this_c && (c >> ss_x) & period == 0 {
+                        if skip_border_4x4_c {
+                            mask_8x8_c |= bit;
+                        } else {
+                            mask_16x16_c |= bit;
+                        }
+                    }
+                    if !skip_this_r && (r >> ss_y) & period == 0 {
+                        if skip_border_4x4_r {
+                            mask_8x8[r] |= bit;
+                        } else {
+                            mask_16x16[r] |= bit;
+                        }
+                    }
+                }
+                _ => {
+                    // 8x8 filtering is forced on 32x32 boundaries.
+                    if !skip_this_c {
+                        if tx_size == 1 || (c >> ss_x) & 3 == 0 {
+                            mask_8x8_c |= bit;
+                        } else {
+                            mask_4x4_c |= bit;
+                        }
+                    }
+                    if !skip_this_r {
+                        if tx_size == 1 || (r >> ss_y) & 3 == 0 {
+                            mask_8x8[r] |= bit;
+                        } else {
+                            mask_4x4[r] |= bit;
+                        }
+                    }
+                    if !skip_this && tx_size < 1 && !skip_border_4x4_c {
+                        mask_4x4_int[r] |= bit;
+                    }
+                }
+            }
+            c += col_step;
+        }
+        // The leftmost column of the frame is not filtered.
+        let border_mask = if mi_col == 0 { !1u32 } else { !0u32 };
+        filter_selectively_vert(
+            pixels,
+            row_start,
+            mask_16x16_c & border_mask,
+            mask_8x8_c & border_mask,
+            mask_4x4_c & border_mask,
+            mask_4x4_int[r],
+            thresholds,
+            &lfl[r << 3..],
+        );
+        row_start += 8 * pitch;
+        r += row_step;
+    }
+
+    let mut row_start = start;
+    let mut r = 0;
+    while r < 8 && mi_row + r < mi_rows {
+        let skip_border_4x4_r = ss_y == 1 && mi_row + r == mi_rows - 1;
+        let mask_4x4_int_r = if skip_border_4x4_r {
+            0
+        } else {
+            mask_4x4_int[r]
+        };
+        let (m16, m8, m4) = if mi_row + r == 0 {
+            (0, 0, 0)
+        } else {
+            (mask_16x16[r], mask_8x8[r], mask_4x4[r])
+        };
+        filter_selectively_horiz(
+            pixels,
+            row_start,
+            m16,
+            m8,
+            m4,
+            mask_4x4_int_r,
+            thresholds,
+            &lfl[r << 3..],
+        );
+        row_start += 8 * pitch;
+        r += row_step;
     }
 }
 
