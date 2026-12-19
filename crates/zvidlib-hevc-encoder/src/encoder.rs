@@ -1149,6 +1149,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
         let vector = VideoEncoderConformanceVector {
             name: "native hevc pcm idr".into(),
@@ -1207,6 +1208,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         };
 
         let scalar =
@@ -1262,6 +1264,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration,
+            color_description: None,
         }
     }
 

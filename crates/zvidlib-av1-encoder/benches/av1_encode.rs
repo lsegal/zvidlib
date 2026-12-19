@@ -197,6 +197,7 @@ fn av1_encode_frames(criterion: &mut Criterion, (width, height): (u32, u32), suf
             } else {
                 vec![qindex]
             },
+            color_description: None,
         };
         let name = format!("av1_encode_frame_q{qindex}{suffix}");
         let workload = IsaWorkload {

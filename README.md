@@ -149,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timescale: 30,
             frame_duration: 1, // 30 fps
             configuration: Vec::new(),
+            color_description: None,
         },
         &limits,
     )?;

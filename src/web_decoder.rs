@@ -1341,6 +1341,7 @@ mod tests {
                     timescale: 30,
                     frame_duration: 1,
                     configuration: Vec::new(),
+                    color_description: None,
                 },
                 &limits,
             )
@@ -1440,6 +1441,7 @@ mod tests {
                     frame_duration: 1,
                     // A key frame every three frames.
                     configuration: vec![40, 0, 3],
+                    color_description: None,
                 },
                 &limits,
             )

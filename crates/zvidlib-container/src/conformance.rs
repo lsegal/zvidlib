@@ -881,6 +881,7 @@ mod tests {
                 timescale: 1,
                 frame_duration: 1,
                 configuration: Vec::new(),
+                color_description: None,
             },
             decoder_configuration: decoder,
             frames: vec![frame(1), frame(3)],

@@ -140,6 +140,61 @@ pub enum ColorRange {
     Limited,
 }
 
+/// The color description an encoder signals for its output: ITU-T H.273
+/// (ISO/IEC 23091-2) code points for the color primaries, the transfer
+/// characteristics and the matrix coefficients.
+///
+/// An encoder that takes one writes it into the bitstream (the HEVC SPS VUI,
+/// for example) and a muxer copies it into the container (an MP4 `colr`
+/// box of type `nclx`). Whether samples use full or limited range is the
+/// configuration's [`ColorRange`], which completes the description.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ColorDescription {
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+}
+
+impl ColorDescription {
+    /// `color_primaries` 1: ITU-R BT.709.
+    pub const PRIMARIES_BT709: u8 = 1;
+    /// `color_primaries` 9: ITU-R BT.2020 and BT.2100.
+    pub const PRIMARIES_BT2020: u8 = 9;
+    /// `transfer_characteristics` 1: ITU-R BT.709.
+    pub const TRANSFER_BT709: u8 = 1;
+    /// `transfer_characteristics` 16: SMPTE ST 2084 perceptual quantizer
+    /// (PQ), as HDR10 uses.
+    pub const TRANSFER_PQ: u8 = 16;
+    /// `transfer_characteristics` 18: ARIB STD-B67 hybrid log-gamma (HLG).
+    pub const TRANSFER_HLG: u8 = 18;
+    /// `matrix_coefficients` 1: ITU-R BT.709.
+    pub const MATRIX_BT709: u8 = 1;
+    /// `matrix_coefficients` 9: ITU-R BT.2020 non-constant luminance.
+    pub const MATRIX_BT2020_NCL: u8 = 9;
+
+    /// ITU-R BT.709 primaries, transfer and matrix: standard-dynamic-range
+    /// HD video.
+    pub const BT709: Self = Self {
+        color_primaries: Self::PRIMARIES_BT709,
+        transfer_characteristics: Self::TRANSFER_BT709,
+        matrix_coefficients: Self::MATRIX_BT709,
+    };
+    /// HDR10: BT.2020 primaries, the PQ transfer and the BT.2020
+    /// non-constant-luminance matrix.
+    pub const HDR10: Self = Self {
+        color_primaries: Self::PRIMARIES_BT2020,
+        transfer_characteristics: Self::TRANSFER_PQ,
+        matrix_coefficients: Self::MATRIX_BT2020_NCL,
+    };
+    /// HLG: BT.2020 primaries, the hybrid log-gamma transfer and the
+    /// BT.2020 non-constant-luminance matrix.
+    pub const HLG: Self = Self {
+        color_primaries: Self::PRIMARIES_BT2020,
+        transfer_characteristics: Self::TRANSFER_HLG,
+        matrix_coefficients: Self::MATRIX_BT2020_NCL,
+    };
+}
+
 /// Validated coded dimensions for a video frame.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct VideoDimensions {

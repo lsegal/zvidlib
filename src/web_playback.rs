@@ -2351,6 +2351,7 @@ mod tests {
                     timescale: SMALL_RATE as u32,
                     frame_duration: 1,
                     configuration: Vec::new(),
+                    color_description: None,
                 },
                 &limits,
             )
@@ -2462,6 +2463,7 @@ mod tests {
                     timescale: SMALL_RATE as u32,
                     frame_duration: 1,
                     configuration: Vec::new(),
+                    color_description: None,
                 },
                 &limits,
             )

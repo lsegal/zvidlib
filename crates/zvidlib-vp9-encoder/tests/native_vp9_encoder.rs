@@ -75,6 +75,7 @@ fn encode_samples() -> (Mp4TrackConfig, Vec<EncodedSample>) {
         timescale: 30,
         frame_duration: 1,
         configuration: vec![60, 0, 5],
+        color_description: None,
     };
     let mut encoder = native_vp9_video_encoder_factory()
         .create(&configuration, &limits)
@@ -532,6 +533,7 @@ fn native_vp9_encoder_passes_conformance_against_an_independent_decoder() {
             timescale: 30,
             frame_duration: 1,
             configuration: vec![50, 0, 4],
+            color_description: None,
         },
         decoder_configuration: VideoDecoderConfig {
             codec: Codec::Vp9,
@@ -589,6 +591,7 @@ fn native_vp9_encoder_round_trips_through_the_native_decoder() {
         timescale: 30,
         frame_duration: 1,
         configuration: vec![60, 0, 5],
+        color_description: None,
     };
     let decoder_configuration = VideoDecoderConfig {
         codec: Codec::Vp9,

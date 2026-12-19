@@ -502,6 +502,7 @@ mod tests {
             timescale: 30_000,
             frame_duration: 1_001,
             configuration: Vec::new(),
+            color_description: None,
         }
     }
 

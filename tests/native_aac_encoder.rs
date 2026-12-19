@@ -99,6 +99,7 @@ fn native_aac_output_decodes_with_independent_ffmpeg() {
         timescale: 30,
         frame_duration: 1,
         configuration: Vec::new(),
+        color_description: None,
     };
     let video_factory = native_av1_video_encoder_factory();
     let video_encoder =
