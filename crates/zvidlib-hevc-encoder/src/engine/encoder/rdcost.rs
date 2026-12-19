@@ -594,21 +594,11 @@ fn satd_nxn_scalar<S: Sample, const N: usize, const SHIFT: u32>(
     (sum + (1 << (SHIFT - 1))) >> SHIFT
 }
 
-fn satd_4x4_scalar<S: Sample>(
-    src: &[S],
-    src_stride: usize,
-    pred: &[S],
-    pred_stride: usize,
-) -> u32 {
+fn satd_4x4_scalar<S: Sample>(src: &[S], src_stride: usize, pred: &[S], pred_stride: usize) -> u32 {
     satd_nxn_scalar::<S, 4, 1>(src, src_stride, pred, pred_stride, hadamard4)
 }
 
-fn satd_8x8_scalar<S: Sample>(
-    src: &[S],
-    src_stride: usize,
-    pred: &[S],
-    pred_stride: usize,
-) -> u32 {
+fn satd_8x8_scalar<S: Sample>(src: &[S], src_stride: usize, pred: &[S], pred_stride: usize) -> u32 {
     satd_nxn_scalar::<S, 8, 2>(src, src_stride, pred, pred_stride, hadamard8)
 }
 

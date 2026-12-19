@@ -49,8 +49,8 @@ use crate::engine::binarization::{InterPredIdc, PartMode};
 use crate::engine::ctx_init::SliceContexts;
 use crate::engine::encoder::bitwriter::BitWriter;
 use crate::engine::encoder::cabac::CabacEncoder;
-use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::recon::ReconstructedPicture;
+use crate::engine::encoder::sample::Sample;
 use crate::engine::inter_pred::{
     InterPredGeometry, InterPrediction, ListPrediction, RefPlane, interp_luma_block,
     predict_inter_pu,

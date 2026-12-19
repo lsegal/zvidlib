@@ -170,6 +170,8 @@
 //! is appended to the slice header verbatim.
 
 mod inter;
+#[cfg(test)]
+mod main10_tests;
 
 use inter::{InterCu, InterPicture, PuSyntax};
 pub(crate) use inter::{InterReference, References};
@@ -185,17 +187,16 @@ use crate::engine::encoder::pcm::{
 };
 use crate::engine::encoder::rdo::{
     DistortionBackend, intra_mode_bit_cost, lambda_q8, lambda_q8_at, lambda_satd_q8_at,
-    residual_rate_bits,
-    shortlist_intra_luma_modes,
+    residual_rate_bits, shortlist_intra_luma_modes,
 };
 use crate::engine::encoder::recon::{
     ReconstructedPicture, SAO_LAMBDA_BAND, SourcePlanes, deblock_reconstruction,
     deblock_reconstruction_with_motion, grid_bins, sao_offset_max, sao_reconstruction,
 };
-use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::residual::{
     EngineResidualBinSink, ResidualWriteParams, has_coded_levels, write_residual_coding,
 };
+use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::transform::{
     ForwardBlockParams, chroma_qp, luma_qp, transform_and_quantize,
 };
@@ -692,7 +693,12 @@ fn encode_residual_au_at<S: Sample>(
     // for output are held beside it.
     let (dpb_minus1, reorder) = (b_pictures + 1, b_pictures);
     let units = vec![
-        nal_unit(32, 0, 0, &write_vps_cfg_at(level_idc, dpb_minus1, reorder, S::BIT_DEPTH)), // VPS_NUT
+        nal_unit(
+            32,
+            0,
+            0,
+            &write_vps_cfg_at(level_idc, dpb_minus1, reorder, S::BIT_DEPTH),
+        ), // VPS_NUT
         nal_unit(
             33,
             0,
@@ -709,8 +715,8 @@ fn encode_residual_au_at<S: Sample>(
                 S::BIT_DEPTH,
             ),
         ), // SPS_NUT
-        nal_unit(34, 0, 0, &write_pps(false, true, None)),                  // PPS_NUT
-        nal_unit(20, 0, 0, &rbsp),                                          // IDR_N_LP
+        nal_unit(34, 0, 0, &write_pps(false, true, None)), // PPS_NUT
+        nal_unit(20, 0, 0, &rbsp),                         // IDR_N_LP
     ];
     Ok((annexb(&units), recon))
 }
@@ -904,7 +910,12 @@ fn coded_rate<S: Sample>(blocks: &[CodedBlock<S>; 3]) -> u64 {
 }
 
 /// Squared error of one coding unit's three reconstructed blocks.
-fn blocks_sse<S: Sample>(src: SourcePlanes<'_, S>, x0: usize, y0: usize, blocks: &[CodedBlock<S>; 3]) -> u64 {
+fn blocks_sse<S: Sample>(
+    src: SourcePlanes<'_, S>,
+    x0: usize,
+    y0: usize,
+    blocks: &[CodedBlock<S>; 3],
+) -> u64 {
     let (cw, ch) = (src.width / 2, src.height / 2);
     let planes = [
         (src.y, src.width, src.height, x0, y0, CTB),
@@ -1701,7 +1712,12 @@ struct CurvePoint {
 /// is the decision pass and the deblocking filter only — no bitstream pass
 /// and no §8.7.3 — so it is not a second encode of the picture, and the
 /// recursion a probe of a probe would be cannot arise.
-fn curve_point<S: Sample>(src: SourcePlanes<'_, S>, qp: i32, search: ModeSearch, deblocking: bool) -> CurvePoint {
+fn curve_point<S: Sample>(
+    src: SourcePlanes<'_, S>,
+    qp: i32,
+    search: ModeSearch,
+    deblocking: bool,
+) -> CurvePoint {
     curve_point_with(src, qp, search, deblocking, None)
 }
 

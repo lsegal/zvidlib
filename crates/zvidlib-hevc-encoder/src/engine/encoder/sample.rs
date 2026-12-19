@@ -38,8 +38,14 @@ pub trait Sample:
     fn clip(v: i32) -> Self;
 
     /// Sum of absolute differences over a `w` by `h` block.
-    fn sad(src: &[Self], src_stride: usize, pred: &[Self], pred_stride: usize, w: usize, h: usize)
-    -> u32;
+    fn sad(
+        src: &[Self],
+        src_stride: usize,
+        pred: &[Self],
+        pred_stride: usize,
+        w: usize,
+        h: usize,
+    ) -> u32;
 
     /// Hadamard-transformed difference over a `w` by `h` block, as
     /// [`rdcost::satd`] defines it.
@@ -86,7 +92,14 @@ impl Sample for u8 {
     }
 
     #[inline]
-    fn sad(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize, w: usize, h: usize) -> u32 {
+    fn sad(
+        src: &[u8],
+        src_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        w: usize,
+        h: usize,
+    ) -> u32 {
         rdcost::sad(src, src_stride, pred, pred_stride, w, h)
     }
 
@@ -205,7 +218,10 @@ mod tests {
             (1023, 12, -12)
         );
         assert_eq!(u16::DISTORTION_SHIFT, 4);
-        assert_eq!((u16::clip(-3), u16::clip(1024), u16::clip(700)), (0, 1023, 700));
+        assert_eq!(
+            (u16::clip(-3), u16::clip(1024), u16::clip(700)),
+            (0, 1023, 700)
+        );
     }
 
     #[test]

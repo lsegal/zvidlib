@@ -809,7 +809,8 @@ fn estimate_sao<S: Sample>(
             let left = (rx > 0).then(|| grid[addr - 1]);
             let above = (ry > 0).then(|| grid[addr - w_ctbs]);
             let score = |cell: &ResolvedSao| {
-                let (mode, band) = coding_bins_with(cell, left, above, sao_offset_max(S::BIT_DEPTH));
+                let (mode, band) =
+                    coding_bins_with(cell, left, above, sao_offset_max(S::BIT_DEPTH));
                 let gain = cell_gain(cell, luma.as_ref(), chroma.as_ref());
                 rd_score(gain, mode + band, lambda_q8)
             };
@@ -2120,7 +2121,7 @@ mod tests {
 
     #[test]
     fn every_ctb_gets_a_deblocking_descriptor_with_picture_edges_excluded() {
-        let cus = deblock_descriptors(W, H, 26);
+        let cus = deblock_descriptors(W, H, 26, BIT_DEPTH);
         assert_eq!(cus.len(), (W / CTB) * (H / CTB));
         assert!(!cus[0].filter_left && !cus[0].filter_top);
         assert!(cus[1].filter_left && !cus[1].filter_top);

@@ -130,7 +130,9 @@ fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
             c.input_format,
             PixelFormat::Yuv420p10 | PixelFormat::Rgba8 | PixelFormat::Bgra8
         ) {
-            return invalid("native HEVC Main 10 encoding requires Yuv420p10, RGBA8 or BGRA8 input");
+            return invalid(
+                "native HEVC Main 10 encoding requires Yuv420p10, RGBA8 or BGRA8 input",
+            );
         }
         if c.color_range != ColorRange::Limited {
             return invalid("native HEVC Main 10 encoding requires limited-range input");

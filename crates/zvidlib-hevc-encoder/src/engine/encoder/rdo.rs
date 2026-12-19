@@ -7,10 +7,10 @@
 
 use crate::engine::binarization::INTRA_PRED_MODE_MAX;
 use crate::engine::encoder::rdcost;
-use crate::engine::encoder::sample::Sample;
 use crate::engine::encoder::residual::{
     ResidualBinSink, ResidualWriteParams, has_coded_levels, write_residual_coding,
 };
+use crate::engine::encoder::sample::Sample;
 use crate::engine::residual::ResidualElement;
 
 const CTB: usize = 16;
@@ -488,7 +488,9 @@ pub(crate) fn shortlist_intra_luma_modes<S: Sample>(
             *dst = S::clip(src);
         }
         let satd = match backend {
-            DistortionBackend::Dispatched => S::satd(source, source_stride, &pred, n_tbs, n_tbs, n_tbs),
+            DistortionBackend::Dispatched => {
+                S::satd(source, source_stride, &pred, n_tbs, n_tbs, n_tbs)
+            }
             DistortionBackend::Scalar => {
                 rdcost::satd_scalar(source, source_stride, &pred, n_tbs, n_tbs, n_tbs)
             }

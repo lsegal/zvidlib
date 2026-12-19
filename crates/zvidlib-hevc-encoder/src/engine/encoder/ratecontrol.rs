@@ -294,8 +294,8 @@ impl RateController {
         // `qp + 6 * log2(coded / budget)`.
         let error_q8 = log2_q8(coded) - log2_q8(target);
         let step = round_shift(i64::from(error_q8) * 6, 8) as i32;
-        self.qp = (self.qp + step.clamp(-MAX_QP_STEP, MAX_QP_STEP))
-            .clamp(self.min_qp, *QP_RANGE.end());
+        self.qp =
+            (self.qp + step.clamp(-MAX_QP_STEP, MAX_QP_STEP)).clamp(self.min_qp, *QP_RANGE.end());
     }
 }
 

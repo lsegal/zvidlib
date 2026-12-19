@@ -42,13 +42,13 @@ const BIT_DEPTH_MAX: i32 = 255;
 // The instruction set the reconstruction kernels run on, and its cached, override-aware
 // detection, are the distortion metrics' in `rdcost`: both modules vectorize over the same
 // backends.
-use super::sample::Sample;
 #[cfg(target_arch = "aarch64")]
 use super::rdcost::ISA_NEON;
 use super::rdcost::isa_code;
 #[cfg(target_arch = "x86_64")]
 use super::rdcost::{ISA_AVX2, ISA_SSE41};
 pub use super::rdcost::{Isa, isa};
+use super::sample::Sample;
 
 /// One row kernel per instruction set [`dispatch_row`] can route a row to: each writes
 /// `dst` from two operand rows of the same length.
