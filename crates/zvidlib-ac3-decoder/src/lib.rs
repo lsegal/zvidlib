@@ -35,6 +35,8 @@ mod block;
 mod dither;
 mod eac3;
 mod eac3_tables;
+#[cfg(test)]
+mod eac3_writer;
 mod frame;
 mod header;
 mod spx;
