@@ -2109,6 +2109,44 @@ fn limit(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acm_tracks_read_only_g711_records_that_agree_with_their_audio() {
+        let record = |tag: u16, channels: u16| {
+            let mut record = Vec::new();
+            record.extend_from_slice(&tag.to_le_bytes());
+            record.extend_from_slice(&channels.to_le_bytes());
+            record.extend_from_slice(&8_000_u32.to_le_bytes());
+            record.extend_from_slice(&(8_000 * u32::from(channels)).to_le_bytes());
+            record.extend_from_slice(&channels.to_le_bytes());
+            record.extend_from_slice(&8_u16.to_le_bytes());
+            record
+        };
+        let mulaw = record(7, 2);
+        let (config, channels, rate) = acm_track_format(Some(&mulaw), Some(8_000.0), Some(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!((channels, rate), (2, 8_000));
+        assert_eq!(
+            PcmConfig::from_bytes(&config).unwrap().format,
+            crate::PcmSampleFormat::MuLaw
+        );
+        // The Audio element may be absent, but must not disagree.
+        assert!(acm_track_format(Some(&mulaw), None, None).unwrap().is_ok());
+        let error = acm_track_format(Some(&mulaw), Some(8_000.0), Some(1))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        assert!(
+            acm_track_format(Some(&mulaw), Some(16_000.0), Some(2))
+                .unwrap()
+                .is_err()
+        );
+        // Any other format, or no record, is not G.711.
+        assert!(acm_track_format(Some(&record(0x55, 2)), Some(8_000.0), Some(2)).is_none());
+        assert!(acm_track_format(None, Some(8_000.0), Some(2)).is_none());
+        assert_eq!(audio_codec(ACM_CODEC_ID), Some(Codec::Pcm));
+    }
     use crate::ebml::{write_element, write_id, write_string, write_uint, write_vint};
     use crate::io::MemorySource;
     use std::future::Future;

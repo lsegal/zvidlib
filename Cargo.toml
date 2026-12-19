@@ -234,6 +234,11 @@ path = "tests/pcm.rs"
 required-features = ["pcm-decoder", "pcm-encoder"]
 
 [[test]]
+name = "g711"
+path = "tests/g711.rs"
+required-features = ["pcm-decoder"]
+
+[[test]]
 name = "native_mp3_decoder"
 path = "tests/native_mp3_decoder.rs"
 required-features = ["mp3-decoder"]

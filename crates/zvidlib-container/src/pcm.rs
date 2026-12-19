@@ -355,7 +355,12 @@ impl PcmConfig {
     pub fn from_waveformatex(record: &[u8]) -> Option<Result<Self>> {
         let field = |offset: usize, width: usize| -> Option<u32> {
             let bytes = record.get(offset..offset + width)?;
-            Some(bytes.iter().rev().fold(0, |value, &byte| value << 8 | u32::from(byte)))
+            Some(
+                bytes
+                    .iter()
+                    .rev()
+                    .fold(0, |value, &byte| value << 8 | u32::from(byte)),
+            )
         };
         let format = match field(0, 2)? as u16 {
             WAVE_FORMAT_ALAW => PcmSampleFormat::ALaw,
@@ -461,14 +466,18 @@ impl PcmConfig {
                 output.extend(samples.map(|s| f32::from(i16::from(s[0]) - 128) / 128.0));
             }
             (PcmSampleFormat::ALaw, 1) => {
-                output.extend(packet.iter().map(|&code| {
-                    f32::from(ALAW_TO_LINEAR[usize::from(code)]) / 32_768.0
-                }));
+                output.extend(
+                    packet
+                        .iter()
+                        .map(|&code| f32::from(ALAW_TO_LINEAR[usize::from(code)]) / 32_768.0),
+                );
             }
             (PcmSampleFormat::MuLaw, 1) => {
-                output.extend(packet.iter().map(|&code| {
-                    f32::from(MULAW_TO_LINEAR[usize::from(code)]) / 32_768.0
-                }));
+                output.extend(
+                    packet
+                        .iter()
+                        .map(|&code| f32::from(MULAW_TO_LINEAR[usize::from(code)]) / 32_768.0),
+                );
             }
             (PcmSampleFormat::Signed, 1) => {
                 output.extend(samples.map(|s| f32::from(s[0] as i8) / 128.0));
@@ -922,5 +931,183 @@ mod tests {
                 .is_err()
         );
         assert!(sound(b"sowt", 24, None, None).config().is_err());
+    }
+
+    fn g711(format: PcmSampleFormat, channels: u16) -> PcmConfig {
+        PcmConfig::new(format, 8, true, channels, 8_000).unwrap()
+    }
+
+    /// Values from ITU-T G.711 Tables 1a and 2a: the smallest and largest
+    /// magnitudes of each law, and a step in segments 0, 1 and 4.
+    #[test]
+    fn g711_codes_expand_to_the_itu_tables() {
+        for (code, value) in [
+            (0xd5, 8),
+            (0x55, -8),
+            (0xd4, 24),
+            (0xc5, 264),
+            (0x85, 4_224),
+            (0xaa, 32_256),
+            (0x2a, -32_256),
+        ] {
+            assert_eq!(ALAW_TO_LINEAR[code], value, "A-law {code:#04x}");
+        }
+        for (code, value) in [
+            (0xff, 0),
+            (0x7f, 0),
+            (0xfe, 8),
+            (0xef, 132),
+            (0xbf, 1_980),
+            (0x80, 32_124),
+            (0x00, -32_124),
+        ] {
+            assert_eq!(MULAW_TO_LINEAR[code], value, "μ-law {code:#04x}");
+        }
+        // A-law is odd-symmetric about its sign bit; so is μ-law.
+        for code in 0..128 {
+            assert_eq!(ALAW_TO_LINEAR[code], -ALAW_TO_LINEAR[code | 0x80]);
+            assert_eq!(MULAW_TO_LINEAR[code], -MULAW_TO_LINEAR[code | 0x80]);
+        }
+    }
+
+    #[test]
+    fn g711_samples_decode_and_encode_back_to_the_same_codes() {
+        for (format, table) in [
+            (PcmSampleFormat::ALaw, &ALAW_TO_LINEAR),
+            (PcmSampleFormat::MuLaw, &MULAW_TO_LINEAR),
+        ] {
+            let config = g711(format, 2);
+            assert_eq!(PcmConfig::from_bytes(&config.to_bytes()).unwrap(), config);
+            let codes: Vec<u8> = (0..=255).collect();
+            let mut decoded = Vec::new();
+            config.decode_into(&codes, &mut decoded).unwrap();
+            for (&code, &sample) in codes.iter().zip(&decoded) {
+                assert_eq!(sample * 32_768.0, f32::from(table[usize::from(code)]));
+            }
+            let mut encoded = Vec::new();
+            config.encode_into(&decoded, &mut encoded).unwrap();
+            for (&code, &again) in codes.iter().zip(&encoded) {
+                // μ-law's negative zero encodes as its positive zero.
+                let code = if format == PcmSampleFormat::MuLaw && code == 0x7f {
+                    0xff
+                } else {
+                    code
+                };
+                assert_eq!(again, code, "{format:?}");
+            }
+        }
+    }
+
+    /// Every 16-bit sample encodes to the code whose value is nearest at or
+    /// toward zero below it, the G.711 decision intervals; the rails clip.
+    #[test]
+    fn g711_encoding_picks_the_decision_interval() {
+        for (format, table) in [
+            (PcmSampleFormat::ALaw, &ALAW_TO_LINEAR),
+            (PcmSampleFormat::MuLaw, &MULAW_TO_LINEAR),
+        ] {
+            let config = g711(format, 1);
+            let samples: Vec<f32> = (i16::MIN..=i16::MAX)
+                .map(|value| f32::from(value) / 32_768.0)
+                .collect();
+            let mut codes = Vec::new();
+            config.encode_into(&samples, &mut codes).unwrap();
+            let mut previous = i16::MIN;
+            for (value, &code) in (i16::MIN..=i16::MAX).zip(&codes) {
+                let decoded = table[usize::from(code)];
+                // Monotonic: a larger sample never gets a smaller value.
+                assert!(decoded >= previous, "{format:?} {value}");
+                previous = decoded;
+                // Within one step of the input; the largest step is 1024
+                // (A-law) or 1056 (μ-law) beyond the clip level.
+                assert!(
+                    (i32::from(decoded) - i32::from(value)).abs() <= 1_100,
+                    "{format:?} {value} -> {decoded}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn g711_has_no_mp4_or_matroska_mapping_but_has_webcodecs_names() {
+        for (format, codec) in [
+            (PcmSampleFormat::ALaw, "alaw"),
+            (PcmSampleFormat::MuLaw, "ulaw"),
+        ] {
+            let config = g711(format, 1);
+            assert!(config.to_mp4().is_err());
+            assert!(config.matroska_codec_id().is_err());
+            assert_eq!(config.webcodecs_codec(), Some(codec));
+            assert!(PcmConfig::new(format, 16, true, 1, 8_000).is_err());
+        }
+    }
+
+    /// A `WAVEFORMATEX` record: format tag, channels, rate, average bytes
+    /// per second, block alignment, bits per sample and `cbSize`.
+    fn waveformatex(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+        let mut record = Vec::new();
+        record.extend_from_slice(&tag.to_le_bytes());
+        record.extend_from_slice(&channels.to_le_bytes());
+        record.extend_from_slice(&rate.to_le_bytes());
+        record.extend_from_slice(&(rate * u32::from(channels)).to_le_bytes());
+        record.extend_from_slice(&channels.to_le_bytes());
+        record.extend_from_slice(&bits.to_le_bytes());
+        record.extend_from_slice(&0_u16.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn waveformatex_g711_records_read_as_pcm() {
+        let config = PcmConfig::from_waveformatex(&waveformatex(6, 2, 8_000, 8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config, g711(PcmSampleFormat::ALaw, 2));
+        let config = PcmConfig::from_waveformatex(&waveformatex(7, 1, 16_000, 8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            config,
+            PcmConfig::new(PcmSampleFormat::MuLaw, 8, true, 1, 16_000).unwrap()
+        );
+        // Other formats are not G.711; a short record has no tag.
+        assert!(PcmConfig::from_waveformatex(&waveformatex(1, 2, 8_000, 16)).is_none());
+        assert!(PcmConfig::from_waveformatex(&[6]).is_none());
+        // A G.711 record must be whole, 8-bit and describe a valid format.
+        let error = PcmConfig::from_waveformatex(&waveformatex(6, 1, 8_000, 8)[..14])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        let error = PcmConfig::from_waveformatex(&waveformatex(7, 1, 8_000, 16))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(
+            PcmConfig::from_waveformatex(&waveformatex(7, 0, 8_000, 8))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quicktime_g711_sound_descriptions_read_as_pcm() {
+        for (entry, format) in [
+            (b"alaw", PcmSampleFormat::ALaw),
+            (b"ulaw", PcmSampleFormat::MuLaw),
+        ] {
+            assert!(is_quicktime_pcm(entry));
+            // QuickTime commonly writes the 16 bits a code expands to.
+            let config = QuickTimeSound {
+                entry: *entry,
+                channels: 2,
+                sample_size: 16,
+                sample_rate: 8_000,
+                v2: None,
+                little_endian: None,
+            }
+            .config()
+            .unwrap();
+            assert_eq!(config, g711(format, 2));
+            assert_eq!(config.bytes_per_frame(), 2);
+        }
     }
 }
