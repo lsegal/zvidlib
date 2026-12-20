@@ -1364,11 +1364,12 @@ jobs:
   # this job: it is usually yanked before Dependabot ever opens the pull
   # request.
   #
-  # It acts only on a pull request Dependabot itself opened and last pushed,
-  # from a `dependabot/` branch of this repository. A fork's pull request can
-  # name its branch anything, but its author and head repository are its own,
-  # and `pull_request` runs from a fork get a read-only token regardless. The
-  # write permissions are this job's alone.
+  # It acts only on a pull request Dependabot itself opened, from a
+  # `dependabot/` branch of this repository. It checks the pull request's
+  # author rather than `github.actor`, which can be spoofed. A fork's pull
+  # request can name its branch anything, but its author and head repository
+  # are its own, and `pull_request` runs from a fork get a read-only token
+  # regardless. The write permissions are this job's alone.
   #
   # `main` has no required status checks, so GitHub's auto-merge would merge
   # the moment it was enabled. The job therefore runs after every other job in
@@ -1393,7 +1394,6 @@ jobs:
     if: >-
       always()
       && github.event_name == 'pull_request'
-      && github.actor == 'dependabot[bot]'
       && github.event.pull_request.user.login == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
       && startsWith(github.event.pull_request.head.ref, 'dependabot/')
