@@ -6,9 +6,10 @@
 # Both ecosystems wait out a 7-day cooldown, so a compromised release is
 # usually yanked before Dependabot picks it up. Cargo minor and patch updates
 # are batched into one pull request per run; major updates are left out of the
-# group so each arrives as its own pull request for manual review. Nothing
-# auto-merges Dependabot pull requests; any automation added later must gate on
-# `dependabot/fetch-metadata`'s `update-type` (semver-patch/semver-minor only).
+# group so each arrives as its own pull request for manual review. The
+# `dependabot` job in `ci.yml` merges patch and minor updates once their checks
+# pass (#924); majors, and anything touching `.github/workflows/` (every
+# GitHub Actions pin bump), wait for a person.
 version: 2
 updates:
   - package-ecosystem: github-actions

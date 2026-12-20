@@ -1352,3 +1352,124 @@ jobs:
         run: |
           cargo build --release --features native
           cargo test --release --features native --test macos_swift_runtime_rpath -- --nocapture
+
+  # Dependabot pull requests merge themselves once everything else on them has
+  # passed (#924), so nobody has to press the button on a routine bump. Only
+  # patch and minor updates qualify - `dependabot/fetch-metadata` reports a
+  # grouped pull request by its largest update, and `.github/dependabot.yml`
+  # keeps major cargo updates out of the group - so a major update always
+  # waits for a person, as does anything that touches `.github/workflows/`,
+  # which every GitHub Actions pin bump does. The 7-day cooldown in
+  # `.github/dependabot.yml` is what keeps a compromised release from reaching
+  # this job: it is usually yanked before Dependabot ever opens the pull
+  # request.
+  #
+  # It acts only on a pull request Dependabot itself opened and last pushed,
+  # from a `dependabot/` branch of this repository. A fork's pull request can
+  # name its branch anything, but its author and head repository are its own,
+  # and `pull_request` runs from a fork get a read-only token regardless. The
+  # write permissions are this job's alone.
+  #
+  # `main` has no required status checks, so GitHub's auto-merge would merge
+  # the moment it was enabled. The job therefore runs after every other job in
+  # this workflow, and first waits for the checks of the other workflows on
+  # the same commit (the docs build) to finish; `gh pr merge --auto` then
+  # merges at once, or, if `main` ever gains required checks, leaves
+  # auto-merge enabled until they pass. `--match-head-commit` refuses a head
+  # that moved after these checks ran. A merge made with this job's token
+  # does not start `main`'s push workflows; the next push to `main` runs them.
+  dependabot:
+    name: Dependabot auto-merge
+    needs:
+      - changes
+      - rust
+      - wasm
+      - rust-tests
+      - benchmark-compile
+      - benchmarks
+      - benchmark-report
+      - native-tests
+      - macos-swift-rpath
+    if: >-
+      always()
+      && github.event_name == 'pull_request'
+      && github.actor == 'dependabot[bot]'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.event.pull_request.head.ref, 'dependabot/')
+      && !contains(needs.*.result, 'failure')
+      && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read the Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Decide whether the update may merge itself
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          set -euo pipefail
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch | version-update:semver-minor) ;;
+            *)
+              echo "::notice::Not auto-merging a '${UPDATE_TYPE:-unknown}' update; it needs manual review."
+              echo "merge=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          # The files endpoint stops at 3000 files; past that, the list below
+          # could miss a workflow change.
+          if [ "$CHANGED_FILES" -gt 3000 ]; then
+            echo "::notice::Not auto-merging a pull request that changes $CHANGED_FILES files."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          if printf '%s\n' "$files" | grep -q '^\.github/workflows/'; then
+            echo "::notice::Not auto-merging a pull request that changes .github/workflows/; it needs manual review."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "merge=true" >> "$GITHUB_OUTPUT"
+      - name: Wait for the other workflows' checks
+        if: steps.decide.outputs.merge == 'true'
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: Dependabot auto-merge
+        run: |
+          set -euo pipefail
+          while :; do
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs" \
+              --jq '.check_runs[] | select(.name != env.SELF) | [.status, (.conclusion // ""), .name] | @tsv')
+            pending=$(printf '%s\n' "$runs" | awk -F '\t' 'NF && $1 != "completed"' | wc -l)
+            failed=$(printf '%s\n' "$runs" | awk -F '\t' '$1 == "completed" && $2 != "success" && $2 != "skipped" && $2 != "neutral" { print $3 ": " $2 }')
+            if [ -n "$failed" ]; then
+              printf '::notice::Not auto-merging; a check did not pass: %s\n' "$failed"
+              echo "passed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$pending" -eq 0 ]; then
+              echo "passed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Waiting for $pending other check(s) to finish"
+            sleep 30
+          done
+      - name: Merge
+        if: steps.wait.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
