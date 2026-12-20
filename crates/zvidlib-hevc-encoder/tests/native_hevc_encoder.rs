@@ -7,12 +7,11 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
+mod encode_support;
+
 use std::path::PathBuf;
-use std::pin::pin;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use zvidlib_aac_encoder::native_aac_audio_encoder_factory;
@@ -21,24 +20,14 @@ use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions};
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, CancellationToken, Codec,
-    CodecImplementation, CodecProfile, CodecSupport, ColorRange, CpuFrameSource, EncodedSample,
-    ExactFrameReader, FrameIndex, FrameSource, HardwarePreference, Limits, Orientation,
-    PixelFormat, Plane, SampleRange, VideoDecoderConfig, VideoDimensions, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample, ExactFrameReader,
+    FrameIndex, HardwarePreference, Limits, PixelFormat, Plane, SampleRange, VideoDecoderConfig,
+    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
 
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::yield_now();
-    }
-}
+use encode_support::{block_on, encode_all, mux};
 
 /// Holds the other tests in this file off while one runs. They encode 1080p
 /// through the same hardware encoder, which on the `macos-latest` runner, a
@@ -121,48 +110,6 @@ fn rgba_frame(width: u32, height: u32, index: u64) -> VideoFrame {
         &limits,
     )
     .unwrap()
-}
-
-fn encode_all(encoder: &mut dyn VideoEncoder, frames: &[VideoFrame]) -> Vec<EncodedSample> {
-    let mut samples = Vec::new();
-    for (index, frame) in frames.iter().enumerate() {
-        samples.extend(
-            block_on(encoder.encode(
-                FrameIndex(index as u64),
-                FrameSource::Cpu(CpuFrameSource {
-                    frame,
-                    orientation: Orientation::TopLeft,
-                }),
-            ))
-            .unwrap(),
-        );
-    }
-    samples.extend(block_on(encoder.finish()).unwrap());
-    samples
-}
-
-/// `samples` from `encoder` muxed by `Mp4Muxer` into a single-track MP4.
-fn mux(
-    encoder: &dyn VideoEncoder,
-    dimensions: VideoDimensions,
-    samples: Vec<EncodedSample>,
-) -> Vec<u8> {
-    block_on(async {
-        let mut muxer = Mp4Muxer::new(
-            MemorySink::new(),
-            vec![Mp4TrackConfig {
-                encoder: encoder.config().clone(),
-                format: Mp4TrackFormat::Video(dimensions),
-            }],
-            1_000,
-        )
-        .await
-        .unwrap();
-        for sample in samples {
-            muxer.write_sample(0, sample).await.unwrap();
-        }
-        muxer.finish().await.unwrap().into_inner()
-    })
 }
 
 /// `seconds` of a 440 Hz stereo tone, AAC encoded by the native encoder,
