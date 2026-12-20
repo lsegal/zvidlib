@@ -366,7 +366,24 @@ pub fn report_audio_throughput<M: criterion::measurement::Measurement>(
 /// fixed-function block the host happens to ship. `(timescale, frame_duration)`
 /// sets the frame rate.
 pub fn software_rgba8_encoder_config(
+    codec_profile: (zvidlib_core::Codec, zvidlib_core::CodecProfile),
+    dimensions: (u32, u32),
+    timing: (u32, u32),
+) -> zvidlib_core::VideoEncoderConfig {
+    software_encoder_config(
+        codec_profile,
+        (PixelFormat::Rgba8, ColorRange::Limited),
+        dimensions,
+        timing,
+    )
+}
+
+/// A software encoder configuration with `(input_format, color_range)` input at
+/// `width`x`height`, hardware encoding avoided, no codec-specific configuration
+/// bytes, and `(timescale, frame_duration)` setting the frame rate.
+pub fn software_encoder_config(
     (codec, profile): (zvidlib_core::Codec, zvidlib_core::CodecProfile),
+    (input_format, color_range): (PixelFormat, ColorRange),
     (width, height): (u32, u32),
     (timescale, frame_duration): (u32, u32),
 ) -> zvidlib_core::VideoEncoderConfig {
@@ -375,8 +392,8 @@ pub fn software_rgba8_encoder_config(
         profile,
         coded_dimensions: VideoDimensions::new(width, height, &Limits::default())
             .expect("benchmark dimensions are valid"),
-        input_format: PixelFormat::Rgba8,
-        color_range: ColorRange::Limited,
+        input_format,
+        color_range,
         hardware: zvidlib_core::HardwarePreference::Avoid,
         timescale,
         frame_duration,
