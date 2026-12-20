@@ -59,6 +59,32 @@ pub use header::{
 /// the next frame's first block adds to.
 pub const AC3_PREROLL_PACKETS: usize = 1;
 
+/// Checks the `channels` and `sample_rate` a container describes for a
+/// `format` stream: at most `max_channels` channels, at one of the three
+/// sample rates both formats carry, and within `limits`.
+fn validate_stream(
+    format: &str,
+    max_channels: u16,
+    channels: u16,
+    sample_rate: u32,
+    limits: &Limits,
+) -> Result<()> {
+    if channels == 0 || channels > max_channels || !matches!(sample_rate, 32_000 | 44_100 | 48_000)
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("{format} does not carry {channels} channels at {sample_rate} Hz"),
+        ));
+    }
+    if channels > limits.max_audio_channels || sample_rate > limits.max_sample_rate {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            format!("{format} channel count or sample rate is outside configured limits"),
+        ));
+    }
+    Ok(())
+}
+
 /// A native, pure-Rust AC-3 decoder producing interleaved `f32` PCM.
 ///
 /// Channels come out in the WAVE order other zvidlib audio decoders use:
@@ -76,18 +102,7 @@ impl SoftwareAc3Decoder {
     /// Creates a decoder for a stream the container describes as `channels`
     /// channels, LFE included, at `sample_rate` Hz. Every frame must agree.
     pub fn new(channels: u16, sample_rate: u32, limits: Limits) -> Result<Self> {
-        if channels == 0 || channels > 6 || !matches!(sample_rate, 32_000 | 44_100 | 48_000) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("AC-3 does not carry {channels} channels at {sample_rate} Hz"),
-            ));
-        }
-        if channels > limits.max_audio_channels || sample_rate > limits.max_sample_rate {
-            return Err(Error::new(
-                ErrorKind::ResourceLimit,
-                "AC-3 channel count or sample rate is outside configured limits",
-            ));
-        }
+        validate_stream("AC-3", 6, channels, sample_rate, &limits)?;
         Ok(Self {
             state: frame::DecoderState::new(),
             channels,
@@ -170,18 +185,7 @@ impl SoftwareEac3Decoder {
     /// channels, LFE included, at `sample_rate` Hz. Every packet's main
     /// program must agree.
     pub fn new(channels: u16, sample_rate: u32, limits: Limits) -> Result<Self> {
-        if channels == 0 || channels > 16 || !matches!(sample_rate, 32_000 | 44_100 | 48_000) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("E-AC-3 does not carry {channels} channels at {sample_rate} Hz"),
-            ));
-        }
-        if channels > limits.max_audio_channels || sample_rate > limits.max_sample_rate {
-            return Err(Error::new(
-                ErrorKind::ResourceLimit,
-                "E-AC-3 channel count or sample rate is outside configured limits",
-            ));
-        }
+        validate_stream("E-AC-3", 16, channels, sample_rate, &limits)?;
         Ok(Self {
             state: eac3::Eac3State::new(),
             channels,
