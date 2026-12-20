@@ -5,35 +5,23 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::Future;
-use std::pin::pin;
-use std::process::{Command, Stdio};
-use std::task::{Context, Poll, Waker};
+mod encode_support;
 
-use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
+use std::process::{Command, Stdio};
+
 use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions, derive_codec_string};
-use zvidlib_core::io::{MemorySink, MemorySource};
+use zvidlib_core::io::MemorySource;
 use zvidlib_core::{
     CancellationToken, Codec, CodecImplementation, CodecProfile, CodecSupport, ColorDescription,
-    ColorRange, CpuFrameSource, EncodedSample, ExactFrameReader, FrameIndex, FrameSource,
-    HardwarePreference, Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig,
-    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    ColorRange, ExactFrameReader, FrameIndex, HardwarePreference, Limits, PixelFormat, Plane,
+    VideoDecoderConfig, VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 use zvidlib_hevc_encoder::engine::hvcc::parse_hvcc;
 use zvidlib_hevc_encoder::engine::sps::SeqParameterSet;
 use zvidlib_hevc_encoder::native_hevc_video_encoder_factory;
 
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::yield_now();
-    }
-}
+use encode_support::{block_on, encode_all, mux};
 
 fn config(
     width: u32,
@@ -134,47 +122,6 @@ fn rgb_frame(width: u32, height: u32, index: u32, format: PixelFormat) -> VideoF
         &Limits::default(),
     )
     .unwrap()
-}
-
-fn encode_all(encoder: &mut dyn VideoEncoder, frames: &[VideoFrame]) -> Vec<EncodedSample> {
-    let mut samples = Vec::new();
-    for (index, frame) in frames.iter().enumerate() {
-        samples.extend(
-            block_on(encoder.encode(
-                FrameIndex(index as u64),
-                FrameSource::Cpu(CpuFrameSource {
-                    frame,
-                    orientation: Orientation::TopLeft,
-                }),
-            ))
-            .unwrap(),
-        );
-    }
-    samples.extend(block_on(encoder.finish()).unwrap());
-    samples
-}
-
-fn mux(
-    encoder: &dyn VideoEncoder,
-    dimensions: VideoDimensions,
-    samples: Vec<EncodedSample>,
-) -> Vec<u8> {
-    block_on(async {
-        let mut muxer = Mp4Muxer::new(
-            MemorySink::new(),
-            vec![Mp4TrackConfig {
-                encoder: encoder.config().clone(),
-                format: Mp4TrackFormat::Video(dimensions),
-            }],
-            1_000,
-        )
-        .await
-        .unwrap();
-        for sample in samples {
-            muxer.write_sample(0, sample).await.unwrap();
-        }
-        muxer.finish().await.unwrap().into_inner()
-    })
 }
 
 /// Encodes `frames` under `configuration` and muxes them into an MP4.

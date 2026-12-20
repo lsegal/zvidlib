@@ -290,12 +290,15 @@ impl ParsedConfiguration {
         let sps = SeqParameterSet::parse(&sps_unit.rbsp)
             .map_err(|error| malformed(format!("invalid HEVC SPS: {error}")))?;
         validate_sps(&sps, configuration, limits)?;
-        let software_only = record.bit_depth_luma_minus8 != 0
-            || record.bit_depth_chroma_minus8 != 0
-            || record.chroma_format_idc != 1
-            || sps.bit_depth_luma_minus8 != 0
-            || sps.bit_depth_chroma_minus8 != 0
-            || sps.chroma_format_idc != 1;
+        let software_only = !is_main_8bit_420(
+            record.bit_depth_luma_minus8,
+            record.bit_depth_chroma_minus8,
+            record.chroma_format_idc,
+        ) || !is_main_8bit_420(
+            sps.bit_depth_luma_minus8,
+            sps.bit_depth_chroma_minus8,
+            sps.chroma_format_idc,
+        );
         if configuration.output_format == PixelFormat::Yuv420p10
             && (sps.bit_depth_luma_minus8 != 2
                 || sps.bit_depth_chroma_minus8 != 2
@@ -334,6 +337,12 @@ fn max_bit_depth_minus8(profile: CodecProfile) -> u8 {
         CodecProfile::HevcRext => 4,
         _ => 0,
     }
+}
+
+/// Whether a configuration describes 8-bit 4:2:0 video, the only layout the platform decoders
+/// take; anything else stays on the software decoder.
+fn is_main_8bit_420(luma_minus8: u8, chroma_minus8: u8, chroma_format_idc: u8) -> bool {
+    luma_minus8 == 0 && chroma_minus8 == 0 && chroma_format_idc == 1
 }
 
 /// Whether `profile` allows `chroma_format_idc`: 4:2:0 for Main and Main 10, and monochrome,

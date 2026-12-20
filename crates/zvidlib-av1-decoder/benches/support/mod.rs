@@ -56,7 +56,7 @@ pub fn synthetic_av1_stream() -> &'static SyntheticAv1Stream {
     use zvidlib_av1_encoder::native_av1_video_encoder_factory;
     use zvidlib_core::{
         CpuFrameSource, FrameIndex, FrameSource, HardwarePreference, Orientation, VideoDimensions,
-        VideoEncoderConfig, VideoEncoderFactory,
+        VideoEncoderFactory,
     };
 
     static STREAM: OnceLock<SyntheticAv1Stream> = OnceLock::new();
@@ -66,18 +66,12 @@ pub fn synthetic_av1_stream() -> &'static SyntheticAv1Stream {
             .expect("the synthetic AV1 dimensions are valid");
         let mut encoder = native_av1_video_encoder_factory()
             .create(
-                &VideoEncoderConfig {
-                    codec: Codec::Av1,
-                    profile: CodecProfile::Av1Main,
-                    coded_dimensions: dimensions,
-                    input_format: PixelFormat::Gray8,
-                    color_range: ColorRange::Full,
-                    hardware: HardwarePreference::Avoid,
-                    timescale: 30,
-                    frame_duration: 1,
-                    configuration: Vec::new(),
-                    color_description: None,
-                },
+                &zvidlib_bench_support::software_encoder_config(
+                    (Codec::Av1, CodecProfile::Av1Main),
+                    (PixelFormat::Gray8, ColorRange::Full),
+                    (AV1_STREAM_WIDTH, AV1_STREAM_HEIGHT),
+                    (30, 1),
+                ),
                 &limits,
             )
             .expect("the native AV1 encoder is constructible");

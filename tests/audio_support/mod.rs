@@ -13,9 +13,9 @@ use std::task::{Context, Poll, Waker};
 
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    AudioDecoder, AudioPacketProvider, AudioSampleReader, AudioTrackTiming, EncodedAudioSample,
-    Limits, Mp4Demuxer, Mp4DemuxerOptions, SampleRange, Track, TrackKind, WebmDemuxer,
-    WebmDemuxerOptions,
+    AudioDecoder, AudioPacketProvider, AudioSampleReader, AudioTrackTiming, CancellationToken,
+    EncodedAudioSample, Limits, Mp4Demuxer, Mp4DemuxerOptions, SampleRange, Track, TrackKind,
+    WebmDemuxer, WebmDemuxerOptions,
 };
 
 pub fn block_on<F: Future>(future: F) -> F::Output {
@@ -198,6 +198,179 @@ pub fn reference_windows(
     }
     assert_eq!(offset, bytes.len(), "reference size");
     windows
+}
+
+/// The interleaved samples `reader` decodes for `len` frames from `start`.
+pub fn read_range<D: AudioDecoder>(
+    reader: &mut AudioSampleReader<D>,
+    start: u64,
+    len: u64,
+) -> Vec<f32> {
+    reader
+        .get_range(
+            SampleRange::new(start, start + len).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .samples
+}
+
+/// The signal-to-noise ratio, in dB, of `actual` against `expected`.
+pub fn snr_db(actual: &[f32], expected: &[f32]) -> f32 {
+    assert_eq!(actual.len(), expected.len());
+    let signal: f64 = expected.iter().map(|&s| f64::from(s).powi(2)).sum();
+    let noise: f64 = actual
+        .iter()
+        .zip(expected)
+        .map(|(&a, &e)| (f64::from(a) - f64::from(e)).powi(2))
+        .sum();
+    (10.0 * (signal / noise.max(1e-30)).log10()) as f32
+}
+
+/// A file whose audio track a reference test decodes, with what FFmpeg
+/// reports for it.
+pub struct ReferenceFixture {
+    pub name: &'static str,
+    pub bytes: &'static [u8],
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// FFmpeg's decoded length after trimming.
+    pub presentation_length: u64,
+}
+
+impl ReferenceFixture {
+    /// `name`'s `bytes`, `channels` channels at `sample_rate` Hz decoding to
+    /// `presentation_length` frames.
+    pub const fn new(
+        name: &'static str,
+        bytes: &'static [u8],
+        (sample_rate, channels): (u32, u16),
+        presentation_length: u64,
+    ) -> Self {
+        Self {
+            name,
+            bytes,
+            sample_rate,
+            channels,
+            presentation_length,
+        }
+    }
+}
+
+/// [`ReferenceFixture`]s for MP4 and Matroska copies of each stream: every
+/// `(directory, stem, (sample_rate, channels), presentation_length)` names
+/// `<directory>/<stem>.mp4` and `<directory>/<stem>.mkv` under the package
+/// root, which hold the same audio.
+#[macro_export]
+macro_rules! mp4_and_mkv_fixtures {
+    ($(($dir:literal, $stem:literal, $format:expr, $length:expr)),* $(,)?) => {
+        [$(
+            $crate::audio_support::ReferenceFixture::new(
+                concat!($stem, ".mp4"),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $dir, "/", $stem, ".mp4")),
+                $format,
+                $length,
+            ),
+            $crate::audio_support::ReferenceFixture::new(
+                concat!($stem, ".mkv"),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $dir, "/", $stem, ".mkv")),
+                $format,
+                $length,
+            ),
+        )*]
+    };
+}
+
+/// How closely a whole decode must match FFmpeg's reference windows.
+pub struct ReferenceCheck {
+    /// Frames in each reference window.
+    pub window: u64,
+    /// The signal-to-noise ratio, in dB, every window must reach.
+    pub min_snr_db: f32,
+    /// How much closer to the reference a window must be than the same
+    /// window one sample early or late.
+    pub min_alignment_margin_db: f32,
+}
+
+impl ReferenceCheck {
+    /// Holds `whole`, a decode of `name`'s whole presentation timeline with
+    /// `channels` channels, to each `(start, expected)` reference window: it
+    /// must reach [`Self::min_snr_db`] there, and beat the same window one
+    /// sample early or late by [`Self::min_alignment_margin_db`].
+    pub fn assert_windows(
+        &self,
+        name: &str,
+        whole: &[f32],
+        channels: u16,
+        windows: impl IntoIterator<Item = (u64, Vec<f32>)>,
+    ) {
+        let channels = usize::from(channels);
+        let length = (whole.len() / channels) as u64;
+        let at = |offset: u64| {
+            let first = offset as usize * channels;
+            &whole[first..first + self.window as usize * channels]
+        };
+        for (start, expected) in windows {
+            let snr = snr_db(at(start), &expected);
+            assert!(
+                snr >= self.min_snr_db,
+                "{name} window at {start}: {snr:.1} dB against FFmpeg"
+            );
+            let mut neighbors = Vec::new();
+            if start + self.window < length {
+                neighbors.push(snr_db(at(start + 1), &expected));
+            }
+            if start > 0 {
+                neighbors.push(snr_db(at(start - 1), &expected));
+            }
+            for neighbor in neighbors {
+                assert!(
+                    snr - neighbor >= self.min_alignment_margin_db,
+                    "{name} window at {start}: {snr:.1} dB, but {neighbor:.1} dB a sample off"
+                );
+            }
+        }
+    }
+}
+
+/// Holds range reads of `name`, a track of `length` frames with `channels`
+/// channels, to a decode of the whole track: fresh readers from `open`,
+/// which decode from a reset with preroll, at windows on and off frame
+/// boundaries, then one reader seeking backwards and forwards.
+pub fn assert_range_reads_match_a_whole_decode<D: AudioDecoder>(
+    name: &str,
+    (length, channels): (u64, u16),
+    mut open: impl FnMut() -> AudioSampleReader<D>,
+) {
+    let channels = usize::from(channels);
+    let whole = read_range(&mut open(), 0, length);
+    let slice =
+        |start: u64, len: u64| &whole[start as usize * channels..(start + len) as usize * channels];
+    for (start, len) in [
+        (0, 100),
+        (1536 * 5 + 7, 999),
+        (length / 3, 2048),
+        (length - 77, 77),
+    ] {
+        assert_eq!(
+            read_range(&mut open(), start, len),
+            slice(start, len),
+            "{name} fresh read of {start}+{len}"
+        );
+    }
+    let mut reader = open();
+    for (start, len) in [
+        (length - 3000, 3000),
+        (10, 4000),
+        (length / 2, 1),
+        (length / 2 - 600, 1200),
+    ] {
+        assert_eq!(
+            read_range(&mut reader, start, len),
+            slice(start, len),
+            "{name} seek to {start}+{len}"
+        );
+    }
 }
 
 #[cfg(all(feature = "vp9-decoder", any(unix, windows)))]
