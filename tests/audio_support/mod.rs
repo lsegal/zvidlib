@@ -227,6 +227,60 @@ pub fn snr_db(actual: &[f32], expected: &[f32]) -> f32 {
     (10.0 * (signal / noise.max(1e-30)).log10()) as f32
 }
 
+/// A file whose audio track a reference test decodes, with what FFmpeg
+/// reports for it.
+pub struct ReferenceFixture {
+    pub name: &'static str,
+    pub bytes: &'static [u8],
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// FFmpeg's decoded length after trimming.
+    pub presentation_length: u64,
+}
+
+impl ReferenceFixture {
+    /// `name`'s `bytes`, `channels` channels at `sample_rate` Hz decoding to
+    /// `presentation_length` frames.
+    pub const fn new(
+        name: &'static str,
+        bytes: &'static [u8],
+        (sample_rate, channels): (u32, u16),
+        presentation_length: u64,
+    ) -> Self {
+        Self {
+            name,
+            bytes,
+            sample_rate,
+            channels,
+            presentation_length,
+        }
+    }
+}
+
+/// [`ReferenceFixture`]s for MP4 and Matroska copies of each stream: every
+/// `(directory, stem, (sample_rate, channels), presentation_length)` names
+/// `<directory>/<stem>.mp4` and `<directory>/<stem>.mkv` under the package
+/// root, which hold the same audio.
+#[macro_export]
+macro_rules! mp4_and_mkv_fixtures {
+    ($(($dir:literal, $stem:literal, $format:expr, $length:expr)),* $(,)?) => {
+        [$(
+            $crate::audio_support::ReferenceFixture::new(
+                concat!($stem, ".mp4"),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $dir, "/", $stem, ".mp4")),
+                $format,
+                $length,
+            ),
+            $crate::audio_support::ReferenceFixture::new(
+                concat!($stem, ".mkv"),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $dir, "/", $stem, ".mkv")),
+                $format,
+                $length,
+            ),
+        )*]
+    };
+}
+
 /// How closely a whole decode must match FFmpeg's reference windows.
 pub struct ReferenceCheck {
     /// Frames in each reference window.

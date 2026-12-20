@@ -21,7 +21,8 @@
 mod audio_support;
 
 use audio_support::{
-    ReferenceCheck, assert_range_reads_match_a_whole_decode, block_on, read_range,
+    ReferenceCheck, ReferenceFixture as Fixture, assert_range_reads_match_a_whole_decode, block_on,
+    read_range,
 };
 
 use zvidlib::io::MemorySource;
@@ -38,44 +39,19 @@ const CHECK: ReferenceCheck = ReferenceCheck {
     min_alignment_margin_db: 10.0,
 };
 
-struct Fixture {
-    name: &'static str,
-    bytes: &'static [u8],
-    sample_rate: u32,
-    channels: u16,
-    /// FFmpeg's decoded length after trimming.
-    presentation_length: u64,
-}
-
-const FIXTURES: [Fixture; 4] = [
-    Fixture {
-        name: "eac3_5.1_48k.mp4",
-        bytes: include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mp4"),
-        sample_rate: 48_000,
-        channels: 6,
-        presentation_length: 24_000,
-    },
-    Fixture {
-        name: "eac3_5.1_48k.mkv",
-        bytes: include_bytes!("../crates/zvidlib-container/tests/fixtures/dolby/eac3_5.1_48k.mkv"),
-        sample_rate: 48_000,
-        channels: 6,
-        presentation_length: 24_000,
-    },
-    Fixture {
-        name: "eac3_7_1_48k.mp4",
-        bytes: include_bytes!("../crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.mp4"),
-        sample_rate: 48_000,
-        channels: 8,
-        presentation_length: 12_288,
-    },
-    Fixture {
-        name: "eac3_7_1_48k.mkv",
-        bytes: include_bytes!("../crates/zvidlib-ac3-decoder/tests/fixtures/eac3_7_1_48k.mkv"),
-        sample_rate: 48_000,
-        channels: 8,
-        presentation_length: 12_288,
-    },
+const FIXTURES: [Fixture; 4] = crate::mp4_and_mkv_fixtures![
+    (
+        "crates/zvidlib-container/tests/fixtures/dolby",
+        "eac3_5.1_48k",
+        (48_000, 6),
+        24_000
+    ),
+    (
+        "crates/zvidlib-ac3-decoder/tests/fixtures",
+        "eac3_7_1_48k",
+        (48_000, 8),
+        12_288
+    ),
 ];
 
 fn window_starts(length: u64) -> [u64; 3] {
