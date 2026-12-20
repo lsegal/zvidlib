@@ -1,6 +1,14 @@
 # Keeps the commit-SHA pins on every `uses:` in `.github/workflows` current
-# (#699). Each pin carries its version as a comment, which Dependabot updates
+# (#699), and the crate dependencies of the root `Cargo.toml` workspace
+# (#921). Each pin carries its version as a comment, which Dependabot updates
 # together with the SHA.
+#
+# Both ecosystems wait out a 7-day cooldown, so a compromised release is
+# usually yanked before Dependabot picks it up. Cargo minor and patch updates
+# are batched into one pull request per run; major updates are left out of the
+# group so each arrives as its own pull request for manual review. Nothing
+# auto-merges Dependabot pull requests; any automation added later must gate on
+# `dependabot/fetch-metadata`'s `update-type` (semver-patch/semver-minor only).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,3 +20,13 @@ updates:
     groups:
       github-actions:
         patterns: ['*']
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]
