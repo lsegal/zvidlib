@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1008 - 2026-12-21
 - The pure-Rust HEVC decoder no longer fails with "inter prediction is not reconstructed by the intra path" on streams whose slices differ within a picture, use reference picture list modification, refer back to long-term reference pictures, or restart at a CRA picture after an end-of-sequence NAL unit; a reference picture missing from the stream is now generated rather than failing the pictures that use it. The JCT-VC conformance streams RPLM_B_qualcomm_4 and RPS_D_ericsson_6 now decode bit-exactly, and every picture of RAP_B_Bossen_2 decodes correctly (issue #931).
 
 ## 0.5.1007 - 2026-12-21
