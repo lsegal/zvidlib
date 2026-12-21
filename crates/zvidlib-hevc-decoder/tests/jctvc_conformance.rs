@@ -10,6 +10,8 @@
 //! * `RPS_D_ericsson_6`: long-term reference pictures whose
 //!   `DeltaPocMsbCycleLt` accumulates over the slice header's entries, and
 //!   whose POC LSBs repeat pictures already marked unused for reference.
+//! * `SLICES_A_Rovi_3` (#930): pictures of 20 slices whose types cycle
+//!   through B, P and I within the picture.
 //! * `DELTAQP_A_BRCM_4` (#928, its first two coded pictures): cu_qp_delta
 //!   values from −26 to +25 and a `MaxNumMergeCand` that changes between the
 //!   slices of a picture.
@@ -121,6 +123,16 @@ fn rplm_b_list_modification_with_per_slice_lists_matches_the_reference() {
     let reference = expected(include_str!("fixtures/jctvc_RPLM_B_qualcomm_4_yuv.sha256"));
     assert_eq!(reference.len(), 300);
     assert_frames("RPLM_B_qualcomm_4", &ours, &reference);
+}
+
+#[test]
+fn slices_a_pictures_mixing_b_p_and_i_slices_match_the_reference() {
+    // #930: each slice is reconstructed with its own slice type and
+    // reference lists, not those of the picture's first slice.
+    let ours = decode(include_bytes!("fixtures/jctvc_SLICES_A_Rovi_3.bin"));
+    let reference = expected(include_str!("fixtures/jctvc_SLICES_A_Rovi_3_yuv.sha256"));
+    assert_eq!(reference.len(), 9);
+    assert_frames("SLICES_A_Rovi_3", &ours, &reference);
 }
 
 #[test]

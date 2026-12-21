@@ -494,3 +494,25 @@ fn range_extensions_tracks_need_their_own_profile_and_software() {
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{}", fixture.name);
     }
 }
+
+#[test]
+fn pictures_mixing_i_and_p_slices_decode_each_slice_with_its_own_header() {
+    // #930: every slice of a picture carries its own slice type, reference
+    // lists and SliceQpY. The fixture's second picture codes a P slice over
+    // an I slice coded at another QP, and its third an I slice over a P
+    // slice; the decoder used to reconstruct a whole picture with its first
+    // slice's header, so the third picture had no reference lists at all.
+    let frames = zvidlib_hevc::engine::sequence::decode_annexb_sequence(include_bytes!(
+        "fixtures/bbb_hevc_mixed_slice_types_128x64.265"
+    ))
+    .unwrap();
+    let expected = digests(include_str!(
+        "fixtures/bbb_hevc_mixed_slice_types_128x64_yuv420p.sha256"
+    ));
+    let actual = frames
+        .iter()
+        .filter(|frame| frame.output)
+        .map(|frame| FrameDigest(sha256(&frame.picture.to_planar_u8().unwrap())))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}

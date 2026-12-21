@@ -161,7 +161,9 @@ end-of-sequence NAL unit), `jctvc_RPLM_B_qualcomm_4.bit` (reference picture
 list modification differing between the slices of a picture) and
 `jctvc_RPS_D_ericsson_6.bit` (long-term reference pictures). Each is the `.bit`
 file of the matching package in `draft_conformance/HEVC_v1` on the ITU-T site,
-unchanged. Each `jctvc_<name>_yuv.sha256` lists, one line per output frame in
+unchanged. `jctvc_SLICES_A_Rovi_3.bin` (issue #930: pictures whose slices
+cycle through B, P and I) is the `.bin` file of its package, also unchanged.
+Each `jctvc_<name>_yuv.sha256` lists, one line per output frame in
 output order, the SHA-256 of that frame's cropped 8-bit 4:2:0 samples as
 FFmpeg decodes it (`ffmpeg -i <name>.bit -f rawvideo -pix_fmt yuv420p`); the
 concatenation of those frames has the MD5 the conformance package gives.
@@ -177,3 +179,30 @@ starts the next picture and otherwise unchanged. Their `_yuv.sha256` lists come
 from FFmpeg's decode of the cut stream the same way. Each frame there equals
 the reference output frame with the same picture order count (DELTAQP_A's
 two frames are frames 0 and 3 of the full stream).
+
+`bbb_hevc_mixed_slice_types_128x64.265` is an Annex B stream of four 128x64
+pictures, two slices each (one 32x32 CTB row per slice), whose second and
+third pictures mix slice types (#930): the second codes a P slice over an I
+slice, the third an I slice over a P slice, and the I slices are coded at a
+different QP than the P slices. No encoder writes that, so it is spliced from
+two x265 4.3 encodes of four frames of `examples/media/BigBuckBunny.mp4` by
+`tools/hevc_mixed_slices/splice.py`, which gives the I slices of the all-intra
+encode the NAL unit type, POC and reference picture set of the P-frame encode:
+
+```sh
+ffmpeg -ss 10 -i ../../../../examples/media/BigBuckBunny.mp4 -vf scale=128:64 \
+  -frames:v 4 -pix_fmt yuv420p -f rawvideo src.yuv
+opts="--input-res 128x64 --fps 24 --ctu 32 --slices 2 --wpp --no-sao \
+  --aq-mode 0 --no-weightp --no-weightb --bframes 0 --ref 1 --no-temporal-mvp \
+  --no-info --scenecut 0 --no-open-gop --rc-lookahead 0 --no-signhide --no-amp \
+  --no-rect --tu-intra-depth 1 --tu-inter-depth 1 --max-tu-size 32 \
+  --no-strong-intra-smoothing --no-cutree --frame-threads 1"
+x265 $opts --qp 30 --keyint 100 --min-keyint 100 --input src.yuv -o p.265
+x265 $opts --qp 22 --keyint 1 --input src.yuv -o i.265
+python3 ../../../../tools/hevc_mixed_slices/splice.py p.265 i.265 \
+  bbb_hevc_mixed_slice_types_128x64.265
+```
+
+`bbb_hevc_mixed_slice_types_128x64_yuv420p.sha256` is the SHA-256 of each
+frame of FFmpeg's decode of it (`ffmpeg -i <name>.265 -f rawvideo -pix_fmt
+yuv420p`).
