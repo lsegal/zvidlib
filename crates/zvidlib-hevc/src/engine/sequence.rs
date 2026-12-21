@@ -48,6 +48,10 @@ const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 /// NAL unit type: picture parameter set.
 const NAL_PPS: u8 = 34;
+/// NAL unit type: end of sequence.
+const NAL_EOS: u8 = 36;
+/// NAL unit type: end of bitstream.
+const NAL_EOB: u8 = 37;
 
 /// Errors from the whole-bitstream decode driver.
 #[derive(Debug)]
@@ -178,6 +182,11 @@ pub struct SequenceDecoder {
     /// `NoRaslOutputFlag` of the most recent IRAP picture: while it is set,
     /// the RASL pictures associated with that IRAP are discarded (§8.1.3).
     skip_rasl: bool,
+    /// An end-of-sequence (or end-of-bitstream) NAL unit arrived since the
+    /// last picture: the next picture is the first of a new coded video
+    /// sequence and, being an IRAP picture, has `NoRaslOutputFlag` 1
+    /// (§7.4.2.4.4, §8.1.3).
+    after_end_of_sequence: bool,
     /// Pictures discarded without decoding, counted as their first slice
     /// segment arrives.
     skipped_pictures: u64,
@@ -305,7 +314,14 @@ impl SequenceDecoder {
                 let pps = PicParameterSet::parse(&rbsp)?;
                 self.pps.insert(pps.pps_id, pps);
             }
-            // AUD / EOS / EOB / FD / SEI: nothing to activate.
+            NAL_EOS | NAL_EOB => {
+                // §7.4.2.4.4: the end of a coded video sequence. The
+                // pending picture is complete, and the next picture
+                // (an IRAP picture) has NoRaslOutputFlag 1 (§8.1.3).
+                self.finish_picture()?;
+                self.after_end_of_sequence = true;
+            }
+            // AUD / FD / SEI: nothing to activate.
             _ => {}
         }
         Ok(())
@@ -397,8 +413,10 @@ impl SequenceDecoder {
         // §7.4.2.4.4 CVS bookkeeping: an IRAP with NoRaslOutputFlag
         // starts a new coded video sequence (for output ordering).
         let nal_kind = NalKind::new(indep.nal_type);
-        let no_rasl_output =
-            nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && !self.seen_picture);
+        let no_rasl_output = nal_kind.is_idr()
+            || nal_kind.is_bla()
+            || (nal_kind.is_irap() && (!self.seen_picture || self.after_end_of_sequence));
+        self.after_end_of_sequence = false;
         if nal_kind.is_irap() && no_rasl_output && self.seen_picture {
             self.cvs_index += 1;
         }
@@ -573,7 +591,17 @@ impl SequenceDecoder {
         let max_poc_lsb = 1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let short_term_rps = materialize_slice_rps(&seg.header, sps)?;
         let mut long_term = Vec::new();
-        for lt in &seg.header.long_term_ref_pics {
+        // §7.4.7.1 (7-52): `DeltaPocMsbCycleLt[i]` accumulates the signaled
+        // `delta_poc_msb_cycle_lt[i]` over the preceding entries, restarting
+        // at i == 0 and at i == num_long_term_sps (the first in-slice entry).
+        let num_long_term_sps = seg.header.num_long_term_sps.unwrap_or(0) as usize;
+        let mut msb_cycle_acc = 0u32;
+        for (i, lt) in seg.header.long_term_ref_pics.iter().enumerate() {
+            msb_cycle_acc = if i == 0 || i == num_long_term_sps {
+                lt.delta_poc_msb_cycle_lt
+            } else {
+                lt.delta_poc_msb_cycle_lt + msb_cycle_acc
+            };
             let poc_lsb_lt = match lt.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
                     sps.long_term_ref_pics
@@ -592,7 +620,7 @@ impl SequenceDecoder {
                 poc_lsb_lt,
                 used_by_curr_pic_lt: used,
                 delta_poc_msb_present: lt.delta_poc_msb_present_flag,
-                delta_poc_msb_cycle_lt: lt.delta_poc_msb_cycle_lt,
+                delta_poc_msb_cycle_lt: msb_cycle_acc,
             });
         }
         Ok(PictureHeaderInfo {

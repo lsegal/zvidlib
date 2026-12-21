@@ -212,7 +212,9 @@ impl Dpb {
     }
 
     /// Find a long-term candidate by exact POC or by LSB-only POC
-    /// (§8.3.2 step 1).
+    /// (§8.3.2 step 1). Only a *reference* picture qualifies: a picture
+    /// already marked "unused for reference" stays in the store but is
+    /// never picked again, even when its POC (or POC LSBs) match.
     fn find_long_term(
         &self,
         target: i32,
@@ -222,6 +224,7 @@ impl Dpb {
     ) -> Option<usize> {
         self.entries.iter().position(|e| {
             e.layer_id == layer_id
+                && e.marking != Marking::Unused
                 && if msb_present {
                     e.poc == target
                 } else {
