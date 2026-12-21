@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust HEVC decoder decodes pictures whose slices carry different slice header values correctly. Each slice now uses its own `slice_qp_delta`, `slice_cb_qp_offset` and `slice_cr_qp_offset`, `five_minus_max_num_merge_cand`, and other slice-level settings, where it used the first slice's before. That had corrupted conformance streams such as DELTAQP_A_BRCM_4 and DELTAQP_B_SONY_3 (issue #928).
 
 ## 0.5.1004 - 2026-12-20
 

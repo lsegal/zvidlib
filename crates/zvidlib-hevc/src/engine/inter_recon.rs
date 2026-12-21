@@ -1170,7 +1170,7 @@ pub fn decode_inter_picture(
     Ok(output)
 }
 
-#[cfg(any())]
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
@@ -1558,6 +1558,157 @@ pub(super) mod tests {
             two_versions_curr_pic: false,
             pps_cb_qp_offset: 0,
             pps_cr_qp_offset: 0,
+        }
+    }
+
+    /// A 32×32 P picture of four 16×16 CTBs, each one 16×16 zero-MV merge
+    /// CU over a flat reference with a DC luma and Cb residual. The first
+    /// CTB is slice 0; the other three are slice 1 (`SliceAddrRs` 1), which
+    /// reconstructs with `slice1` when given and with the picture-level
+    /// inputs otherwise.
+    fn two_slice_picture(
+        params: &ReconParams,
+        slice: &InterSliceContext,
+        slice1: Option<&InterSliceParams>,
+    ) -> Picture {
+        let refpic = flat_ref(100, 100);
+        let entries = vec![dpb_entry(0, refpic)];
+        let lists = RefPicLists {
+            list0: vec![Some(0)],
+            list1: None,
+        };
+        let refs = RefListAccess {
+            lists: &lists,
+            entries: &entries,
+        };
+        let ctus: Vec<_> = [(0u32, 0u32), (16, 0), (0, 16), (16, 16)]
+            .iter()
+            .map(|&(x, y)| {
+                let mut cu = inter_cu_16(merge_pu(0), Some(40));
+                cu.x0 = x;
+                cu.y0 = y;
+                if let Some(TransformTree::Leaf { unit, .. }) = cu.transform_tree.as_mut() {
+                    let mut levels = vec![0i32; 8 * 8];
+                    levels[0] = 40;
+                    unit.residual_cb = vec![ResidualBlock {
+                        log2_trafo_size: 3,
+                        last_sig_coeff_x: 0,
+                        last_sig_coeff_y: 0,
+                        levels,
+                        transform_skip: false,
+                        explicit_rdpcm_flag: false,
+                        explicit_rdpcm_dir_flag: false,
+                    }];
+                    unit.cbf_cb_halves = [true, false];
+                }
+                (
+                    x,
+                    y,
+                    crate::engine::slice_data::CodingTreeUnit {
+                        sao: None,
+                        quadtree: crate::engine::slice_data::CodingQuadtree::Leaf(Box::new(cu)),
+                    },
+                )
+            })
+            .collect();
+        let placed: Vec<_> = ctus
+            .iter()
+            .map(|(x, y, ctu)| {
+                let first = (*x, *y) == (0, 0);
+                PlacedInterCtu {
+                    x_ctb: *x,
+                    y_ctb: *y,
+                    slice_addr_rs: u32::from(!first),
+                    filter_across_slices: true,
+                    ctu,
+                    slice: if first { None } else { slice1 },
+                }
+            })
+            .collect();
+        let tiles = crate::engine::availability::TilingParams::single_tile();
+        reconstruct_inter_picture(32, 32, params, slice, &tiles, &placed, &refs, None)
+            .unwrap()
+            .0
+    }
+
+    fn two_slice_ctx() -> InterSliceContext {
+        InterSliceContext {
+            ctb_log2_size_y: 4,
+            ..p_slice_ctx()
+        }
+    }
+
+    /// A later slice of a picture dequantizes with its own `SliceQpY`
+    /// (§7.4.7.1 `slice_qp_delta`), not the first slice's: its CTBs match
+    /// a picture decoded entirely at that QP (#928).
+    #[test]
+    fn picture_driver_uses_each_slices_slice_qp_y() {
+        let params = p_params();
+        let slice = two_slice_ctx();
+        let slice1 = InterSliceParams {
+            recon: ReconParams {
+                slice_qp_y: 37,
+                ..p_params()
+            },
+            ctx: InterSliceContext {
+                slice_qp_y: 37,
+                ..two_slice_ctx()
+            },
+        };
+        let mixed = two_slice_picture(&params, &slice, Some(&slice1));
+        let at_25 = two_slice_picture(&params, &slice, None);
+        let at_37 = two_slice_picture(&slice1.recon, &slice1.ctx, None);
+        // Slice 0 keeps the picture-level QP; slice 1 uses its own.
+        assert_eq!(
+            mixed.sample(Plane::Luma, 0, 0),
+            at_25.sample(Plane::Luma, 0, 0)
+        );
+        assert_ne!(
+            at_25.sample(Plane::Luma, 16, 0),
+            at_37.sample(Plane::Luma, 16, 0),
+            "the two QPs dequantize the residual differently"
+        );
+        for (x, y) in [(16, 0), (0, 16), (16, 16)] {
+            assert_eq!(
+                mixed.sample(Plane::Luma, x, y),
+                at_37.sample(Plane::Luma, x, y),
+                "slice 1 luma at ({x},{y})"
+            );
+        }
+    }
+
+    /// A later slice's `slice_cb_qp_offset` applies to its own chroma
+    /// (§8.6.1 `qPiCb`), as in the per-slice offsets of DELTAQP_B_SONY_3
+    /// (#928).
+    #[test]
+    fn picture_driver_uses_each_slices_chroma_qp_offset() {
+        let params = p_params();
+        let slice = two_slice_ctx();
+        let slice1 = InterSliceParams {
+            recon: ReconParams {
+                cb_qp_offset: 10,
+                ..p_params()
+            },
+            ctx: InterSliceContext {
+                cb_qp_offset: 10,
+                ..two_slice_ctx()
+            },
+        };
+        let mixed = two_slice_picture(&params, &slice, Some(&slice1));
+        let plain = two_slice_picture(&params, &slice, None);
+        let offset = two_slice_picture(&slice1.recon, &slice1.ctx, None);
+        assert_eq!(mixed.sample(Plane::Cb, 0, 0), plain.sample(Plane::Cb, 0, 0));
+        assert_ne!(
+            plain.sample(Plane::Cb, 8, 0),
+            offset.sample(Plane::Cb, 8, 0),
+            "the two offsets dequantize the residual differently"
+        );
+        for (x, y) in [(8, 0), (0, 8), (8, 8)] {
+            assert_eq!(
+                mixed.sample(Plane::Cb, x, y),
+                offset.sample(Plane::Cb, x, y),
+                "slice 1 Cb at ({x},{y})"
+            );
         }
     }
 
