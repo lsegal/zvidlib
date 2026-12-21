@@ -526,8 +526,57 @@ pub struct PlacedInterCtu<'a> {
     /// `slice_loop_filter_across_slices_enabled_flag` of the slice
     /// owning this CTB (§7.4.7.1 — per-slice, not per-picture).
     pub filter_across_slices: bool,
+    /// The QP and deblocking values of the slice owning this CTB, which
+    /// can differ from slice to slice of one picture (§7.4.7.1). `None`
+    /// reconstructs the CTB with the picture-level [`InterSliceContext`]
+    /// and [`ReconParams`] values.
+    pub slice_params: Option<SliceCtuParams>,
     /// The decoded coding tree unit.
     pub ctu: &'a crate::engine::slice_data::CodingTreeUnit,
+}
+
+/// The slice-header values §7.4.7.1 lets each slice of a picture set on
+/// its own, which the reconstruction and the §8.7.2 deblocking of that
+/// slice's coding units read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceCtuParams {
+    /// `SliceQpY` (eq. 7-54) — the §8.6.1 `qPY_PREV` at the slice start.
+    pub slice_qp_y: i32,
+    /// `pps_cb_qp_offset + slice_cb_qp_offset`.
+    pub cb_qp_offset: i32,
+    /// `pps_cr_qp_offset + slice_cr_qp_offset`.
+    pub cr_qp_offset: i32,
+    /// The adaptive-color-transform Y QP offset with the slice's offset.
+    pub act_y_qp_offset: i32,
+    /// The adaptive-color-transform Cb QP offset with the slice's offset.
+    pub act_cb_qp_offset: i32,
+    /// The adaptive-color-transform Cr QP offset with the slice's offset.
+    pub act_cr_qp_offset: i32,
+    /// `slice_deblocking_filter_disabled_flag == 0`.
+    pub deblock_enabled: bool,
+    /// `slice_beta_offset_div2`.
+    pub beta_offset_div2: i32,
+    /// `slice_tc_offset_div2`.
+    pub tc_offset_div2: i32,
+}
+
+impl SliceCtuParams {
+    /// Write these values into the per-slice copies of the picture's
+    /// slice context and reconstruction parameters.
+    fn apply(self, slice: &mut InterSliceContext, params: &mut ReconParams) {
+        slice.slice_qp_y = self.slice_qp_y;
+        slice.cb_qp_offset = self.cb_qp_offset;
+        slice.cr_qp_offset = self.cr_qp_offset;
+        slice.deblock_enabled = self.deblock_enabled;
+        slice.beta_offset_div2 = self.beta_offset_div2;
+        slice.tc_offset_div2 = self.tc_offset_div2;
+        params.slice_qp_y = self.slice_qp_y;
+        params.cb_qp_offset = self.cb_qp_offset;
+        params.cr_qp_offset = self.cr_qp_offset;
+        params.act_y_qp_offset = self.act_y_qp_offset;
+        params.act_cb_qp_offset = self.act_cb_qp_offset;
+        params.act_cr_qp_offset = self.act_cr_qp_offset;
+    }
 }
 
 /// §8.5 — reconstruct a full P / B picture from its decoded CTUs.
@@ -659,6 +708,9 @@ pub fn reconstruct_inter_picture(
     let mut intra_cells = vec![true; w4 * h4];
     let mut prev_slice_addr: Option<u32> = None;
     let mut prev_tile: Option<u32> = None;
+    // The current slice's copies of `slice` / `params`, when its
+    // `slice_params` differ from the picture-level values.
+    let mut per_slice: Option<(InterSliceContext, ReconParams)> = None;
     for placed in ctus {
         // §8.6.1 step-1 — qPY_PREV resets to SliceQpY at the first
         // quantization group of a slice, of a tile, and (with
@@ -679,7 +731,25 @@ pub fn reconstruct_inter_picture(
         // slice start (unlike qPY_PREV they do NOT reset at tile /
         // WPP-row boundaries).
         if prev_slice_addr != Some(placed.slice_addr_rs) {
-            params.cu_qp_offset_c.set((0, 0));
+            // §7.4.7.1 — each slice carries its own QP and deblocking
+            // values; the coding units of this slice read its values,
+            // not those of the picture's first slice.
+            match placed.slice_params {
+                Some(own) => {
+                    let (s, p) = per_slice.get_or_insert_with(|| (slice.clone(), params.clone()));
+                    own.apply(s, p);
+                    ctx.set_slice_qp_y(own.slice_qp_y);
+                }
+                None => {
+                    if per_slice.take().is_some() {
+                        ctx.set_slice_qp_y(slice.slice_qp_y);
+                    }
+                }
+            }
+        }
+        let (slice_here, params_here) = per_slice.as_ref().map_or((slice, params), |(s, p)| (s, p));
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            params_here.cu_qp_offset_c.set((0, 0));
         }
         prev_slice_addr = Some(placed.slice_addr_rs);
         prev_tile = Some(tile);
@@ -687,10 +757,10 @@ pub fn reconstruct_inter_picture(
             &mut pic,
             &mut ctx,
             &mut field,
-            params,
+            params_here,
             &mv_ctx,
             refs,
-            slice,
+            slice_here,
             &mut deblock_cus,
             &mut no_filter_cells,
             &mut intra_cells,
@@ -709,8 +779,9 @@ pub fn reconstruct_inter_picture(
             });
 
     // §8.7.2 — in-loop deblocking (all vertical edges, then horizontal),
-    // ahead of the §8.7.3 SAO pass.
-    if slice.deblock_enabled {
+    // ahead of the §8.7.3 SAO pass. Only the coding units of slices with
+    // deblocking enabled are collected, so the pass runs when any is.
+    if !deblock_cus.is_empty() {
         // Issue #189 stage attribution: one scope per picture, since the
         // in-loop filters run as whole-picture passes rather than per block.
         let _profile = prof_scope(ProfStage::Deblock);
@@ -1571,6 +1642,7 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu: &ctu,
         }];
 
@@ -1658,6 +1730,7 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu: &ctu,
         }];
 
@@ -1744,6 +1817,7 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu: &ctu,
         }];
 
@@ -1822,6 +1896,7 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu: &ctu,
         }];
 
@@ -1913,6 +1988,7 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu: &ctu,
         }];
         let slice = p_slice_ctx();
