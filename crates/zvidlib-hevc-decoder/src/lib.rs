@@ -56,11 +56,10 @@ use crate::{
     VideoFrame,
 };
 use engine::hvcc::{HvccRecord, parse_hvcc, split_length_prefixed};
+use engine::output::OutputQueue;
 use engine::picture::{Picture, Plane as HevcPlane, sub_wh_c};
-use engine::sequence::{DecodedFrame, SequenceDecoder, SequenceError};
+use engine::sequence::{SequenceDecoder, SequenceError};
 use engine::sps::SeqParameterSet;
-
-const DEFAULT_REORDER_DEPTH: usize = 8;
 
 /// Returns the native HEVC Main, Main 10 and Format Range Extensions decoder backend.
 ///
@@ -456,7 +455,9 @@ struct HevcDecoder {
     configuration_nals: Vec<engine::nal::NalUnit>,
     nal_length_size: usize,
     sequence: SequenceDecoder,
-    reorder: Vec<DecodedFrame>,
+    /// The §C.5.2 output process: bumping, `pic_output_flag`, and
+    /// `no_output_of_prior_pics_flag` (issue #926).
+    output: OutputQueue,
     presentation_indexes: BinaryHeap<Reverse<FrameIndex>>,
     /// Whether a caller wants the pictures being decoded, or is only walking past them.
     output_wanted: bool,
@@ -476,7 +477,7 @@ impl HevcDecoder {
             configuration_nals,
             nal_length_size,
             sequence: SequenceDecoder::new(),
-            reorder: Vec::new(),
+            output: OutputQueue::new(),
             presentation_indexes: BinaryHeap::new(),
             output_wanted: true,
         };
@@ -489,7 +490,7 @@ impl HevcDecoder {
         for unit in self.configuration_nals.clone() {
             self.sequence.push_nal_unit(unit).map_err(sequence_error)?;
         }
-        self.reorder.clear();
+        self.output.clear();
         self.presentation_indexes.clear();
         Ok(())
     }
@@ -497,7 +498,7 @@ impl HevcDecoder {
     fn collect(&mut self, flush: bool) -> Result<Vec<DecodedVideoFrame>> {
         let pictures = self.collect_pictures(flush)?;
         if !self.output_wanted {
-            // The pictures are still taken from the reorder queue above, which is what keeps the
+            // The pictures are still taken from the output queue above, which is what keeps the
             // decoder's own bookkeeping straight; only their conversion is skipped.
             return Ok(Vec::new());
         }
@@ -527,22 +528,12 @@ impl HevcDecoder {
     ///
     /// [`collect`]: Self::collect
     fn collect_pictures(&mut self, flush: bool) -> Result<Vec<(FrameIndex, Picture)>> {
-        self.reorder.extend(self.sequence.take_decoded());
-        self.reorder
-            .sort_by_key(|frame| (frame.cvs_index, frame.poc));
-        let depth = if flush {
-            0
-        } else {
-            self.sequence
-                .max_num_reorder_pics()
-                .map_or(DEFAULT_REORDER_DEPTH, |depth| depth as usize)
-        };
+        self.output.extend(self.sequence.take_decoded());
+        if flush {
+            self.output.flush();
+        }
         let mut output = Vec::new();
-        while self.reorder.len() > depth {
-            let decoded = self.reorder.remove(0);
-            if !decoded.output {
-                continue;
-            }
+        for decoded in self.output.take_ready() {
             let presentation_index = self
                 .presentation_indexes
                 .pop()
