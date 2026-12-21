@@ -762,7 +762,6 @@ pub fn reconstruct_inter_picture(
                 .entry(list, ref_idx)
                 .is_some_and(|e| e.marking == crate::engine::dpb::Marking::ShortTerm)
         };
-        let col_ref_long_term = |_poc: i32| false;
         let is_curr_pic = |list: usize, ref_idx: i32| ctu_refs.is_curr_pic(list, ref_idx);
         let mv_ctx = PuMvContext {
             curr_poc: ctu_slice.curr_poc,
@@ -782,7 +781,6 @@ pub fn reconstruct_inter_picture(
             ref_long_term: &ref_long_term,
             ref_short_term: &ref_short_term,
             col_field: ctu_col_field,
-            col_ref_long_term: &col_ref_long_term,
             use_integer_mv: ctu_slice.use_integer_mv,
             two_versions_curr_pic: ctu_slice.two_versions_curr_pic,
             is_curr_pic: &is_curr_pic,
