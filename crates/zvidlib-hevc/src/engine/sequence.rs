@@ -24,7 +24,8 @@ use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefPar
 use crate::engine::dpb::{LongTermEntry, RefPicLists, accumulate_delta_poc_msb_cycle_lt};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
-    InterSliceContext, PlacedInterCtu, RefListAccess, SliceWpTables, reconstruct_inter_picture,
+    InterSliceContext, PlacedInterCtu, RefListAccess, SliceCtuParams, SliceWpTables,
+    reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
 use crate::engine::picture::Picture;
@@ -504,8 +505,10 @@ impl SequenceDecoder {
         );
 
         // Per-slice slice_loop_filter_across_slices_enabled_flag
-        // (§7.4.7.1: inferred from the PPS flag when absent).
+        // (§7.4.7.1: inferred from the PPS flag when absent), and the
+        // per-slice QP / deblocking values.
         let mut across_of_slice: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut params_of_slice: BTreeMap<u32, SliceCtuParams> = BTreeMap::new();
         for seg in segs {
             if !seg.header.dependent_slice_segment_flag {
                 across_of_slice.insert(
@@ -513,6 +516,10 @@ impl SequenceDecoder {
                     seg.header
                         .slice_loop_filter_across_slices_enabled_flag
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
+                );
+                params_of_slice.insert(
+                    seg.header.slice_segment_address,
+                    slice_ctu_params(&seg.header, pps)?,
                 );
             }
         }
@@ -529,6 +536,7 @@ impl SequenceDecoder {
                         .get(&slice_addr_rs)
                         .copied()
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
+                    slice_params: params_of_slice.get(&slice_addr_rs).copied(),
                     ctu,
                 }
             })
@@ -793,6 +801,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
             y_ctb: *y,
             slice_addr_rs: 0,
             filter_across_slices: true,
+            slice_params: None,
             ctu,
         })
         .collect();
@@ -1027,15 +1036,44 @@ fn build_slice_ref_params(
     }
 }
 
+/// The QP and deblocking values one slice sets for its own coding units
+/// (§7.4.7.1), from its independent slice segment header.
+fn slice_ctu_params(
+    header: &SliceSegmentHeader,
+    pps: &PicParameterSet,
+) -> Result<SliceCtuParams, SequenceError> {
+    let slice_qp_y = header
+        .slice_qp_y(pps)
+        .ok_or(SequenceError::Malformed("slice header without slice_qp"))?;
+    let scc = pps.pps_scc_extension.as_ref();
+    let deblock = header.deblocking.as_ref();
+    Ok(SliceCtuParams {
+        slice_qp_y,
+        cb_qp_offset: i32::from(pps.pps_cb_qp_offset) + i32::from(header.slice_cb_qp_offset),
+        cr_qp_offset: i32::from(pps.pps_cr_qp_offset) + i32::from(header.slice_cr_qp_offset),
+        // §7.4.3.3.3: PpsActQpOffset{Y,Cb,Cr} = pps_act_{y,cb}_qp_offset_plus5 − 5
+        // / pps_act_cr_qp_offset_plus3 − 3; the slice offsets add on top
+        // (§7.4.7.1), each 0 when absent.
+        act_y_qp_offset: scc.map_or(-5, |s| s.pps_act_y_qp_offset_plus5 - 5)
+            + header.slice_act_y_qp_offset,
+        act_cb_qp_offset: scc.map_or(-5, |s| s.pps_act_cb_qp_offset_plus5 - 5)
+            + header.slice_act_cb_qp_offset,
+        act_cr_qp_offset: scc.map_or(-3, |s| s.pps_act_cr_qp_offset_plus3 - 3)
+            + header.slice_act_cr_qp_offset,
+        deblock_enabled: deblock.is_none_or(|d| !d.disabled_flag),
+        beta_offset_div2: deblock.map_or(0, |d| i32::from(d.beta_offset_div2)),
+        tc_offset_div2: deblock.map_or(0, |d| i32::from(d.tc_offset_div2)),
+    })
+}
+
 fn build_recon_params(
     header: &SliceSegmentHeader,
     sps: &SeqParameterSet,
     pps: &PicParameterSet,
     geom: &Geometry,
 ) -> Result<ReconParams, SequenceError> {
-    let slice_qp_y = header
-        .slice_qp_y(pps)
-        .ok_or(SequenceError::Malformed("slice header without slice_qp"))?;
+    let own = slice_ctu_params(header, pps)?;
+    let slice_qp_y = own.slice_qp_y;
     let range = sps.sps_range_extension.as_ref();
     // §7.4.5: when scaling_list_enabled_flag == 1 the active
     // scaling-list data is the PPS body if present, else the SPS body
@@ -1058,26 +1096,11 @@ fn build_recon_params(
         intra_smoothing_disabled: range.is_some_and(|r| r.intra_smoothing_disabled_flag),
         strong_intra_smoothing_enabled: sps.strong_intra_smoothing_enabled_flag,
         slice_qp_y,
-        cb_qp_offset: i32::from(pps.pps_cb_qp_offset) + i32::from(header.slice_cb_qp_offset),
-        cr_qp_offset: i32::from(pps.pps_cr_qp_offset) + i32::from(header.slice_cr_qp_offset),
-        // §7.4.3.3.3: PpsActQpOffset{Y,Cb,Cr} = pps_act_{y,cb}_qp_offset_plus5 − 5
-        // / pps_act_cr_qp_offset_plus3 − 3; the slice offsets add on top
-        // (§7.4.7.1), each 0 when absent.
-        act_y_qp_offset: pps
-            .pps_scc_extension
-            .as_ref()
-            .map_or(-5, |s| s.pps_act_y_qp_offset_plus5 - 5)
-            + header.slice_act_y_qp_offset,
-        act_cb_qp_offset: pps
-            .pps_scc_extension
-            .as_ref()
-            .map_or(-5, |s| s.pps_act_cb_qp_offset_plus5 - 5)
-            + header.slice_act_cb_qp_offset,
-        act_cr_qp_offset: pps
-            .pps_scc_extension
-            .as_ref()
-            .map_or(-3, |s| s.pps_act_cr_qp_offset_plus3 - 3)
-            + header.slice_act_cr_qp_offset,
+        cb_qp_offset: own.cb_qp_offset,
+        cr_qp_offset: own.cr_qp_offset,
+        act_y_qp_offset: own.act_y_qp_offset,
+        act_cb_qp_offset: own.act_cb_qp_offset,
+        act_cr_qp_offset: own.act_cr_qp_offset,
         transform_skip_rotation_enabled: range
             .is_some_and(|r| r.transform_skip_rotation_enabled_flag),
         implicit_rdpcm_enabled: range.is_some_and(|r| r.implicit_rdpcm_enabled_flag),
