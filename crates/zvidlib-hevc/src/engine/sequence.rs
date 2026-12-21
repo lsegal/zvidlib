@@ -24,7 +24,8 @@ use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefPar
 use crate::engine::dpb::{LongTermEntry, RefPicLists};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
-    InterSliceContext, PlacedInterCtu, RefListAccess, SliceWpTables, reconstruct_inter_picture,
+    InterSliceContext, InterSliceRecon, PlacedInterCtu, RefListAccess, SliceWpTables,
+    reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
 use crate::engine::picture::Picture;
@@ -491,35 +492,101 @@ impl SequenceDecoder {
             // reference derivation, which is DPB bookkeeping rather than
             // sample work.
             let _profile = prof_scope(ProfStage::DpbOutput);
-            self.state.begin_picture(&header_info, &slice_ref)
+            let mut ref_state = self.state.begin_picture(&header_info, &slice_ref);
+            // §8.3.3: a reference the picture uses but the DPB lacks is
+            // generated rather than failing the picture.
+            self.state.generate_unavailable_references(
+                &header_info,
+                &mut ref_state,
+                geom.width as usize,
+                geom.height as usize,
+                geom.chroma_array_type,
+                sps.bit_depth_luma_minus8 + 8,
+                sps.bit_depth_chroma_minus8 + 8,
+            );
+            ref_state
         };
-        let lists = ref_state.ref_pic_lists.clone().unwrap_or(RefPicLists {
-            list0: Vec::new(),
-            list1: None,
-        });
+        // §8.3.4 / §8.3.5 and the §7.4.7.1 slice-constant inputs, per
+        // slice: the slices of a picture share its RPS but each carries its
+        // own slice type, reference lists (with their
+        // `ref_pic_lists_modification()`), collocated picture and merge /
+        // weighted-prediction / QP parameters. A P or B slice that follows
+        // an I slice in the same picture gets its own lists rather than the
+        // first slice's (empty) ones.
         let entries = self.state.dpb().entries();
-        let col_field = ref_state.col_pic.map(|idx| &entries[idx].motion);
-        let col_poc = ref_state
-            .col_pic
-            .map(|idx| entries[idx].poc)
-            .unwrap_or_default();
-        let refs = RefListAccess {
-            lists: &lists,
-            entries,
-        };
-
-        let recon_params = build_recon_params(&indep.header, sps, pps, &geom)?;
-        let slice_ctx = build_inter_slice_context(
-            &indep.header,
-            sps,
-            pps,
-            &geom,
-            &recon_params,
-            ref_state.poc.val,
-            col_poc,
-            ref_state.no_backward_pred,
-            slice_type,
-        );
+        let mut slice_inputs: Vec<(u32, RefPicLists, ReconParams, InterSliceContext, Option<usize>)> =
+            Vec::new();
+        for seg in segs
+            .iter()
+            .filter(|seg| !seg.header.dependent_slice_segment_flag)
+        {
+            let seg_slice_type = seg
+                .header
+                .slice_type
+                .ok_or(SequenceError::Malformed("independent slice without type"))?;
+            let seg_ref = build_slice_ref_params(&seg.header, pps, seg_slice_type, &header_info);
+            let modification = seg.header.ref_pic_lists_modification.as_ref();
+            let list_entry_l0 = modification
+                .filter(|m| m.ref_pic_list_modification_flag_l0)
+                .map(|m| m.list_entry_l0.as_slice());
+            let list_entry_l1 = modification
+                .filter(|m| m.ref_pic_list_modification_flag_l1 == Some(true))
+                .map(|m| m.list_entry_l1.as_slice());
+            let seg_state = self.state.slice_ref_state(
+                &ref_state.rps,
+                ref_state.poc.val,
+                &seg_ref,
+                list_entry_l0,
+                list_entry_l1,
+            );
+            let seg_params = build_recon_params(&seg.header, sps, pps, &geom)?;
+            let col_poc = seg_state
+                .col_pic
+                .map(|idx| entries[idx].poc)
+                .unwrap_or_default();
+            let seg_ctx = build_inter_slice_context(
+                &seg.header,
+                sps,
+                pps,
+                &geom,
+                &seg_params,
+                ref_state.poc.val,
+                col_poc,
+                seg_state.no_backward_pred,
+                seg_slice_type,
+            );
+            slice_inputs.push((
+                seg.header.slice_segment_address,
+                seg_state.ref_pic_lists.unwrap_or(RefPicLists {
+                    list0: Vec::new(),
+                    list1: None,
+                }),
+                seg_params,
+                seg_ctx,
+                seg_state.col_pic,
+            ));
+        }
+        let slice_recons: Vec<InterSliceRecon<'_>> = slice_inputs
+            .iter()
+            .map(|(_, lists, params, ctx, col_pic)| InterSliceRecon {
+                params,
+                slice: ctx,
+                refs: RefListAccess { lists, entries },
+                col_field: col_pic.map(|idx| &entries[idx].motion),
+            })
+            .collect();
+        let slice_of_addr: BTreeMap<u32, usize> = slice_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (addr, ..))| (*addr, i))
+            .collect();
+        // The picture-level inputs (in-loop filter enables, SAO flags,
+        // tiling) come from the first slice.
+        let first = &slice_recons[0];
+        let recon_params = first.params;
+        let slice_ctx = first.slice;
+        let refs = &first.refs;
+        let col_field = first.col_field;
 
         // Per-slice slice_loop_filter_across_slices_enabled_flag
         // (§7.4.7.1: inferred from the PPS flag when absent).
@@ -548,6 +615,9 @@ impl SequenceDecoder {
                         .copied()
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
                     ctu,
+                    slice: slice_of_addr
+                        .get(&slice_addr_rs)
+                        .map(|&i| &slice_recons[i]),
                 }
             })
             .collect();
@@ -555,11 +625,11 @@ impl SequenceDecoder {
         let (picture, motion) = reconstruct_inter_picture(
             geom.width as usize,
             geom.height as usize,
-            &recon_params,
-            &slice_ctx,
+            recon_params,
+            slice_ctx,
             &geom.tiles,
             &placed,
-            &refs,
+            refs,
             col_field,
         )?;
 
@@ -812,6 +882,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu,
+            slice: None,
         })
         .collect();
     let lists = RefPicLists {

@@ -1546,6 +1546,16 @@ impl ReconCtx {
     /// §8.6.1 step-1 — reset `qPY_PREV` to `SliceQpY` (invoked at the
     /// first quantization group of a CTB row when
     /// `entropy_coding_sync_enabled_flag` is set, and at tile starts).
+    /// Switch the §8.6.1 `SliceQpY` the next quantization group predicts
+    /// from (a later slice of the picture carries its own
+    /// `slice_qp_delta`), and reset `qPY_PREV` to it.
+    pub fn set_slice_qp_y(&mut self, slice_qp_y: i32) {
+        if let Some(q) = self.qp.as_mut() {
+            q.slice_qp_y = slice_qp_y;
+            q.last_cu_qp = None;
+        }
+    }
+
     pub fn reset_qp_prev(&mut self) {
         if let Some(q) = self.qp.as_mut() {
             q.last_cu_qp = None;

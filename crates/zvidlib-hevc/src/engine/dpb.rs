@@ -331,6 +331,52 @@ impl Dpb {
         resolved
     }
 
+    /// §8.3.3 — generate the "no reference picture" entries of the
+    /// current picture's `RefPicSetStCurrBefore`, `RefPicSetStCurrAfter`
+    /// and `RefPicSetLtCurr`.
+    ///
+    /// A reference the current picture uses but the DPB does not hold
+    /// (the leading pictures of a CRA picture that starts decoding, a
+    /// BLA picture's, or a picture lost from the stream) is replaced by a
+    /// generated picture: every sample `1 << ( BitDepth − 1 )`, every
+    /// block intra, `PicOrderCntVal` the RPS entry's POC, and marked
+    /// "used for short-term reference" (or long-term, for `LtCurr`). The
+    /// generated picture is never output. `blank` builds the picture's
+    /// samples; `motion` its (all-intra) motion field. Returns how many
+    /// pictures were generated.
+    pub fn generate_unavailable_references(
+        &mut self,
+        rps: &mut ResolvedRps,
+        lists: &RpsPocLists,
+        layer_id: u8,
+        blank: impl Fn() -> (Picture, MotionField),
+    ) -> usize {
+        let mut generated = 0;
+        let sets = [
+            (&mut rps.st_curr_before, &lists.st_curr_before, Marking::ShortTerm),
+            (&mut rps.st_curr_after, &lists.st_curr_after, Marking::ShortTerm),
+            (&mut rps.lt_curr, &lists.lt_curr, Marking::LongTerm),
+        ];
+        for (resolved, pocs, marking) in sets {
+            for (slot, &poc) in resolved.iter_mut().zip(pocs) {
+                if slot.is_some() {
+                    continue;
+                }
+                let (picture, motion) = blank();
+                self.entries.push(DpbEntry {
+                    poc,
+                    layer_id,
+                    marking,
+                    picture,
+                    motion,
+                });
+                *slot = Some(self.entries.len() - 1);
+                generated += 1;
+            }
+        }
+        generated
+    }
+
     /// §8.3.4 — construct `RefPicList0` (and, for a B slice,
     /// `RefPicList1`) as index vectors into [`Dpb::entries`].
     ///
