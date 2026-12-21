@@ -24,7 +24,8 @@ use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefPar
 use crate::engine::dpb::{LongTermEntry, RefPicLists};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
-    InterSliceContext, PlacedInterCtu, RefListAccess, SliceWpTables, reconstruct_inter_picture,
+    InterSliceContext, InterSliceParams, PlacedInterCtu, RefListAccess, SliceWpTables,
+    reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
 use crate::engine::picture::Picture;
@@ -503,6 +504,36 @@ impl SequenceDecoder {
             slice_type,
         );
 
+        // §7.4.7.1 — every later independent slice segment starts a slice
+        // with its own header values (SliceQpY, chroma QP offsets,
+        // MaxNumMergeCand, ...), which its CTBs reconstruct with.
+        let mut params_of_slice: BTreeMap<u32, InterSliceParams> = BTreeMap::new();
+        for seg in &segs[1..] {
+            if seg.header.dependent_slice_segment_flag {
+                continue;
+            }
+            let seg_type = seg
+                .header
+                .slice_type
+                .ok_or(SequenceError::Malformed("independent slice without type"))?;
+            let recon = build_recon_params(&seg.header, sps, pps, &geom)?;
+            let ctx = build_inter_slice_context(
+                &seg.header,
+                sps,
+                pps,
+                &geom,
+                &recon,
+                ref_state.poc.val,
+                col_poc,
+                ref_state.no_backward_pred,
+                seg_type,
+            );
+            params_of_slice.insert(
+                seg.header.slice_segment_address,
+                InterSliceParams { recon, ctx },
+            );
+        }
+
         // Per-slice slice_loop_filter_across_slices_enabled_flag
         // (§7.4.7.1: inferred from the PPS flag when absent).
         let mut across_of_slice: BTreeMap<u32, bool> = BTreeMap::new();
@@ -530,6 +561,7 @@ impl SequenceDecoder {
                         .copied()
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
                     ctu,
+                    slice: params_of_slice.get(&slice_addr_rs),
                 }
             })
             .collect();
@@ -784,6 +816,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu,
+            slice: None,
         })
         .collect();
     let lists = RefPicLists {

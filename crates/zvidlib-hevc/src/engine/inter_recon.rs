@@ -528,6 +528,25 @@ pub struct PlacedInterCtu<'a> {
     pub filter_across_slices: bool,
     /// The decoded coding tree unit.
     pub ctu: &'a crate::engine::slice_data::CodingTreeUnit,
+    /// The slice-level inputs of the slice owning this CTB, when they
+    /// differ from the picture-level ones passed to
+    /// [`reconstruct_inter_picture`]. A picture's slices can each carry
+    /// their own `slice_qp_delta`, `slice_cb_qp_offset` /
+    /// `slice_cr_qp_offset`, `five_minus_max_num_merge_cand` and other
+    /// §7.4.7.1 values; `None` uses the picture-level inputs.
+    pub slice: Option<&'a InterSliceParams>,
+}
+
+/// The per-slice §8.4 / §8.5 reconstruction inputs of one slice of a
+/// picture (§7.4.7.1: the slice header values of its independent slice
+/// segment).
+#[derive(Debug, Clone)]
+pub struct InterSliceParams {
+    /// The slice's dequantization / prediction inputs (its `SliceQpY`
+    /// and chroma QP offsets).
+    pub recon: ReconParams,
+    /// The slice's inter-prediction and loop-filter inputs.
+    pub ctx: InterSliceContext,
 }
 
 /// §8.5 — reconstruct a full P / B picture from its decoded CTUs.
@@ -624,30 +643,6 @@ pub fn reconstruct_inter_picture(
     let col_ref_long_term = |_poc: i32| false;
     let is_curr_pic = |list: usize, ref_idx: i32| refs.is_curr_pic(list, ref_idx);
 
-    let mv_ctx = PuMvContext {
-        curr_poc: slice.curr_poc,
-        slice_is_b: slice.slice_is_b,
-        ctb_log2_size_y: slice.ctb_log2_size_y,
-        pic_width_luma: slice.pic_width_luma,
-        pic_height_luma: slice.pic_height_luma,
-        max_num_merge_cand: slice.max_num_merge_cand,
-        num_ref_idx_l0_active: slice.num_ref_idx_l0_active,
-        num_ref_idx_l1_active: slice.num_ref_idx_l1_active,
-        log2_par_mrg_level: slice.log2_par_mrg_level,
-        temporal_mvp_enabled: slice.temporal_mvp_enabled,
-        collocated_from_l0_flag: slice.collocated_from_l0_flag,
-        col_poc: slice.col_poc,
-        no_backward_pred: slice.no_backward_pred,
-        ref_poc: &ref_poc,
-        ref_long_term: &ref_long_term,
-        ref_short_term: &ref_short_term,
-        col_field,
-        col_ref_long_term: &col_ref_long_term,
-        use_integer_mv: slice.use_integer_mv,
-        two_versions_curr_pic: slice.two_versions_curr_pic,
-        is_curr_pic: &is_curr_pic,
-    };
-
     let mut deblock_cus: Vec<crate::engine::deblock::DeblockCuDesc> = Vec::new();
     // §8.7.2.5.4 / §8.7.3.1 — per-4×4-cell loop-filter suppression for
     // PCM (`pcm_loop_filter_disabled_flag`) / transquant-bypass CUs.
@@ -669,10 +664,13 @@ pub fn reconstruct_inter_picture(
         let tiling = ctx.tiling();
         let tile = tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs));
         let tile_row_start = rx == 0 || tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs - 1)) != tile;
-        if prev_slice_addr != Some(placed.slice_addr_rs)
-            || prev_tile != Some(tile)
-            || (slice.wpp_qp_row_reset && tile_row_start)
-        {
+        // The slice owning this CTB supplies the slice-level inputs
+        // (§7.4.7.1); they can differ between the slices of a picture.
+        let (params, slice) = placed.slice.map_or((params, slice), |s| (&s.recon, &s.ctx));
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            // §8.6.1 — qPY_PREV restarts at this slice's SliceQpY.
+            ctx.start_slice_qp(slice.slice_qp_y);
+        } else if prev_tile != Some(tile) || (slice.wpp_qp_row_reset && tile_row_start) {
             ctx.reset_qp_prev();
         }
         // §7.4.7.1 — CuQpOffsetCb / CuQpOffsetCr reset to 0 at each
@@ -683,6 +681,29 @@ pub fn reconstruct_inter_picture(
         }
         prev_slice_addr = Some(placed.slice_addr_rs);
         prev_tile = Some(tile);
+        let mv_ctx = PuMvContext {
+            curr_poc: slice.curr_poc,
+            slice_is_b: slice.slice_is_b,
+            ctb_log2_size_y: slice.ctb_log2_size_y,
+            pic_width_luma: slice.pic_width_luma,
+            pic_height_luma: slice.pic_height_luma,
+            max_num_merge_cand: slice.max_num_merge_cand,
+            num_ref_idx_l0_active: slice.num_ref_idx_l0_active,
+            num_ref_idx_l1_active: slice.num_ref_idx_l1_active,
+            log2_par_mrg_level: slice.log2_par_mrg_level,
+            temporal_mvp_enabled: slice.temporal_mvp_enabled,
+            collocated_from_l0_flag: slice.collocated_from_l0_flag,
+            col_poc: slice.col_poc,
+            no_backward_pred: slice.no_backward_pred,
+            ref_poc: &ref_poc,
+            ref_long_term: &ref_long_term,
+            ref_short_term: &ref_short_term,
+            col_field,
+            col_ref_long_term: &col_ref_long_term,
+            use_integer_mv: slice.use_integer_mv,
+            two_versions_curr_pic: slice.two_versions_curr_pic,
+            is_curr_pic: &is_curr_pic,
+        };
         reconstruct_inter_quadtree(
             &mut pic,
             &mut ctx,
@@ -1572,6 +1593,7 @@ pub(super) mod tests {
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1659,6 +1681,7 @@ pub(super) mod tests {
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1745,6 +1768,7 @@ pub(super) mod tests {
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu: &ctu,
+            slice: None,
         }];
 
         let tiles = crate::engine::availability::TilingParams::single_tile();
@@ -1823,6 +1847,7 @@ pub(super) mod tests {
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu: &ctu,
+            slice: None,
         }];
 
         let mut slice = p_slice_ctx();
@@ -1914,6 +1939,7 @@ pub(super) mod tests {
             slice_addr_rs: 0,
             filter_across_slices: true,
             ctu: &ctu,
+            slice: None,
         }];
         let slice = p_slice_ctx();
         let tiles = crate::engine::availability::TilingParams::single_tile();
