@@ -347,9 +347,8 @@ unsafe fn convert_row_neon(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8])
     #[target_feature(enable = "neon")]
     unsafe fn duplicate(pair: *const u16) -> int32x4_t {
         // SAFETY: the caller guarantees two readable samples at `pair`.
-        let [a, b] = unsafe { pair.cast::<[u16; 2]>().read_unaligned() };
-        let lanes = [i32::from(a), i32::from(a), i32::from(b), i32::from(b)];
-        unsafe { vld1q_s32(lanes.as_ptr()) }
+        let samples = unsafe { vld1_lane_u16::<1>(pair.add(1), vld1_dup_u16(pair)) };
+        vreinterpretq_s32_u32(vmovl_u16(vzip1_u16(samples, samples)))
     }
     /// `(value · coefficient) >> 16`, lane-wise.
     #[inline]
