@@ -1316,7 +1316,10 @@ mod tests {
         // The fixture's shape, which is what makes it a regression test: one random-access
         // point, so every one of its 768 pictures belongs to the same coded video sequence.
         assert_eq!(samples.len(), 768);
-        assert_eq!(samples.iter().filter(|sample| sample.random_access).count(), 1);
+        assert_eq!(
+            samples.iter().filter(|sample| sample.random_access).count(),
+            1
+        );
 
         let configuration = VideoDecoderConfig {
             codec: Codec::Hevc,
