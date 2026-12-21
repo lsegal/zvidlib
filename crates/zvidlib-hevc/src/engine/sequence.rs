@@ -11,8 +11,8 @@
 //! ([`crate::engine::inter_recon::reconstruct_inter_picture`]) with the §8.3
 //! POC / RPS / reference-list cycle threaded by
 //! [`crate::engine::decode::PictureSequenceState`]. Decoded pictures are
-//! returned in output order (§8.3.1 `PicOrderCntVal` order within each
-//! coded video sequence).
+//! handed over in decode order with their §C.5.2 output context;
+//! [`crate::engine::output::OutputQueue`] turns them into output order.
 
 use std::collections::BTreeMap;
 
@@ -21,12 +21,13 @@ use crate::engine::bitreader::BitReader;
 use crate::engine::cabac::{CabacEngine, init_type};
 use crate::engine::ctx_init::SliceContexts;
 use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefParams};
-use crate::engine::dpb::{LongTermEntry, RefPicLists};
+use crate::engine::dpb::{LongTermEntry, Marking, RefPicLists};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
     InterSliceContext, PlacedInterCtu, RefListAccess, SliceWpTables, reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
+use crate::engine::output::{OutputContext, OutputQueue, PriorPictures};
 use crate::engine::picture::Picture;
 use crate::engine::poc::NalKind;
 use crate::engine::pps::{PicParameterSet, PpsError};
@@ -48,6 +49,10 @@ const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 /// NAL unit type: picture parameter set.
 const NAL_PPS: u8 = 34;
+/// NAL unit type: end of sequence.
+const NAL_EOS: u8 = 36;
+/// NAL unit type: end of bitstream.
+const NAL_EOB: u8 = 37;
 
 /// Errors from the whole-bitstream decode driver.
 #[derive(Debug)]
@@ -149,6 +154,9 @@ pub struct DecodedFrame {
     pub output: bool,
     /// The reconstructed, in-loop-filtered picture.
     pub picture: Picture,
+    /// What the §C.5.2 output process needs to know about the picture;
+    /// [`OutputQueue`] consumes it.
+    pub output_context: OutputContext,
 }
 
 /// One slice segment of the picture being assembled.
@@ -178,6 +186,10 @@ pub struct SequenceDecoder {
     /// `NoRaslOutputFlag` of the most recent IRAP picture: while it is set,
     /// the RASL pictures associated with that IRAP are discarded (§8.1.3).
     skip_rasl: bool,
+    /// An end-of-sequence or end-of-bitstream NAL unit came after the last
+    /// picture: the next picture is the first of a new coded video sequence
+    /// (`NoRaslOutputFlag == 1`, §8.1.3).
+    end_of_sequence: bool,
     /// Pictures discarded without decoding, counted as their first slice
     /// segment arrives.
     skipped_pictures: u64,
@@ -305,7 +317,13 @@ impl SequenceDecoder {
                 let pps = PicParameterSet::parse(&rbsp)?;
                 self.pps.insert(pps.pps_id, pps);
             }
-            // AUD / EOS / EOB / FD / SEI: nothing to activate.
+            NAL_EOS | NAL_EOB => {
+                self.finish_picture()?;
+                if self.seen_picture {
+                    self.end_of_sequence = true;
+                }
+            }
+            // AUD / FD / SEI: nothing to activate.
             _ => {}
         }
         Ok(())
@@ -320,10 +338,10 @@ impl SequenceDecoder {
         self.finish_picture()
     }
 
-    /// Drain the pictures decoded so far, in decode order. The caller
-    /// owns output reordering (the streaming [`crate::engine::decoder`] holds a
-    /// `sps_max_num_reorder_pics`-deep queue; [`Self::finish`] sorts a
-    /// whole sequence at once).
+    /// Drain the pictures decoded so far, in decode order, including the ones
+    /// that are never output. Feed them to an [`OutputQueue`] to get the
+    /// output pictures in output order (§C.5.2), as the registered decoder
+    /// and [`Self::finish`] do.
     pub fn take_decoded(&mut self) -> Vec<DecodedFrame> {
         std::mem::take(&mut self.frames)
     }
@@ -347,18 +365,19 @@ impl SequenceDecoder {
         })
     }
 
-    /// Decode any picture still being assembled and return every
-    /// decoded frame in output order.
+    /// Decode any picture still being assembled and return the output
+    /// pictures in output order (§C.5.2): pictures with `pic_output_flag`
+    /// 0, and pictures an IRAP picture's `no_output_of_prior_pics_flag`
+    /// discards, are not among them.
     ///
     /// # Errors
     /// Any decode error from the final pending picture.
     pub fn finish(mut self) -> Result<Vec<DecodedFrame>, SequenceError> {
         self.finish_picture()?;
-        // §C.5.2.2 output order: `PicOrderCntVal` order within each
-        // coded video sequence, sequences in decode order.
-        let mut frames = self.frames;
-        frames.sort_by_key(|f| (f.cvs_index, f.poc));
-        Ok(frames)
+        let mut output = OutputQueue::new();
+        output.extend(self.frames);
+        output.flush();
+        Ok(output.take_ready())
     }
 
     /// Decode the pending picture's slice segments into a picture.
@@ -397,8 +416,22 @@ impl SequenceDecoder {
         // §7.4.2.4.4 CVS bookkeeping: an IRAP with NoRaslOutputFlag
         // starts a new coded video sequence (for output ordering).
         let nal_kind = NalKind::new(indep.nal_type);
+        let first_in_sequence = !self.seen_picture || self.end_of_sequence;
         let no_rasl_output =
-            nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && !self.seen_picture);
+            nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && first_in_sequence);
+        // §C.5.2.2: at an IRAP picture with NoRaslOutputFlag equal to 1 that
+        // is not picture 0, the pictures still waiting for output are output,
+        // or discarded when NoOutputOfPriorPicsFlag is 1. That flag is 1 for
+        // a CRA picture whatever no_output_of_prior_pics_flag says, which
+        // includes a CRA picture that follows an end-of-sequence NAL unit
+        // (NoOutPrior_A_Qualcomm_1).
+        let prior = if !(nal_kind.is_irap() && no_rasl_output && self.seen_picture) {
+            PriorPictures::Bump
+        } else if nal_kind.is_cra() || indep.header.no_output_of_prior_pics_flag == Some(true) {
+            PriorPictures::Discard
+        } else {
+            PriorPictures::Output
+        };
         if nal_kind.is_irap() && no_rasl_output && self.seen_picture {
             self.cvs_index += 1;
         }
@@ -406,6 +439,7 @@ impl SequenceDecoder {
             self.skip_rasl = no_rasl_output;
         }
         self.seen_picture = true;
+        self.end_of_sequence = false;
 
         // ---- §7.3.8 slice-data CABAC decode of every slice segment ----
         let pic_size_in_ctbs = (geom.pic_w_ctbs * geom.pic_h_ctbs) as usize;
@@ -545,8 +579,21 @@ impl SequenceDecoder {
             col_field,
         )?;
 
+        // §8.1.3: a RASL picture of an IRAP picture with NoRaslOutputFlag 1
+        // is never output; those are dropped before decoding, so
+        // pic_output_flag alone decides here.
         let output = indep.header.pic_output_flag;
         let poc = ref_state.poc;
+        let mut output_context = OutputContext::from_sps(sps);
+        output_context.prior = prior;
+        output_context.reference_pocs = self
+            .state
+            .dpb()
+            .entries()
+            .iter()
+            .filter(|entry| entry.layer_id == indep.layer_id && entry.marking != Marking::Unused)
+            .map(|entry| entry.poc)
+            .collect();
         // The picture clone into the output queue and the §8.3.2 DPB insertion
         // are both output-side handling, charged together.
         let _profile = prof_scope(ProfStage::DpbOutput);
@@ -555,6 +602,7 @@ impl SequenceDecoder {
             poc: poc.val,
             output,
             picture: picture.clone(),
+            output_context,
         });
         self.state
             .store_picture(poc, indep.layer_id, picture, motion);
