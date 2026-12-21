@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1007 - 2026-12-21
 - The pure-Rust HEVC decoder keeps only the pictures still used for reference in its decoded picture buffer. It used to keep every picture of a coded video sequence, so memory grew with the length of a GOP: a 500-frame 1080p conformance stream peaked at about 3 GB and now stays near 100 MB (issue #932).
 
 ## 0.5.1006 - 2026-12-21
