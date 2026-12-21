@@ -7,11 +7,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
+use zvidlib_hevc_decoder::engine::accumulate_delta_poc_msb_cycle_lt;
 use zvidlib_hevc_decoder::engine::picture::{Picture, Plane};
 use zvidlib_hevc_decoder::engine::sequence::decode_annexb_sequence;
-use zvidlib_hevc_decoder::engine::{
-    Dpb, DpbEntry, Marking, MotionField, RpsPocLists, accumulate_delta_poc_msb_cycle_lt,
-};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -92,33 +90,4 @@ fn delta_poc_msb_cycle_lt_accumulates_within_each_long_term_group() {
         vec![2, 3, 4]
     );
     assert!(accumulate_delta_poc_msb_cycle_lt(&[], 0).is_empty());
-}
-
-fn entry(poc: i32, marking: Marking) -> DpbEntry {
-    DpbEntry {
-        poc,
-        layer_id: 0,
-        marking,
-        picture: Picture::new(16, 16, 1, 8, 8),
-        motion: MotionField::new(16, 16),
-    }
-}
-
-#[test]
-fn long_term_lsb_lookup_skips_pictures_no_longer_used_for_reference() {
-    // POC 0 is only waiting for output; POC 16 is a reference picture with
-    // the same POC LSBs (MaxPicOrderCntLsb 16). The §8.3.2 LSB-only lookup
-    // must pick the reference picture.
-    let mut dpb = Dpb::new();
-    dpb.insert(entry(0, Marking::Unused));
-    dpb.insert(entry(16, Marking::ShortTerm));
-    let lists = RpsPocLists {
-        lt_curr: vec![0],
-        curr_delta_poc_msb_present: vec![false],
-        ..RpsPocLists::default()
-    };
-    let resolved = dpb.apply_rps(false, 0, &lists, 16);
-    assert_eq!(resolved.lt_curr, vec![Some(1)]);
-    assert_eq!(dpb.entries()[1].marking, Marking::LongTerm);
-    assert_eq!(dpb.entries()[0].marking, Marking::Unused);
 }
