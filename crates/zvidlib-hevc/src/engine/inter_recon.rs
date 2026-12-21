@@ -526,10 +526,6 @@ pub struct PlacedInterCtu<'a> {
     /// `slice_loop_filter_across_slices_enabled_flag` of the slice
     /// owning this CTB (§7.4.7.1 — per-slice, not per-picture).
     pub filter_across_slices: bool,
-    /// Index into the [`InterSliceRecon`] list of
-    /// [`reconstruct_inter_picture_slices`] of the slice owning this CTB
-    /// (0 for [`reconstruct_inter_picture`]'s single slice).
-    pub slice_idx: usize,
     /// The QP and deblocking values of the slice owning this CTB, which
     /// can differ from slice to slice of one picture (§7.4.7.1). `None`
     /// reconstructs the CTB with the picture-level [`InterSliceContext`]
@@ -537,6 +533,27 @@ pub struct PlacedInterCtu<'a> {
     pub slice_params: Option<SliceCtuParams>,
     /// The decoded coding tree unit.
     pub ctu: &'a crate::engine::slice_data::CodingTreeUnit,
+    /// The owning slice's own reconstruction inputs, when they differ from
+    /// the picture-level ones [`reconstruct_inter_picture`] was given.
+    /// `None` uses the picture-level inputs.
+    pub slice: Option<&'a InterSliceRecon<'a>>,
+}
+
+/// The per-slice inputs of [`reconstruct_inter_picture`]: every slice of a
+/// picture carries its own slice type, §8.3.4 reference picture lists
+/// (including its `ref_pic_lists_modification()`), collocated picture,
+/// merge / weighted-prediction / QP parameters (§7.4.7.1), so a picture
+/// whose slices differ cannot be reconstructed from its first slice's.
+#[derive(Debug)]
+pub struct InterSliceRecon<'a> {
+    /// The slice's QP and chroma-offset parameters.
+    pub params: &'a ReconParams,
+    /// The slice's §8.5.3.2 / §8.7 slice-constant inputs.
+    pub slice: &'a InterSliceContext,
+    /// The slice's `RefPicList0` / `RefPicList1`.
+    pub refs: RefListAccess<'a>,
+    /// The slice's collocated picture's motion field (§8.3.5).
+    pub col_field: Option<&'a MotionField>,
 }
 
 /// The slice-header values §7.4.7.1 lets each slice of a picture set on
@@ -583,31 +600,23 @@ impl SliceCtuParams {
     }
 }
 
-/// The slice-level inputs of one slice of a picture, for
-/// [`reconstruct_inter_picture_slices`].
+/// §8.5 — reconstruct a full P / B picture from its decoded CTUs.
 ///
-/// Every slice of a picture can carry its own slice type, reference picture
-/// lists, merge-candidate count, `SliceQpY`, chroma QP offsets, weighted
-/// prediction tables and deblocking parameters (§7.4.7.1, §8.3.4).
-#[derive(Debug, Clone, Copy)]
-pub struct InterSliceRecon<'a> {
-    /// The slice's reconstruction parameters (`SliceQpY` and the chroma QP
-    /// offsets are per slice; the rest is SPS / PPS level).
-    pub params: &'a ReconParams,
-    /// The slice's §8.5.3.2 / §8.7 inputs.
-    pub slice: &'a InterSliceContext,
-    /// The slice's `RefPicList0` / `RefPicList1`.
-    pub refs: &'a RefListAccess<'a>,
-    /// The motion field of the slice's `ColPic`, when temporal MVP selected
-    /// one.
-    pub col_field: Option<&'a MotionField>,
-}
-
-/// §8.5 — reconstruct a full P / B picture from its decoded CTUs, for a
-/// picture coded as a single slice (or whose slices share every
-/// slice-level input). Every CTU's `slice_idx` must be 0.
+/// Walks the placed CTUs in decode order, dispatching each leaf coding unit:
+/// an intra CU goes through the §8.4 intra path
+/// ([`crate::engine::recon::reconstruct_intra_cu_ctx`]), an inter CU through
+/// [`resolve_and_reconstruct_inter_cu`] (§8.5.3.2 candidate derivation from
+/// the in-progress motion field + the collocated `col_field`, then §8.5.3.3
+/// motion-compensated reconstruction). The §6.4.2 prediction-block
+/// availability the candidate derivation needs is evaluated against the
+/// shared [`crate::engine::recon::ReconCtx`] tiling + the per-cell intra / inter
+/// flag of the motion field built up so far.
 ///
-/// See [`reconstruct_inter_picture_slices`].
+/// Returns the reconstructed picture and its per-PU motion field (the
+/// §8.5.3.2.9 collocated arrays a later picture's temporal MVP reads). The
+/// returned picture is the full in-loop-filtered output: when
+/// `slice.deblock_enabled` the §8.7.2 deblocking pass runs first, then the
+/// §8.7.3 SAO pass (a no-op when both slice SAO flags are clear).
 ///
 /// # Errors
 /// Propagates [`ReconError`] from the per-CU reconstruction.
@@ -622,60 +631,6 @@ pub fn reconstruct_inter_picture(
     refs: &RefListAccess,
     col_field: Option<&MotionField>,
 ) -> Result<(Picture, MotionField), ReconError> {
-    reconstruct_inter_picture_slices(
-        pic_width_luma,
-        pic_height_luma,
-        tiles,
-        &[InterSliceRecon {
-            params,
-            slice,
-            refs,
-            col_field,
-        }],
-        ctus,
-    )
-}
-
-/// §8.5 — reconstruct a full P / B picture from its decoded CTUs.
-///
-/// Walks the placed CTUs in decode order, dispatching each leaf coding unit:
-/// an intra CU goes through the §8.4 intra path
-/// ([`crate::engine::recon::reconstruct_intra_cu_ctx`]), an inter CU through
-/// [`resolve_and_reconstruct_inter_cu`] (§8.5.3.2 candidate derivation from
-/// the in-progress motion field + the collocated `col_field`, then §8.5.3.3
-/// motion-compensated reconstruction). The §6.4.2 prediction-block
-/// availability the candidate derivation needs is evaluated against the
-/// shared [`crate::engine::recon::ReconCtx`] tiling + the per-cell intra / inter
-/// flag of the motion field built up so far.
-///
-/// Each CTU is reconstructed with the inputs of the slice its `slice_idx`
-/// names in `slices`, so a picture mixing I, P and B slices, or slices with
-/// different reference lists or QPs, decodes every slice with its own
-/// header. Picture-level inputs (dimensions, bit depths, tiling, PPS flags)
-/// come from `slices[0]`.
-///
-/// Returns the reconstructed picture and its per-PU motion field (the
-/// §8.5.3.2.9 collocated arrays a later picture's temporal MVP reads). The
-/// returned picture is the full in-loop-filtered output: the §8.7.2
-/// deblocking pass runs first over the coding units of the slices with
-/// deblocking enabled, then the §8.7.3 SAO pass (a no-op when no slice
-/// enables SAO).
-///
-/// # Errors
-/// Propagates [`ReconError`] from the per-CU reconstruction.
-///
-/// # Panics
-/// When `slices` is empty or a CTU's `slice_idx` is out of range.
-pub fn reconstruct_inter_picture_slices(
-    pic_width_luma: usize,
-    pic_height_luma: usize,
-    tiles: &crate::engine::availability::TilingParams,
-    slices: &[InterSliceRecon<'_>],
-    ctus: &[PlacedInterCtu<'_>],
-) -> Result<(Picture, MotionField), ReconError> {
-    let first = &slices[0];
-    let params = first.params;
-    let slice = first.slice;
     let mut pic = Picture::new(
         pic_width_luma,
         pic_height_luma,
@@ -726,8 +681,8 @@ pub fn reconstruct_inter_picture_slices(
     let mut intra_cells = vec![true; w4 * h4];
     let mut prev_slice_addr: Option<u32> = None;
     let mut prev_tile: Option<u32> = None;
-    // The current slice's copies of its slice context and reconstruction
-    // params, when the CTUs' `slice_params` override them.
+    // The current slice's copies of `slice` / `params`, when its
+    // `slice_params` differ from the picture-level values.
     let mut per_slice: Option<(InterSliceContext, ReconParams)> = None;
     for placed in ctus {
         // §8.6.1 step-1 — qPY_PREV resets to SliceQpY at the first
@@ -739,56 +694,107 @@ pub fn reconstruct_inter_picture_slices(
         let tiling = ctx.tiling();
         let tile = tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs));
         let tile_row_start = rx == 0 || tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs - 1)) != tile;
-        let slice_start = prev_slice_addr != Some(placed.slice_addr_rs);
-        if slice_start || prev_tile != Some(tile) || (slice.wpp_qp_row_reset && tile_row_start) {
+        // The slice's own inputs (its reference lists, slice type, merge /
+        // weighted-prediction parameters), when the caller gave them.
+        let (base_params, base_slice, ctu_refs, ctu_col_field) = match placed.slice {
+            Some(own) => (own.params, own.slice, &own.refs, own.col_field),
+            None => (params, slice, refs, col_field),
+        };
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            // §7.4.7.1 — each slice carries its own QP and deblocking
+            // values; the coding units of this slice read its values,
+            // not those of the picture's first slice.
+            per_slice = placed.slice_params.map(|own| {
+                let (mut s, mut p) = (base_slice.clone(), base_params.clone());
+                own.apply(&mut s, &mut p);
+                (s, p)
+            });
+        }
+        let (ctu_slice, ctu_params) = per_slice
+            .as_ref()
+            .map_or((base_slice, base_params), |(s, p)| (s, p));
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            // §8.6.1: a new slice predicts its first QP from its own
+            // SliceQpY.
+            ctx.set_slice_qp_y(ctu_slice.slice_qp_y);
+        }
+        if prev_slice_addr != Some(placed.slice_addr_rs)
+            || prev_tile != Some(tile)
+            || (slice.wpp_qp_row_reset && tile_row_start)
+        {
             ctx.reset_qp_prev();
         }
         // §7.4.7.1 — CuQpOffsetCb / CuQpOffsetCr reset to 0 at each
         // slice start (unlike qPY_PREV they do NOT reset at tile /
         // WPP-row boundaries).
-        if slice_start {
-            // §7.4.7.1 — each slice carries its own header values. A CTU's
-            // `slice_params` override its slice's QP and deblocking values.
-            let base = &slices[placed.slice_idx];
-            per_slice = placed.slice_params.map(|own| {
-                let (mut s, mut p) = (base.slice.clone(), base.params.clone());
-                own.apply(&mut s, &mut p);
-                (s, p)
-            });
-            let slice_qp_y = per_slice
-                .as_ref()
-                .map_or(base.slice.slice_qp_y, |(s, _)| s.slice_qp_y);
-            ctx.set_slice_qp_y(slice_qp_y);
-        }
-        let base = slices[placed.slice_idx];
-        let slice_here = per_slice.as_ref().map_or(base, |(s, p)| InterSliceRecon {
-            slice: s,
-            params: p,
-            ..base
-        });
-        if slice_start {
-            slice_here.params.cu_qp_offset_c.set((0, 0));
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            ctu_params.cu_qp_offset_c.set((0, 0));
         }
         prev_slice_addr = Some(placed.slice_addr_rs);
         prev_tile = Some(tile);
-        // The CTU is reconstructed with the inputs of the slice that owns it.
-        with_slice_mv_ctx(&slice_here, |mv_ctx| {
-            reconstruct_inter_quadtree(
-                &mut pic,
-                &mut ctx,
-                &mut field,
-                slice_here.params,
-                mv_ctx,
-                slice_here.refs,
-                slice_here.slice,
-                &mut deblock_cus,
-                &mut no_filter_cells,
-                &mut intra_cells,
-                w4,
-                &filter_across_map,
-                &placed.ctu.quadtree,
-            )
-        })?;
+        // §8.5.3.2 reference-picture resolvers, bound to the slice's
+        // §8.3.4 ref lists. The CURR_PIC sentinel resolves to the current
+        // POC and — per the §8.3.1 "the current decoded picture is marked
+        // as used for long-term reference" clause — reads as a long-term
+        // reference.
+        let ref_poc = |list: usize, ref_idx: i32| {
+            if ctu_refs.is_curr_pic(list, ref_idx) {
+                ctu_slice.curr_poc
+            } else {
+                ctu_refs.ref_poc(list, ref_idx)
+            }
+        };
+        let ref_long_term = |list: usize, ref_idx: i32| {
+            ctu_refs.is_curr_pic(list, ref_idx)
+                || ctu_refs
+                    .entry(list, ref_idx)
+                    .is_some_and(|e| e.marking == crate::engine::dpb::Marking::LongTerm)
+        };
+        let ref_short_term = |list: usize, ref_idx: i32| {
+            ctu_refs
+                .entry(list, ref_idx)
+                .is_some_and(|e| e.marking == crate::engine::dpb::Marking::ShortTerm)
+        };
+        let col_ref_long_term = |_poc: i32| false;
+        let is_curr_pic = |list: usize, ref_idx: i32| ctu_refs.is_curr_pic(list, ref_idx);
+        let mv_ctx = PuMvContext {
+            curr_poc: ctu_slice.curr_poc,
+            slice_is_b: ctu_slice.slice_is_b,
+            ctb_log2_size_y: ctu_slice.ctb_log2_size_y,
+            pic_width_luma: ctu_slice.pic_width_luma,
+            pic_height_luma: ctu_slice.pic_height_luma,
+            max_num_merge_cand: ctu_slice.max_num_merge_cand,
+            num_ref_idx_l0_active: ctu_slice.num_ref_idx_l0_active,
+            num_ref_idx_l1_active: ctu_slice.num_ref_idx_l1_active,
+            log2_par_mrg_level: ctu_slice.log2_par_mrg_level,
+            temporal_mvp_enabled: ctu_slice.temporal_mvp_enabled,
+            collocated_from_l0_flag: ctu_slice.collocated_from_l0_flag,
+            col_poc: ctu_slice.col_poc,
+            no_backward_pred: ctu_slice.no_backward_pred,
+            ref_poc: &ref_poc,
+            ref_long_term: &ref_long_term,
+            ref_short_term: &ref_short_term,
+            col_field: ctu_col_field,
+            col_ref_long_term: &col_ref_long_term,
+            use_integer_mv: ctu_slice.use_integer_mv,
+            two_versions_curr_pic: ctu_slice.two_versions_curr_pic,
+            is_curr_pic: &is_curr_pic,
+        };
+        reconstruct_inter_quadtree(
+            &mut pic,
+            &mut ctx,
+            &mut field,
+            ctu_params,
+            &mv_ctx,
+            ctu_refs,
+            ctu_slice,
+            &mut deblock_cus,
+            &mut no_filter_cells,
+            &mut intra_cells,
+            w4,
+            &filter_across_map,
+            &placed.ctu.quadtree,
+        )?;
     }
     let no_filter_map =
         no_filter_cells
@@ -868,76 +874,13 @@ pub fn reconstruct_inter_picture_slices(
         &sao_grid,
         slice.ctb_log2_size_y,
         params.chroma_array_type,
-        // A CTB of a slice with SAO off for a component carries
-        // SaoTypeIdx 0 for it (§7.4.9.3), so the picture pass runs for a
-        // component as soon as any slice enables it.
-        slices.iter().any(|s| s.slice.slice_sao_luma_flag),
-        slices.iter().any(|s| s.slice.slice_sao_chroma_flag),
+        slice.slice_sao_luma_flag,
+        slice.slice_sao_chroma_flag,
         Some(&sao_boundaries),
         no_filter_map.as_ref(),
     );
 
     Ok((filtered, field))
-}
-
-/// Run `walk` with the §8.5.3.2 motion-vector context of one slice: the
-/// slice's inputs, with the reference-picture resolvers bound to its §8.3.4
-/// lists.
-fn with_slice_mv_ctx<R>(
-    slice_recon: &InterSliceRecon<'_>,
-    walk: impl FnOnce(&PuMvContext) -> R,
-) -> R {
-    let slice = slice_recon.slice;
-    let refs = slice_recon.refs;
-    // §8.5.3.2 reference-picture resolvers, bound to the §8.3.4 ref lists.
-    // The CURR_PIC sentinel resolves to the current POC and — per the
-    // §8.3.1 "the current decoded picture is marked as used for
-    // long-term reference" clause — reads as a long-term reference.
-    let ref_poc = |list: usize, ref_idx: i32| {
-        if refs.is_curr_pic(list, ref_idx) {
-            slice.curr_poc
-        } else {
-            refs.ref_poc(list, ref_idx)
-        }
-    };
-    let ref_long_term = |list: usize, ref_idx: i32| {
-        refs.is_curr_pic(list, ref_idx)
-            || refs
-                .entry(list, ref_idx)
-                .is_some_and(|e| e.marking == crate::engine::dpb::Marking::LongTerm)
-    };
-    let ref_short_term = |list: usize, ref_idx: i32| {
-        refs.entry(list, ref_idx)
-            .is_some_and(|e| e.marking == crate::engine::dpb::Marking::ShortTerm)
-    };
-    let col_ref_long_term = |_poc: i32| false;
-    let is_curr_pic = |list: usize, ref_idx: i32| refs.is_curr_pic(list, ref_idx);
-
-    let mv_ctx = PuMvContext {
-        curr_poc: slice.curr_poc,
-        slice_is_b: slice.slice_is_b,
-        ctb_log2_size_y: slice.ctb_log2_size_y,
-        pic_width_luma: slice.pic_width_luma,
-        pic_height_luma: slice.pic_height_luma,
-        max_num_merge_cand: slice.max_num_merge_cand,
-        num_ref_idx_l0_active: slice.num_ref_idx_l0_active,
-        num_ref_idx_l1_active: slice.num_ref_idx_l1_active,
-        log2_par_mrg_level: slice.log2_par_mrg_level,
-        temporal_mvp_enabled: slice.temporal_mvp_enabled,
-        collocated_from_l0_flag: slice.collocated_from_l0_flag,
-        col_poc: slice.col_poc,
-        no_backward_pred: slice.no_backward_pred,
-        ref_poc: &ref_poc,
-        ref_long_term: &ref_long_term,
-        ref_short_term: &ref_short_term,
-        col_field: slice_recon.col_field,
-        col_ref_long_term: &col_ref_long_term,
-        use_integer_mv: slice.use_integer_mv,
-        two_versions_curr_pic: slice.two_versions_curr_pic,
-        is_curr_pic: &is_curr_pic,
-    };
-
-    walk(&mv_ctx)
 }
 
 /// Walk one §7.3.8.4 coding quadtree, dispatching each leaf coding unit to
@@ -1726,9 +1669,9 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
-            slice_idx: 0,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1815,9 +1758,9 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
-            slice_idx: 0,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1903,9 +1846,9 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
-            slice_idx: 0,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let tiles = crate::engine::availability::TilingParams::single_tile();
@@ -1983,9 +1926,9 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
-            slice_idx: 0,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let mut slice = p_slice_ctx();
@@ -2076,9 +2019,9 @@ pub(super) mod tests {
             y_ctb: 0,
             slice_addr_rs: 0,
             filter_across_slices: true,
-            slice_idx: 0,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
         let slice = p_slice_ctx();
         let tiles = crate::engine::availability::TilingParams::single_tile();
@@ -2345,9 +2288,9 @@ mod per_slice_tests {
                 y_ctb: 0,
                 slice_addr_rs: addr,
                 filter_across_slices: true,
-                slice_idx: 0,
                 slice_params: Some(own),
                 ctu,
+                slice: None,
             })
             .collect();
         let tiles = crate::engine::availability::TilingParams::single_tile();
