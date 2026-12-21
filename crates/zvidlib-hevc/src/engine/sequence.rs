@@ -514,8 +514,13 @@ impl SequenceDecoder {
         // an I slice in the same picture gets its own lists rather than the
         // first slice's (empty) ones.
         let entries = self.state.dpb().entries();
-        let mut slice_inputs: Vec<(u32, RefPicLists, ReconParams, InterSliceContext, Option<usize>)> =
-            Vec::new();
+        let mut slice_inputs: Vec<(
+            u32,
+            RefPicLists,
+            ReconParams,
+            InterSliceContext,
+            Option<usize>,
+        )> = Vec::new();
         for seg in segs
             .iter()
             .filter(|seg| !seg.header.dependent_slice_segment_flag)
@@ -615,9 +620,7 @@ impl SequenceDecoder {
                         .copied()
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
                     ctu,
-                    slice: slice_of_addr
-                        .get(&slice_addr_rs)
-                        .map(|&i| &slice_recons[i]),
+                    slice: slice_of_addr.get(&slice_addr_rs).map(|&i| &slice_recons[i]),
                 }
             })
             .collect();

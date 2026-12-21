@@ -353,8 +353,16 @@ impl Dpb {
     ) -> usize {
         let mut generated = 0;
         let sets = [
-            (&mut rps.st_curr_before, &lists.st_curr_before, Marking::ShortTerm),
-            (&mut rps.st_curr_after, &lists.st_curr_after, Marking::ShortTerm),
+            (
+                &mut rps.st_curr_before,
+                &lists.st_curr_before,
+                Marking::ShortTerm,
+            ),
+            (
+                &mut rps.st_curr_after,
+                &lists.st_curr_after,
+                Marking::ShortTerm,
+            ),
             (&mut rps.lt_curr, &lists.lt_curr, Marking::LongTerm),
         ];
         for (resolved, pocs, marking) in sets {

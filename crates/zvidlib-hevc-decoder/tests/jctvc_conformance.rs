@@ -71,8 +71,20 @@ fn cropped_yuv420(picture: &Picture, sps_list: &[SeqParameterSet]) -> Vec<u8> {
     let mut out = Vec::new();
     for (plane, x0, y0, w, h) in [
         (Plane::Luma, left, top, crop_width, crop_height),
-        (Plane::Cb, left / 2, top / 2, crop_width / 2, crop_height / 2),
-        (Plane::Cr, left / 2, top / 2, crop_width / 2, crop_height / 2),
+        (
+            Plane::Cb,
+            left / 2,
+            top / 2,
+            crop_width / 2,
+            crop_height / 2,
+        ),
+        (
+            Plane::Cr,
+            left / 2,
+            top / 2,
+            crop_width / 2,
+            crop_height / 2,
+        ),
     ] {
         let stride = picture.plane_dims(plane).0;
         let samples = picture.plane(plane);
