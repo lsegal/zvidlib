@@ -438,11 +438,13 @@ fn reconstruct_component(
         // and the §8.6.6 add-and-clip of a whole row is a straight-line run
         // the vector kernel can take whole.
         let (dst, dst_stride) = pic.plane_mut(plane);
+        let mut wide = vec![0i32; w];
         for row in 0..h {
             let sy = y + row;
             let src_row = &source[sy * src_stride + x..sy * src_stride + x + w];
             let dst_row = &mut dst[sy * dst_stride + x..sy * dst_stride + x + w];
-            recon_simd::reconstruct_row(dst_row, src_row, &prediction[row * w..row * w + w]);
+            recon_simd::reconstruct_row(&mut wide, src_row, &prediction[row * w..row * w + w]);
+            narrow_row(dst_row, &wide);
         }
         return;
     };
@@ -508,13 +510,15 @@ fn reconstruct_component(
             // through the vector kernel whole rather than one `set_sample` at
             // a time.
             let (dst, dst_stride) = pic.plane_mut(plane);
+            let mut wide = vec![0i32; n_tbs];
             for row in 0..n_tbs {
                 let start = (y + by + row) * dst_stride + x + bx;
                 recon_simd::add_clip_row(
-                    &mut dst[start..start + n_tbs],
+                    &mut wide,
                     &pred_block[row * n_tbs..(row + 1) * n_tbs],
                     &coded[row * n_tbs..(row + 1) * n_tbs],
                 );
+                narrow_row(&mut dst[start..start + n_tbs], &wide);
             }
         }
     }
@@ -726,7 +730,7 @@ fn as_picture<S: Sample>(recon: &ReconstructedPicture<S>) -> Picture {
     ] {
         let (buf, _) = pic.plane_mut(plane);
         for (dst, &src) in buf.iter_mut().zip(samples) {
-            *dst = src.to_i32();
+            *dst = src.to_i32() as u16;
         }
     }
     pic
@@ -1025,15 +1029,16 @@ fn band_stats<S: Sample>(
 ) -> ([i64; 32], [i64; 32]) {
     let (x0, y0, x1, y1) = rect;
     let (pw, _) = pic.plane_dims(plane);
-    let samples = pic.plane(plane);
+    // The band kernels read `i32` runs; the picture stores `u16` (#942).
+    let samples = widen_rect(pic.plane(plane), pw, rect);
     let mut stats = BandStats::default();
     // One dispatched call for the whole CTB rather than one per row: #382
     // measured the per-row shape's `#[target_feature]` call overhead as the
     // reason the isolated kernel win did not reach this group. See
     // [`recon_simd::band_offset_rect`].
     S::band_offset_rect(
-        &samples[y0 * pw + x0..],
-        pw,
+        &samples,
+        x1 - x0,
         &source[y0 * src_stride + x0..],
         src_stride,
         x1 - x0,
@@ -1346,7 +1351,13 @@ fn edge_stats<S: Sample>(
 ) -> ([i64; 5], [i64; 5]) {
     let (x0, y0, x1, y1) = rect;
     let (pw, ph) = pic.plane_dims(plane);
-    let samples = pic.plane(plane);
+    // The edge kernels read `i32` runs and the picture stores `u16` (#942),
+    // so the CTB and its one-sample neighbor ring are widened once.
+    let (ex0, ey0) = (x0.saturating_sub(1), y0.saturating_sub(1));
+    let (ex1, ey1) = ((x1 + 1).min(pw), (y1 + 1).min(ph));
+    let samples = widen_rect(pic.plane(plane), pw, (ex0, ey0, ex1, ey1));
+    let ws = ex1 - ex0;
+    let at = |y: usize, x: usize| (y - ey0) * ws + (x - ex0);
     let (h0, v0, h1, v1) = crate::engine::sao::eo_pos(eo_class);
     // Per §8.7.3.2 category (1..4), the summed and counted error. The
     // neighbor bounds test is hoisted out of the sample loop and turned into
@@ -1367,10 +1378,11 @@ fn edge_stats<S: Sample>(
             continue;
         }
         let (lo, run) = (lo as usize, (hi - lo) as usize);
-        let a_start = (ay as usize) * pw + (lo as i32 + h0) as usize;
-        let b_start = (by as usize) * pw + (lo as i32 + h1) as usize;
+        let a_start = at(ay as usize, (lo as i32 + h0) as usize);
+        let b_start = at(by as usize, (lo as i32 + h1) as usize);
+        let here = at(y, lo);
         S::edge_offset_row(
-            &samples[y * pw + lo..y * pw + lo + run],
+            &samples[here..here + run],
             &samples[a_start..a_start + run],
             &samples[b_start..b_start + run],
             &source[y * src_stride + lo..y * src_stride + lo + run],
@@ -1417,7 +1429,30 @@ fn div_round(numerator: i64, denominator: i64) -> i32 {
 
 /// One plane of a reconstructed [`Picture`] as 8-bit samples.
 fn plane_to<S: Sample>(pic: &Picture, plane: Plane) -> Vec<S> {
-    pic.plane(plane).iter().map(|&v| S::clip(v)).collect()
+    pic.plane(plane)
+        .iter()
+        .map(|&v| S::clip(i32::from(v)))
+        .collect()
+}
+
+/// Narrows a reconstructed `i32` row, already clipped to the sample range,
+/// into a picture row, which stores `u16` samples (#942).
+fn narrow_row(dst: &mut [u16], wide: &[i32]) {
+    for (d, &v) in dst.iter_mut().zip(wide) {
+        *d = v as u16;
+    }
+}
+
+/// The `(x0, y0, x1, y1)` rectangle of a `u16` picture plane of row stride
+/// `stride`, widened to a tightly packed `i32` buffer for the encoder's SAO
+/// statistics kernels.
+fn widen_rect(plane: &[u16], stride: usize, rect: (usize, usize, usize, usize)) -> Vec<i32> {
+    let (x0, y0, x1, y1) = rect;
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        out.extend(plane[y * stride + x0..y * stride + x1].iter().map(|&v| i32::from(v)));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1589,7 +1624,7 @@ mod tests {
         ] {
             let (buf, _) = pic.plane_mut(plane);
             for (dst, &s) in buf.iter_mut().zip(samples) {
-                *dst = i32::from(s);
+                *dst = u16::from(s);
             }
         }
         let source_planes = planes(&src);
