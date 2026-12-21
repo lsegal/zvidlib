@@ -2778,7 +2778,7 @@ mod tests {
 
     // §8 reconstruction params for a Main-profile 4:2:0 8-bit slice at
     // SliceQpY = 25 (the tiny-i fixture geometry).
-    use crate::engine::inter_recon::tests::p_params as tiny_params;
+    use crate::engine::inter_recon::test_support::p_params as tiny_params;
 
     /// A single-DC residual block of side `1 << log2`.
     fn dc_block(log2: u32, dc: i32) -> ResidualBlock {

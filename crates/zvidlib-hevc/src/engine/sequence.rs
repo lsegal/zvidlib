@@ -25,7 +25,7 @@ use crate::engine::dpb::{LongTermEntry, Marking, RefPicLists};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
     InterSliceContext, InterSliceRecon, PlacedInterCtu, RefListAccess, SliceCtuParams,
-    SliceWpTables, reconstruct_inter_picture,
+    SliceDeblockParams, SliceWpTables, reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
 use crate::engine::output::{OutputContext, OutputQueue, PriorPictures};
@@ -1203,9 +1203,11 @@ fn slice_ctu_params(
             + header.slice_act_cb_qp_offset,
         act_cr_qp_offset: scc.map_or(-3, |s| s.pps_act_cr_qp_offset_plus3 - 3)
             + header.slice_act_cr_qp_offset,
-        deblock_enabled: deblock.is_none_or(|d| !d.disabled_flag),
-        beta_offset_div2: deblock.map_or(0, |d| i32::from(d.beta_offset_div2)),
-        tc_offset_div2: deblock.map_or(0, |d| i32::from(d.tc_offset_div2)),
+        deblock: SliceDeblockParams {
+            enabled: deblock.is_none_or(|d| !d.disabled_flag),
+            beta_offset_div2: deblock.map_or(0, |d| i32::from(d.beta_offset_div2)),
+            tc_offset_div2: deblock.map_or(0, |d| i32::from(d.tc_offset_div2)),
+        },
     })
 }
 
