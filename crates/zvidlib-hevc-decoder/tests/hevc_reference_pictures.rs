@@ -39,9 +39,16 @@ fn a_long_term_lsb_lookup_skips_pictures_no_longer_used_for_reference() {
     // POC 80 is no longer a reference picture; POC 336 (the same LSBs with
     // MaxPicOrderCntLsb 256) still is. §8.3.2 only matches reference
     // pictures, so the long-term entry resolves to POC 336.
+    // `Dpb::insert` evicts pictures already marked unused, so POC 80 is
+    // marked unused by an RPS that keeps only POC 336, which leaves it in
+    // the store ahead of POC 336.
     let mut dpb = Dpb::new();
-    dpb.insert(entry(80, Marking::Unused));
+    dpb.insert(entry(80, Marking::ShortTerm));
     dpb.insert(entry(336, Marking::ShortTerm));
+    let keep_336 = build_rps_poc_lists(false, 337, 256, &short_term(&[-1], &[]), &[]);
+    dpb.apply_rps(false, 0, &keep_336, 256);
+    assert_eq!(dpb.entries()[0].poc, 80);
+    assert_eq!(dpb.entries()[0].marking, Marking::Unused);
     let lists = build_rps_poc_lists(
         false,
         400,
