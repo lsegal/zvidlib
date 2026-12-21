@@ -1,0 +1,76 @@
+//! Reference-picture handling against the JCT-VC HEVC_v1 conformance streams
+//! LTRPSPS_A_Qualcomm_1, RPLM_A_qualcomm_4 and RPS_E_qualcomm_5 (#929):
+//! long-term references signaled in the SPS and the slice header, reference
+//! picture list modification, and the collocated picture's long-term status
+//! in temporal motion-vector prediction. Each fixture is a prefix of the
+//! stream, cut at an access-unit boundary; see `fixtures/README.md`.
+#![cfg(not(target_arch = "wasm32"))]
+
+use zvidlib_container::conformance::sha256;
+use zvidlib_hevc_decoder::engine::picture::{Picture, Plane};
+use zvidlib_hevc_decoder::engine::sequence::decode_annexb_sequence;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 of one 8-bit 4:2:0 picture laid out as FFmpeg's `yuv420p`.
+fn yuv420p_digest(picture: &Picture) -> String {
+    let mut bytes = Vec::new();
+    for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+        bytes.extend(
+            picture
+                .plane(plane)
+                .iter()
+                .map(|&sample| u8::try_from(sample).expect("8-bit sample")),
+        );
+    }
+    hex(&sha256(&bytes))
+}
+
+fn assert_matches_reference(name: &str, stream: &[u8], expected: &str) {
+    let expected: Vec<&str> = expected
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect();
+    let frames = decode_annexb_sequence(stream).unwrap();
+    let digests: Vec<String> = frames
+        .iter()
+        .filter(|frame| frame.output)
+        .map(|frame| {
+            assert_eq!(frame.picture.plane_dims(Plane::Luma), (416, 240));
+            yuv420p_digest(&frame.picture)
+        })
+        .collect();
+    assert_eq!(digests.len(), expected.len(), "{name}: output frame count");
+    for (index, (digest, expected)) in digests.iter().zip(&expected).enumerate() {
+        assert_eq!(digest, expected, "{name}: frame {index}");
+    }
+}
+
+#[test]
+fn long_term_references_from_the_sps_match_the_reference_decode() {
+    assert_matches_reference(
+        "LTRPSPS_A_Qualcomm_1",
+        include_bytes!("fixtures/LTRPSPS_A_Qualcomm_1_first128.bit"),
+        include_str!("fixtures/LTRPSPS_A_Qualcomm_1_first128_yuv420p.sha256"),
+    );
+}
+
+#[test]
+fn reference_picture_list_modification_matches_the_reference_decode() {
+    assert_matches_reference(
+        "RPLM_A_qualcomm_4",
+        include_bytes!("fixtures/RPLM_A_qualcomm_4_first16.bit"),
+        include_str!("fixtures/RPLM_A_qualcomm_4_first16_yuv420p.sha256"),
+    );
+}
+
+#[test]
+fn slice_header_long_term_references_match_the_reference_decode() {
+    assert_matches_reference(
+        "RPS_E_qualcomm_5",
+        include_bytes!("fixtures/RPS_E_qualcomm_5_first48.bit"),
+        include_str!("fixtures/RPS_E_qualcomm_5_first48_yuv420p.sha256"),
+    );
+}
