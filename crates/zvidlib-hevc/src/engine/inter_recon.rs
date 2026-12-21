@@ -533,6 +533,27 @@ pub struct PlacedInterCtu<'a> {
     pub slice_params: Option<SliceCtuParams>,
     /// The decoded coding tree unit.
     pub ctu: &'a crate::engine::slice_data::CodingTreeUnit,
+    /// The owning slice's own reconstruction inputs, when they differ from
+    /// the picture-level ones [`reconstruct_inter_picture`] was given.
+    /// `None` uses the picture-level inputs.
+    pub slice: Option<&'a InterSliceRecon<'a>>,
+}
+
+/// The per-slice inputs of [`reconstruct_inter_picture`]: every slice of a
+/// picture carries its own slice type, §8.3.4 reference picture lists
+/// (including its `ref_pic_lists_modification()`), collocated picture,
+/// merge / weighted-prediction / QP parameters (§7.4.7.1), so a picture
+/// whose slices differ cannot be reconstructed from its first slice's.
+#[derive(Debug)]
+pub struct InterSliceRecon<'a> {
+    /// The slice's QP and chroma-offset parameters.
+    pub params: &'a ReconParams,
+    /// The slice's §8.5.3.2 / §8.7 slice-constant inputs.
+    pub slice: &'a InterSliceContext,
+    /// The slice's `RefPicList0` / `RefPicList1`.
+    pub refs: RefListAccess<'a>,
+    /// The slice's collocated picture's motion field (§8.3.5).
+    pub col_field: Option<&'a MotionField>,
 }
 
 /// The slice-header values §7.4.7.1 lets each slice of a picture set on
@@ -558,10 +579,6 @@ pub struct SliceCtuParams {
     pub beta_offset_div2: i32,
     /// `slice_tc_offset_div2`.
     pub tc_offset_div2: i32,
-    /// `MaxNumMergeCand` (eq. 7-55), from the slice's own
-    /// `five_minus_max_num_merge_cand`: the §8.5.3.2.2 merge candidate
-    /// list a slice's merge-mode prediction units index into.
-    pub max_num_merge_cand: usize,
 }
 
 impl SliceCtuParams {
@@ -574,7 +591,6 @@ impl SliceCtuParams {
         slice.deblock_enabled = self.deblock_enabled;
         slice.beta_offset_div2 = self.beta_offset_div2;
         slice.tc_offset_div2 = self.tc_offset_div2;
-        slice.max_num_merge_cand = self.max_num_merge_cand;
         params.slice_qp_y = self.slice_qp_y;
         params.cb_qp_offset = self.cb_qp_offset;
         params.cr_qp_offset = self.cr_qp_offset;
@@ -654,30 +670,6 @@ pub fn reconstruct_inter_picture(
     }
     ctx.set_slice_addr_rs(slice_addr_map.clone());
 
-    // §8.5.3.2 reference-picture resolvers, bound to the §8.3.4 ref lists.
-    // The CURR_PIC sentinel resolves to the current POC and — per the
-    // §8.3.1 "the current decoded picture is marked as used for
-    // long-term reference" clause — reads as a long-term reference.
-    let ref_poc = |list: usize, ref_idx: i32| {
-        if refs.is_curr_pic(list, ref_idx) {
-            slice.curr_poc
-        } else {
-            refs.ref_poc(list, ref_idx)
-        }
-    };
-    let ref_long_term = |list: usize, ref_idx: i32| {
-        refs.is_curr_pic(list, ref_idx)
-            || refs
-                .entry(list, ref_idx)
-                .is_some_and(|e| e.marking == crate::engine::dpb::Marking::LongTerm)
-    };
-    let ref_short_term = |list: usize, ref_idx: i32| {
-        refs.entry(list, ref_idx)
-            .is_some_and(|e| e.marking == crate::engine::dpb::Marking::ShortTerm)
-    };
-    let col_ref_long_term = |_poc: i32| false;
-    let is_curr_pic = |list: usize, ref_idx: i32| refs.is_curr_pic(list, ref_idx);
-
     let mut deblock_cus: Vec<crate::engine::deblock::DeblockCuDesc> = Vec::new();
     // §8.7.2.5.4 / §8.7.3.1 — per-4×4-cell loop-filter suppression for
     // PCM (`pcm_loop_filter_disabled_flag`) / transquant-bypass CUs.
@@ -702,6 +694,30 @@ pub fn reconstruct_inter_picture(
         let tiling = ctx.tiling();
         let tile = tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs));
         let tile_row_start = rx == 0 || tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs - 1)) != tile;
+        // The slice's own inputs (its reference lists, slice type, merge /
+        // weighted-prediction parameters), when the caller gave them.
+        let (base_params, base_slice, ctu_refs, ctu_col_field) = match placed.slice {
+            Some(own) => (own.params, own.slice, &own.refs, own.col_field),
+            None => (params, slice, refs, col_field),
+        };
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            // §7.4.7.1 — each slice carries its own QP and deblocking
+            // values; the coding units of this slice read its values,
+            // not those of the picture's first slice.
+            per_slice = placed.slice_params.map(|own| {
+                let (mut s, mut p) = (base_slice.clone(), base_params.clone());
+                own.apply(&mut s, &mut p);
+                (s, p)
+            });
+        }
+        let (ctu_slice, ctu_params) = per_slice
+            .as_ref()
+            .map_or((base_slice, base_params), |(s, p)| (s, p));
+        if prev_slice_addr != Some(placed.slice_addr_rs) {
+            // §8.6.1: a new slice predicts its first QP from its own
+            // SliceQpY.
+            ctx.set_slice_qp_y(ctu_slice.slice_qp_y);
+        }
         if prev_slice_addr != Some(placed.slice_addr_rs)
             || prev_tile != Some(tile)
             || (slice.wpp_qp_row_reset && tile_row_start)
@@ -712,60 +728,66 @@ pub fn reconstruct_inter_picture(
         // slice start (unlike qPY_PREV they do NOT reset at tile /
         // WPP-row boundaries).
         if prev_slice_addr != Some(placed.slice_addr_rs) {
-            // §7.4.7.1 — each slice carries its own QP and deblocking
-            // values; the coding units of this slice read its values,
-            // not those of the picture's first slice.
-            match placed.slice_params {
-                Some(own) => {
-                    let (s, p) = per_slice.get_or_insert_with(|| (slice.clone(), params.clone()));
-                    own.apply(s, p);
-                    ctx.set_slice_qp_y(own.slice_qp_y);
-                }
-                None => {
-                    if per_slice.take().is_some() {
-                        ctx.set_slice_qp_y(slice.slice_qp_y);
-                    }
-                }
-            }
-        }
-        let (slice_here, params_here) = per_slice.as_ref().map_or((slice, params), |(s, p)| (s, p));
-        if prev_slice_addr != Some(placed.slice_addr_rs) {
-            params_here.cu_qp_offset_c.set((0, 0));
+            ctu_params.cu_qp_offset_c.set((0, 0));
         }
         prev_slice_addr = Some(placed.slice_addr_rs);
         prev_tile = Some(tile);
-        // The §8.5.3.2 merge / AMVP inputs of the slice owning this CTB.
+        // §8.5.3.2 reference-picture resolvers, bound to the slice's
+        // §8.3.4 ref lists. The CURR_PIC sentinel resolves to the current
+        // POC and — per the §8.3.1 "the current decoded picture is marked
+        // as used for long-term reference" clause — reads as a long-term
+        // reference.
+        let ref_poc = |list: usize, ref_idx: i32| {
+            if ctu_refs.is_curr_pic(list, ref_idx) {
+                ctu_slice.curr_poc
+            } else {
+                ctu_refs.ref_poc(list, ref_idx)
+            }
+        };
+        let ref_long_term = |list: usize, ref_idx: i32| {
+            ctu_refs.is_curr_pic(list, ref_idx)
+                || ctu_refs
+                    .entry(list, ref_idx)
+                    .is_some_and(|e| e.marking == crate::engine::dpb::Marking::LongTerm)
+        };
+        let ref_short_term = |list: usize, ref_idx: i32| {
+            ctu_refs
+                .entry(list, ref_idx)
+                .is_some_and(|e| e.marking == crate::engine::dpb::Marking::ShortTerm)
+        };
+        let col_ref_long_term = |_poc: i32| false;
+        let is_curr_pic = |list: usize, ref_idx: i32| ctu_refs.is_curr_pic(list, ref_idx);
         let mv_ctx = PuMvContext {
-            curr_poc: slice_here.curr_poc,
-            slice_is_b: slice_here.slice_is_b,
-            ctb_log2_size_y: slice_here.ctb_log2_size_y,
-            pic_width_luma: slice_here.pic_width_luma,
-            pic_height_luma: slice_here.pic_height_luma,
-            max_num_merge_cand: slice_here.max_num_merge_cand,
-            num_ref_idx_l0_active: slice_here.num_ref_idx_l0_active,
-            num_ref_idx_l1_active: slice_here.num_ref_idx_l1_active,
-            log2_par_mrg_level: slice_here.log2_par_mrg_level,
-            temporal_mvp_enabled: slice_here.temporal_mvp_enabled,
-            collocated_from_l0_flag: slice_here.collocated_from_l0_flag,
-            col_poc: slice_here.col_poc,
-            no_backward_pred: slice_here.no_backward_pred,
+            curr_poc: ctu_slice.curr_poc,
+            slice_is_b: ctu_slice.slice_is_b,
+            ctb_log2_size_y: ctu_slice.ctb_log2_size_y,
+            pic_width_luma: ctu_slice.pic_width_luma,
+            pic_height_luma: ctu_slice.pic_height_luma,
+            max_num_merge_cand: ctu_slice.max_num_merge_cand,
+            num_ref_idx_l0_active: ctu_slice.num_ref_idx_l0_active,
+            num_ref_idx_l1_active: ctu_slice.num_ref_idx_l1_active,
+            log2_par_mrg_level: ctu_slice.log2_par_mrg_level,
+            temporal_mvp_enabled: ctu_slice.temporal_mvp_enabled,
+            collocated_from_l0_flag: ctu_slice.collocated_from_l0_flag,
+            col_poc: ctu_slice.col_poc,
+            no_backward_pred: ctu_slice.no_backward_pred,
             ref_poc: &ref_poc,
             ref_long_term: &ref_long_term,
             ref_short_term: &ref_short_term,
-            col_field,
+            col_field: ctu_col_field,
             col_ref_long_term: &col_ref_long_term,
-            use_integer_mv: slice_here.use_integer_mv,
-            two_versions_curr_pic: slice_here.two_versions_curr_pic,
+            use_integer_mv: ctu_slice.use_integer_mv,
+            two_versions_curr_pic: ctu_slice.two_versions_curr_pic,
             is_curr_pic: &is_curr_pic,
         };
         reconstruct_inter_quadtree(
             &mut pic,
             &mut ctx,
             &mut field,
-            params_here,
+            ctu_params,
             &mv_ctx,
-            refs,
-            slice_here,
+            ctu_refs,
+            ctu_slice,
             &mut deblock_cus,
             &mut no_filter_cells,
             &mut intra_cells,
@@ -1649,6 +1671,7 @@ pub(super) mod tests {
             filter_across_slices: true,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1737,6 +1760,7 @@ pub(super) mod tests {
             filter_across_slices: true,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let slice = p_slice_ctx();
@@ -1824,6 +1848,7 @@ pub(super) mod tests {
             filter_across_slices: true,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let tiles = crate::engine::availability::TilingParams::single_tile();
@@ -1903,6 +1928,7 @@ pub(super) mod tests {
             filter_across_slices: true,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
 
         let mut slice = p_slice_ctx();
@@ -1995,6 +2021,7 @@ pub(super) mod tests {
             filter_across_slices: true,
             slice_params: None,
             ctu: &ctu,
+            slice: None,
         }];
         let slice = p_slice_ctx();
         let tiles = crate::engine::availability::TilingParams::single_tile();
@@ -2179,7 +2206,6 @@ mod per_slice_tests {
             deblock_enabled: true,
             beta_offset_div2: 0,
             tc_offset_div2: 0,
-            max_num_merge_cand: 5,
         }
     }
 
@@ -2264,113 +2290,13 @@ mod per_slice_tests {
                 filter_across_slices: true,
                 slice_params: Some(own),
                 ctu,
+                slice: None,
             })
             .collect();
         let tiles = crate::engine::availability::TilingParams::single_tile();
         reconstruct_inter_picture(32, 16, &params, &slice, &tiles, &placed, &refs, None)
             .unwrap()
             .0
-    }
-
-    /// §8.5.3.2.2 / #928 (DELTAQP_A_BRCM_4): each slice builds its merge
-    /// candidate list up to its own `MaxNumMergeCand`. The picture's
-    /// first slice allows one candidate; the second allows two and picks
-    /// `merge_idx` 1, the zero-motion candidate of its second reference.
-    #[test]
-    fn merge_candidate_count_is_per_slice() {
-        let mut params = p_params();
-        let mut slice = p_slice_ctx();
-        slice.ctb_log2_size_y = 4;
-        slice.pic_width_luma = 32;
-        slice.pic_height_luma = 16;
-        slice.num_ref_idx_l0_active = 2;
-        // The sequence decoder builds the picture-level context from the
-        // first slice's header.
-        slice.max_num_merge_cand = 1;
-        let first = SliceCtuParams {
-            deblock_enabled: false,
-            max_num_merge_cand: 1,
-            ..slice_ctu_params()
-        };
-        let second = SliceCtuParams {
-            max_num_merge_cand: 2,
-            ..first
-        };
-        first.apply(&mut slice, &mut params);
-
-        let flat = |luma: i32| {
-            let mut pic = Picture::new(32, 16, 1, 8, 8);
-            for y in 0..16 {
-                for x in 0..32 {
-                    pic.set_sample(Plane::Luma, x, y, luma);
-                }
-            }
-            for y in 0..8 {
-                for x in 0..16 {
-                    pic.set_sample(Plane::Cb, x, y, 128);
-                    pic.set_sample(Plane::Cr, x, y, 128);
-                }
-            }
-            DpbEntry {
-                poc: 0,
-                layer_id: 0,
-                marking: Marking::ShortTerm,
-                picture: pic,
-                motion: MotionField::new(32, 16),
-            }
-        };
-        let entries = vec![
-            flat(50),
-            DpbEntry {
-                poc: 2,
-                ..flat(150)
-            },
-        ];
-        let lists = RefPicLists {
-            list0: vec![Some(0), Some(1)],
-            list1: None,
-        };
-        let refs = RefListAccess {
-            lists: &lists,
-            entries: &entries,
-        };
-        let ctus: Vec<_> = [(0u32, 0u8), (16, 1)]
-            .map(|(x0, merge_idx)| {
-                let mut cu = inter_cu_16(merge_pu(merge_idx), None);
-                cu.x0 = x0;
-                crate::engine::slice_data::CodingTreeUnit {
-                    sao: None,
-                    quadtree: crate::engine::slice_data::CodingQuadtree::Leaf(Box::new(cu)),
-                }
-            })
-            .into_iter()
-            .collect();
-        let placed: Vec<_> = ctus
-            .iter()
-            .zip([(0u32, first), (1, second)])
-            .map(|(ctu, (addr, own))| PlacedInterCtu {
-                x_ctb: addr * 16,
-                y_ctb: 0,
-                slice_addr_rs: addr,
-                filter_across_slices: true,
-                slice_params: Some(own),
-                ctu,
-            })
-            .collect();
-        let tiles = crate::engine::availability::TilingParams::single_tile();
-        let pic = reconstruct_inter_picture(32, 16, &params, &slice, &tiles, &placed, &refs, None)
-            .unwrap()
-            .0;
-        assert_eq!(
-            pic.sample(Plane::Luma, 4, 4),
-            50,
-            "first slice, reference 0"
-        );
-        assert_eq!(
-            pic.sample(Plane::Luma, 20, 4),
-            150,
-            "second slice, merge_idx 1 selects reference 1"
-        );
     }
 
     /// How far deblocking moved the p0 sample left of the x = 16 slice

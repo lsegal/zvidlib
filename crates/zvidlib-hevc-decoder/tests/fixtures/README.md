@@ -140,3 +140,28 @@ the cross-component prediction, RDPCM, extended precision, persistent Rice
 adaptation, transform-skip context and CABAC bypass alignment streams): each
 decodes to the MD5 its package gives for HM's reconstruction. Those streams
 are not vendored here.
+
+Three HEVC_v1 conformance bitstreams are vendored, because the decoder failed
+on them outright (issue #931) and the reference-picture paths they exercise
+have no encoder in this repository that can produce them:
+`jctvc_RAP_B_Bossen_2.bit` (a CRA picture with leading pictures after an
+end-of-sequence NAL unit), `jctvc_RPLM_B_qualcomm_4.bit` (reference picture
+list modification differing between the slices of a picture) and
+`jctvc_RPS_D_ericsson_6.bit` (long-term reference pictures). Each is the `.bit`
+file of the matching package in `draft_conformance/HEVC_v1` on the ITU-T site,
+unchanged. Each `jctvc_<name>_yuv.sha256` lists, one line per output frame in
+output order, the SHA-256 of that frame's cropped 8-bit 4:2:0 samples as
+FFmpeg decodes it (`ffmpeg -i <name>.bit -f rawvideo -pix_fmt yuv420p`); the
+concatenation of those frames has the MD5 the conformance package gives.
+`tests/jctvc_conformance.rs` reads them.
+
+Two more are vendored for issue #928, cut to their first coded pictures to
+keep them small: `jctvc_DELTAQP_A_BRCM_4.bit` is the first two coded pictures
+(an I picture and a P picture whose slices signal different
+`five_minus_max_num_merge_cand`) and `jctvc_DELTAQP_B_SONY_3.bit` the first
+(slices with their own `slice_cb_qp_offset` / `slice_cr_qp_offset`) of the
+matching `draft_conformance/HEVC_v1` packages, each cut at the NAL unit that
+starts the next picture and otherwise unchanged. Their `_yuv.sha256` lists come
+from FFmpeg's decode of the cut stream the same way. Each frame there equals
+the reference output frame with the same picture order count (DELTAQP_A's
+two frames are frames 0 and 3 of the full stream).

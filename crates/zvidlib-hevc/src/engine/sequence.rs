@@ -24,8 +24,8 @@ use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefPar
 use crate::engine::dpb::{LongTermEntry, RefPicLists};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
-    InterSliceContext, PlacedInterCtu, RefListAccess, SliceCtuParams, SliceWpTables,
-    reconstruct_inter_picture,
+    InterSliceContext, InterSliceRecon, PlacedInterCtu, RefListAccess, SliceCtuParams,
+    SliceWpTables, reconstruct_inter_picture,
 };
 use crate::engine::nal::{NalError, NalIter, NalUnit};
 use crate::engine::picture::Picture;
@@ -49,6 +49,10 @@ const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 /// NAL unit type: picture parameter set.
 const NAL_PPS: u8 = 34;
+/// NAL unit type: end of sequence.
+const NAL_EOS: u8 = 36;
+/// NAL unit type: end of bitstream.
+const NAL_EOB: u8 = 37;
 
 /// Errors from the whole-bitstream decode driver.
 #[derive(Debug)]
@@ -179,6 +183,11 @@ pub struct SequenceDecoder {
     /// `NoRaslOutputFlag` of the most recent IRAP picture: while it is set,
     /// the RASL pictures associated with that IRAP are discarded (§8.1.3).
     skip_rasl: bool,
+    /// An end-of-sequence (or end-of-bitstream) NAL unit arrived since the
+    /// last picture: the next picture is the first of a new coded video
+    /// sequence and, being an IRAP picture, has `NoRaslOutputFlag` 1
+    /// (§7.4.2.4.4, §8.1.3).
+    after_end_of_sequence: bool,
     /// Pictures discarded without decoding, counted as their first slice
     /// segment arrives.
     skipped_pictures: u64,
@@ -306,7 +315,14 @@ impl SequenceDecoder {
                 let pps = PicParameterSet::parse(&rbsp)?;
                 self.pps.insert(pps.pps_id, pps);
             }
-            // AUD / EOS / EOB / FD / SEI: nothing to activate.
+            NAL_EOS | NAL_EOB => {
+                // §7.4.2.4.4: the end of a coded video sequence. The
+                // pending picture is complete, and the next picture
+                // (an IRAP picture) has NoRaslOutputFlag 1 (§8.1.3).
+                self.finish_picture()?;
+                self.after_end_of_sequence = true;
+            }
+            // AUD / FD / SEI: nothing to activate.
             _ => {}
         }
         Ok(())
@@ -335,6 +351,15 @@ impl SequenceDecoder {
     #[must_use]
     pub const fn skipped_pictures(&self) -> u64 {
         self.skipped_pictures
+    }
+
+    /// How many pictures the decoded picture buffer holds for reference.
+    /// Not part of the stable API; it lets tests check that the buffer stays
+    /// bounded (#932).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dpb_len(&self) -> usize {
+        self.state.dpb().len()
     }
 
     /// `sps_max_num_reorder_pics` of the highest sub-layer of the most
@@ -398,8 +423,10 @@ impl SequenceDecoder {
         // §7.4.2.4.4 CVS bookkeeping: an IRAP with NoRaslOutputFlag
         // starts a new coded video sequence (for output ordering).
         let nal_kind = NalKind::new(indep.nal_type);
-        let no_rasl_output =
-            nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && !self.seen_picture);
+        let no_rasl_output = nal_kind.is_idr()
+            || nal_kind.is_bla()
+            || (nal_kind.is_irap() && (!self.seen_picture || self.after_end_of_sequence));
+        self.after_end_of_sequence = false;
         if nal_kind.is_irap() && no_rasl_output && self.seen_picture {
             self.cvs_index += 1;
         }
@@ -474,35 +501,107 @@ impl SequenceDecoder {
             // reference derivation, which is DPB bookkeeping rather than
             // sample work.
             let _profile = prof_scope(ProfStage::DpbOutput);
-            self.state.begin_picture(&header_info, &slice_ref)
+            let mut ref_state = self.state.begin_picture(&header_info, &slice_ref);
+            // §8.3.3: a reference the picture uses but the DPB lacks is
+            // generated rather than failing the picture.
+            self.state
+                .generate_unavailable_references(&header_info, &mut ref_state, || {
+                    Picture::new(
+                        geom.width as usize,
+                        geom.height as usize,
+                        geom.chroma_array_type,
+                        sps.bit_depth_luma_minus8 + 8,
+                        sps.bit_depth_chroma_minus8 + 8,
+                    )
+                });
+            ref_state
         };
-        let lists = ref_state.ref_pic_lists.clone().unwrap_or(RefPicLists {
-            list0: Vec::new(),
-            list1: None,
-        });
+        // §8.3.4 / §8.3.5 and the §7.4.7.1 slice-constant inputs, per
+        // slice: the slices of a picture share its RPS but each carries its
+        // own slice type, reference lists (with their
+        // `ref_pic_lists_modification()`), collocated picture and merge /
+        // weighted-prediction / QP parameters. A P or B slice that follows
+        // an I slice in the same picture gets its own lists rather than the
+        // first slice's (empty) ones.
         let entries = self.state.dpb().entries();
-        let col_field = ref_state.col_pic.map(|idx| &entries[idx].motion);
-        let col_poc = ref_state
-            .col_pic
-            .map(|idx| entries[idx].poc)
-            .unwrap_or_default();
-        let refs = RefListAccess {
-            lists: &lists,
-            entries,
-        };
-
-        let recon_params = build_recon_params(&indep.header, sps, pps, &geom)?;
-        let slice_ctx = build_inter_slice_context(
-            &indep.header,
-            sps,
-            pps,
-            &geom,
-            &recon_params,
-            ref_state.poc.val,
-            col_poc,
-            ref_state.no_backward_pred,
-            slice_type,
-        );
+        let mut slice_inputs: Vec<(
+            u32,
+            RefPicLists,
+            ReconParams,
+            InterSliceContext,
+            Option<usize>,
+        )> = Vec::new();
+        for seg in segs
+            .iter()
+            .filter(|seg| !seg.header.dependent_slice_segment_flag)
+        {
+            let seg_slice_type = seg
+                .header
+                .slice_type
+                .ok_or(SequenceError::Malformed("independent slice without type"))?;
+            let seg_ref = build_slice_ref_params(&seg.header, pps, seg_slice_type, &header_info);
+            let modification = seg.header.ref_pic_lists_modification.as_ref();
+            let list_entry_l0 = modification
+                .filter(|m| m.ref_pic_list_modification_flag_l0)
+                .map(|m| m.list_entry_l0.as_slice());
+            let list_entry_l1 = modification
+                .filter(|m| m.ref_pic_list_modification_flag_l1 == Some(true))
+                .map(|m| m.list_entry_l1.as_slice());
+            let seg_state = self.state.slice_ref_state(
+                &ref_state.rps,
+                ref_state.poc.val,
+                &seg_ref,
+                list_entry_l0,
+                list_entry_l1,
+            );
+            let seg_params = build_recon_params(&seg.header, sps, pps, &geom)?;
+            let col_poc = seg_state
+                .col_pic
+                .map(|idx| entries[idx].poc)
+                .unwrap_or_default();
+            let seg_ctx = build_inter_slice_context(
+                &seg.header,
+                sps,
+                pps,
+                &geom,
+                &seg_params,
+                ref_state.poc.val,
+                col_poc,
+                seg_state.no_backward_pred,
+                seg_slice_type,
+            );
+            slice_inputs.push((
+                seg.header.slice_segment_address,
+                seg_state.ref_pic_lists.unwrap_or(RefPicLists {
+                    list0: Vec::new(),
+                    list1: None,
+                }),
+                seg_params,
+                seg_ctx,
+                seg_state.col_pic,
+            ));
+        }
+        let slice_recons: Vec<InterSliceRecon<'_>> = slice_inputs
+            .iter()
+            .map(|(_, lists, params, ctx, col_pic)| InterSliceRecon {
+                params,
+                slice: ctx,
+                refs: RefListAccess { lists, entries },
+                col_field: col_pic.map(|idx| &entries[idx].motion),
+            })
+            .collect();
+        let slice_of_addr: BTreeMap<u32, usize> = slice_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (addr, ..))| (*addr, i))
+            .collect();
+        // The picture-level inputs (in-loop filter enables, SAO flags,
+        // tiling) come from the first slice.
+        let first = &slice_recons[0];
+        let recon_params = first.params;
+        let slice_ctx = first.slice;
+        let refs = &first.refs;
+        let col_field = first.col_field;
 
         // Per-slice slice_loop_filter_across_slices_enabled_flag
         // (§7.4.7.1: inferred from the PPS flag when absent), and the
@@ -538,6 +637,7 @@ impl SequenceDecoder {
                         .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
                     slice_params: params_of_slice.get(&slice_addr_rs).copied(),
                     ctu,
+                    slice: slice_of_addr.get(&slice_addr_rs).map(|&i| &slice_recons[i]),
                 }
             })
             .collect();
@@ -545,11 +645,11 @@ impl SequenceDecoder {
         let (picture, motion) = reconstruct_inter_picture(
             geom.width as usize,
             geom.height as usize,
-            &recon_params,
-            &slice_ctx,
+            recon_params,
+            slice_ctx,
             &geom.tiles,
             &placed,
-            &refs,
+            refs,
             col_field,
         )?;
 
@@ -581,7 +681,17 @@ impl SequenceDecoder {
         let max_poc_lsb = 1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let short_term_rps = materialize_slice_rps(&seg.header, sps)?;
         let mut long_term = Vec::new();
-        for lt in &seg.header.long_term_ref_pics {
+        // §7.4.7.1 (7-52): `DeltaPocMsbCycleLt[i]` accumulates the signaled
+        // `delta_poc_msb_cycle_lt[i]` over the preceding entries, restarting
+        // at i == 0 and at i == num_long_term_sps (the first in-slice entry).
+        let num_long_term_sps = seg.header.num_long_term_sps.unwrap_or(0) as usize;
+        let mut msb_cycle_acc = 0u32;
+        for (i, lt) in seg.header.long_term_ref_pics.iter().enumerate() {
+            msb_cycle_acc = if i == 0 || i == num_long_term_sps {
+                lt.delta_poc_msb_cycle_lt
+            } else {
+                lt.delta_poc_msb_cycle_lt + msb_cycle_acc
+            };
             let poc_lsb_lt = match lt.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
                     sps.long_term_ref_pics
@@ -600,7 +710,7 @@ impl SequenceDecoder {
                 poc_lsb_lt,
                 used_by_curr_pic_lt: used,
                 delta_poc_msb_present: lt.delta_poc_msb_present_flag,
-                delta_poc_msb_cycle_lt: lt.delta_poc_msb_cycle_lt,
+                delta_poc_msb_cycle_lt: msb_cycle_acc,
             });
         }
         Ok(PictureHeaderInfo {
@@ -793,6 +903,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
             filter_across_slices: true,
             slice_params: None,
             ctu,
+            slice: None,
         })
         .collect();
     let lists = RefPicLists {
@@ -1043,7 +1154,6 @@ fn slice_ctu_params(
         deblock_enabled: deblock.is_none_or(|d| !d.disabled_flag),
         beta_offset_div2: deblock.map_or(0, |d| i32::from(d.beta_offset_div2)),
         tc_offset_div2: deblock.map_or(0, |d| i32::from(d.tc_offset_div2)),
-        max_num_merge_cand: usize::from(header.max_num_merge_cand().unwrap_or(5)),
     })
 }
 
