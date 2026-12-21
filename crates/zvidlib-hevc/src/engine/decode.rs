@@ -23,7 +23,7 @@ use crate::engine::dpb::{
     build_rps_poc_lists, no_backward_pred_flag, select_col_pic,
 };
 use crate::engine::motion::MotionField;
-use crate::engine::picture::Picture;
+use crate::engine::picture::{Picture, Plane};
 use crate::engine::poc::{NalKind, PicOrderCnt, PocState};
 use crate::engine::sps::MaterializedShortTermRefPicSet;
 
@@ -64,6 +64,18 @@ pub struct PictureRefState {
     /// `slice_temporal_mvp_enabled_flag` and a P / B slice selected one.
     pub col_pic: Option<usize>,
     /// `NoBackwardPredFlag` (§8.3.5).
+    pub no_backward_pred: bool,
+}
+
+/// One slice's §8.3.4 / §8.3.5 outputs (see
+/// [`PictureSequenceState::slice_ref_state`]).
+#[derive(Debug, Clone)]
+pub struct SliceRefState {
+    /// `RefPicList0` / `RefPicList1`; `None` for an I slice.
+    pub ref_pic_lists: Option<RefPicLists>,
+    /// `ColPic` as a DPB entry index, when temporal MVP selects one.
+    pub col_pic: Option<usize>,
+    /// `NoBackwardPredFlag`.
     pub no_backward_pred: bool,
 }
 
@@ -147,25 +159,100 @@ impl PictureSequenceState {
             .dpb
             .apply_rps(is_irap_no_rasl, header.layer_id, &lists, header.max_poc_lsb);
 
-        // Step 3 — §8.3.4 reference picture lists (P / B only).
-        let ref_pic_lists = if slice.is_inter {
-            Some(self.dpb.build_ref_pic_lists(
-                &rps,
+        // Steps 3 and 4 — §8.3.4 reference picture lists (P / B only),
+        // §8.3.5 ColPic + NoBackwardPredFlag.
+        let SliceRefState {
+            ref_pic_lists,
+            col_pic,
+            no_backward_pred,
+        } = self.slice_ref_state(&rps, poc.val, slice, None, None);
+
+        PictureRefState {
+            poc,
+            rps,
+            ref_pic_lists,
+            col_pic,
+            no_backward_pred,
+        }
+    }
+
+    /// §8.3.3 — replace every "no reference picture" the current picture
+    /// uses (`RefPicSetStCurrBefore`, `RefPicSetStCurrAfter`,
+    /// `RefPicSetLtCurr`) with a generated picture, so a missing reference
+    /// predicts from mid-gray samples instead of failing the picture.
+    ///
+    /// `ref_state` is [`Self::begin_picture`]'s output for `header`; its
+    /// `rps` is updated in place. `new_picture` builds a picture of the
+    /// current picture's size, chroma format and bit depths, which this
+    /// fills with mid-gray. Returns how many pictures were generated.
+    pub fn generate_unavailable_references(
+        &mut self,
+        header: &PictureHeaderInfo,
+        ref_state: &mut PictureRefState,
+        new_picture: impl Fn() -> Picture,
+    ) -> usize {
+        let unresolved = |set: &[Option<usize>]| set.iter().any(Option::is_none);
+        if !(unresolved(&ref_state.rps.st_curr_before)
+            || unresolved(&ref_state.rps.st_curr_after)
+            || unresolved(&ref_state.rps.lt_curr))
+        {
+            return 0;
+        }
+        let lists = build_rps_poc_lists(
+            header.nal_kind.is_idr(),
+            ref_state.poc.val,
+            header.max_poc_lsb,
+            &header.short_term_rps,
+            &header.long_term,
+        );
+        self.dpb.generate_unavailable_references(
+            &mut ref_state.rps,
+            &lists,
+            header.layer_id,
+            || {
+                let mut picture = new_picture();
+                for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                    let mid = 1i32 << (picture.bit_depth(plane).max(1) - 1);
+                    picture.plane_mut(plane).0.fill(mid);
+                }
+                let (width, height) = picture.plane_dims(Plane::Luma);
+                (picture, MotionField::new(width, height))
+            },
+        )
+    }
+
+    /// §8.3.4 / §8.3.5 for one slice of the current picture: its reference
+    /// picture lists, collocated picture and `NoBackwardPredFlag`.
+    ///
+    /// Every slice of a picture shares the picture's RPS (`rps`, from
+    /// [`Self::begin_picture`]) but builds its own lists: the slice type,
+    /// `num_ref_idx_lX_active_minus1`, `collocated_ref_idx` and the
+    /// `ref_pic_lists_modification()` entries (`list_entry_l0` /
+    /// `list_entry_l1`, `Some` only when the matching
+    /// `ref_pic_list_modification_flag_lX` is 1) are all per slice.
+    #[must_use]
+    pub fn slice_ref_state(
+        &self,
+        rps: &ResolvedRps,
+        poc: i32,
+        slice: &SliceRefParams,
+        list_entry_l0: Option<&[u32]>,
+        list_entry_l1: Option<&[u32]>,
+    ) -> SliceRefState {
+        let ref_pic_lists = slice.is_inter.then(|| {
+            self.dpb.build_ref_pic_lists(
+                rps,
                 &RefPicListParams {
                     num_ref_idx_l0_active_minus1: slice.num_ref_idx_l0_active_minus1,
                     num_ref_idx_l1_active_minus1: slice.num_ref_idx_l1_active_minus1,
                     num_pic_total_curr: slice.num_pic_total_curr,
                     is_b: slice.is_b,
-                    list_entry_l0: None,
-                    list_entry_l1: None,
+                    list_entry_l0,
+                    list_entry_l1,
                     curr_pic_ref_enabled: slice.curr_pic_ref_enabled,
                 },
-            ))
-        } else {
-            None
-        };
-
-        // Step 4 — §8.3.5 ColPic + NoBackwardPredFlag.
+            )
+        });
         let (col_pic, no_backward_pred) = match &ref_pic_lists {
             Some(rpl) if slice.temporal_mvp_enabled => (
                 select_col_pic(
@@ -174,15 +261,12 @@ impl PictureSequenceState {
                     slice.collocated_from_l0_flag,
                     slice.collocated_ref_idx,
                 ),
-                no_backward_pred_flag(&self.dpb, rpl, poc.val),
+                no_backward_pred_flag(&self.dpb, rpl, poc),
             ),
-            Some(rpl) => (None, no_backward_pred_flag(&self.dpb, rpl, poc.val)),
+            Some(rpl) => (None, no_backward_pred_flag(&self.dpb, rpl, poc)),
             None => (None, true),
         };
-
-        PictureRefState {
-            poc,
-            rps,
+        SliceRefState {
             ref_pic_lists,
             col_pic,
             no_backward_pred,
