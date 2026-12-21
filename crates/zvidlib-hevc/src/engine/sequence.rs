@@ -495,15 +495,16 @@ impl SequenceDecoder {
             let mut ref_state = self.state.begin_picture(&header_info, &slice_ref);
             // §8.3.3: a reference the picture uses but the DPB lacks is
             // generated rather than failing the picture.
-            self.state.generate_unavailable_references(
-                &header_info,
-                &mut ref_state,
-                geom.width as usize,
-                geom.height as usize,
-                geom.chroma_array_type,
-                sps.bit_depth_luma_minus8 + 8,
-                sps.bit_depth_chroma_minus8 + 8,
-            );
+            self.state
+                .generate_unavailable_references(&header_info, &mut ref_state, || {
+                    Picture::new(
+                        geom.width as usize,
+                        geom.height as usize,
+                        geom.chroma_array_type,
+                        sps.bit_depth_luma_minus8 + 8,
+                        sps.bit_depth_chroma_minus8 + 8,
+                    )
+                });
             ref_state
         };
         // §8.3.4 / §8.3.5 and the §7.4.7.1 slice-constant inputs, per

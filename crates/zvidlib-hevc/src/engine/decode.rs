@@ -182,18 +182,14 @@ impl PictureSequenceState {
     /// predicts from mid-gray samples instead of failing the picture.
     ///
     /// `ref_state` is [`Self::begin_picture`]'s output for `header`; its
-    /// `rps` is updated in place. The generated pictures take the current
-    /// picture's size, chroma format and bit depths. Returns how many
-    /// pictures were generated.
+    /// `rps` is updated in place. `new_picture` builds a picture of the
+    /// current picture's size, chroma format and bit depths, which this
+    /// fills with mid-gray. Returns how many pictures were generated.
     pub fn generate_unavailable_references(
         &mut self,
         header: &PictureHeaderInfo,
         ref_state: &mut PictureRefState,
-        width_luma: usize,
-        height_luma: usize,
-        chroma_array_type: u8,
-        bit_depth_luma: u8,
-        bit_depth_chroma: u8,
+        new_picture: impl Fn() -> Picture,
     ) -> usize {
         let unresolved = |set: &[Option<usize>]| set.iter().any(Option::is_none);
         if !(unresolved(&ref_state.rps.st_curr_before)
@@ -214,18 +210,13 @@ impl PictureSequenceState {
             &lists,
             header.layer_id,
             || {
-                let mut picture = Picture::new(
-                    width_luma,
-                    height_luma,
-                    chroma_array_type,
-                    bit_depth_luma,
-                    bit_depth_chroma,
-                );
+                let mut picture = new_picture();
                 for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
                     let mid = 1i32 << (picture.bit_depth(plane).max(1) - 1);
                     picture.plane_mut(plane).0.fill(mid);
                 }
-                (picture, MotionField::new(width_luma, height_luma))
+                let (width, height) = picture.plane_dims(Plane::Luma);
+                (picture, MotionField::new(width, height))
             },
         )
     }

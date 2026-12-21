@@ -137,7 +137,8 @@ fn the_sequence_state_generates_a_missing_reference_in_the_picture_format() {
     let slice = p_slice(2, 1);
     let mut ref_state = state.begin_picture(&trail, &slice);
     assert_eq!(ref_state.rps.st_curr_before[1], None);
-    let generated = state.generate_unavailable_references(&trail, &mut ref_state, 16, 16, 1, 8, 8);
+    let generated = state
+        .generate_unavailable_references(&trail, &mut ref_state, || Picture::new(16, 16, 1, 8, 8));
     assert_eq!(generated, 1);
     let missing = ref_state.rps.st_curr_before[1].unwrap();
     let picture = &state.dpb().entries()[missing].picture;
