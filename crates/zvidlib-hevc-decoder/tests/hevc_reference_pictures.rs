@@ -38,9 +38,9 @@ fn short_term(before: &[i32], after: &[i32]) -> MaterializedShortTermRefPicSet {
 fn a_long_term_lsb_lookup_skips_pictures_no_longer_used_for_reference() {
     // POC 80 is no longer a reference picture; POC 336 (the same LSBs with
     // MaxPicOrderCntLsb 256) still is. §8.3.2 only matches reference
-    // pictures, so the long-term entry resolves to POC 336. POC 80 is
-    // inserted last: `Dpb::insert` drops the pictures already unused for
-    // reference before it adds one (#936), and it must still be stored.
+    // pictures, so the long-term entry resolves to POC 336. `insert` drops
+    // pictures already unused for reference (#936), so POC 80 goes in last
+    // to stay in the store.
     let mut dpb = Dpb::new();
     dpb.insert(entry(336, Marking::ShortTerm));
     dpb.insert(entry(80, Marking::Unused));
