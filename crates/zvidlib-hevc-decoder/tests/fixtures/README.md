@@ -141,6 +141,18 @@ adaptation, transform-skip context and CABAC bypass alignment streams): each
 decodes to the MD5 its package gives for HM's reconstruction. Those streams
 are not vendored here.
 
+`LTRPSPS_A_Qualcomm_1_first128.bit`, `RPLM_A_qualcomm_4_first16.bit` and
+`RPS_E_qualcomm_5_first48.bit` are the first 128, 16 and 48 coded pictures of
+the ITU-T HEVC_v1 conformance bitstreams of those names
+(`draft_conformance/HEVC_v1` on the ITU-T site, as listed by Fluster's
+JCT-VC-HEVC_V1 suite), cut at an access-unit boundary so each prefix is a
+complete stream of its own. They exercise long-term reference pictures signaled
+in the SPS and in the slice header, reference picture list modification, and
+temporal motion-vector prediction across long-term references (#929). Each
+`<name>_yuv420p.sha256` lists the SHA-256 of every output frame, in output
+order, of FFmpeg 9.1's 8-bit `yuv420p` decode of that prefix. On the complete
+streams FFmpeg's output matches the conformance package's MD5.
+
 Three HEVC_v1 conformance bitstreams are vendored, because the decoder failed
 on them outright (issue #931) and the reference-picture paths they exercise
 have no encoder in this repository that can produce them:
@@ -156,6 +168,17 @@ output order, the SHA-256 of that frame's cropped 8-bit 4:2:0 samples as
 FFmpeg decodes it (`ffmpeg -i <name>.bit -f rawvideo -pix_fmt yuv420p`); the
 concatenation of those frames has the MD5 the conformance package gives.
 `tests/jctvc_conformance.rs` reads them.
+
+Two more are vendored for issue #928, cut to their first coded pictures to
+keep them small: `jctvc_DELTAQP_A_BRCM_4.bit` is the first two coded pictures
+(an I picture and a P picture whose slices signal different
+`five_minus_max_num_merge_cand`) and `jctvc_DELTAQP_B_SONY_3.bit` the first
+(slices with their own `slice_cb_qp_offset` / `slice_cr_qp_offset`) of the
+matching `draft_conformance/HEVC_v1` packages, each cut at the NAL unit that
+starts the next picture and otherwise unchanged. Their `_yuv.sha256` lists come
+from FFmpeg's decode of the cut stream the same way. Each frame there equals
+the reference output frame with the same picture order count (DELTAQP_A's
+two frames are frames 0 and 3 of the full stream).
 
 `bbb_hevc_mixed_slice_types_128x64.265` is an Annex B stream of four 128x64
 pictures, two slices each (one 32x32 CTB row per slice), whose second and

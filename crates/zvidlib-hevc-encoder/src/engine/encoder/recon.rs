@@ -221,6 +221,10 @@ pub(crate) fn reconstruct_picture(
                     ref_poc_l1: i32::MIN,
                     mv_l0: [mv_x * 4, mv_y * 4],
                     mv_l1: [0, 0],
+                    ref_idx_l0: if coded_as_pcm { -1 } else { 0 },
+                    ref_idx_l1: -1,
+                    long_term_l0: false,
+                    long_term_l1: false,
                 },
             );
         }
