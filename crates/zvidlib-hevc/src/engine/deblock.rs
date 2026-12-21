@@ -775,10 +775,10 @@ pub fn filter_chroma_sample(p: [i32; 2], q: [i32; 2], tc: i32, bit_depth: u8) ->
 ///
 /// The §8.7.2.5.4 / .5 block-edge filtering processes read and write
 /// this plane in place. Callers wrap their reconstructed luma / chroma
-/// component buffer (as `i32` samples) in a [`SamplePlane`].
+/// component buffer (as `u16` samples) in a [`SamplePlane`].
 pub struct SamplePlane<'a> {
     /// Row-major sample storage, `width * height` long.
-    pub samples: &'a mut [i32],
+    pub samples: &'a mut [u16],
     /// Plane width in samples.
     pub width: usize,
     /// Row stride in samples (usually equal to `width`).
@@ -798,23 +798,26 @@ impl core::fmt::Debug for SamplePlane<'_> {
 impl SamplePlane<'_> {
     #[inline]
     fn get(&self, x: usize, y: usize) -> i32 {
-        self.samples[y * self.stride + x]
+        i32::from(self.samples[y * self.stride + x])
     }
+    /// `v` is a filtered sample, already clipped to the plane's range.
     #[inline]
     fn set(&mut self, x: usize, y: usize, v: i32) {
-        self.samples[y * self.stride + x] = v;
+        self.samples[y * self.stride + x] = v as u16;
     }
     /// The four samples `[x, x + 4)` of row `y`.
     #[inline]
     fn run4(&self, x: usize, y: usize) -> [i32; 4] {
-        let mut out = [0i32; 4];
-        out.copy_from_slice(&self.samples[y * self.stride + x..][..4]);
-        out
+        let run = &self.samples[y * self.stride + x..][..4];
+        [run[0], run[1], run[2], run[3]].map(i32::from)
     }
     /// Overwrite the four samples `[x, x + 4)` of row `y`.
     #[inline]
     fn set_run4(&mut self, x: usize, y: usize, v: [i32; 4]) {
-        self.samples[y * self.stride + x..][..4].copy_from_slice(&v);
+        let run = &mut self.samples[y * self.stride + x..][..4];
+        for (dst, v) in run.iter_mut().zip(v) {
+            *dst = v as u16;
+        }
     }
     /// `(x, y)` plane coordinates for the `i`-th sample on the p (`pi`,
     /// negative side) or q (`qi`, positive side) of an edge at `(ex, ey)`

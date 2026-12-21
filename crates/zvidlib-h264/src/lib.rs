@@ -261,15 +261,16 @@ impl VideoDecoder for SoftwareDecoder {
     }
 }
 
-/// The samples of one plane of `picture`, widened to `i32`.
-fn plane_samples(picture: &DecodedPicture, plane: usize) -> Vec<i32> {
+/// The samples of one plane of `picture`, as the `u16` samples
+/// `zvidlib_color::color_convert` reads.
+fn plane_samples(picture: &DecodedPicture, plane: usize) -> Vec<u16> {
     let bytes = &picture.planes[plane];
     if picture.bit_depth == 8 {
-        bytes.iter().map(|&s| i32::from(s)).collect()
+        bytes.iter().map(|&s| u16::from(s)).collect()
     } else {
         bytes
             .chunks_exact(2)
-            .map(|pair| i32::from(u16::from_le_bytes([pair[0], pair[1]])))
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect()
     }
 }

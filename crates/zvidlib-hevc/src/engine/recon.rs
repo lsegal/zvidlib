@@ -782,12 +782,12 @@ fn write_inter_plane(
             Some(residual) => {
                 let res_row = &residual[y * w..y * w + w];
                 for ((dst, pred), res) in dst.iter_mut().zip(pred_row).zip(res_row) {
-                    *dst = (*pred + *res).clamp(0, max);
+                    *dst = (*pred + *res).clamp(0, max) as u16;
                 }
             }
             None => {
                 for (dst, pred) in dst.iter_mut().zip(pred_row) {
-                    *dst = (*pred).clamp(0, max);
+                    *dst = (*pred).clamp(0, max) as u16;
                 }
             }
         }

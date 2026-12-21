@@ -676,11 +676,11 @@ fn picture_to_yuv420p10(
     if length as u64 > limits.max_allocation_bytes {
         return Err(limit("HEVC Yuv420p10 output exceeds the allocation limit"));
     }
-    let plane = |samples: &[i32], source_width: usize, width: usize, height: usize| {
+    let plane = |samples: &[u16], source_width: usize, width: usize, height: usize| {
         let mut data = Vec::with_capacity(width * height * 2);
         for row in samples.chunks_exact(source_width).take(height) {
             for &sample in &row[..width] {
-                data.extend_from_slice(&(sample as u16).to_le_bytes());
+                data.extend_from_slice(&sample.to_le_bytes());
             }
         }
         Plane {
@@ -1167,7 +1167,7 @@ mod tests {
         ] {
             let (samples, _) = picture.plane_mut(plane);
             for (index, sample) in samples.iter_mut().enumerate() {
-                *sample = (offset + index as i32).min(1023);
+                *sample = (offset + index as u16).min(1023);
             }
         }
         let frame = picture_to_yuv420p10(&picture, &configuration, &limits).unwrap();

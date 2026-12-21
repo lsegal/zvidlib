@@ -197,9 +197,9 @@ impl Digest {
         }
     }
 
-    fn push_all(&mut self, values: &[i32]) {
+    fn push_all<T: Copy + Into<i32>>(&mut self, values: &[T]) {
         for &value in values {
-            self.push_i32(value);
+            self.push_i32(value.into());
         }
     }
 
@@ -217,13 +217,14 @@ impl Digest {
     /// the accumulator, which is what the harness's bit-exactness guard needs.
     ///
     /// [`push_all`]: Self::push_all
-    fn push_samples(&mut self, values: &[i32]) {
+    fn push_samples<T: Copy + Into<i32>>(&mut self, values: &[T]) {
+        let word = |value: T| u64::from(value.into() as u32);
         let mut chunks = values.chunks_exact(2);
         for pair in &mut chunks {
-            self.push_u64(u64::from(pair[0] as u32) | (u64::from(pair[1] as u32) << 32));
+            self.push_u64(word(pair[0]) | (word(pair[1]) << 32));
         }
         for &value in chunks.remainder() {
-            self.push_u64(u64::from(value as u32));
+            self.push_u64(word(value));
         }
     }
 
@@ -280,9 +281,9 @@ impl Lcg {
 /// purely textured plane never reaches the strong filter and would measure only
 /// half the kernel. Every other stage sees a mixture, which is what real content
 /// looks like.
-fn synthetic_luma(width: usize, height: usize, seed: u64) -> Vec<i32> {
+fn synthetic_luma(width: usize, height: usize, seed: u64) -> Vec<u16> {
     let mut rng = Lcg::new(seed);
-    let mut plane = vec![0i32; width * height];
+    let mut plane = vec![0u16; width * height];
     for y in 0..height {
         // Alternating 32-row bands: textured, then flat with a small step every
         // 8 columns so the deblocking edges have something to smooth.
@@ -295,7 +296,7 @@ fn synthetic_luma(width: usize, height: usize, seed: u64) -> Vec<i32> {
                 let base = ((x * 3 + y * 5) % 200) as i32;
                 base + (rng.below(24) as i32) - 12
             };
-            plane[y * width + x] = value.clamp(0, 255);
+            plane[y * width + x] = value.clamp(0, 255) as u16;
         }
     }
     plane
@@ -309,7 +310,7 @@ fn synthetic_luma(width: usize, height: usize, seed: u64) -> Vec<i32> {
 pub struct HevcStageInputs {
     width: usize,
     height: usize,
-    luma: Vec<i32>,
+    luma: Vec<u16>,
     intra_blocks: Vec<(ReferenceSamples, IntraPredParams)>,
     intra_samples: u64,
     tx_blocks: Vec<(Vec<i32>, BlockParams)>,
@@ -791,7 +792,7 @@ fn sao_component_for(class: usize, i: usize, cidx: usize) -> ResolvedSaoComponen
 
 /// A full 4:2:0 picture of synthetic content plus a per-CTB SAO parameter grid
 /// built to the measured [`SAO_CTB_MIX`].
-fn build_sao_inputs(width: usize, height: usize, luma: &[i32]) -> (Picture, Vec<ResolvedSao>) {
+fn build_sao_inputs(width: usize, height: usize, luma: &[u16]) -> (Picture, Vec<ResolvedSao>) {
     let mut picture = Picture::new(width, height, 1, BIT_DEPTH, BIT_DEPTH);
     let (y_plane, _) = picture.plane_mut(Plane::Luma);
     y_plane.copy_from_slice(luma);

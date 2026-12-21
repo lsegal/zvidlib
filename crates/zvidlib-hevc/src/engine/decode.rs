@@ -212,7 +212,7 @@ impl PictureSequenceState {
             || {
                 let mut picture = new_picture();
                 for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
-                    let mid = 1i32 << (picture.bit_depth(plane).max(1) - 1);
+                    let mid = 1u16 << (picture.bit_depth(plane).max(1) - 1);
                     picture.plane_mut(plane).0.fill(mid);
                 }
                 let (width, height) = picture.plane_dims(Plane::Luma);

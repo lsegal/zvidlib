@@ -84,10 +84,10 @@ const OPAQUE: i32 = 0xFF00_0000_u32 as i32;
 /// Panics if any plane or the destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_yuv420_to_rgba(
-    luma: &[i32],
+    luma: &[u16],
     luma_stride: usize,
-    cb: &[i32],
-    cr: &[i32],
+    cb: &[u16],
+    cr: &[u16],
     chroma_stride: usize,
     width: usize,
     height: usize,
@@ -119,10 +119,10 @@ pub fn convert_yuv420_to_rgba(
 #[allow(clippy::too_many_arguments)]
 pub fn convert_yuv420_to_rgba_with(
     isa: Isa,
-    luma: &[i32],
+    luma: &[u16],
     luma_stride: usize,
-    cb: &[i32],
-    cr: &[i32],
+    cb: &[u16],
+    cr: &[u16],
     chroma_stride: usize,
     width: usize,
     height: usize,
@@ -141,7 +141,7 @@ pub fn convert_yuv420_to_rgba_with(
 }
 
 /// One output row, on `isa`.
-fn convert_row_with(isa: Isa, luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]) {
+fn convert_row_with(isa: Isa, luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
     match isa {
         Isa::Scalar => convert_row_scalar(luma, cb, cr, out, 0),
         #[cfg(target_arch = "x86_64")]
@@ -162,11 +162,11 @@ fn convert_row_with(isa: Isa, luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u
 /// The vector backends call it with the first index their whole-vector loop did
 /// not cover, so the tail of an odd-width row runs the same arithmetic that
 /// defines the result.
-fn convert_row_scalar(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8], start: usize) {
+fn convert_row_scalar(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8], start: usize) {
     for x in start..luma.len() {
-        let y_scaled = luma[x] * 8 - 128;
-        let u_scaled = cb[x / 2] * 8 - 1024;
-        let v_scaled = cr[x / 2] * 8 - 1024;
+        let y_scaled = i32::from(luma[x]) * 8 - 128;
+        let u_scaled = i32::from(cb[x / 2]) * 8 - 1024;
+        let v_scaled = i32::from(cr[x / 2]) * 8 - 1024;
         let y_term = multiply_high(y_scaled, Y_COEFF);
         let at = x * 4;
         out[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, V_TO_R)));
@@ -191,11 +191,11 @@ fn convert_row_scalar(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8], star
 /// destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_high_bit_depth_yuv420_to_rgba(
-    luma: &[i32],
+    luma: &[u16],
     luma_stride: usize,
     luma_bit_depth: u8,
-    cb: &[i32],
-    cr: &[i32],
+    cb: &[u16],
+    cr: &[u16],
     chroma_stride: usize,
     chroma_bit_depth: u8,
     width: usize,
@@ -227,8 +227,8 @@ pub fn convert_high_bit_depth_yuv420_to_rgba(
 /// converts, and how they are subsampled against luma.
 #[derive(Clone, Copy, Debug)]
 pub struct ChromaPlanes<'a> {
-    pub cb: &'a [i32],
-    pub cr: &'a [i32],
+    pub cb: &'a [u16],
+    pub cr: &'a [u16],
     /// The row stride of both planes, in samples.
     pub stride: usize,
     pub bit_depth: u8,
@@ -260,7 +260,7 @@ pub struct ChromaPlanes<'a> {
 /// destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_high_bit_depth_yuv_to_rgba(
-    luma: &[i32],
+    luma: &[u16],
     luma_stride: usize,
     luma_bit_depth: u8,
     chroma: Option<ChromaPlanes<'_>>,
@@ -293,11 +293,11 @@ pub fn convert_high_bit_depth_yuv_to_rgba(
         });
         let out_row = &mut rgba[y * rgba_stride..y * rgba_stride + width * 4];
         for x in 0..width {
-            let y_scaled = to_11_bits(luma_row[x], luma_bit_depth) - 128;
+            let y_scaled = to_11_bits(i32::from(luma_row[x]), luma_bit_depth) - 128;
             let (u_scaled, v_scaled) = match chroma_rows {
                 Some((cb_row, cr_row, bit_depth, shift)) => (
-                    to_11_bits(cb_row[x >> shift], bit_depth) - 1024,
-                    to_11_bits(cr_row[x >> shift], bit_depth) - 1024,
+                    to_11_bits(i32::from(cb_row[x >> shift]), bit_depth) - 1024,
+                    to_11_bits(i32::from(cr_row[x >> shift]), bit_depth) - 1024,
                 ),
                 None => (0, 0),
             };
@@ -340,13 +340,15 @@ pub fn clip_u8(value: i32) -> u8 {
 /// Four pixels per step in `i32` lanes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn convert_row_neon(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]) {
-    /// `[a, b] -> [a, a, b, b]`: the 4:2:0 horizontal chroma upsample.
+unsafe fn convert_row_neon(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
+    /// `[a, b] -> [a, a, b, b]`: the 4:2:0 horizontal chroma upsample of
+    /// the two samples at `pair`, widened to `i32`.
     #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn duplicate(pair: int32x2_t) -> int32x4_t {
-        let both = vcombine_s32(pair, pair);
-        vzip1q_s32(both, both)
+    unsafe fn duplicate(pair: *const u16) -> int32x4_t {
+        // SAFETY: the caller guarantees two readable samples at `pair`.
+        let samples = unsafe { vld1_lane_u16::<1>(pair.add(1), vld1_dup_u16(pair)) };
+        vreinterpretq_s32_u32(vmovl_u16(vzip1_u16(samples, samples)))
     }
     /// `(value · coefficient) >> 16`, lane-wise.
     #[inline]
@@ -362,15 +364,18 @@ unsafe fn convert_row_neon(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8])
     while x + 4 <= width {
         unsafe {
             let y_scaled = vsubq_s32(
-                vshlq_n_s32(vld1q_s32(luma.as_ptr().add(x)), 3),
+                vshlq_n_s32(
+                    vreinterpretq_s32_u32(vmovl_u16(vld1_u16(luma.as_ptr().add(x)))),
+                    3,
+                ),
                 vdupq_n_s32(128),
             );
             let u_scaled = vsubq_s32(
-                vshlq_n_s32(duplicate(vld1_s32(cb.as_ptr().add(x / 2))), 3),
+                vshlq_n_s32(duplicate(cb.as_ptr().add(x / 2)), 3),
                 vdupq_n_s32(1024),
             );
             let v_scaled = vsubq_s32(
-                vshlq_n_s32(duplicate(vld1_s32(cr.as_ptr().add(x / 2))), 3),
+                vshlq_n_s32(duplicate(cr.as_ptr().add(x / 2)), 3),
                 vdupq_n_s32(1024),
             );
             let y_term = multiply_high_lanes(y_scaled, Y_COEFF);
@@ -395,12 +400,14 @@ unsafe fn convert_row_neon(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8])
 /// Four pixels per step in `i32` lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn convert_row_sse41(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]) {
+unsafe fn convert_row_sse41(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
     /// `[a, b] -> [a, a, b, b]`: the 4:2:0 horizontal chroma upsample.
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn duplicate(pair: *const i32) -> __m128i {
-        unsafe { _mm_shuffle_epi32(_mm_loadl_epi64(pair.cast()), 0b01_01_00_00) }
+    unsafe fn duplicate(pair: *const u16) -> __m128i {
+        // SAFETY: the caller guarantees two readable samples at `pair`.
+        let bits = unsafe { pair.cast::<i32>().read_unaligned() };
+        _mm_shuffle_epi32(_mm_cvtepu16_epi32(_mm_cvtsi32_si128(bits)), 0b01_01_00_00)
     }
     /// `(value · coefficient) >> 16`, lane-wise.
     #[inline]
@@ -416,7 +423,10 @@ unsafe fn convert_row_sse41(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]
     while x + 4 <= width {
         unsafe {
             let y_scaled = _mm_sub_epi32(
-                _mm_slli_epi32(_mm_loadu_si128(luma.as_ptr().add(x).cast()), 3),
+                _mm_slli_epi32(
+                    _mm_cvtepu16_epi32(_mm_loadl_epi64(luma.as_ptr().add(x).cast())),
+                    3,
+                ),
                 _mm_set1_epi32(128),
             );
             let u_scaled = _mm_sub_epi32(
@@ -449,14 +459,14 @@ unsafe fn convert_row_sse41(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]
 /// Eight pixels per step in `i32` lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn convert_row_avx2(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8]) {
+unsafe fn convert_row_avx2(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
     /// `[a, b, c, d] -> [a, a, b, b, c, c, d, d]`: the horizontal upsample.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn duplicate(quad: *const i32, pattern: __m256i) -> __m256i {
+    unsafe fn duplicate(quad: *const u16, pattern: __m256i) -> __m256i {
         unsafe {
             _mm256_permutevar8x32_epi32(
-                _mm256_broadcastsi128_si256(_mm_loadu_si128(quad.cast())),
+                _mm256_broadcastsi128_si256(_mm_cvtepu16_epi32(_mm_loadl_epi64(quad.cast()))),
                 pattern,
             )
         }
@@ -479,7 +489,10 @@ unsafe fn convert_row_avx2(luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [u8])
     while x + 8 <= width {
         unsafe {
             let y_scaled = _mm256_sub_epi32(
-                _mm256_slli_epi32(_mm256_loadu_si256(luma.as_ptr().add(x).cast()), 3),
+                _mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128(luma.as_ptr().add(x).cast())),
+                    3,
+                ),
                 _mm256_set1_epi32(128),
             );
             let u_scaled = _mm256_sub_epi32(
@@ -522,21 +535,21 @@ mod tests {
 
     /// Every available backend against the scalar reference, over content that
     /// exercises the clip on both ends and both chroma parities.
-    fn planes(width: usize, height: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>, usize) {
+    fn planes(width: usize, height: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>, usize) {
         let chroma_width = width.div_ceil(2);
         let chroma_height = height.div_ceil(2);
         let mut luma = vec![0; width * height];
         for (index, sample) in luma.iter_mut().enumerate() {
             // A ramp that reaches both 0 and 255, so the clip is live.
-            *sample = ((index * 7) % 256) as i32;
+            *sample = ((index * 7) % 256) as u16;
         }
         let mut cb = vec![0; chroma_width * chroma_height];
         let mut cr = vec![0; chroma_width * chroma_height];
         for (index, sample) in cb.iter_mut().enumerate() {
-            *sample = ((index * 13) % 256) as i32;
+            *sample = ((index * 13) % 256) as u16;
         }
         for (index, sample) in cr.iter_mut().enumerate() {
-            *sample = (255 - (index * 11) % 256) as i32;
+            *sample = (255 - (index * 11) % 256) as u16;
         }
         (luma, cb, cr, chroma_width)
     }
@@ -600,7 +613,7 @@ mod tests {
     fn the_alpha_channel_is_opaque_and_the_clip_saturates() {
         // Y = 255 with neutral chroma is the top of the range; Y = 0 is the
         // bottom, and both have to land on the clip rather than wrap.
-        for (luma_sample, expected) in [(0_i32, 0_u8), (255, 255)] {
+        for (luma_sample, expected) in [(0_u16, 0_u8), (255, 255)] {
             let mut rgba = [0_u8; 4 * 4];
             convert_yuv420_to_rgba_with(
                 detected_isa(),
@@ -629,7 +642,7 @@ mod tests {
         let (width, height) = (9, 3);
         let (luma, cb, cr, chroma_width) = planes(width, height);
         let reference = convert(Isa::Scalar, width, height);
-        let widen = |plane: &[i32], low: i32| plane.iter().map(|v| v * 4 + low).collect::<Vec<_>>();
+        let widen = |plane: &[u16], low: u16| plane.iter().map(|v| v * 4 + low).collect::<Vec<_>>();
         let mut rgba = vec![0_u8; width * height * 4];
         convert_high_bit_depth_yuv420_to_rgba(
             &widen(&luma, 0),
@@ -671,7 +684,7 @@ mod tests {
         let (width, height) = (9, 3);
         let (luma, cb, cr, chroma_width) = planes(width, height);
         let reference = convert(Isa::Scalar, width, height);
-        let convert_with = |luma: &[i32], luma_bit_depth, chroma: Option<ChromaPlanes<'_>>| {
+        let convert_with = |luma: &[u16], luma_bit_depth, chroma: Option<ChromaPlanes<'_>>| {
             let mut rgba = vec![0_u8; width * height * 4];
             convert_high_bit_depth_yuv_to_rgba(
                 luma,
@@ -686,7 +699,7 @@ mod tests {
             rgba
         };
         // Each 4:2:0 chroma sample repeated over the columns and rows it covers.
-        let repeat = |plane: &[i32], subsampled_y: bool| {
+        let repeat = |plane: &[u16], subsampled_y: bool| {
             let rows = if subsampled_y {
                 height.div_ceil(2)
             } else {
@@ -730,7 +743,7 @@ mod tests {
         assert_eq!(convert_with(&luma, 8, Some(horizontal)), reference, "4:2:2");
 
         let widen =
-            |plane: &[i32], factor: i32| plane.iter().map(|v| v * factor).collect::<Vec<_>>();
+            |plane: &[u16], factor: u16| plane.iter().map(|v| v * factor).collect::<Vec<_>>();
         let (cb_12, cr_12) = (widen(&cb_444, 16), widen(&cr_444, 16));
         let twelve = ChromaPlanes {
             cb: &cb_12,

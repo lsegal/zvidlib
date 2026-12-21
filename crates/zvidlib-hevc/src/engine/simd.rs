@@ -789,17 +789,91 @@ fn supported(isa: Isa) -> bool {
 // Separable filter accumulation
 // ---------------------------------------------------------------------------
 
+/// A tap sample [`filter_taps`] reads: an `i32` intermediate, or a `u16`
+/// picture sample that the kernel zero-extends to `i32` as it loads it.
+///
+/// Reading `u16` taps directly lets the interpolation filters borrow rows
+/// of a decoded picture, which stores its samples as `u16` (#942), with no
+/// widening pass over the source.
+pub trait TapSample: Copy + Into<i32> + sealed::Sealed {
+    /// `4` taps starting at `src`, as `i32` lanes.
+    ///
+    /// # Safety
+    /// `src` must be readable for four elements, and SSE4.1 present.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load4_sse41(src: *const Self) -> __m128i;
+    /// `8` taps starting at `src`, as `i32` lanes.
+    ///
+    /// # Safety
+    /// `src` must be readable for eight elements, and AVX2 present.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load8_avx2(src: *const Self) -> __m256i;
+    /// `4` taps starting at `src`, as `i32` lanes.
+    ///
+    /// # Safety
+    /// `src` must be readable for four elements.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn load4_neon(src: *const Self) -> int32x4_t;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i32 {}
+    impl Sealed for u16 {}
+}
+
+impl TapSample for i32 {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn load4_sse41(src: *const Self) -> __m128i {
+        unsafe { _mm_loadu_si128(src.cast()) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load8_avx2(src: *const Self) -> __m256i {
+        unsafe { _mm256_loadu_si256(src.cast()) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn load4_neon(src: *const Self) -> int32x4_t {
+        unsafe { vld1q_s32(src) }
+    }
+}
+
+impl TapSample for u16 {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn load4_sse41(src: *const Self) -> __m128i {
+        unsafe { _mm_cvtepu16_epi32(_mm_loadl_epi64(src.cast())) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load8_avx2(src: *const Self) -> __m256i {
+        unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(src.cast())) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn load4_neon(src: *const Self) -> int32x4_t {
+        unsafe { vreinterpretq_s32_u32(vmovl_u16(vld1_u16(src))) }
+    }
+}
+
 /// `out[i] = ( Σ coeffs[t] · taps[t][i] ) >> shift` for every `i` in
 /// `out`, on the requested backend.
 ///
 /// `N` is the tap count (8 for the §8.5.3.3.3.2 luma filter, 4 for the
 /// §8.5.3.3.3.3 chroma filter). Every `taps[t]` must be at least
 /// `out.len()` long. `shift` must be in `0..32`. An `isa` the running
-/// CPU does not support falls back to [`Isa::Scalar`].
+/// CPU does not support falls back to [`Isa::Scalar`]. The taps are
+/// either `i32` intermediates or `u16` picture samples ([`TapSample`]).
 #[inline]
-pub fn filter_taps<const N: usize>(
+pub fn filter_taps<T: TapSample, const N: usize>(
     isa: Isa,
-    taps: &[&[i32]; N],
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -824,8 +898,8 @@ pub fn filter_taps<const N: usize>(
     }
 }
 
-fn filter_taps_scalar<const N: usize>(
-    taps: &[&[i32]; N],
+fn filter_taps_scalar<T: TapSample, const N: usize>(
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -833,7 +907,7 @@ fn filter_taps_scalar<const N: usize>(
     for (i, o) in out.iter_mut().enumerate() {
         let mut acc = 0i32;
         for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-            acc += c * tap[i];
+            acc += c * tap[i].into();
         }
         *o = acc >> shift;
     }
@@ -841,8 +915,8 @@ fn filter_taps_scalar<const N: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn filter_taps_sse41<const N: usize>(
-    taps: &[&[i32]; N],
+unsafe fn filter_taps_sse41<T: TapSample, const N: usize>(
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -854,7 +928,7 @@ unsafe fn filter_taps_sse41<const N: usize>(
         while i + 4 <= count {
             let mut acc = _mm_setzero_si128();
             for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                let v = _mm_loadu_si128(tap.as_ptr().add(i).cast());
+                let v = T::load4_sse41(tap.as_ptr().add(i));
                 acc = _mm_add_epi32(acc, _mm_mullo_epi32(v, _mm_set1_epi32(c)));
             }
             _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), _mm_sra_epi32(acc, sh));
@@ -866,8 +940,8 @@ unsafe fn filter_taps_sse41<const N: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn filter_taps_avx2<const N: usize>(
-    taps: &[&[i32]; N],
+unsafe fn filter_taps_avx2<T: TapSample, const N: usize>(
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -879,7 +953,7 @@ unsafe fn filter_taps_avx2<const N: usize>(
         while i + 8 <= count {
             let mut acc = _mm256_setzero_si256();
             for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                let v = _mm256_loadu_si256(tap.as_ptr().add(i).cast());
+                let v = T::load8_avx2(tap.as_ptr().add(i));
                 acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(c)));
             }
             _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), _mm256_sra_epi32(acc, sh));
@@ -888,7 +962,7 @@ unsafe fn filter_taps_avx2<const N: usize>(
         while i + 4 <= count {
             let mut acc = _mm_setzero_si128();
             for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                let v = _mm_loadu_si128(tap.as_ptr().add(i).cast());
+                let v = T::load4_sse41(tap.as_ptr().add(i));
                 acc = _mm_add_epi32(acc, _mm_mullo_epi32(v, _mm_set1_epi32(c)));
             }
             _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), _mm_sra_epi32(acc, sh));
@@ -900,8 +974,8 @@ unsafe fn filter_taps_avx2<const N: usize>(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn filter_taps_neon<const N: usize>(
-    taps: &[&[i32]; N],
+unsafe fn filter_taps_neon<T: TapSample, const N: usize>(
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -914,7 +988,7 @@ unsafe fn filter_taps_neon<const N: usize>(
         while i + 4 <= count {
             let mut acc = vdupq_n_s32(0);
             for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-                acc = vmlaq_n_s32(acc, vld1q_s32(tap.as_ptr().add(i)), c);
+                acc = vmlaq_n_s32(acc, T::load4_neon(tap.as_ptr().add(i)), c);
             }
             vst1q_s32(out.as_mut_ptr().add(i), vshlq_s32(acc, sh));
             i += 4;
@@ -1163,8 +1237,8 @@ unsafe fn filter_taps_narrow_neon<const N: usize>(
 /// samples the vector loops could not cover.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn filter_taps_tail<const N: usize>(
-    taps: &[&[i32]; N],
+fn filter_taps_tail<T: TapSample, const N: usize>(
+    taps: &[&[T]; N],
     coeffs: &[i32; N],
     shift: i32,
     out: &mut [i32],
@@ -1173,7 +1247,7 @@ fn filter_taps_tail<const N: usize>(
     for i in from..out.len() {
         let mut acc = 0i32;
         for (&c, tap) in coeffs.iter().zip(taps.iter()) {
-            acc += c * tap[i];
+            acc += c * tap[i].into();
         }
         out[i] = acc >> shift;
     }
@@ -1469,6 +1543,49 @@ mod tests {
                     let mut got4 = vec![0i32; len];
                     filter_taps(isa, &taps4, &c4, shift, &mut got4);
                     assert_eq!(got4, reference4, "{isa:?} 4-tap len={len} shift={shift}");
+                }
+            }
+        }
+    }
+
+    /// Picture samples reach the filters as `u16` taps (#942). Every
+    /// backend must zero-extend them exactly as the `i32` taps of the same
+    /// values are read, over the full 16-bit range, where a sign-extending
+    /// load would turn the samples from `0x8000` up negative.
+    #[test]
+    fn u16_taps_filter_exactly_as_the_same_i32_taps() {
+        let wide: Vec<Vec<i32>> = (0..8)
+            .map(|t| {
+                samples(t + 31, 200, 32_768)
+                    .into_iter()
+                    .map(|v| v + 32_767)
+                    .collect()
+            })
+            .collect();
+        let narrow: Vec<Vec<u16>> = wide
+            .iter()
+            .map(|row| row.iter().map(|&v| v as u16).collect())
+            .collect();
+        assert!(wide.iter().flatten().any(|&v| v >= 0x8000));
+        let wide8: [&[i32]; 8] = std::array::from_fn(|t| wide[t].as_slice());
+        let narrow8: [&[u16]; 8] = std::array::from_fn(|t| narrow[t].as_slice());
+        let wide4: [&[i32]; 4] = std::array::from_fn(|t| wide[t].as_slice());
+        let narrow4: [&[u16]; 4] = std::array::from_fn(|t| narrow[t].as_slice());
+        let c8 = [-1, 4, -11, 40, 40, -11, 4, -1];
+        let c4 = [-2, 58, 10, -2];
+        for len in [1usize, 3, 4, 5, 8, 9, 15, 16, 17, 33, 64, 200] {
+            for shift in [0i32, 6] {
+                let mut want = vec![0i32; len];
+                filter_taps(Isa::Scalar, &wide8, &c8, shift, &mut want);
+                let mut want4 = vec![0i32; len];
+                filter_taps(Isa::Scalar, &wide4, &c4, shift, &mut want4);
+                for isa in available_isas() {
+                    let mut got = vec![0i32; len];
+                    filter_taps(isa, &narrow8, &c8, shift, &mut got);
+                    assert_eq!(got, want, "{isa:?} 8-tap len={len} shift={shift}");
+                    let mut got4 = vec![0i32; len];
+                    filter_taps(isa, &narrow4, &c4, shift, &mut got4);
+                    assert_eq!(got4, want4, "{isa:?} 4-tap len={len} shift={shift}");
                 }
             }
         }
@@ -1850,7 +1967,8 @@ pub(crate) mod in_loop {
     // ---------------------------------------------------------------------------
 
     /// The lane operations every kernel in this module needs, over a vector of
-    /// signed 32-bit lanes (HEVC sample arrays are stored as `i32`).
+    /// signed 32-bit lanes. Picture samples are stored as `u16` (#942), so
+    /// [`Ops::load_u16`] / [`Ops::store_u16`] widen and narrow at the plane.
     ///
     /// Implementations are thin wrappers over one instruction set's
     /// intrinsics; each carries the `#[target_feature]` that makes calling it
@@ -1867,6 +1985,16 @@ pub(crate) mod in_loop {
         /// # Safety
         /// `dst` must be writable for `LANES` `i32`s, and the feature present.
         unsafe fn store(self, dst: *mut i32);
+        /// Zero-extends `LANES` `u16` samples into the `i32` lanes.
+        ///
+        /// # Safety
+        /// `src` must be readable for `LANES` `u16`s, and the feature present.
+        unsafe fn load_u16(src: *const u16) -> Self;
+        /// Narrows the lanes to `u16`, saturating to `0..=u16::MAX`.
+        ///
+        /// # Safety
+        /// `dst` must be writable for `LANES` `u16`s, and the feature present.
+        unsafe fn store_u16(self, dst: *mut u16);
         /// # Safety
         /// The caller must have verified the implementation's CPU feature.
         unsafe fn add(self, o: Self) -> Self;
@@ -1945,6 +2073,7 @@ pub(crate) mod in_loop {
             (
                 $ty:ident, $feat:literal, $lanes:expr,
                 splat: $splat:ident, load: $load:ident, store: $store:ident,
+                load_u16: $load_u16:ident, store_u16: $store_u16:ident,
                 add: $add:ident, sub: $sub:ident, min: $min:ident, max: $max:ident,
                 and: $and:ident, or: $or:ident, andnot: $andnot:ident,
                 cmpgt: $cmpgt:ident, cmpeq: $cmpeq:ident, sra: $sra:ident, sll: $sll:ident $(,)?
@@ -1965,6 +2094,16 @@ pub(crate) mod in_loop {
                     #[target_feature(enable = $feat)]
                     unsafe fn store(self, dst: *mut i32) {
                         unsafe { $store(dst.cast(), self.0) }
+                    }
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn load_u16(src: *const u16) -> Self {
+                        unsafe { $ty($load_u16(src)) }
+                    }
+                    #[inline]
+                    #[target_feature(enable = $feat)]
+                    unsafe fn store_u16(self, dst: *mut u16) {
+                        unsafe { $store_u16(dst, self.0) }
                     }
                     impl_ops!(@bin $ty, $feat, add $add, sub $sub, min $min, max $max,
                         and $and, or $or, andnot $andnot, cmpgt $cmpgt, cmpeq $cmpeq);
@@ -1991,6 +2130,36 @@ pub(crate) mod in_loop {
             };
         }
 
+        /// Four `u16` samples zero-extended to `i32` lanes.
+        #[inline]
+        #[target_feature(enable = "sse4.1")]
+        unsafe fn load_u16_sse41(src: *const u16) -> __m128i {
+            unsafe { _mm_cvtepu16_epi32(_mm_loadl_epi64(src.cast())) }
+        }
+
+        /// Four `i32` lanes narrowed to `u16` with unsigned saturation.
+        #[inline]
+        #[target_feature(enable = "sse4.1")]
+        unsafe fn store_u16_sse41(dst: *mut u16, v: __m128i) {
+            unsafe { _mm_storel_epi64(dst.cast(), _mm_packus_epi32(v, v)) }
+        }
+
+        /// Eight `u16` samples zero-extended to `i32` lanes.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn load_u16_avx2(src: *const u16) -> __m256i {
+            unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(src.cast())) }
+        }
+
+        /// Eight `i32` lanes narrowed to `u16` with unsigned saturation.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn store_u16_avx2(dst: *mut u16, v: __m256i) {
+            let packed =
+                _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            unsafe { _mm_storeu_si128(dst.cast(), packed) }
+        }
+
         /// 4 x `i32` over SSE4.1.
         #[derive(Clone, Copy)]
         pub(super) struct V4(pub __m128i);
@@ -1998,6 +2167,7 @@ pub(crate) mod in_loop {
         impl_ops!(
             V4, "sse4.1", 4,
             splat: _mm_set1_epi32, load: _mm_loadu_si128, store: _mm_storeu_si128,
+            load_u16: load_u16_sse41, store_u16: store_u16_sse41,
             add: _mm_add_epi32, sub: _mm_sub_epi32, min: _mm_min_epi32, max: _mm_max_epi32,
             and: _mm_and_si128, or: _mm_or_si128, andnot: _mm_andnot_si128,
             cmpgt: _mm_cmpgt_epi32, cmpeq: _mm_cmpeq_epi32, sra: _mm_sra_epi32, sll: _mm_sll_epi32,
@@ -2010,6 +2180,7 @@ pub(crate) mod in_loop {
         impl_ops!(
             V8, "avx2", 8,
             splat: _mm256_set1_epi32, load: _mm256_loadu_si256, store: _mm256_storeu_si256,
+            load_u16: load_u16_avx2, store_u16: store_u16_avx2,
             add: _mm256_add_epi32, sub: _mm256_sub_epi32, min: _mm256_min_epi32,
             max: _mm256_max_epi32, and: _mm256_and_si256, or: _mm256_or_si256,
             andnot: _mm256_andnot_si256, cmpgt: _mm256_cmpgt_epi32, cmpeq: _mm256_cmpeq_epi32,
@@ -2043,6 +2214,14 @@ pub(crate) mod in_loop {
             #[inline]
             unsafe fn store(self, dst: *mut i32) {
                 unsafe { vst1q_s32(dst, self.0) }
+            }
+            #[inline]
+            unsafe fn load_u16(src: *const u16) -> Self {
+                unsafe { V4(vreinterpretq_s32_u32(vmovl_u16(vld1_u16(src)))) }
+            }
+            #[inline]
+            unsafe fn store_u16(self, dst: *mut u16) {
+                unsafe { vst1_u16(dst, vqmovun_s32(self.0)) }
             }
             #[inline]
             unsafe fn add(self, o: Self) -> Self {
@@ -2105,17 +2284,18 @@ pub(crate) mod in_loop {
     /// `off[((b - left) & 31) + 1]`.
     #[inline]
     fn sao_band_row_scalar(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
         max: i32,
     ) {
         for (d, &cur) in dst.iter_mut().zip(src.iter()) {
+            let cur = i32::from(cur);
             let k = ((cur >> band_shift) - left) & 31;
             let o = if k < 4 { off[(k + 1) as usize] } else { 0 };
-            *d = (cur + o).clamp(0, max);
+            *d = (cur + o).clamp(0, max) as u16;
         }
     }
 
@@ -2125,8 +2305,8 @@ pub(crate) mod in_loop {
     /// The caller must have verified `V`'s CPU feature.
     #[inline(always)]
     unsafe fn sao_band_row_simd<V: Ops>(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
@@ -2147,7 +2327,7 @@ pub(crate) mod in_loop {
             ];
             let mut i = 0usize;
             while i + V::LANES <= n {
-                let cur = V::load(src.as_ptr().add(i));
+                let cur = V::load_u16(src.as_ptr().add(i));
                 let k = cur.sra(band_shift).sub(vleft).and(m31);
                 let mut o = zero;
                 o = blend(k.cmpeq(ks[0]), os[0], o);
@@ -2157,7 +2337,7 @@ pub(crate) mod in_loop {
                 cur.add(o)
                     .max(zero)
                     .min(vmax)
-                    .store(dst.as_mut_ptr().add(i));
+                    .store_u16(dst.as_mut_ptr().add(i));
                 i += V::LANES;
             }
             sao_band_row_scalar(&src[i..n], &mut dst[i..n], off, left, band_shift, max);
@@ -2167,8 +2347,8 @@ pub(crate) mod in_loop {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
     unsafe fn sao_band_row_sse41(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
@@ -2180,8 +2360,8 @@ pub(crate) mod in_loop {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn sao_band_row_avx2(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
@@ -2192,8 +2372,8 @@ pub(crate) mod in_loop {
 
     #[cfg(target_arch = "aarch64")]
     unsafe fn sao_band_row_neon(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
@@ -2207,8 +2387,8 @@ pub(crate) mod in_loop {
     /// `src` and `dst` are the pre-SAO and output runs (equal length);
     /// see [`sao_band_row_scalar`] for the parameter meanings.
     pub(crate) fn sao_band_row(
-        src: &[i32],
-        dst: &mut [i32],
+        src: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         left: i32,
         band_shift: i32,
@@ -2236,23 +2416,23 @@ pub(crate) mod in_loop {
     /// caller has guaranteed to lie inside the picture.
     #[inline]
     fn sao_edge_row_scalar(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
         for i in 0..dst.len() {
-            let c = cur[i];
+            let c = i32::from(cur[i]);
             // equation 8-411.
-            let mut idx = 2 + (c - n0[i]).signum() + (c - n1[i]).signum();
+            let mut idx = 2 + (c - i32::from(n0[i])).signum() + (c - i32::from(n1[i])).signum();
             // equation 8-412.
             if idx <= 2 {
                 idx = if idx == 2 { 0 } else { idx + 1 };
             }
             // equation 8-413.
-            dst[i] = (c + off[idx as usize]).clamp(0, max);
+            dst[i] = (c + off[idx as usize]).clamp(0, max) as u16;
         }
     }
 
@@ -2262,10 +2442,10 @@ pub(crate) mod in_loop {
     /// The caller must have verified `V`'s CPU feature.
     #[inline(always)]
     unsafe fn sao_edge_row_simd<V: Ops>(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
@@ -2290,9 +2470,9 @@ pub(crate) mod in_loop {
             ];
             let mut i = 0usize;
             while i + V::LANES <= n {
-                let c = V::load(cur.as_ptr().add(i));
-                let a = V::load(n0.as_ptr().add(i));
-                let b = V::load(n1.as_ptr().add(i));
+                let c = V::load_u16(cur.as_ptr().add(i));
+                let a = V::load_u16(n0.as_ptr().add(i));
+                let b = V::load_u16(n1.as_ptr().add(i));
                 // Sign( x ) as `(x < 0) - (x > 0)` over all-ones masks.
                 let d0 = c.sub(a);
                 let d1 = c.sub(b);
@@ -2312,7 +2492,10 @@ pub(crate) mod in_loop {
                 o = blend(idx.cmpeq(idxs[2]), os[1], o);
                 o = blend(idx.cmpeq(idxs[3]), os[2], o);
                 o = blend(idx.cmpeq(idxs[4]), os[3], o);
-                c.add(o).max(zero).min(vmax).store(dst.as_mut_ptr().add(i));
+                c.add(o)
+                    .max(zero)
+                    .min(vmax)
+                    .store_u16(dst.as_mut_ptr().add(i));
                 i += V::LANES;
             }
             sao_edge_row_scalar(&cur[i..n], &n0[i..n], &n1[i..n], &mut dst[i..n], off, max);
@@ -2322,10 +2505,10 @@ pub(crate) mod in_loop {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
     unsafe fn sao_edge_row_sse41(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
@@ -2335,10 +2518,10 @@ pub(crate) mod in_loop {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn sao_edge_row_avx2(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
@@ -2347,10 +2530,10 @@ pub(crate) mod in_loop {
 
     #[cfg(target_arch = "aarch64")]
     unsafe fn sao_edge_row_neon(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
@@ -2361,10 +2544,10 @@ pub(crate) mod in_loop {
     /// Table 8-13 neighbor runs (`n0` / `n1`) are entirely inside the
     /// picture and unmasked by slice / tile / PCM guards.
     pub(crate) fn sao_edge_row(
-        cur: &[i32],
-        n0: &[i32],
-        n1: &[i32],
-        dst: &mut [i32],
+        cur: &[u16],
+        n0: &[u16],
+        n1: &[u16],
+        dst: &mut [u16],
         off: &[i32; 5],
         max: i32,
     ) {
@@ -2764,7 +2947,7 @@ pub(crate) mod in_loop {
             // scalar path underneath us; this must exercise the vector one.
             let _pin = crate::simd::test_lock();
             let mut rng = Rng::new(0x5A0B);
-            for &bit_depth in &[8u8, 10, 12] {
+            for &bit_depth in &[8u8, 10, 12, 16] {
                 let max = (1i32 << bit_depth) - 1;
                 let band_shift = i32::from(bit_depth) - 5;
                 for band_position in 0..32i32 {
@@ -2772,9 +2955,10 @@ pub(crate) mod in_loop {
                     // Lengths straddle every vector width so the scalar tail
                     // of each kernel is exercised too.
                     for len in 0..40usize {
-                        let src: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                        let mut want = vec![0i32; len];
-                        let mut got = vec![0i32; len];
+                        let src: Vec<u16> =
+                            (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                        let mut want = vec![0u16; len];
+                        let mut got = vec![0u16; len];
                         sao_band_row_scalar(&src, &mut want, &off, band_position, band_shift, max);
                         sao_band_row(&src, &mut got, &off, band_position, band_shift, max);
                         assert_eq!(got, want, "bd={bit_depth} band={band_position} len={len}");
@@ -2789,27 +2973,27 @@ pub(crate) mod in_loop {
             // scalar path underneath us; this must exercise the vector one.
             let _pin = crate::simd::test_lock();
             let mut rng = Rng::new(0xED9E);
-            for &bit_depth in &[8u8, 10, 12] {
+            for &bit_depth in &[8u8, 10, 12, 16] {
                 let max = (1i32 << bit_depth) - 1;
                 let off = offsets(&mut rng, 7 << (bit_depth - 8));
                 for len in 0..40usize {
                     // Neighbors drawn from a tiny alphabet so all nine
                     // (sign, sign) combinations of equation 8-411 appear.
-                    let src: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let n0: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let n1: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let mut want = vec![0i32; len];
-                    let mut got = vec![0i32; len];
+                    let src: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let n0: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let n1: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let mut want = vec![0u16; len];
+                    let mut got = vec![0u16; len];
                     sao_edge_row_scalar(&src, &n0, &n1, &mut want, &off, max);
                     sao_edge_row(&src, &n0, &n1, &mut got, &off, max);
                     assert_eq!(got, want, "sign sweep bd={bit_depth} len={len}");
                     // ... and again over the full sample range, which also
                     // exercises the equation 8-413 clip at both ends.
-                    let src: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let n0: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let n1: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let mut want = vec![0i32; len];
-                    let mut got = vec![0i32; len];
+                    let src: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let n0: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let n1: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let mut want = vec![0u16; len];
+                    let mut got = vec![0u16; len];
                     sao_edge_row_scalar(&src, &n0, &n1, &mut want, &off, max);
                     sao_edge_row(&src, &n0, &n1, &mut got, &off, max);
                     assert_eq!(got, want, "range sweep bd={bit_depth} len={len}");

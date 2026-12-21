@@ -97,9 +97,9 @@ const SQUARE: [(i32, i32); 8] = [
 pub(crate) struct InterReference<S = u8> {
     width: usize,
     height: usize,
-    luma: Vec<i32>,
-    cb: Vec<i32>,
-    cr: Vec<i32>,
+    luma: Vec<u16>,
+    cb: Vec<u16>,
+    cr: Vec<u16>,
     /// Luma with `PAD` replicated samples on every side.
     padded: Vec<S>,
     stride: usize,
@@ -112,7 +112,12 @@ impl<S: Sample> InterReference<S> {
     /// `PicOrderCntVal` is `poc`.
     pub(crate) fn new(reference: &ReconstructedPicture<S>, poc: i32) -> Self {
         let (width, height) = (reference.width, reference.height);
-        let widen = |plane: &[S]| plane.iter().map(|&v| v.to_i32()).collect::<Vec<i32>>();
+        let widen = |plane: &[S]| {
+            plane
+                .iter()
+                .map(|&v| v.to_i32() as u16)
+                .collect::<Vec<u16>>()
+        };
         let stride = width + 2 * PAD;
         let mut padded = vec![S::default(); stride * (height + 2 * PAD)];
         for (row, line) in padded.chunks_exact_mut(stride).enumerate() {

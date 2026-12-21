@@ -57,7 +57,7 @@ use crate::engine::simd::{self, Isa};
 pub struct RefPlane<'a> {
     /// Row-major samples, `width * height` of them. `sample[ y * width + x ]`
     /// is the plane sample at full-sample location `( x, y )`.
-    samples: &'a [i32],
+    samples: &'a [u16],
     /// The same samples again as `i16`, when the picture carries the
     /// eight-bit mirror of this plane
     /// ([`crate::engine::picture::Picture::narrow_plane`]).
@@ -87,7 +87,7 @@ impl<'a> RefPlane<'a> {
     /// [`InterPredError::PlaneLengthMismatch`] if `samples.len()` is not
     /// exactly `width * height`, or [`InterPredError::EmptyPlane`] if
     /// either dimension is zero.
-    pub fn new(samples: &'a [i32], width: usize, height: usize) -> Result<Self, InterPredError> {
+    pub fn new(samples: &'a [u16], width: usize, height: usize) -> Result<Self, InterPredError> {
         if width == 0 || height == 0 {
             return Err(InterPredError::EmptyPlane);
         }
@@ -126,8 +126,10 @@ impl<'a> RefPlane<'a> {
     /// dearer: paired within rounds against a null control, a picture
     /// that writes one reads **0.91x to 0.95x** where the control reads
     /// 1.0000x to 1.0599x, and even a mirror charged to nobody is worth
-    /// only 1.04x to 1.11x. So the decoder keeps the `i32` planes and
+    /// only 1.04x to 1.11x. So the decoder writes no mirror and
     /// [`narrows`] keeps issue #404's routing. See `benches/README.md`.
+    /// (That measurement priced the mirror against `i32` planes; the
+    /// planes have been `u16` since #942.)
     ///
     /// `narrow[ i ]` must equal `samples[ i ]` for every `i`, and every
     /// sample must lie in `0..=`[`NARROW_MAX_SAMPLE`]; only the lengths
@@ -141,7 +143,7 @@ impl<'a> RefPlane<'a> {
     /// does not match the plane's.
     #[cfg(test)]
     pub fn with_narrow(
-        samples: &'a [i32],
+        samples: &'a [u16],
         narrow: &'a [i16],
         width: usize,
         height: usize,
@@ -190,7 +192,7 @@ impl<'a> RefPlane<'a> {
     pub fn at(&self, x: i32, y: i32) -> i32 {
         let xc = x.clamp(0, self.width as i32 - 1) as usize;
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
-        self.samples[yc * self.width + xc]
+        i32::from(self.samples[yc * self.width + xc])
     }
 
     /// Copies `dst.len()` samples of row `y` starting at full-sample
@@ -201,18 +203,21 @@ impl<'a> RefPlane<'a> {
     /// The wholly-inside case is a straight row copy; only a window that
     /// actually crosses an edge pays for the per-sample clamp.
     #[inline]
-    fn copy_row(&self, x_start: i32, y: i32, dst: &mut [i32]) {
+    fn copy_row<T: From<u16>>(&self, x_start: i32, y: i32, dst: &mut [T]) {
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
         let base = yc * self.width;
         if x_start >= 0 && (x_start as usize).saturating_add(dst.len()) <= self.width {
             let start = base + x_start as usize;
-            dst.copy_from_slice(&self.samples[start..start + dst.len()]);
+            let src = &self.samples[start..start + dst.len()];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = T::from(s);
+            }
             return;
         }
         let row = &self.samples[base..base + self.width];
         let last = self.width as i32 - 1;
         for (i, d) in dst.iter_mut().enumerate() {
-            *d = row[x_start.saturating_add(i as i32).clamp(0, last) as usize];
+            *d = T::from(row[x_start.saturating_add(i as i32).clamp(0, last) as usize]);
         }
     }
 
@@ -229,8 +234,8 @@ impl<'a> RefPlane<'a> {
         x_start: i32,
         len: usize,
         y: i32,
-        scratch: &'s mut [i32],
-    ) -> &'s [i32] {
+        scratch: &'s mut [u16],
+    ) -> &'s [u16] {
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
         let base = yc * self.width;
         if x_start >= 0 && (x_start as usize).saturating_add(len) <= self.width {
@@ -274,7 +279,7 @@ impl<'a> RefPlane<'a> {
         for (i, d) in dst.iter_mut().enumerate() {
             let s = row[x_start.saturating_add(i as i32).clamp(0, last) as usize];
             debug_assert!(
-                (0..=i32::from(NARROW_MAX_SAMPLE)).contains(&s),
+                s <= u16::from(NARROW_MAX_SAMPLE),
                 "sample {s} is outside the eight-bit range the narrow interpolation path requires"
             );
             *d = s as i16;
@@ -327,8 +332,8 @@ impl<'a> RefPlane<'a> {
 
     /// Gathers the edge-extended `w` x `h` region whose top-left
     /// full-sample location is `( x0, y0 )`, row-major.
-    fn gather(&self, x0: i32, y0: i32, w: usize, h: usize) -> Vec<i32> {
-        let mut buf = vec![0i32; w * h];
+    fn gather(&self, x0: i32, y0: i32, w: usize, h: usize) -> Vec<u16> {
+        let mut buf = vec![0u16; w * h];
         for (r, row) in buf.chunks_exact_mut(w).enumerate() {
             self.copy_row(x0, y0 + r as i32, row);
         }
@@ -378,10 +383,10 @@ const NARROW_MIN_WIDTH_MIRRORED: usize = 32;
 /// [`interp_block`] takes the narrow path only at `bit_depth == 8`; the
 /// `debug_assert` is what holds a caller to that.
 #[inline]
-fn narrow_samples(src: &[i32], dst: &mut [i16]) {
+fn narrow_samples(src: &[u16], dst: &mut [i16]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         debug_assert!(
-            (0..=i32::from(NARROW_MAX_SAMPLE)).contains(&s),
+            s <= u16::from(NARROW_MAX_SAMPLE),
             "sample {s} is outside the eight-bit range the narrow interpolation path requires"
         );
         *d = s as i16;
@@ -979,10 +984,10 @@ fn interp_block_with_width<const N: usize>(
                 }
                 return out;
             }
-            let mut scratch = vec![0i32; span];
+            let mut scratch = vec![0u16; span];
             for y in 0..h {
                 let src = plane.row_window(x_int - halo, span, y_int + y as i32, &mut scratch);
-                let taps: [&[i32]; N] = std::array::from_fn(|t| &src[t..t + w]);
+                let taps: [&[u16]; N] = std::array::from_fn(|t| &src[t..t + w]);
                 simd::filter_taps(isa, &taps, hk, shift1, &mut out[y * w..(y + 1) * w]);
             }
         }
@@ -1008,7 +1013,7 @@ fn interp_block_with_width<const N: usize>(
             }
             let src = plane.gather(x_int, y_int - halo, w, h + N - 1);
             for y in 0..h {
-                let taps: [&[i32]; N] = std::array::from_fn(|t| &src[(y + t) * w..(y + t + 1) * w]);
+                let taps: [&[u16]; N] = std::array::from_fn(|t| &src[(y + t) * w..(y + t + 1) * w]);
                 simd::filter_taps(isa, &taps, vk, shift1, &mut out[y * w..(y + 1) * w]);
             }
         }
@@ -1056,7 +1061,7 @@ fn interp_block_with_width<const N: usize>(
                     );
                 }
             } else {
-                let mut scratch = vec![0i32; span];
+                let mut scratch = vec![0u16; span];
                 for row in 0..rows {
                     let src = plane.row_window(
                         x_int - halo,
@@ -1064,7 +1069,7 @@ fn interp_block_with_width<const N: usize>(
                         y_int - halo + row as i32,
                         &mut scratch,
                     );
-                    let taps: [&[i32]; N] = std::array::from_fn(|t| &src[t..t + w]);
+                    let taps: [&[u16]; N] = std::array::from_fn(|t| &src[t..t + w]);
                     simd::filter_taps(
                         isa,
                         &taps,
@@ -1839,7 +1844,7 @@ mod tests {
     /// the `v << shift3` (`shift3 == 6`) full-pel value.
     #[test]
     fn luma_flat_plane_constant() {
-        let plane_samples = vec![100i32; 16 * 16];
+        let plane_samples = vec![100u16; 16 * 16];
         let plane = RefPlane::new(&plane_samples, 16, 16).unwrap();
         for xf in 0..=3 {
             for yf in 0..=3 {
@@ -1896,9 +1901,9 @@ mod tests {
     /// Full-pel luma is `A << shift3`; at 8-bit `shift3 == 6`.
     #[test]
     fn luma_full_pel_shift3() {
-        let mut s = vec![0i32; 8 * 8];
+        let mut s = vec![0u16; 8 * 8];
         for (i, v) in s.iter_mut().enumerate() {
-            *v = i as i32;
+            *v = i as u16;
         }
         let plane = RefPlane::new(&s, 8, 8).unwrap();
         let blk = interp_luma_block(&plane, 2, 3, 0, 0, 2, 2, 8).unwrap();
@@ -1914,7 +1919,7 @@ mod tests {
     fn luma_a_kernel_hand_value() {
         // A row of samples; pick a center so the 8 taps land inside.
         // Coords x = −3..4 around x_int = 5 -> indices 2..9.
-        let mut s = vec![0i32; 16];
+        let mut s = vec![0u16; 16];
         let vals = [
             10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
         ];
@@ -1931,7 +1936,7 @@ mod tests {
     /// kernel sums to 64) for all 8x8 eighth-pel phases.
     #[test]
     fn chroma_flat_plane_constant() {
-        let plane_samples = vec![77i32; 12 * 12];
+        let plane_samples = vec![77u16; 12 * 12];
         let plane = RefPlane::new(&plane_samples, 12, 12).unwrap();
         for xf in 0..=7 {
             for yf in 0..=7 {
@@ -2084,7 +2089,7 @@ mod tests {
     /// 10-bit full-pel luma uses shift3 = Max(2, 4) = 4.
     #[test]
     fn luma_full_pel_10bit() {
-        let s = vec![500i32; 8 * 8];
+        let s = vec![500u16; 8 * 8];
         let plane = RefPlane::new(&s, 8, 8).unwrap();
         let blk = interp_luma_block(&plane, 2, 2, 0, 0, 1, 1, 10).unwrap();
         assert_eq!(blk[0], 500 << 4);
@@ -2093,7 +2098,7 @@ mod tests {
     /// Error surface: zero block, bad fraction, bad bit depth, bad plane.
     #[test]
     fn errors() {
-        let s = vec![0i32; 4];
+        let s = vec![0u16; 4];
         let plane = RefPlane::new(&s, 2, 2).unwrap();
         assert_eq!(
             interp_luma_block(&plane, 0, 0, 0, 0, 0, 1, 8),
@@ -2129,8 +2134,8 @@ mod tests {
     /// End-to-end: interpolate two reference blocks and bi-combine.
     #[test]
     fn pipeline_luma_bi() {
-        let a = vec![80i32; 16 * 16];
-        let b = vec![120i32; 16 * 16];
+        let a = vec![80u16; 16 * 16];
+        let b = vec![120u16; 16 * 16];
         let pa = RefPlane::new(&a, 16, 16).unwrap();
         let pb = RefPlane::new(&b, 16, 16).unwrap();
         let l0 = interp_luma_block(&pa, 4, 4, 2, 2, 4, 4, 8).unwrap();
@@ -2150,9 +2155,9 @@ mod tests {
     /// `(p + offset1) >> shift1` recovers `A`).
     #[test]
     fn driver_uni_l0_full_pel_flat() {
-        let luma = vec![130i32; 32 * 32];
-        let cb = vec![70i32; 16 * 16];
-        let cr = vec![200i32; 16 * 16];
+        let luma = vec![130u16; 32 * 32];
+        let cb = vec![70u16; 16 * 16];
+        let cr = vec![200u16; 16 * 16];
         let lp = RefPlane::new(&luma, 32, 32).unwrap();
         let cbp = RefPlane::new(&cb, 16, 16).unwrap();
         let crp = RefPlane::new(&cr, 16, 16).unwrap();
@@ -2165,7 +2170,7 @@ mod tests {
             mv_c: [0, 0],
         };
         // Unused L1: a dummy (1x1) plane that is never read.
-        let dummy = vec![0i32; 1];
+        let dummy = vec![0u16; 1];
         let dp = RefPlane::new(&dummy, 1, 1).unwrap();
         let l1 = ListPrediction {
             pred_flag: false,
@@ -2199,14 +2204,14 @@ mod tests {
     #[test]
     fn driver_full_pel_mv_shifts_window() {
         // 16-wide luma ramp where sample(x,y) == x.
-        let mut luma = vec![0i32; 16 * 16];
+        let mut luma = vec![0u16; 16 * 16];
         for y in 0..16 {
             for x in 0..16 {
-                luma[y * 16 + x] = x as i32;
+                luma[y * 16 + x] = x as u16;
             }
         }
         let lp = RefPlane::new(&luma, 16, 16).unwrap();
-        let dummy = vec![0i32; 1];
+        let dummy = vec![0u16; 1];
         let dp = RefPlane::new(&dummy, 1, 1).unwrap();
         let l0 = ListPrediction {
             pred_flag: true,
@@ -2246,8 +2251,8 @@ mod tests {
     /// Bi-prediction on two flat planes averages the two reference values.
     #[test]
     fn driver_bi_averages() {
-        let a = vec![60i32; 16 * 16];
-        let b = vec![100i32; 16 * 16];
+        let a = vec![60u16; 16 * 16];
+        let b = vec![100u16; 16 * 16];
         let pa = RefPlane::new(&a, 16, 16).unwrap();
         let pb = RefPlane::new(&b, 16, 16).unwrap();
         let l0 = ListPrediction {
@@ -2283,7 +2288,7 @@ mod tests {
     /// The driver rejects a PU with no list selected and a zero block.
     #[test]
     fn driver_errors() {
-        let dummy = vec![0i32; 1];
+        let dummy = vec![0u16; 1];
         let dp = RefPlane::new(&dummy, 1, 1).unwrap();
         let none = ListPrediction {
             pred_flag: false,
@@ -2324,6 +2329,14 @@ mod tests {
     /// Deterministic pseudo-random samples in `[0, max]`, so the
     /// cross-backend comparisons run on realistic data rather than on a
     /// constant plane whose filter output is degenerate.
+    fn pseudo_random_u16(seed: u64, len: usize, max: i32) -> Vec<u16> {
+        pseudo_random(seed, len, max)
+            .into_iter()
+            .map(|v| v as u16)
+            .collect()
+    }
+
+    /// Deterministic pseudo-random values in `[0, max]`.
     fn pseudo_random(seed: u64, len: usize, max: i32) -> Vec<i32> {
         let mut state = seed | 1;
         (0..len)
@@ -2393,7 +2406,7 @@ mod tests {
     #[test]
     fn the_width_threshold_is_one_number_per_phase_on_every_backend() {
         let (pw, ph) = (96usize, 72usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         let wide = RefPlane::new(&plane_samples, pw, ph).unwrap();
         // Both plane representations, because they admit different
@@ -2497,7 +2510,7 @@ mod tests {
     #[test]
     fn the_eight_bit_block_path_matches_the_per_sample_equations() {
         let (pw, ph) = (96usize, 72usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         let wide = RefPlane::new(&plane_samples, pw, ph).unwrap();
         let mirrored = RefPlane::with_narrow(&plane_samples, &mirror, pw, ph).unwrap();
@@ -2573,7 +2586,7 @@ mod tests {
     #[test]
     fn a_mirrored_reference_plane_decodes_the_same_samples() {
         let (pw, ph) = (96usize, 72usize);
-        let plane_samples = pseudo_random(11, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(11, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         let wide = RefPlane::new(&plane_samples, pw, ph).unwrap();
         let mirrored = RefPlane::with_narrow(&plane_samples, &mirror, pw, ph).unwrap();
@@ -2636,7 +2649,7 @@ mod tests {
             None,
             "the narrow-path override is in force; this test asserts the shipped decision"
         );
-        let samples = pseudo_random(3, 32 * 32, 255);
+        let samples = pseudo_random_u16(3, 32 * 32, 255);
         let mirror: Vec<i16> = samples.iter().map(|&s| s as i16).collect();
         let wide = RefPlane::new(&samples, 32, 32).unwrap();
         let mirrored = RefPlane::with_narrow(&samples, &mirror, 32, 32).unwrap();
@@ -2687,7 +2700,7 @@ mod tests {
     /// rejected rather than silently interpolated from.
     #[test]
     fn a_mirror_of_the_wrong_length_is_rejected() {
-        let samples = vec![0i32; 16];
+        let samples = vec![0u16; 16];
         let short = vec![0i16; 15];
         assert_eq!(
             RefPlane::with_narrow(&samples, &short, 4, 4),
@@ -2702,7 +2715,7 @@ mod tests {
     fn every_backend_matches_scalar_luma_block() {
         let (pw, ph) = (96usize, 72usize);
         for bit_depth in [8u8, 10, 16] {
-            let plane_samples = pseudo_random(bit_depth as u64, pw * ph, (1 << bit_depth) - 1);
+            let plane_samples = pseudo_random_u16(bit_depth as u64, pw * ph, (1 << bit_depth) - 1);
             let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
             for &(w, h) in &BLOCK_SHAPES {
                 for &(x_int, y_int) in &ORIGINS {
@@ -2742,7 +2755,8 @@ mod tests {
     fn every_backend_matches_scalar_chroma_block() {
         let (pw, ph) = (64usize, 48usize);
         for bit_depth in [8u8, 10, 16] {
-            let plane_samples = pseudo_random(bit_depth as u64 + 99, pw * ph, (1 << bit_depth) - 1);
+            let plane_samples =
+                pseudo_random_u16(bit_depth as u64 + 99, pw * ph, (1 << bit_depth) - 1);
             let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
             for &(w, h) in &BLOCK_SHAPES[..9] {
                 for &(x_int, y_int) in &ORIGINS {
@@ -2907,7 +2921,7 @@ mod tests {
         use std::time::Instant;
 
         let (pw, ph) = (256usize, 256usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         // The two plane representations the phases are decided by: one
         // carrying the `i16` mirror hands the narrow path borrowed
@@ -3039,7 +3053,7 @@ mod tests {
         use std::time::Instant;
 
         let (pw, ph) = (256usize, 256usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         let mirrored = RefPlane::with_narrow(&plane_samples, &mirror, pw, ph).unwrap();
         let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
@@ -3071,7 +3085,9 @@ mod tests {
             let sc = plane.gather_narrow(x_int, y_int - halo, w, rows);
             assert_eq!(sm, sc, "gather arms disagree at {w}x{h}");
             assert!(
-                sw.iter().zip(sm.iter()).all(|(&a, &b)| a == i32::from(b)),
+                sw.iter()
+                    .zip(sm.iter())
+                    .all(|(&a, &b)| i32::from(a) == i32::from(b)),
                 "narrow gather disagrees with the wide one at {w}x{h}"
             );
 
@@ -3102,7 +3118,7 @@ mod tests {
                     for _ in 0..calls {
                         let mut out = vec![0i32; w * h];
                         for y in 0..h {
-                            let taps: [&[i32]; 8] =
+                            let taps: [&[u16]; 8] =
                                 std::array::from_fn(|t| &sw[(y + t) * w..(y + t + 1) * w]);
                             simd::filter_taps(isa, &taps, vk, shift1, &mut out[y * w..(y + 1) * w]);
                         }
@@ -3177,7 +3193,7 @@ mod tests {
         use std::time::Instant;
 
         let (pw, ph) = (256usize, 256usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let mirror: Vec<i16> = plane_samples.iter().map(|&s| s as i16).collect();
         let mirrored = RefPlane::with_narrow(&plane_samples, &mirror, pw, ph).unwrap();
         let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
@@ -3270,7 +3286,7 @@ mod tests {
         use std::time::Instant;
 
         let (pw, ph) = (1920usize, 1080usize);
-        let plane_samples = pseudo_random(8, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(8, pw * ph, 255);
         let isa = simd::detected_isa();
         let rounds = 15;
 
@@ -3471,11 +3487,11 @@ mod tests {
             let (halo, span, rows) = (3i32, w + 7, h + 7);
             let mut out = vec![0i32; w * h];
             let mut horizontal = vec![0i32; w * rows];
-            let mut scratch = vec![0i32; span];
+            let mut scratch = vec![0u16; span];
             for row in 0..rows {
                 let src =
                     plane.row_window(x_int - halo, span, y_int - halo + row as i32, &mut scratch);
-                let taps: [&[i32]; 8] = std::array::from_fn(|t| &src[t..t + w]);
+                let taps: [&[u16]; 8] = std::array::from_fn(|t| &src[t..t + w]);
                 simd::filter_taps(
                     isa,
                     &taps,
@@ -3511,10 +3527,10 @@ mod tests {
             let (halo, span) = (3i32, w + 7);
             let mut out = vec![0i32; w * h];
             let mut ring = vec![0i32; w * 8];
-            let mut scratch = vec![0i32; span];
-            let horizontal_row = |ring: &mut [i32], scratch: &mut [i32], row: usize| {
+            let mut scratch = vec![0u16; span];
+            let horizontal_row = |ring: &mut [i32], scratch: &mut [u16], row: usize| {
                 let src = plane.row_window(x_int - halo, span, y_int - halo + row as i32, scratch);
-                let taps: [&[i32]; 8] = std::array::from_fn(|t| &src[t..t + w]);
+                let taps: [&[u16]; 8] = std::array::from_fn(|t| &src[t..t + w]);
                 let slot = row % 8;
                 simd::filter_taps(isa, &taps, hk, shift1, &mut ring[slot * w..(slot + 1) * w]);
             };
@@ -3538,7 +3554,7 @@ mod tests {
         }
 
         let (pw, ph) = (1920usize, 1088usize);
-        let plane_samples = pseudo_random(7, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(7, pw * ph, 255);
         let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
         let isas = simd::available_isas();
         let rounds = 15;
@@ -3625,7 +3641,7 @@ mod tests {
 
         const N: usize = 8;
         let (pw, ph) = (1920usize, 1088usize);
-        let plane_samples = pseudo_random(7, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(7, pw * ph, 255);
         let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
         let isas = simd::available_isas();
         let rounds = 5;
@@ -3656,7 +3672,7 @@ mod tests {
                     // Horizontal pass alone: the `h + 7` filtered rows the
                     // vertical pass consumes, written to a fresh buffer.
                     let mut horizontal = vec![0i32; w * src_rows];
-                    let mut scratch = vec![0i32; span];
+                    let mut scratch = vec![0u16; span];
                     let start = Instant::now();
                     for &(x, y) in &blocks {
                         for row in 0..src_rows {
@@ -3666,7 +3682,7 @@ mod tests {
                                 y - halo + row as i32,
                                 &mut scratch,
                             );
-                            let taps: [&[i32]; N] = std::array::from_fn(|t| &src[t..t + w]);
+                            let taps: [&[u16]; N] = std::array::from_fn(|t| &src[t..t + w]);
                             simd::filter_taps(
                                 isa,
                                 &taps,
@@ -3756,7 +3772,7 @@ mod tests {
         use std::time::Instant;
 
         let (pw, ph) = (1920usize, 1088usize);
-        let plane_samples = pseudo_random(7, pw * ph, 255);
+        let plane_samples = pseudo_random_u16(7, pw * ph, 255);
         let plane = RefPlane::new(&plane_samples, pw, ph).unwrap();
         // One 1080p frame's worth of 16x16 luma / 8x8 chroma blocks.
         let blocks: Vec<(i32, i32)> = (0..68)
