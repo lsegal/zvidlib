@@ -1254,14 +1254,12 @@ pub fn decode_inter_picture(
     Ok(output)
 }
 
-#[cfg(any())]
-pub(super) mod tests {
+/// Test fixtures shared by this file's test modules and by other engine
+/// tests: a Main-profile 4:2:0 8-bit P slice with 16×16 inter CUs.
+#[cfg(test)]
+pub(in crate::engine) mod test_support {
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
-    use crate::engine::dpb::{Marking, RefPicLists};
-    use crate::engine::motion::MotionField;
-    use crate::engine::picture::{Picture, Plane};
-    use crate::engine::pu_mv::PuMvContext;
     use crate::engine::residual::ResidualBlock;
     use crate::engine::slice_data::{CodingUnit, PredictionUnit};
     use crate::engine::transform_tree::TransformTree;
@@ -1292,35 +1290,8 @@ pub(super) mod tests {
         }
     }
 
-    /// A 32×32 reference picture with a flat luma + chroma value.
-    fn flat_ref(luma: i32, chroma: i32) -> Picture {
-        let mut p = Picture::new(32, 32, 1, 8, 8);
-        for y in 0..32 {
-            for x in 0..32 {
-                p.set_sample(Plane::Luma, x, y, luma);
-            }
-        }
-        for y in 0..16 {
-            for x in 0..16 {
-                p.set_sample(Plane::Cb, x, y, chroma);
-                p.set_sample(Plane::Cr, x, y, chroma);
-            }
-        }
-        p
-    }
-
-    fn dpb_entry(poc: i32, pic: Picture) -> DpbEntry {
-        DpbEntry {
-            poc,
-            layer_id: 0,
-            marking: Marking::ShortTerm,
-            picture: pic,
-            motion: MotionField::new(32, 32),
-        }
-    }
-
     /// A merge-mode P prediction unit selecting merge candidate `idx`.
-    pub(super) fn merge_pu(idx: u8) -> PredictionUnit {
+    pub(in crate::engine) fn merge_pu(idx: u8) -> PredictionUnit {
         PredictionUnit {
             merge_flag: true,
             merge_idx: Some(idx),
@@ -1336,7 +1307,7 @@ pub(super) mod tests {
 
     /// A 16×16 inter CU at (0,0), PART_2Nx2N, with one prediction unit and
     /// an optional flat luma DC residual.
-    pub(super) fn inter_cu_16(pu: PredictionUnit, luma_dc: Option<i32>) -> CodingUnit {
+    pub(in crate::engine) fn inter_cu_16(pu: PredictionUnit, luma_dc: Option<i32>) -> CodingUnit {
         let tree = luma_dc.map(|dc| {
             let mut levels = vec![0i32; 16 * 16];
             levels[0] = dc;
@@ -1371,6 +1342,88 @@ pub(super) mod tests {
             intra_chroma_pred_mode: vec![],
             rqt_root_cbf: luma_dc.is_some(),
             transform_tree: tree,
+        }
+    }
+
+    pub(in crate::engine) fn p_slice_ctx() -> InterSliceContext {
+        InterSliceContext {
+            log2_min_cu_qp_delta_size: 4,
+            wpp_qp_row_reset: false,
+            filter_across_slices: true,
+            filter_across_tiles: true,
+            curr_poc: 4,
+            constrained_intra_pred: false,
+            slice_is_b: false,
+            ctb_log2_size_y: 5,
+            pic_width_luma: 32,
+            pic_height_luma: 32,
+            max_num_merge_cand: 5,
+            num_ref_idx_l0_active: 1,
+            num_ref_idx_l1_active: 0,
+            log2_par_mrg_level: 2,
+            temporal_mvp_enabled: false,
+            collocated_from_l0_flag: true,
+            col_poc: 0,
+            no_backward_pred: true,
+            min_tb_log2_size_y: 2,
+            deblock_enabled: false,
+            beta_offset_div2: 0,
+            tc_offset_div2: 0,
+            slice_qp_y: 25,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            slice_sao_luma_flag: false,
+            slice_sao_chroma_flag: false,
+            log2_sao_offset_scale_luma: 0,
+            log2_sao_offset_scale_chroma: 0,
+            wp: None,
+            pcm_loop_filter_disabled: false,
+            use_integer_mv: false,
+            two_versions_curr_pic: false,
+            pps_cb_qp_offset: 0,
+            pps_cr_qp_offset: 0,
+        }
+    }
+}
+
+#[cfg(any())]
+pub(super) mod tests {
+    use super::test_support::{inter_cu_16, merge_pu, p_params, p_slice_ctx};
+    use super::*;
+    use crate::engine::binarization::{CuPredMode, PartMode};
+    use crate::engine::dpb::{Marking, RefPicLists};
+    use crate::engine::motion::MotionField;
+    use crate::engine::picture::{Picture, Plane};
+    use crate::engine::pu_mv::PuMvContext;
+    use crate::engine::residual::ResidualBlock;
+    use crate::engine::slice_data::{CodingUnit, PredictionUnit};
+    use crate::engine::transform_tree::TransformTree;
+    use crate::engine::transform_unit::TransformUnit;
+
+    /// A 32×32 reference picture with a flat luma + chroma value.
+    fn flat_ref(luma: i32, chroma: i32) -> Picture {
+        let mut p = Picture::new(32, 32, 1, 8, 8);
+        for y in 0..32 {
+            for x in 0..32 {
+                p.set_sample(Plane::Luma, x, y, luma);
+            }
+        }
+        for y in 0..16 {
+            for x in 0..16 {
+                p.set_sample(Plane::Cb, x, y, chroma);
+                p.set_sample(Plane::Cr, x, y, chroma);
+            }
+        }
+        p
+    }
+
+    fn dpb_entry(poc: i32, pic: Picture) -> DpbEntry {
+        DpbEntry {
+            poc,
+            layer_id: 0,
+            marking: Marking::ShortTerm,
+            picture: pic,
+            motion: MotionField::new(32, 32),
         }
     }
 
@@ -1602,46 +1655,6 @@ pub(super) mod tests {
             for x in 0..16 {
                 assert_eq!(pic.sample(Plane::Luma, x, y), v, "uniform at ({x},{y})");
             }
-        }
-    }
-
-    pub(super) fn p_slice_ctx() -> InterSliceContext {
-        InterSliceContext {
-            log2_min_cu_qp_delta_size: 4,
-            wpp_qp_row_reset: false,
-            filter_across_slices: true,
-            filter_across_tiles: true,
-            curr_poc: 4,
-            constrained_intra_pred: false,
-            slice_is_b: false,
-            ctb_log2_size_y: 5,
-            pic_width_luma: 32,
-            pic_height_luma: 32,
-            max_num_merge_cand: 5,
-            num_ref_idx_l0_active: 1,
-            num_ref_idx_l1_active: 0,
-            log2_par_mrg_level: 2,
-            temporal_mvp_enabled: false,
-            collocated_from_l0_flag: true,
-            col_poc: 0,
-            no_backward_pred: true,
-            min_tb_log2_size_y: 2,
-            deblock_enabled: false,
-            beta_offset_div2: 0,
-            tc_offset_div2: 0,
-            slice_qp_y: 25,
-            cb_qp_offset: 0,
-            cr_qp_offset: 0,
-            slice_sao_luma_flag: false,
-            slice_sao_chroma_flag: false,
-            log2_sao_offset_scale_luma: 0,
-            log2_sao_offset_scale_chroma: 0,
-            wp: None,
-            pcm_loop_filter_disabled: false,
-            use_integer_mv: false,
-            two_versions_curr_pic: false,
-            pps_cb_qp_offset: 0,
-            pps_cr_qp_offset: 0,
         }
     }
 
@@ -2070,7 +2083,7 @@ pub(super) mod tests {
 /// own coding units.
 #[cfg(test)]
 mod per_slice_tests {
-    use super::tests::{inter_cu_16, merge_pu, p_params, p_slice_ctx};
+    use super::test_support::{inter_cu_16, merge_pu, p_params, p_slice_ctx};
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
     use crate::engine::dpb::{Marking, RefPicLists};
