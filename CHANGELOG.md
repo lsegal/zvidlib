@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust HEVC decoder decodes pictures whose slices differ in slice type, reference lists, QP or other slice-header settings, such as pictures mixing I, P and B slices: each slice is now reconstructed with its own header instead of the picture's first slice's, which produced corrupted pictures or failed to decode (issue #930).
 
 ## 0.5.1004 - 2026-12-20
 
