@@ -1,141 +1,185 @@
-"""Splice two x265 encodes into a stream whose pictures mix P and I slices.
+"""Splice two x265 encodes into an HEVC stream whose pictures mix P and I slices.
 
-A: P-frame encode, B: all-intra encode of the same source, same SPS/PPS apart
-from the profile. Picture 1 = A's P slice 0 + B's I slice 1; picture 2 = B's I
-slice 0 + A's P slice 1. B's slices get A's NAL type, POC and RPS.
-Assumes the parameter sets x265 writes with the options in the README:
-log2_max_poc_lsb 8, 8 CTBs, no SAO / TMVP / deblocking control / chroma QP
-offsets / weighted prediction, WPP on (entry points), across-slices filter off.
+Usage: splice.py P_FRAME_ENCODE ALL_INTRA_ENCODE OUTPUT
+
+Both encodes code the same four frames with the same SPS and PPS apart from
+the profile (see crates/zvidlib-hevc-decoder/tests/fixtures/README.md). The
+output keeps the P-frame encode's parameter sets and pictures 0 and 3. Its
+picture 1 is that encode's P slice 0 over the all-intra encode's I slice 1,
+and picture 2 is the all-intra encode's I slice 0 over the P slice 1. The
+I slices take the P-frame encode's NAL unit type, POC and reference picture
+set. The slice headers are read and written for those parameter sets only:
+MaxPicOrderCntLsb 256, eight CTBs, entropy coding sync on, no SAO, temporal
+MVP, deblocking control, chroma QP offsets, weighted prediction or list
+modification.
 """
+
+import re
 import sys
 
-def nals(data):
-    i, out = 0, []
-    starts = []
-    while i + 3 <= len(data):
-        if data[i:i+3] == b"\0\0\1":
-            starts.append(i + 3); i += 3
-        else:
-            i += 1
-    for k, s in enumerate(starts):
-        e = starts[k+1] - 3 if k + 1 < len(starts) else len(data)
-        nal = data[s:e]
-        while nal.endswith(b"\0"):
-            nal = nal[:-1]
-        out.append(nal)
-    return out
 
-def unescape(b):
-    out, z = bytearray(), 0
-    for x in b:
-        if z >= 2 and x == 3:
-            z = 0; continue
-        out.append(x); z = z + 1 if x == 0 else 0
-    return bytes(out)
+def nal_units(stream):
+    """The NAL units of an Annex B stream, without start codes."""
+    return [unit.rstrip(b"\0") for unit in re.split(b"\0\0\1", stream)[1:]]
 
-def escape(b):
-    out, z = bytearray(), 0
-    for x in b:
-        if z >= 2 and x <= 3:
-            out.append(3); z = 0
-        out.append(x); z = z + 1 if x == 0 else 0
-    return bytes(out)
 
-class R:
-    def __init__(s, b): s.b, s.p = b, 0
-    def u(s, n):
-        v = 0
-        for _ in range(n):
-            v = (v << 1) | ((s.b[s.p >> 3] >> (7 - (s.p & 7))) & 1); s.p += 1
-        return v
-    def ue(s):
-        z = 0
-        while s.u(1) == 0: z += 1
-        return (1 << z) - 1 + s.u(z)
-    def se(s):
-        k = s.ue(); return (k + 1) // 2 if k & 1 else -(k // 2)
+def to_rbsp(payload):
+    return re.sub(b"\0\0\3", b"\0\0", payload)
 
-class W:
-    def __init__(s): s.bits = []
-    def u(s, v, n): s.bits += [(v >> (n - 1 - i)) & 1 for i in range(n)]
-    def ue(s, v):
-        v += 1; n = v.bit_length(); s.u(0, n - 1); s.u(v, n)
-    def se(s, v): s.ue(2 * v - 1 if v > 0 else -2 * v)
-    def align(s):
-        s.u(1, 1)
-        while len(s.bits) % 8: s.u(0, 1)
-    def bytes(s):
-        return bytes(int("".join(map(str, s.bits[i:i+8])), 2) for i in range(0, len(s.bits), 8))
 
-def parse(nal):
-    t = (nal[0] >> 1) & 63
-    rb = unescape(nal[2:]); r = R(rb); h = {"type": t}
-    h["first"] = r.u(1)
-    if 16 <= t <= 23: r.u(1)
-    r.ue()
+def to_payload(rbsp):
+    return re.sub(b"\0\0(?=[\0-\3])", b"\0\0\3", rbsp)
+
+
+class Reader:
+    def __init__(self, data):
+        self.bits = "".join(f"{byte:08b}" for byte in data)
+        self.pos = 0
+
+    def u(self, n):
+        value = int(self.bits[self.pos : self.pos + n] or "0", 2)
+        self.pos += n
+        return value
+
+    def ue(self):
+        zeros = self.bits.index("1", self.pos) - self.pos
+        self.pos += zeros + 1
+        return (1 << zeros) - 1 + self.u(zeros)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k % 2 else -(k // 2)
+
+
+class Writer:
+    def __init__(self):
+        self.bits = ""
+
+    def u(self, value, n):
+        self.bits += format(value, f"0{n}b") if n else ""
+
+    def ue(self, value):
+        code = format(value + 1, "b")
+        self.bits += "0" * (len(code) - 1) + code
+
+    def se(self, value):
+        self.ue(2 * value - 1 if value > 0 else -2 * value)
+
+    def to_bytes(self):
+        self.bits += "1"
+        self.bits += "0" * (-len(self.bits) % 8)
+        return int(self.bits, 2).to_bytes(len(self.bits) // 8, "big")
+
+
+def nal_type(unit):
+    return (unit[0] >> 1) & 63
+
+
+def is_irap(kind):
+    return 16 <= kind <= 23
+
+
+def is_idr(kind):
+    return kind in (19, 20)
+
+
+def read_rps(r):
+    r.u(1)  # short_term_ref_pic_set_sps_flag (0: num_short_term_ref_pic_sets is 0)
+    negative, positive = r.ue(), r.ue()
+    return negative, positive, [(r.ue(), r.u(1)) for _ in range(negative + positive)]
+
+
+def write_rps(w, rps):
+    negative, positive, deltas = rps
+    w.u(0, 1)
+    w.ue(negative)
+    w.ue(positive)
+    for delta, used in deltas:
+        w.ue(delta)
+        w.u(used, 1)
+
+
+def parse_slice(unit):
+    """The slice segment header fields of `unit`, and its slice data RBSP."""
+    kind = nal_type(unit)
+    rbsp = to_rbsp(unit[2:])
+    r = Reader(rbsp)
+    h = {"type": kind, "first": r.u(1)}
+    r.u(1 if is_irap(kind) else 0)  # no_output_of_prior_pics_flag
+    r.ue()  # slice_pic_parameter_set_id
     h["addr"] = 0 if h["first"] else r.u(3)
     h["slice_type"] = r.ue()
-    if t not in (19, 20):
+    if not is_idr(kind):
         h["poc"] = r.u(8)
-        assert r.u(1) == 0
-        neg, pos = r.ue(), r.ue()
-        h["rps"] = (neg, pos, [(r.ue(), r.u(1)) for _ in range(neg + pos)])
+        h["rps"] = read_rps(r)
     if h["slice_type"] != 2:
-        h["override"] = r.u(1); assert h["override"] == 0
-        if h["slice_type"] == 0: r.u(1)
+        r.u(1)  # num_ref_idx_active_override_flag (0)
+        r.u(1 if h["slice_type"] == 0 else 0)  # mvd_l1_zero_flag
         h["merge"] = r.ue()
     h["qp_delta"] = r.se()
-    n = r.ue(); assert n == 0
-    assert r.u(1) == 1
-    while r.p % 8: assert r.u(1) == 0
-    h["data"] = rb[r.p // 8:]
+    r.ue()  # num_entry_point_offsets (0: one CTB row a slice)
+    r.pos += 8 - r.pos % 8  # byte_alignment( )
+    h["data"] = rbsp[r.pos // 8 :]
     return h
 
-def write(h):
-    w = W(); t = h["type"]
-    w.u(0, 1); w.u(t, 6); w.u(0, 6); w.u(1, 3)
+
+def write_slice(h):
+    """A slice segment NAL unit from `parse_slice`'s fields."""
+    w = Writer()
+    w.u(h["type"] << 9 | 1, 16)  # nal_unit_header( ), TemporalId 0
     w.u(h["first"], 1)
-    if 16 <= t <= 23: w.u(0, 1)
+    w.u(0, 1 if is_irap(h["type"]) else 0)
     w.ue(0)
-    if not h["first"]: w.u(h["addr"], 3)
+    w.u(h["addr"], 0 if h["first"] else 3)
     w.ue(h["slice_type"])
-    if t not in (19, 20):
-        w.u(h["poc"], 8); w.u(0, 1)
-        neg, pos, d = h["rps"]; w.ue(neg); w.ue(pos)
-        for a, b in d: w.ue(a); w.u(b, 1)
+    if not is_idr(h["type"]):
+        w.u(h["poc"], 8)
+        write_rps(w, h["rps"])
     if h["slice_type"] != 2:
-        w.u(0, 1)
-        if h["slice_type"] == 0: w.u(0, 1)
+        w.u(0, 2 if h["slice_type"] == 0 else 1)
         w.ue(h["merge"])
-    w.se(h["qp_delta"]); w.ue(0); w.align()
-    raw = w.bytes()
-    return raw[:2] + escape(raw[2:] + h["data"])
+    w.se(h["qp_delta"])
+    w.ue(0)
+    header = w.to_bytes()
+    return header[:2] + to_payload(header[2:] + h["data"])
 
-def pictures(stream):
-    params, pics = [], []
-    for n in stream:
-        t = (n[0] >> 1) & 63
-        if t >= 32:
-            if not pics: params.append(n)
-        else:
-            if n[2] & 0x80: pics.append([])
-            pics[-1].append(n)
-    return params, pics
 
-a_params, a = pictures(nals(open(sys.argv[1], "rb").read()))
-_, b = pictures(nals(open(sys.argv[2], "rb").read()))
+def split_pictures(units):
+    """The parameter sets before the first picture, and each picture's slices."""
+    params, pictures = [], []
+    for unit in units:
+        if nal_type(unit) < 32:
+            if unit[2] & 0x80:  # first_slice_segment_in_pic_flag
+                pictures.append([])
+            pictures[-1].append(unit)
+        elif not pictures:
+            params.append(unit)
+    return params, pictures
 
-def from_b(pic, slice_idx, like):
-    h = parse(b[pic][slice_idx]); ref = parse(like)
-    h.update(type=ref["type"], poc=ref["poc"], rps=ref["rps"])
-    assert h["slice_type"] == 2
-    return write(h)
 
-out = [a_params, a[0],
-       [a[1][0], from_b(1, 1, a[1][0])],
-       [from_b(2, 0, a[2][1]), a[2][1]],
-       a[3]]
-with open(sys.argv[3], "wb") as f:
-    for group in out:
-        for n in group:
-            f.write(b"\0\0\0\1" + n)
+def intra_slice_as(intra, like):
+    """`intra`'s I slice with the NAL type, POC and RPS of the slice `like`."""
+    h = parse_slice(intra)
+    reference = parse_slice(like)
+    h.update(type=reference["type"], poc=reference["poc"], rps=reference["rps"])
+    return write_slice(h)
+
+
+def main(p_path, i_path, out_path):
+    with open(p_path, "rb") as f:
+        params, p = split_pictures(nal_units(f.read()))
+    with open(i_path, "rb") as f:
+        _, i = split_pictures(nal_units(f.read()))
+    groups = [
+        params,
+        p[0],
+        [p[1][0], intra_slice_as(i[1][1], p[1][0])],
+        [intra_slice_as(i[2][0], p[2][1]), p[2][1]],
+        p[3],
+    ]
+    with open(out_path, "wb") as f:
+        f.write(b"".join(b"\0\0\0\1" + unit for group in groups for unit in group))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])
