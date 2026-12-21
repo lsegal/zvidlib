@@ -1354,15 +1354,12 @@ jobs:
           cargo test --release --features native --test macos_swift_runtime_rpath -- --nocapture
 
   # Dependabot pull requests merge themselves once everything else on them has
-  # passed (#924), so nobody has to press the button on a routine bump. Only
-  # patch and minor updates qualify - `dependabot/fetch-metadata` reports a
-  # grouped pull request by its largest update, and `.github/dependabot.yml`
-  # keeps major cargo updates out of the group - so a major update always
-  # waits for a person, as does anything that touches `.github/workflows/`,
-  # which every GitHub Actions pin bump does. The 7-day cooldown in
-  # `.github/dependabot.yml` is what keeps a compromised release from reaching
-  # this job: it is usually yanked before Dependabot ever opens the pull
-  # request.
+  # passed (#924), so nobody has to press the button on a routine bump. Every
+  # update type qualifies, majors included, and so do pull requests that touch
+  # `.github/workflows/`, which every GitHub Actions pin bump does (#933). The
+  # 7-day cooldown in `.github/dependabot.yml` is what keeps a compromised
+  # release from reaching this job: it is usually yanked before Dependabot
+  # ever opens the pull request.
   #
   # It acts only on a pull request Dependabot itself opened, from a
   # `dependabot/` branch of this repository. It checks the pull request's
@@ -1405,43 +1402,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - name: Read the Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-      - name: Decide whether the update may merge itself
-        id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-        run: |
-          set -euo pipefail
-          case "$UPDATE_TYPE" in
-            version-update:semver-patch | version-update:semver-minor) ;;
-            *)
-              echo "::notice::Not auto-merging a '${UPDATE_TYPE:-unknown}' update; it needs manual review."
-              echo "merge=false" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          # The files endpoint stops at 3000 files; past that, the list below
-          # could miss a workflow change.
-          if [ "$CHANGED_FILES" -gt 3000 ]; then
-            echo "::notice::Not auto-merging a pull request that changes $CHANGED_FILES files."
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
-            --jq '.[] | .filename, (.previous_filename // empty)')
-          if printf '%s\n' "$files" | grep -q '^\.github/workflows/'; then
-            echo "::notice::Not auto-merging a pull request that changes .github/workflows/; it needs manual review."
-            echo "merge=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "merge=true" >> "$GITHUB_OUTPUT"
       - name: Wait for the other workflows' checks
-        if: steps.decide.outputs.merge == 'true'
         id: wait
         env:
           GH_TOKEN: ${{ github.token }}
