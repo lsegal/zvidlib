@@ -193,7 +193,10 @@ impl Picture {
     /// # Panics
     /// Panics if `(x, y)` lies outside the plane.
     pub fn set_sample(&mut self, plane: Plane, x: usize, y: usize, v: i32) {
-        debug_assert!((0..=i32::from(u16::MAX)).contains(&v), "sample {v} out of range");
+        debug_assert!(
+            (0..=i32::from(u16::MAX)).contains(&v),
+            "sample {v} out of range"
+        );
         let (buf, stride) = self.plane_slice_mut(plane);
         buf[y * stride + x] = v as u16;
     }
@@ -259,6 +262,46 @@ impl Picture {
 pub fn clip1(x: i32, bit_depth: u8) -> i32 {
     let max = (1i32 << bit_depth) - 1;
     x.clamp(0, max)
+}
+
+/// Live tests for the `u16` sample storage (#942); the module below is
+/// compiled out.
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    /// A picture's planes take two bytes per sample, half the four an
+    /// `i32` layout took.
+    #[test]
+    fn planes_store_two_bytes_per_sample() {
+        let p = Picture::new(64, 32, 1, 8, 8);
+        assert_eq!(std::mem::size_of_val(p.plane(Plane::Luma)), 64 * 32 * 2);
+        assert_eq!(std::mem::size_of_val(p.plane(Plane::Cb)), 32 * 16 * 2);
+        assert_eq!(std::mem::size_of_val(p.plane(Plane::Cr)), 32 * 16 * 2);
+    }
+
+    /// Every 16-bit sample value round-trips through the storage and out
+    /// through the little-endian packer, including the top of the range.
+    #[test]
+    fn sixteen_bit_samples_round_trip() {
+        let mut p = Picture::new(4, 2, 3, 16, 16);
+        let values = [0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 1234, 40_000];
+        for (i, &v) in values.iter().enumerate() {
+            p.set_sample(Plane::Luma, i % 4, i / 4, v);
+            p.set_sample(Plane::Cr, i % 4, i / 4, v);
+        }
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(p.sample(Plane::Luma, i % 4, i / 4), v);
+            assert_eq!(p.sample(Plane::Cr, i % 4, i / 4), v);
+        }
+        let packed = p.to_planar_le16();
+        let words: Vec<i32> = packed
+            .chunks_exact(2)
+            .map(|b| i32::from(u16::from_le_bytes([b[0], b[1]])))
+            .collect();
+        assert_eq!(&words[..8], &values);
+        assert_eq!(&words[16..], &values);
+    }
 }
 
 #[cfg(any())]

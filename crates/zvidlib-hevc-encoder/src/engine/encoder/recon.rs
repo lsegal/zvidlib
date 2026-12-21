@@ -1450,7 +1450,11 @@ fn widen_rect(plane: &[u16], stride: usize, rect: (usize, usize, usize, usize)) 
     let (x0, y0, x1, y1) = rect;
     let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0));
     for y in y0..y1 {
-        out.extend(plane[y * stride + x0..y * stride + x1].iter().map(|&v| i32::from(v)));
+        out.extend(
+            plane[y * stride + x0..y * stride + x1]
+                .iter()
+                .map(|&v| i32::from(v)),
+        );
     }
     out
 }

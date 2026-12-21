@@ -112,7 +112,12 @@ impl<S: Sample> InterReference<S> {
     /// `PicOrderCntVal` is `poc`.
     pub(crate) fn new(reference: &ReconstructedPicture<S>, poc: i32) -> Self {
         let (width, height) = (reference.width, reference.height);
-        let widen = |plane: &[S]| plane.iter().map(|&v| v.to_i32() as u16).collect::<Vec<u16>>();
+        let widen = |plane: &[S]| {
+            plane
+                .iter()
+                .map(|&v| v.to_i32() as u16)
+                .collect::<Vec<u16>>()
+        };
         let stride = width + 2 * PAD;
         let mut padded = vec![S::default(); stride * (height + 2 * PAD)];
         for (row, line) in padded.chunks_exact_mut(stride).enumerate() {

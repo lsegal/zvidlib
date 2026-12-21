@@ -1548,6 +1548,49 @@ mod tests {
         }
     }
 
+    /// Picture samples reach the filters as `u16` taps (#942). Every
+    /// backend must zero-extend them exactly as the `i32` taps of the same
+    /// values are read, over the full 16-bit range, where a sign-extending
+    /// load would turn the samples from `0x8000` up negative.
+    #[test]
+    fn u16_taps_filter_exactly_as_the_same_i32_taps() {
+        let wide: Vec<Vec<i32>> = (0..8)
+            .map(|t| {
+                samples(t + 31, 200, 32_768)
+                    .into_iter()
+                    .map(|v| v + 32_767)
+                    .collect()
+            })
+            .collect();
+        let narrow: Vec<Vec<u16>> = wide
+            .iter()
+            .map(|row| row.iter().map(|&v| v as u16).collect())
+            .collect();
+        assert!(wide.iter().flatten().any(|&v| v >= 0x8000));
+        let wide8: [&[i32]; 8] = std::array::from_fn(|t| wide[t].as_slice());
+        let narrow8: [&[u16]; 8] = std::array::from_fn(|t| narrow[t].as_slice());
+        let wide4: [&[i32]; 4] = std::array::from_fn(|t| wide[t].as_slice());
+        let narrow4: [&[u16]; 4] = std::array::from_fn(|t| narrow[t].as_slice());
+        let c8 = [-1, 4, -11, 40, 40, -11, 4, -1];
+        let c4 = [-2, 58, 10, -2];
+        for len in [1usize, 3, 4, 5, 8, 9, 15, 16, 17, 33, 64, 200] {
+            for shift in [0i32, 6] {
+                let mut want = vec![0i32; len];
+                filter_taps(Isa::Scalar, &wide8, &c8, shift, &mut want);
+                let mut want4 = vec![0i32; len];
+                filter_taps(Isa::Scalar, &wide4, &c4, shift, &mut want4);
+                for isa in available_isas() {
+                    let mut got = vec![0i32; len];
+                    filter_taps(isa, &narrow8, &c8, shift, &mut got);
+                    assert_eq!(got, want, "{isa:?} 8-tap len={len} shift={shift}");
+                    let mut got4 = vec![0i32; len];
+                    filter_taps(isa, &narrow4, &c4, shift, &mut got4);
+                    assert_eq!(got4, want4, "{isa:?} 4-tap len={len} shift={shift}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_backend_matches_scalar_filter_taps_narrow() {
         // Eight-bit taps, the only range `filter_taps_narrow` promises.
@@ -2383,8 +2426,7 @@ pub(crate) mod in_loop {
         for i in 0..dst.len() {
             let c = i32::from(cur[i]);
             // equation 8-411.
-            let mut idx =
-                2 + (c - i32::from(n0[i])).signum() + (c - i32::from(n1[i])).signum();
+            let mut idx = 2 + (c - i32::from(n0[i])).signum() + (c - i32::from(n1[i])).signum();
             // equation 8-412.
             if idx <= 2 {
                 idx = if idx == 2 { 0 } else { idx + 1 };
@@ -2450,7 +2492,10 @@ pub(crate) mod in_loop {
                 o = blend(idx.cmpeq(idxs[2]), os[1], o);
                 o = blend(idx.cmpeq(idxs[3]), os[2], o);
                 o = blend(idx.cmpeq(idxs[4]), os[3], o);
-                c.add(o).max(zero).min(vmax).store_u16(dst.as_mut_ptr().add(i));
+                c.add(o)
+                    .max(zero)
+                    .min(vmax)
+                    .store_u16(dst.as_mut_ptr().add(i));
                 i += V::LANES;
             }
             sao_edge_row_scalar(&cur[i..n], &n0[i..n], &n1[i..n], &mut dst[i..n], off, max);
@@ -2902,7 +2947,7 @@ pub(crate) mod in_loop {
             // scalar path underneath us; this must exercise the vector one.
             let _pin = crate::simd::test_lock();
             let mut rng = Rng::new(0x5A0B);
-            for &bit_depth in &[8u8, 10, 12] {
+            for &bit_depth in &[8u8, 10, 12, 16] {
                 let max = (1i32 << bit_depth) - 1;
                 let band_shift = i32::from(bit_depth) - 5;
                 for band_position in 0..32i32 {
@@ -2910,9 +2955,10 @@ pub(crate) mod in_loop {
                     // Lengths straddle every vector width so the scalar tail
                     // of each kernel is exercised too.
                     for len in 0..40usize {
-                        let src: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                        let mut want = vec![0i32; len];
-                        let mut got = vec![0i32; len];
+                        let src: Vec<u16> =
+                            (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                        let mut want = vec![0u16; len];
+                        let mut got = vec![0u16; len];
                         sao_band_row_scalar(&src, &mut want, &off, band_position, band_shift, max);
                         sao_band_row(&src, &mut got, &off, band_position, band_shift, max);
                         assert_eq!(got, want, "bd={bit_depth} band={band_position} len={len}");
@@ -2927,27 +2973,27 @@ pub(crate) mod in_loop {
             // scalar path underneath us; this must exercise the vector one.
             let _pin = crate::simd::test_lock();
             let mut rng = Rng::new(0xED9E);
-            for &bit_depth in &[8u8, 10, 12] {
+            for &bit_depth in &[8u8, 10, 12, 16] {
                 let max = (1i32 << bit_depth) - 1;
                 let off = offsets(&mut rng, 7 << (bit_depth - 8));
                 for len in 0..40usize {
                     // Neighbors drawn from a tiny alphabet so all nine
                     // (sign, sign) combinations of equation 8-411 appear.
-                    let src: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let n0: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let n1: Vec<i32> = (0..len).map(|_| (rng.next() % 3) as i32 + 1).collect();
-                    let mut want = vec![0i32; len];
-                    let mut got = vec![0i32; len];
+                    let src: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let n0: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let n1: Vec<u16> = (0..len).map(|_| (rng.next() % 3) as u16 + 1).collect();
+                    let mut want = vec![0u16; len];
+                    let mut got = vec![0u16; len];
                     sao_edge_row_scalar(&src, &n0, &n1, &mut want, &off, max);
                     sao_edge_row(&src, &n0, &n1, &mut got, &off, max);
                     assert_eq!(got, want, "sign sweep bd={bit_depth} len={len}");
                     // ... and again over the full sample range, which also
                     // exercises the equation 8-413 clip at both ends.
-                    let src: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let n0: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let n1: Vec<i32> = (0..len).map(|_| rng.sample(bit_depth)).collect();
-                    let mut want = vec![0i32; len];
-                    let mut got = vec![0i32; len];
+                    let src: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let n0: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let n1: Vec<u16> = (0..len).map(|_| rng.sample(bit_depth) as u16).collect();
+                    let mut want = vec![0u16; len];
+                    let mut got = vec![0u16; len];
                     sao_edge_row_scalar(&src, &n0, &n1, &mut want, &off, max);
                     sao_edge_row(&src, &n0, &n1, &mut got, &off, max);
                     assert_eq!(got, want, "range sweep bd={bit_depth} len={len}");
