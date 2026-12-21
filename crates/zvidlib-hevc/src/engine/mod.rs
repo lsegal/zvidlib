@@ -287,6 +287,7 @@ pub mod intra_pred;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub mod motion;
+pub mod output;
 pub use zvidlib_hevc_syntax::nal;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
@@ -457,6 +458,7 @@ pub use scaling_list::{
     ScalingListData, ScalingListError, ScalingListMatrix,
 };
 // internal — exposed for tests/fuzz; not part of the stable API
+pub use output::{OutputContext, OutputQueue, PriorPictures};
 #[doc(hidden)]
 pub use scan::{
     ScanIdx, ScanOrderError, ScanPos, horizontal, scan_order, traverse, up_right_diagonal, vertical,
