@@ -147,10 +147,39 @@ impl PictureSequenceState {
             .dpb
             .apply_rps(is_irap_no_rasl, header.layer_id, &lists, header.max_poc_lsb);
 
-        // Step 3 — §8.3.4 reference picture lists (P / B only).
-        let ref_pic_lists = if slice.is_inter {
-            Some(self.dpb.build_ref_pic_lists(
-                &rps,
+        // Steps 3 and 4 — §8.3.4 reference picture lists and §8.3.5
+        // ColPic, for the picture's first slice.
+        let (ref_pic_lists, col_pic, no_backward_pred) = self.slice_ref_lists(&rps, poc.val, slice);
+
+        PictureRefState {
+            poc,
+            rps,
+            ref_pic_lists,
+            col_pic,
+            no_backward_pred,
+        }
+    }
+
+    /// §8.3.4 / §8.3.5 for one slice of the current picture: its
+    /// `RefPicList0` / `RefPicList1` (`None` for an I slice), its `ColPic`
+    /// and `NoBackwardPredFlag`.
+    ///
+    /// The reference picture lists are derived at the start of the decode
+    /// of each P or B slice (§8.3.4), so slices of one picture can have
+    /// different lists: a different type, `num_ref_idx_lX_active_minus1`, or
+    /// temporal MVP selectors. `rps` is the picture's §8.3.2 RPS from
+    /// [`Self::begin_picture`]; call this after `begin_picture` and before
+    /// [`Self::store_picture`].
+    #[must_use]
+    pub fn slice_ref_lists(
+        &self,
+        rps: &ResolvedRps,
+        curr_poc: i32,
+        slice: &SliceRefParams,
+    ) -> (Option<RefPicLists>, Option<usize>, bool) {
+        let ref_pic_lists = slice.is_inter.then(|| {
+            self.dpb.build_ref_pic_lists(
+                rps,
                 &RefPicListParams {
                     num_ref_idx_l0_active_minus1: slice.num_ref_idx_l0_active_minus1,
                     num_ref_idx_l1_active_minus1: slice.num_ref_idx_l1_active_minus1,
@@ -160,12 +189,8 @@ impl PictureSequenceState {
                     list_entry_l1: None,
                     curr_pic_ref_enabled: slice.curr_pic_ref_enabled,
                 },
-            ))
-        } else {
-            None
-        };
-
-        // Step 4 — §8.3.5 ColPic + NoBackwardPredFlag.
+            )
+        });
         let (col_pic, no_backward_pred) = match &ref_pic_lists {
             Some(rpl) if slice.temporal_mvp_enabled => (
                 select_col_pic(
@@ -174,19 +199,12 @@ impl PictureSequenceState {
                     slice.collocated_from_l0_flag,
                     slice.collocated_ref_idx,
                 ),
-                no_backward_pred_flag(&self.dpb, rpl, poc.val),
+                no_backward_pred_flag(&self.dpb, rpl, curr_poc),
             ),
-            Some(rpl) => (None, no_backward_pred_flag(&self.dpb, rpl, poc.val)),
+            Some(rpl) => (None, no_backward_pred_flag(&self.dpb, rpl, curr_poc)),
             None => (None, true),
         };
-
-        PictureRefState {
-            poc,
-            rps,
-            ref_pic_lists,
-            col_pic,
-            no_backward_pred,
-        }
+        (ref_pic_lists, col_pic, no_backward_pred)
     }
 
     /// Insert a freshly-decoded picture into the DPB as a short-term
