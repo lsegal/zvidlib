@@ -126,8 +126,10 @@ impl<'a> RefPlane<'a> {
     /// dearer: paired within rounds against a null control, a picture
     /// that writes one reads **0.91x to 0.95x** where the control reads
     /// 1.0000x to 1.0599x, and even a mirror charged to nobody is worth
-    /// only 1.04x to 1.11x. So the decoder keeps the `i32` planes and
+    /// only 1.04x to 1.11x. So the decoder writes no mirror and
     /// [`narrows`] keeps issue #404's routing. See `benches/README.md`.
+    /// (That measurement priced the mirror against `i32` planes; the
+    /// planes have been `u16` since #942.)
     ///
     /// `narrow[ i ]` must equal `samples[ i ]` for every `i`, and every
     /// sample must lie in `0..=`[`NARROW_MAX_SAMPLE`]; only the lengths
