@@ -573,8 +573,15 @@ pub struct SliceCtuParams {
     pub act_cb_qp_offset: i32,
     /// The adaptive-color-transform Cr QP offset with the slice's offset.
     pub act_cr_qp_offset: i32,
+    /// The slice's §8.7.2 deblocking controls.
+    pub deblock: SliceDeblockParams,
+}
+
+/// The §7.4.7.1 deblocking-filter values of one slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceDeblockParams {
     /// `slice_deblocking_filter_disabled_flag == 0`.
-    pub deblock_enabled: bool,
+    pub enabled: bool,
     /// `slice_beta_offset_div2`.
     pub beta_offset_div2: i32,
     /// `slice_tc_offset_div2`.
@@ -588,9 +595,9 @@ impl SliceCtuParams {
         slice.slice_qp_y = self.slice_qp_y;
         slice.cb_qp_offset = self.cb_qp_offset;
         slice.cr_qp_offset = self.cr_qp_offset;
-        slice.deblock_enabled = self.deblock_enabled;
-        slice.beta_offset_div2 = self.beta_offset_div2;
-        slice.tc_offset_div2 = self.tc_offset_div2;
+        slice.deblock_enabled = self.deblock.enabled;
+        slice.beta_offset_div2 = self.deblock.beta_offset_div2;
+        slice.tc_offset_div2 = self.deblock.tc_offset_div2;
         params.slice_qp_y = self.slice_qp_y;
         params.cb_qp_offset = self.cb_qp_offset;
         params.cr_qp_offset = self.cr_qp_offset;
@@ -1313,7 +1320,7 @@ pub(super) mod tests {
     }
 
     /// A merge-mode P prediction unit selecting merge candidate `idx`.
-    fn merge_pu(idx: u8) -> PredictionUnit {
+    pub(super) fn merge_pu(idx: u8) -> PredictionUnit {
         PredictionUnit {
             merge_flag: true,
             merge_idx: Some(idx),
@@ -1329,7 +1336,7 @@ pub(super) mod tests {
 
     /// A 16×16 inter CU at (0,0), PART_2Nx2N, with one prediction unit and
     /// an optional flat luma DC residual.
-    fn inter_cu_16(pu: PredictionUnit, luma_dc: Option<i32>) -> CodingUnit {
+    pub(super) fn inter_cu_16(pu: PredictionUnit, luma_dc: Option<i32>) -> CodingUnit {
         let tree = luma_dc.map(|dc| {
             let mut levels = vec![0i32; 16 * 16];
             levels[0] = dc;
@@ -1598,7 +1605,7 @@ pub(super) mod tests {
         }
     }
 
-    fn p_slice_ctx() -> InterSliceContext {
+    pub(super) fn p_slice_ctx() -> InterSliceContext {
         InterSliceContext {
             log2_min_cu_qp_delta_size: 4,
             wpp_qp_row_reset: false,
@@ -2063,6 +2070,7 @@ pub(super) mod tests {
 /// own coding units.
 #[cfg(test)]
 mod per_slice_tests {
+    use super::tests::{inter_cu_16, merge_pu, p_params, p_slice_ctx};
     use super::*;
     use crate::engine::binarization::{CuPredMode, PartMode};
     use crate::engine::dpb::{Marking, RefPicLists};
@@ -2072,126 +2080,6 @@ mod per_slice_tests {
     use crate::engine::slice_data::{CodingUnit, PredictionUnit};
     use crate::engine::transform_tree::TransformTree;
     use crate::engine::transform_unit::TransformUnit;
-
-    /// §8 reconstruction params for a Main-profile 4:2:0 8-bit slice at
-    /// SliceQpY = 25, shared with the `recon` tests.
-    fn p_params() -> ReconParams {
-        ReconParams {
-            chroma_array_type: 1,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            intra_smoothing_disabled: false,
-            strong_intra_smoothing_enabled: true,
-            slice_qp_y: 25,
-            cb_qp_offset: 0,
-            cr_qp_offset: 0,
-            act_y_qp_offset: 0,
-            act_cb_qp_offset: 0,
-            act_cr_qp_offset: 0,
-            transform_skip_rotation_enabled: false,
-            implicit_rdpcm_enabled: false,
-            intra_boundary_filtering_disabled: false,
-            extended_precision: false,
-            scaling: None,
-            chroma_qp_offset_list: Vec::new(),
-            cu_qp_offset_c: core::cell::Cell::new((0, 0)),
-        }
-    }
-
-    /// A merge-mode P prediction unit selecting merge candidate `idx`.
-    fn merge_pu(idx: u8) -> PredictionUnit {
-        PredictionUnit {
-            merge_flag: true,
-            merge_idx: Some(idx),
-            inter_pred_idc: None,
-            ref_idx_l0: None,
-            mvd_l0: None,
-            mvp_l0_flag: None,
-            ref_idx_l1: None,
-            mvd_l1: None,
-            mvp_l1_flag: None,
-        }
-    }
-
-    /// A 16×16 inter CU at (0,0), PART_2Nx2N, with one prediction unit and
-    /// an optional flat luma DC residual.
-    fn inter_cu_16(pu: PredictionUnit, luma_dc: Option<i32>) -> CodingUnit {
-        let tree = luma_dc.map(|dc| {
-            let mut levels = vec![0i32; 16 * 16];
-            levels[0] = dc;
-            TransformTree::Leaf {
-                cbf_luma: true,
-                unit: TransformUnit {
-                    residual_luma: Some(ResidualBlock {
-                        log2_trafo_size: 4,
-                        last_sig_coeff_x: 0,
-                        last_sig_coeff_y: 0,
-                        levels,
-                        transform_skip: false,
-                        explicit_rdpcm_flag: false,
-                        explicit_rdpcm_dir_flag: false,
-                    }),
-                    ..Default::default()
-                },
-            }
-        });
-        CodingUnit {
-            x0: 0,
-            y0: 0,
-            log2_cb_size: 4,
-            cu_pred_mode: CuPredMode::Inter,
-            cu_transquant_bypass_flag: false,
-            part_mode: PartMode::Part2Nx2N,
-            pcm_flag: false,
-            pcm: None,
-            palette: None,
-            prediction_units: vec![pu],
-            intra_luma: vec![],
-            intra_chroma_pred_mode: vec![],
-            rqt_root_cbf: luma_dc.is_some(),
-            transform_tree: tree,
-        }
-    }
-
-    fn p_slice_ctx() -> InterSliceContext {
-        InterSliceContext {
-            log2_min_cu_qp_delta_size: 4,
-            wpp_qp_row_reset: false,
-            filter_across_slices: true,
-            filter_across_tiles: true,
-            curr_poc: 4,
-            constrained_intra_pred: false,
-            slice_is_b: false,
-            ctb_log2_size_y: 5,
-            pic_width_luma: 32,
-            pic_height_luma: 32,
-            max_num_merge_cand: 5,
-            num_ref_idx_l0_active: 1,
-            num_ref_idx_l1_active: 0,
-            log2_par_mrg_level: 2,
-            temporal_mvp_enabled: false,
-            collocated_from_l0_flag: true,
-            col_poc: 0,
-            no_backward_pred: true,
-            min_tb_log2_size_y: 2,
-            deblock_enabled: false,
-            beta_offset_div2: 0,
-            tc_offset_div2: 0,
-            slice_qp_y: 25,
-            cb_qp_offset: 0,
-            cr_qp_offset: 0,
-            slice_sao_luma_flag: false,
-            slice_sao_chroma_flag: false,
-            log2_sao_offset_scale_luma: 0,
-            log2_sao_offset_scale_chroma: 0,
-            wp: None,
-            pcm_loop_filter_disabled: false,
-            use_integer_mv: false,
-            two_versions_curr_pic: false,
-            pps_cb_qp_offset: 0,
-            pps_cr_qp_offset: 0,
-        }
-    }
 
     /// The QP and deblocking values of a slice at `SliceQpY` 25 with
     /// deblocking enabled and no offsets.
@@ -2203,9 +2091,11 @@ mod per_slice_tests {
             act_y_qp_offset: 0,
             act_cb_qp_offset: 0,
             act_cr_qp_offset: 0,
-            deblock_enabled: true,
-            beta_offset_div2: 0,
-            tc_offset_div2: 0,
+            deblock: SliceDeblockParams {
+                enabled: true,
+                beta_offset_div2: 0,
+                tc_offset_div2: 0,
+            },
         }
     }
 
@@ -2315,7 +2205,10 @@ mod per_slice_tests {
     fn deblocking_disabled_flag_is_per_slice() {
         let enabled = slice_ctu_params();
         let disabled = SliceCtuParams {
-            deblock_enabled: false,
+            deblock: SliceDeblockParams {
+                enabled: false,
+                ..enabled.deblock
+            },
             ..enabled
         };
         assert_eq!(p0_shift(&two_slice_picture(disabled, enabled)), 1);
@@ -2330,13 +2223,19 @@ mod per_slice_tests {
     fn deblocking_offsets_come_from_the_q0_slice() {
         let first = slice_ctu_params();
         let strong = SliceCtuParams {
-            beta_offset_div2: 6,
-            tc_offset_div2: 6,
+            deblock: SliceDeblockParams {
+                beta_offset_div2: 6,
+                tc_offset_div2: 6,
+                ..first.deblock
+            },
             ..first
         };
         let off = SliceCtuParams {
-            beta_offset_div2: -6,
-            tc_offset_div2: -6,
+            deblock: SliceDeblockParams {
+                beta_offset_div2: -6,
+                tc_offset_div2: -6,
+                ..first.deblock
+            },
             ..first
         };
         assert_eq!(p0_shift(&two_slice_picture(first, first)), 1);
@@ -2349,9 +2248,13 @@ mod per_slice_tests {
     /// slice's values changes only the second CTB.
     #[test]
     fn slice_qp_values_are_per_slice() {
+        let base_params = slice_ctu_params();
         let first = SliceCtuParams {
-            deblock_enabled: false,
-            ..slice_ctu_params()
+            deblock: SliceDeblockParams {
+                enabled: false,
+                ..base_params.deblock
+            },
+            ..base_params
         };
         let base = two_slice_picture(first, first);
         let block = |pic: &Picture, plane: Plane, x0: usize, n: usize| {
