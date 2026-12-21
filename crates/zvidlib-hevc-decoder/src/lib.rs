@@ -1296,4 +1296,67 @@ mod tests {
             }
         }
     }
+
+    /// Issue #932: the decoded picture buffer only keeps pictures still used for reference. It
+    /// used to keep every picture of a coded video sequence, so a single-GOP track grew it by one
+    /// picture per frame: 500 1080p frames of SAODBLK_B_MainConcept_4 reached about 3 GB.
+    #[test]
+    fn decoded_picture_buffer_stays_bounded_over_a_long_gop() {
+        use crate::Mp4DemuxerOptions;
+        use crate::io::MemorySource;
+        use crate::mp4_demux::Mp4Demuxer;
+
+        let limits = Limits::default();
+        let source = MemorySource::new(
+            include_bytes!("../tests/fixtures/bbb_hevc_512x288_gop768.mp4").to_vec(),
+        );
+        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let track = &movie.tracks[0];
+        let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+        // The fixture's shape, which is what makes it a regression test: one random-access
+        // point, so every one of its 768 pictures belongs to the same coded video sequence.
+        assert_eq!(samples.len(), 768);
+        assert_eq!(samples.iter().filter(|sample| sample.random_access).count(), 1);
+
+        let configuration = VideoDecoderConfig {
+            codec: Codec::Hevc,
+            profile: CodecProfile::HevcMain,
+            coded_dimensions: track.dimensions.unwrap(),
+            output_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: track.decoder_config.clone(),
+        };
+        let parsed = ParsedConfiguration::parse(&configuration, &limits).unwrap();
+        let mut decoder = HevcDecoder::new(configuration, limits, parsed).unwrap();
+        // §C.4: the DPB never needs more than sps_max_dec_pic_buffering_minus1 + 1 pictures.
+        let max_dec_pic_buffering = decoder
+            .configuration_nals
+            .iter()
+            .filter(|unit| unit.header.nal_unit_type == 33)
+            .map(|unit| {
+                let sps = SeqParameterSet::parse(&unit.rbsp).unwrap();
+                let info = sps.sub_layer_ordering_info[usize::from(sps.max_sub_layers_minus1)];
+                info.max_dec_pic_buffering_minus1 as usize + 1
+            })
+            .max()
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let mut largest = 0;
+        let mut decoded = 0;
+        for sample in &samples {
+            decoder.push_sample(sample, &cancellation).unwrap();
+            decoded += decoder.collect_pictures(false).unwrap().len();
+            largest = largest.max(decoder.sequence.dpb_len());
+        }
+        decoder.sequence.flush().unwrap();
+        decoded += decoder.collect_pictures(true).unwrap().len();
+        largest = largest.max(decoder.sequence.dpb_len());
+
+        assert_eq!(decoded, 768);
+        assert!(
+            largest <= max_dec_pic_buffering,
+            "the DPB held {largest} pictures, more than the SPS's {max_dec_pic_buffering}"
+        );
+    }
 }

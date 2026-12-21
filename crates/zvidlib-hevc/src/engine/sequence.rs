@@ -336,6 +336,15 @@ impl SequenceDecoder {
         self.skipped_pictures
     }
 
+    /// How many pictures the decoded picture buffer holds for reference.
+    /// Not part of the stable API; it lets tests check that the buffer stays
+    /// bounded (#932).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dpb_len(&self) -> usize {
+        self.state.dpb().len()
+    }
+
     /// `sps_max_num_reorder_pics` of the highest sub-layer of the most
     /// recently activated SPS (`None` before any SPS).
     #[must_use]
