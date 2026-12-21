@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust HEVC decoder stores decoded picture samples as 16-bit values instead of 32-bit ones, halving the memory each picture in the decoded picture buffer and the output queue takes; the 8440x1056 JCT-VC `PICSIZE_A_Bossen_1` stream's peak footprint drops from about 490 MB to about 300 MB, and decoded output is unchanged. `zvidlib_color::color_convert` now takes `u16` sample planes instead of `i32` ones.
 
 ## 0.5.1012 - 2026-12-21
 
@@ -19,7 +20,6 @@ All notable changes to zvidlib will be documented in this file.
 
 ## 0.5.1007 - 2026-12-21
 - The pure-Rust HEVC decoder keeps only the pictures still used for reference in its decoded picture buffer. It used to keep every picture of a coded video sequence, so memory grew with the length of a GOP: a 500-frame 1080p conformance stream peaked at about 3 GB and now stays near 100 MB (issue #932).
-- The pure-Rust HEVC decoder stores decoded picture samples as 16-bit values instead of 32-bit ones, halving the memory each picture in the decoded picture buffer and the output queue takes; the 8440x1056 JCT-VC `PICSIZE_A_Bossen_1` stream's peak footprint drops from about 490 MB to about 300 MB, and decoded output is unchanged. `zvidlib_color::color_convert` now takes `u16` sample planes instead of `i32` ones.
 
 ## 0.5.1006 - 2026-12-21
 
