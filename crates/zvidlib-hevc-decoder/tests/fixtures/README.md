@@ -166,3 +166,14 @@ output order, the SHA-256 of that frame's cropped 8-bit 4:2:0 samples as
 FFmpeg decodes it (`ffmpeg -i <name>.bit -f rawvideo -pix_fmt yuv420p`); the
 concatenation of those frames has the MD5 the conformance package gives.
 `tests/jctvc_conformance.rs` reads them.
+
+Two more are vendored for issue #928, cut to their first coded pictures to
+keep them small: `jctvc_DELTAQP_A_BRCM_4.bit` is the first two coded pictures
+(an I picture and a P picture whose slices signal different
+`five_minus_max_num_merge_cand`) and `jctvc_DELTAQP_B_SONY_3.bit` the first
+(slices with their own `slice_cb_qp_offset` / `slice_cr_qp_offset`) of the
+matching `draft_conformance/HEVC_v1` packages, each cut at the NAL unit that
+starts the next picture and otherwise unchanged. Their `_yuv.sha256` lists come
+from FFmpeg's decode of the cut stream the same way. Each frame there equals
+the reference output frame with the same picture order count (DELTAQP_A's
+two frames are frames 0 and 3 of the full stream).

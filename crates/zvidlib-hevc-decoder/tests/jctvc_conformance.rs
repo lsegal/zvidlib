@@ -10,6 +10,11 @@
 //! * `RPS_D_ericsson_6`: long-term reference pictures whose
 //!   `DeltaPocMsbCycleLt` accumulates over the slice header's entries, and
 //!   whose POC LSBs repeat pictures already marked unused for reference.
+//! * `DELTAQP_A_BRCM_4` (#928, its first two coded pictures): cu_qp_delta
+//!   values from −26 to +25 and a `MaxNumMergeCand` that changes between the
+//!   slices of a picture.
+//! * `DELTAQP_B_SONY_3` (#928, its first coded picture): a
+//!   `slice_cb_qp_offset` / `slice_cr_qp_offset` of its own in every slice.
 #![cfg(not(target_arch = "wasm32"))]
 
 use zvidlib_container::conformance::sha256;
@@ -172,4 +177,25 @@ fn a_missing_reference_picture_is_generated_instead_of_failing_the_picture() {
     }
     let frames = sequence.finish().unwrap();
     assert_eq!(frames.iter().filter(|f| f.output).count(), 67);
+}
+
+/// #928: the second coded picture of DELTAQP_A_BRCM_4 (POC 3, output after
+/// POC 0) has slices with different `five_minus_max_num_merge_cand`, which
+/// broke its later slices when every slice used the first one's.
+#[test]
+fn deltaqp_a_per_slice_merge_candidate_count_matches_the_reference() {
+    let ours = decode(include_bytes!("fixtures/jctvc_DELTAQP_A_BRCM_4.bit"));
+    let reference = expected(include_str!("fixtures/jctvc_DELTAQP_A_BRCM_4_yuv.sha256"));
+    assert_eq!(reference.len(), 2);
+    assert_frames("DELTAQP_A_BRCM_4", &ours, &reference);
+}
+
+/// #928: every slice of DELTAQP_B_SONY_3's first picture dequantizes its
+/// chroma with its own slice chroma QP offsets.
+#[test]
+fn deltaqp_b_per_slice_chroma_qp_offsets_match_the_reference() {
+    let ours = decode(include_bytes!("fixtures/jctvc_DELTAQP_B_SONY_3.bit"));
+    let reference = expected(include_str!("fixtures/jctvc_DELTAQP_B_SONY_3_yuv.sha256"));
+    assert_eq!(reference.len(), 1);
+    assert_frames("DELTAQP_B_SONY_3", &ours, &reference);
 }
