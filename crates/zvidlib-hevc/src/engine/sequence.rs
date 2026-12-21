@@ -416,22 +416,14 @@ impl SequenceDecoder {
         // §7.4.2.4.4 CVS bookkeeping: an IRAP with NoRaslOutputFlag
         // starts a new coded video sequence (for output ordering).
         let nal_kind = NalKind::new(indep.nal_type);
-        let first_in_sequence = !self.seen_picture || self.end_of_sequence;
         let no_rasl_output =
-            nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && first_in_sequence);
-        // §C.5.2.2: at an IRAP picture with NoRaslOutputFlag equal to 1 that
-        // is not picture 0, the pictures still waiting for output are output,
-        // or discarded when NoOutputOfPriorPicsFlag is 1. That flag is 1 for
-        // a CRA picture whatever no_output_of_prior_pics_flag says, which
-        // includes a CRA picture that follows an end-of-sequence NAL unit
-        // (NoOutPrior_A_Qualcomm_1).
-        let prior = if !(nal_kind.is_irap() && no_rasl_output && self.seen_picture) {
-            PriorPictures::Bump
-        } else if nal_kind.is_cra() || indep.header.no_output_of_prior_pics_flag == Some(true) {
-            PriorPictures::Discard
-        } else {
-            PriorPictures::Output
-        };
+            no_rasl_output_flag(nal_kind, !self.seen_picture || self.end_of_sequence);
+        let prior = prior_pictures(
+            nal_kind,
+            no_rasl_output,
+            !self.seen_picture,
+            indep.header.no_output_of_prior_pics_flag,
+        );
         if nal_kind.is_irap() && no_rasl_output && self.seen_picture {
             self.cvs_index += 1;
         }
@@ -653,6 +645,34 @@ impl SequenceDecoder {
             short_term_rps,
             long_term,
         })
+    }
+}
+
+/// `NoRaslOutputFlag` (§8.1.3) of a picture: 1 for an IDR or BLA picture,
+/// and for a CRA picture that is the first picture of the bitstream or the
+/// first after an end-of-sequence NAL unit (`first_in_sequence`).
+fn no_rasl_output_flag(nal_kind: NalKind, first_in_sequence: bool) -> bool {
+    nal_kind.is_idr() || nal_kind.is_bla() || (nal_kind.is_irap() && first_in_sequence)
+}
+
+/// §C.5.2.2: at an IRAP picture with `NoRaslOutputFlag` equal to 1 that is
+/// not picture 0, the pictures still waiting for output are output, or
+/// discarded when `NoOutputOfPriorPicsFlag` is 1. That flag is 1 for a CRA
+/// picture whatever `no_output_of_prior_pics_flag` says, which includes a CRA
+/// picture that follows an end-of-sequence NAL unit
+/// (`NoOutPrior_A_Qualcomm_1`); otherwise it is the slice header's flag.
+fn prior_pictures(
+    nal_kind: NalKind,
+    no_rasl_output: bool,
+    picture_zero: bool,
+    no_output_of_prior_pics_flag: Option<bool>,
+) -> PriorPictures {
+    if !nal_kind.is_irap() || !no_rasl_output || picture_zero {
+        PriorPictures::Bump
+    } else if nal_kind.is_cra() || no_output_of_prior_pics_flag == Some(true) {
+        PriorPictures::Discard
+    } else {
+        PriorPictures::Output
     }
 }
 
@@ -1770,4 +1790,81 @@ fn split_substreams(
     }
     ranges.push((first_stripped, rbsp_len));
     Ok(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRAIL_R: u8 = 1;
+    const BLA_W_LP: u8 = 16;
+    const IDR_W_RADL: u8 = 19;
+
+    #[test]
+    fn a_cra_picture_has_no_rasl_output_flag_only_at_the_start_of_a_sequence() {
+        let cra = NalKind::new(NalKind::CRA_NUT);
+        assert!(no_rasl_output_flag(cra, true));
+        assert!(!no_rasl_output_flag(cra, false));
+        assert!(no_rasl_output_flag(NalKind::new(IDR_W_RADL), false));
+        assert!(no_rasl_output_flag(NalKind::new(BLA_W_LP), false));
+        assert!(!no_rasl_output_flag(NalKind::new(TRAIL_R), true));
+    }
+
+    #[test]
+    fn no_output_of_prior_pics_decides_what_an_irap_picture_does_with_waiting_pictures() {
+        let idr = NalKind::new(IDR_W_RADL);
+        let cra = NalKind::new(NalKind::CRA_NUT);
+        // Picture 0 and non-IRAP pictures only bump.
+        assert_eq!(
+            prior_pictures(idr, true, true, Some(true)),
+            PriorPictures::Bump
+        );
+        assert_eq!(
+            prior_pictures(NalKind::new(TRAIL_R), false, false, None),
+            PriorPictures::Bump
+        );
+        // A CRA picture that does not start a sequence only bumps.
+        assert_eq!(
+            prior_pictures(cra, false, false, Some(false)),
+            PriorPictures::Bump
+        );
+        // NoOutPrior_B: an IDR picture follows its flag.
+        assert_eq!(
+            prior_pictures(idr, true, false, Some(false)),
+            PriorPictures::Output
+        );
+        assert_eq!(
+            prior_pictures(idr, true, false, Some(true)),
+            PriorPictures::Discard
+        );
+        // NoOutPrior_A: a CRA picture after an end of sequence discards
+        // whatever its flag says.
+        assert_eq!(
+            prior_pictures(cra, true, false, Some(false)),
+            PriorPictures::Discard
+        );
+    }
+
+    #[test]
+    fn an_end_of_sequence_nal_unit_starts_a_new_sequence_after_a_picture() {
+        let eos = |decoder: &mut SequenceDecoder| {
+            decoder
+                .push_nal_unit(NalUnit {
+                    header: crate::engine::nal::NalHeader {
+                        nal_unit_type: NAL_EOS,
+                        nuh_layer_id: 0,
+                        temporal_id: 0,
+                    },
+                    rbsp: Vec::new(),
+                    escaped: Vec::new(),
+                })
+                .unwrap();
+        };
+        let mut decoder = SequenceDecoder::new();
+        eos(&mut decoder);
+        assert!(!decoder.end_of_sequence, "nothing precedes it");
+        decoder.seen_picture = true;
+        eos(&mut decoder);
+        assert!(decoder.end_of_sequence);
+    }
 }
