@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1005 - 2026-12-21
 - The pure-Rust HEVC decoder now applies each slice's own deblocking settings (`slice_deblocking_filter_disabled_flag`, `slice_beta_offset_div2`, `slice_tc_offset_div2`) and QP values (`slice_qp_delta`, `slice_cb_qp_offset`, `slice_cr_qp_offset`) to that slice, instead of the first slice's values to the whole picture. Pictures whose slices set these differently decode bit-exact, as in the DBLK_A, DBLK_B and DBLK_C conformance streams (issue #927).
 
 ## 0.5.1004 - 2026-12-20
