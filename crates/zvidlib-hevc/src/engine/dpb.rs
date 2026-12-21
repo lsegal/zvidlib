@@ -210,7 +210,15 @@ impl Dpb {
     /// reference" per the §8.3.2 default. The picture-decode driver calls
     /// this after reconstruction + in-loop filtering, having already run
     /// [`Dpb::apply_rps`] for the picture's own RPS.
+    ///
+    /// Pictures already marked "unused for reference" are removed first
+    /// (§C.3.2). The DPB only serves references here, since output takes
+    /// its own copy of each picture, so an unused picture is never read
+    /// again. Keeping them grew the DPB by one picture per decoded picture
+    /// (#932). This runs after the current picture's reconstruction, so the
+    /// indices [`Dpb::apply_rps`] returned for it stay valid until then.
     pub fn insert(&mut self, entry: DpbEntry) {
+        self.entries.retain(|e| e.marking != Marking::Unused);
         self.entries.push(entry);
     }
 
