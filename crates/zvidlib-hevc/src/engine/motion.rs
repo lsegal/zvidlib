@@ -878,6 +878,21 @@ pub struct MotionCell {
     pub mv_l0: Mv,
     /// `MvL1[x][y]`.
     pub mv_l1: Mv,
+    /// `RefIdxL0[x][y]` — the list position the spatial merge / AMVP
+    /// candidates of later PUs in the same picture copy (§8.5.3.2.3). A
+    /// reference list can hold the same picture at several positions, so
+    /// this cannot be recovered from [`Self::ref_poc_l0`].
+    pub ref_idx_l0: i8,
+    /// `RefIdxL1[x][y]`.
+    pub ref_idx_l1: i8,
+    /// Whether the list-0 reference was marked "used for long-term
+    /// reference" when this picture was decoded — the
+    /// `LongTermRefPic( ColPic, colPb, refIdxCol, listCol )` input of
+    /// §8.5.3.2.9 when this picture later serves as `ColPic`.
+    pub long_term_l0: bool,
+    /// Whether the list-1 reference was long-term (see
+    /// [`Self::long_term_l0`]).
+    pub long_term_l1: bool,
 }
 
 impl MotionField {
@@ -963,8 +978,8 @@ impl MotionField {
 
 /// §8.5.3.2.8 / §8.5.3.2.9 inputs for the temporal (collocated) luma
 /// motion-vector predictor of one list `X`.
-#[derive(Clone, Copy)]
-pub struct TemporalMvContext<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct TemporalMvContext {
     /// `CtbLog2SizeY`.
     pub ctb_log2_size_y: u32,
     /// `pic_width_in_luma_samples`.
@@ -990,24 +1005,6 @@ pub struct TemporalMvContext<'a> {
     /// `listCol = LX` in the bi-predicted `NoBackwardPredFlag == 1`
     /// branch of §8.5.3.2.9.
     pub list_x: usize,
-    /// Resolve a collocated-picture reference POC to whether that
-    /// reference is a long-term picture in the col picture's lists
-    /// (`LongTermRefPic( ColPic, colPb, refIdxCol, listCol )`).
-    pub col_ref_long_term: &'a dyn Fn(i32) -> bool,
-}
-
-impl std::fmt::Debug for TemporalMvContext<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TemporalMvContext")
-            .field("ctb_log2_size_y", &self.ctb_log2_size_y)
-            .field("curr_poc", &self.curr_poc)
-            .field("col_poc", &self.col_poc)
-            .field("curr_ref_poc", &self.curr_ref_poc)
-            .field("curr_ref_long_term", &self.curr_ref_long_term)
-            .field("no_backward_pred", &self.no_backward_pred)
-            .field("collocated_from_l0_flag", &self.collocated_from_l0_flag)
-            .finish_non_exhaustive()
-    }
 }
 
 /// §8.5.3.2.9 — derive `mvLXCol` / `availableFlagLXCol` from one collocated
@@ -1022,33 +1019,32 @@ fn collocated_mv(col: MotionCell, ctx: &TemporalMvContext) -> Option<Mv> {
     if col.is_intra {
         return None;
     }
-    // Select mvCol / refPocCol / (implicitly listCol) per §8.5.3.2.9.
-    let (mv_col, ref_poc_col) = if !col.pred_flag_l0 {
+    // Select mvCol / refPocCol / listCol per §8.5.3.2.9.
+    let l0 = (col.mv_l0, col.ref_poc_l0, col.long_term_l0);
+    let l1 = (col.mv_l1, col.ref_poc_l1, col.long_term_l1);
+    let (mv_col, ref_poc_col, col_long_term) = if !col.pred_flag_l0 {
         // predFlagL0Col == 0 ⇒ take L1.
-        (col.mv_l1, col.ref_poc_l1)
+        l1
     } else if !col.pred_flag_l1 {
         // predFlagL0Col == 1 && predFlagL1Col == 0 ⇒ take L0.
-        (col.mv_l0, col.ref_poc_l0)
+        l0
     } else {
         // Bi-predicted colPb.
         if ctx.no_backward_pred {
             // listCol = LX — the list whose mvLXCol is being derived.
-            if ctx.list_x == 0 {
-                (col.mv_l0, col.ref_poc_l0)
-            } else {
-                (col.mv_l1, col.ref_poc_l1)
-            }
+            if ctx.list_x == 0 { l0 } else { l1 }
         } else if ctx.collocated_from_l0_flag {
             // listCol = LN with N = collocated_from_l0_flag: N == 1 ⇒ L1.
-            (col.mv_l1, col.ref_poc_l1)
+            l1
         } else {
             // N == 0 ⇒ L0.
-            (col.mv_l0, col.ref_poc_l0)
+            l0
         }
     };
 
-    // §8.5.3.2.9 — long-term-status equality gate.
-    let col_long_term = (ctx.col_ref_long_term)(ref_poc_col);
+    // §8.5.3.2.9 — long-term-status equality gate. `LongTermRefPic(
+    // ColPic, colPb, refIdxCol, listCol )` is the marking at the time
+    // ColPic was decoded, stored with its motion field.
     if ctx.curr_ref_long_term != col_long_term {
         return None;
     }

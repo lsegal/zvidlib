@@ -480,7 +480,6 @@ impl<'a, S: Sample> InterPicture<'a, S> {
         let ref_poc = |x: usize, _: i32| refs.ref_poc(x);
         let no = |_: usize, _: i32| false;
         let yes = |_: usize, _: i32| true;
-        let no_col = |_: i32| false;
         // §8.3.5: NoBackwardPredFlag is 1 when no reference follows the
         // current picture in output order.
         let no_backward_pred = refs.l0.poc <= refs.poc && refs.l1.is_none_or(|r| r.poc <= refs.poc);
@@ -502,7 +501,6 @@ impl<'a, S: Sample> InterPicture<'a, S> {
             ref_long_term: &no,
             ref_short_term: &yes,
             col_field: None,
-            col_ref_long_term: &no_col,
             use_integer_mv: false,
             two_versions_curr_pic: false,
             is_curr_pic: &no,
