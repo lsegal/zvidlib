@@ -220,8 +220,12 @@ impl Dpb {
         max_poc_lsb: u32,
         layer_id: u8,
     ) -> Option<usize> {
+        // §8.3.2: only a *reference* picture (short- or long-term) can be
+        // picked; a picture already marked unused that still waits for
+        // output must not alias an LSB-only match.
         self.entries.iter().position(|e| {
             e.layer_id == layer_id
+                && e.marking != Marking::Unused
                 && if msb_present {
                     e.poc == target
                 } else {

@@ -573,7 +573,17 @@ impl SequenceDecoder {
         let max_poc_lsb = 1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let short_term_rps = materialize_slice_rps(&seg.header, sps)?;
         let mut long_term = Vec::new();
-        for lt in &seg.header.long_term_ref_pics {
+        let num_long_term_sps = seg.header.num_long_term_sps.unwrap_or(0) as usize;
+        // §7.4.7.1 equation 7-52: `DeltaPocMsbCycleLt[i]` accumulates the
+        // signaled `delta_poc_msb_cycle_lt` within each of the SPS-indexed
+        // and in-slice groups.
+        let mut msb_cycle_lt = 0u32;
+        for (i, lt) in seg.header.long_term_ref_pics.iter().enumerate() {
+            msb_cycle_lt = if i == 0 || i == num_long_term_sps {
+                lt.delta_poc_msb_cycle_lt
+            } else {
+                msb_cycle_lt.saturating_add(lt.delta_poc_msb_cycle_lt)
+            };
             let poc_lsb_lt = match lt.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
                     sps.long_term_ref_pics
@@ -592,7 +602,7 @@ impl SequenceDecoder {
                 poc_lsb_lt,
                 used_by_curr_pic_lt: used,
                 delta_poc_msb_present: lt.delta_poc_msb_present_flag,
-                delta_poc_msb_cycle_lt: lt.delta_poc_msb_cycle_lt,
+                delta_poc_msb_cycle_lt: msb_cycle_lt,
             });
         }
         Ok(PictureHeaderInfo {
@@ -1004,6 +1014,16 @@ fn build_slice_ref_params(
         collocated_from_l0_flag: header.collocated_from_l0_flag.unwrap_or(true),
         collocated_ref_idx: header.collocated_ref_idx.unwrap_or(0),
         curr_pic_ref_enabled,
+        list_entry_l0: header
+            .ref_pic_lists_modification
+            .as_ref()
+            .filter(|m| m.ref_pic_list_modification_flag_l0)
+            .map(|m| m.list_entry_l0.clone()),
+        list_entry_l1: header
+            .ref_pic_lists_modification
+            .as_ref()
+            .filter(|m| m.ref_pic_list_modification_flag_l1 == Some(true))
+            .map(|m| m.list_entry_l1.clone()),
     }
 }
 

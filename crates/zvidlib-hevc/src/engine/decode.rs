@@ -69,7 +69,7 @@ pub struct PictureRefState {
 
 /// The per-slice §8.3.4 / §8.3.5 inputs (the reference-list sizing + the
 /// collocated-picture selectors from the slice segment header).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SliceRefParams {
     /// `true` for a P or B slice (builds reference lists).
     pub is_inter: bool,
@@ -90,6 +90,12 @@ pub struct SliceRefParams {
     /// `pps_curr_pic_ref_enabled_flag` — the §8.3.4 currPic append
     /// (intra block copy).
     pub curr_pic_ref_enabled: bool,
+    /// `list_entry_l0[]` (§7.3.6.2) when `ref_pic_list_modification_flag_l0`
+    /// is 1; `None` builds `RefPicList0` from `RefPicListTemp0` in order.
+    pub list_entry_l0: Option<Vec<u32>>,
+    /// `list_entry_l1[]` (§7.3.6.2) when `ref_pic_list_modification_flag_l1`
+    /// is 1; `None` builds `RefPicList1` from `RefPicListTemp1` in order.
+    pub list_entry_l1: Option<Vec<u32>>,
 }
 
 /// The cross-picture decode state for one coded video sequence.
@@ -156,8 +162,8 @@ impl PictureSequenceState {
                     num_ref_idx_l1_active_minus1: slice.num_ref_idx_l1_active_minus1,
                     num_pic_total_curr: slice.num_pic_total_curr,
                     is_b: slice.is_b,
-                    list_entry_l0: None,
-                    list_entry_l1: None,
+                    list_entry_l0: slice.list_entry_l0.as_deref(),
+                    list_entry_l1: slice.list_entry_l1.as_deref(),
                     curr_pic_ref_enabled: slice.curr_pic_ref_enabled,
                 },
             ))
