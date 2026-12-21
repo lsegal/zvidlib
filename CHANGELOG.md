@@ -4,6 +4,9 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust HEVC decoder outputs pictures as the specification's output process (Annex C.5.2) does: an IRAP picture with `no_output_of_prior_pics_flag`, or a CRA picture after an end-of-sequence NAL unit, discards the pictures still waiting for output, and the decoded picture buffer's size and latency limits bump pictures out. Streams that use them, such as the BUMPING_A, NoOutPrior_A and NoOutPrior_B conformance streams, no longer gain extra frames (issue #926). `engine::output::OutputQueue` runs the same process for callers that drive `engine::sequence::SequenceDecoder` themselves. **Breaking:** `DecodedFrame` has a new `output_context` field, and `SequenceDecoder::finish` and `decode_annexb_sequence` return only the pictures that are output.
+- The pure-Rust HEVC decoder keeps only the pictures still used for reference in its decoded picture buffer. It used to keep every picture of a coded video sequence, so memory grew with the length of a GOP: a 500-frame 1080p conformance stream peaked at about 3 GB and now stays near 100 MB (issue #932).
+
+## 0.5.1006 - 2026-12-21
 
 ## 0.5.1005 - 2026-12-21
 - The pure-Rust HEVC decoder now applies each slice's own deblocking settings (`slice_deblocking_filter_disabled_flag`, `slice_beta_offset_div2`, `slice_tc_offset_div2`) and QP values (`slice_qp_delta`, `slice_cb_qp_offset`, `slice_cr_qp_offset`) to that slice, instead of the first slice's values to the whole picture. Pictures whose slices set these differently decode bit-exact, as in the DBLK_A, DBLK_B and DBLK_C conformance streams (issue #927).
