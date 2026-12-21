@@ -1552,6 +1552,15 @@ impl ReconCtx {
         }
     }
 
+    /// Set the `SliceQpY` that §8.6.1 step 1 falls back to at a slice,
+    /// tile or WPP-row start, when a new slice of the picture begins with
+    /// its own `slice_qp_delta` (§7.4.7.1).
+    pub fn set_slice_qp_y(&mut self, slice_qp_y: i32) {
+        if let Some(q) = self.qp.as_mut() {
+            q.slice_qp_y = slice_qp_y;
+        }
+    }
+
     /// The §8.6.1-derived `QpY` recorded at a luma location (for the
     /// deblocking p-side QP). Returns `None` when no QP state is
     /// initialized.
