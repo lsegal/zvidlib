@@ -195,6 +195,18 @@ impl PuMotion {
             } else {
                 [0, 0]
             },
+            ref_idx_l0: if self.pred_flag_l0 {
+                i8::try_from(self.ref_idx_l0).unwrap_or(-1)
+            } else {
+                -1
+            },
+            ref_idx_l1: if self.pred_flag_l1 {
+                i8::try_from(self.ref_idx_l1).unwrap_or(-1)
+            } else {
+                -1
+            },
+            long_term_l0: false,
+            long_term_l1: false,
         }
     }
 }
@@ -242,9 +254,6 @@ pub struct PuMvContext<'a> {
     /// The collocated picture's per-block motion field (§8.5.3.2.9), when
     /// `slice_temporal_mvp_enabled_flag` and a `ColPic` was selected.
     pub col_field: Option<&'a MotionField>,
-    /// Resolve the collocated picture's stored `refIdxCol` reference POC to
-    /// whether that reference is long-term (the §8.5.3.2.9 scaling gate).
-    pub col_ref_long_term: &'a dyn Fn(i32) -> bool,
     /// `use_integer_mv_flag` (§7.4.7.1) — selects the eqs 8-98..8-101 /
     /// 8-124..8-125 integer-resolution motion-vector path for every
     /// reference.
@@ -308,14 +317,12 @@ struct NeighborLoc {
     available: bool,
 }
 
-/// Read the [`NeighborPu`] motion for a spatial neighbor, mapping the
-/// motion field's stored reference POCs back to the current PU's reference
-/// indices (the §8.5.3.2.3 candidate copies the neighbor's `refIdxLX`,
-/// which the field does not store directly).
+/// Read the [`NeighborPu`] motion for a spatial neighbor from the motion
+/// field (the §8.5.3.2.3 candidate copies the neighbor's `refIdxLX`).
 ///
 /// Returns `None` when the neighbor is §6.4.2-unavailable, off-picture, or
 /// covered by an intra block (intra neighbors contribute no candidate).
-fn neighbor_pu(field: &MotionField, loc: NeighborLoc, ctx: &PuMvContext) -> Option<NeighborPu> {
+fn neighbor_pu(field: &MotionField, loc: NeighborLoc) -> Option<NeighborPu> {
     if !loc.available || loc.x < 0 || loc.y < 0 {
         return None;
     }
@@ -327,17 +334,18 @@ fn neighbor_pu(field: &MotionField, loc: NeighborLoc, ctx: &PuMvContext) -> Opti
     if cell.is_intra {
         return None;
     }
-    // Map the stored reference POC back to a refIdx in the current PU's
-    // reference list, scanning the active entries (the merge candidate
-    // carries the neighbor's refIdx, which must index *this* slice's
-    // RefPicListX since both slices share the same DPB).
+    // The merge candidate copies the neighbor's refIdxLX (§8.5.3.2.3). A
+    // reference list may hold one picture at several positions, so the
+    // stored index is used rather than a POC lookup. A spatial neighbor
+    // is only available inside the same slice, which shares this PU's
+    // reference lists.
     let ref_idx_l0 = if cell.pred_flag_l0 {
-        poc_to_ref_idx(0, cell.ref_poc_l0, ctx.num_ref_idx_l0_active, ctx.ref_poc)
+        i32::from(cell.ref_idx_l0)
     } else {
         -1
     };
     let ref_idx_l1 = if cell.pred_flag_l1 {
-        poc_to_ref_idx(1, cell.ref_poc_l1, ctx.num_ref_idx_l1_active, ctx.ref_poc)
+        i32::from(cell.ref_idx_l1)
     } else {
         -1
     };
@@ -351,24 +359,12 @@ fn neighbor_pu(field: &MotionField, loc: NeighborLoc, ctx: &PuMvContext) -> Opti
     })
 }
 
-/// Resolve a reference POC to a reference index in list `x` by scanning
-/// the active entries; `−1` when no active entry matches.
-fn poc_to_ref_idx(x: usize, poc: i32, active: i32, ref_poc: &dyn Fn(usize, i32) -> i32) -> i32 {
-    for r in 0..active {
-        if ref_poc(x, r) == poc {
-            return r;
-        }
-    }
-    -1
-}
-
 /// The five §8.5.3.2.3 neighbor locations (A1, B1, B0, A0, B2) for a PU
 /// at `(xPb, yPb)` of size `(nPbW, nPbH)`, with the §6.4.2 availability
 /// closure applied.
 fn spatial_neighbors(
     field: &MotionField,
     geom: &PuGeometry,
-    ctx: &PuMvContext,
     available: &dyn Fn(i32, i32) -> bool,
 ) -> SpatialMergeNeighbors {
     let (x_pb, y_pb) = (geom.x_pb as i32, geom.y_pb as i32);
@@ -406,11 +402,11 @@ fn spatial_neighbors(
         },
     ];
     SpatialMergeNeighbors {
-        a1: neighbor_pu(field, locs[0], ctx),
-        b1: neighbor_pu(field, locs[1], ctx),
-        b0: neighbor_pu(field, locs[2], ctx),
-        a0: neighbor_pu(field, locs[3], ctx),
-        b2: neighbor_pu(field, locs[4], ctx),
+        a1: neighbor_pu(field, locs[0]),
+        b1: neighbor_pu(field, locs[1]),
+        b0: neighbor_pu(field, locs[2]),
+        a0: neighbor_pu(field, locs[3]),
+        b2: neighbor_pu(field, locs[4]),
     }
 }
 
@@ -485,7 +481,6 @@ fn temporal_mv_for_list(
         no_backward_pred: ctx.no_backward_pred,
         collocated_from_l0_flag: ctx.collocated_from_l0_flag,
         list_x: x,
-        col_ref_long_term: ctx.col_ref_long_term,
     };
     derive_temporal_mv(
         col_field,
@@ -597,13 +592,13 @@ pub fn resolve_cu_motion(
         } else {
             i32::MIN
         };
-        field.fill_rect(
-            rect.x_pb,
-            rect.y_pb,
-            rect.n_pb_w,
-            rect.n_pb_h,
-            motion.to_cell(ref_poc_l0, ref_poc_l1),
-        );
+        let mut cell = motion.to_cell(ref_poc_l0, ref_poc_l1);
+        // The §8.5.3.2.9 `LongTermRefPic( ColPic, ... )` input, recorded
+        // now because the marking of these references can change before
+        // this picture serves as ColPic.
+        cell.long_term_l0 = motion.pred_flag_l0 && (ctx.ref_long_term)(0, motion.ref_idx_l0);
+        cell.long_term_l1 = motion.pred_flag_l1 && (ctx.ref_long_term)(1, motion.ref_idx_l1);
+        field.fill_rect(rect.x_pb, rect.y_pb, rect.n_pb_w, rect.n_pb_h, cell);
         out.push(motion);
     }
     out
@@ -638,7 +633,7 @@ fn resolve_merge(
         part_mode_vertical_split: merge_geom.part_mode.is_vertical_split(),
         part_mode_horizontal_split: merge_geom.part_mode.is_horizontal_split(),
     };
-    let neigh = spatial_neighbors(field, &merge_geom, ctx, available);
+    let neigh = spatial_neighbors(field, &merge_geom, available);
     let par = par_mrg_tests(&merge_geom, ctx.log2_par_mrg_level);
     let spatial = derive_spatial_merge_candidates(&neigh, part, par);
     let col = temporal_merge_candidate(&merge_geom, ctx, ctx.slice_is_b);
@@ -705,7 +700,7 @@ fn resolve_amvp(
     // The §8.5.3.2.7 A/B MVP derivation reads the raw §6.4.2-gated
     // neighbors; the §8.5.3.2.3 merge redundancy / partition-exclusion
     // and the parallel-merge-region test apply only to merge mode.
-    let neigh = spatial_neighbors(field, geom, ctx, available);
+    let neigh = spatial_neighbors(field, geom, available);
 
     let mut out = PuMotion {
         ref_idx_l0: -1,
@@ -783,7 +778,6 @@ fn temporal_mvp(geom: &PuGeometry, ctx: &PuMvContext, x: usize, ref_idx: i32) ->
         no_backward_pred: ctx.no_backward_pred,
         collocated_from_l0_flag: ctx.collocated_from_l0_flag,
         list_x: x,
-        col_ref_long_term: ctx.col_ref_long_term,
     };
     derive_temporal_mv(
         col_field,
