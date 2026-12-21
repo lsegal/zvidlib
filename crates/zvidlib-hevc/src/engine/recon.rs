@@ -1552,13 +1552,12 @@ impl ReconCtx {
         }
     }
 
-    /// §8.6.1 step 1 at the first quantization group of a slice:
-    /// `qPY_PREV` restarts at that slice's `SliceQpY`, which can differ
-    /// from the previous slice's (`slice_qp_delta` is per slice).
-    pub fn start_slice_qp(&mut self, slice_qp_y: i32) {
+    /// Set the `SliceQpY` that §8.6.1 step 1 falls back to at a slice,
+    /// tile or WPP-row start, when a new slice of the picture begins with
+    /// its own `slice_qp_delta` (§7.4.7.1).
+    pub fn set_slice_qp_y(&mut self, slice_qp_y: i32) {
         if let Some(q) = self.qp.as_mut() {
             q.slice_qp_y = slice_qp_y;
-            q.last_cu_qp = None;
         }
     }
 

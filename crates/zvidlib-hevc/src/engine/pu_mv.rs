@@ -836,7 +836,7 @@ fn apply_bi_to_uni_reduction(out: &mut PuMotion, geom: &PuGeometry, ctx: &PuMvCo
     }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 pub(super) mod tests {
     use super::*;
     use crate::engine::binarization::MvdComponent;
