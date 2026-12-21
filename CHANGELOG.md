@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.1012 - 2026-12-21
+
 ## 0.5.1011 - 2026-12-21
 - The pure-Rust HEVC decoder decodes streams that use long-term reference pictures and reference picture list modification correctly. Pictures that refer to long-term references, reorder their reference lists, or predict motion from a picture that used a long-term reference were decoded with the wrong references, so the JCT-VC conformance streams LTRPSPS_A, RPLM_A and RPS_E drifted from the correct output a few frames in; they now decode bit-exact (issue #929).
 
