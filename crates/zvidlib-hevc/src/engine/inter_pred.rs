@@ -57,7 +57,7 @@ use crate::engine::simd::{self, Isa};
 pub struct RefPlane<'a> {
     /// Row-major samples, `width * height` of them. `sample[ y * width + x ]`
     /// is the plane sample at full-sample location `( x, y )`.
-    samples: &'a [i32],
+    samples: &'a [u16],
     /// The same samples again as `i16`, when the picture carries the
     /// eight-bit mirror of this plane
     /// ([`crate::engine::picture::Picture::narrow_plane`]).
@@ -87,7 +87,7 @@ impl<'a> RefPlane<'a> {
     /// [`InterPredError::PlaneLengthMismatch`] if `samples.len()` is not
     /// exactly `width * height`, or [`InterPredError::EmptyPlane`] if
     /// either dimension is zero.
-    pub fn new(samples: &'a [i32], width: usize, height: usize) -> Result<Self, InterPredError> {
+    pub fn new(samples: &'a [u16], width: usize, height: usize) -> Result<Self, InterPredError> {
         if width == 0 || height == 0 {
             return Err(InterPredError::EmptyPlane);
         }
@@ -141,7 +141,7 @@ impl<'a> RefPlane<'a> {
     /// does not match the plane's.
     #[cfg(test)]
     pub fn with_narrow(
-        samples: &'a [i32],
+        samples: &'a [u16],
         narrow: &'a [i16],
         width: usize,
         height: usize,
@@ -190,7 +190,7 @@ impl<'a> RefPlane<'a> {
     pub fn at(&self, x: i32, y: i32) -> i32 {
         let xc = x.clamp(0, self.width as i32 - 1) as usize;
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
-        self.samples[yc * self.width + xc]
+        i32::from(self.samples[yc * self.width + xc])
     }
 
     /// Copies `dst.len()` samples of row `y` starting at full-sample
@@ -201,18 +201,21 @@ impl<'a> RefPlane<'a> {
     /// The wholly-inside case is a straight row copy; only a window that
     /// actually crosses an edge pays for the per-sample clamp.
     #[inline]
-    fn copy_row(&self, x_start: i32, y: i32, dst: &mut [i32]) {
+    fn copy_row<T: From<u16>>(&self, x_start: i32, y: i32, dst: &mut [T]) {
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
         let base = yc * self.width;
         if x_start >= 0 && (x_start as usize).saturating_add(dst.len()) <= self.width {
             let start = base + x_start as usize;
-            dst.copy_from_slice(&self.samples[start..start + dst.len()]);
+            let src = &self.samples[start..start + dst.len()];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = T::from(s);
+            }
             return;
         }
         let row = &self.samples[base..base + self.width];
         let last = self.width as i32 - 1;
         for (i, d) in dst.iter_mut().enumerate() {
-            *d = row[x_start.saturating_add(i as i32).clamp(0, last) as usize];
+            *d = T::from(row[x_start.saturating_add(i as i32).clamp(0, last) as usize]);
         }
     }
 
@@ -229,8 +232,8 @@ impl<'a> RefPlane<'a> {
         x_start: i32,
         len: usize,
         y: i32,
-        scratch: &'s mut [i32],
-    ) -> &'s [i32] {
+        scratch: &'s mut [u16],
+    ) -> &'s [u16] {
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
         let base = yc * self.width;
         if x_start >= 0 && (x_start as usize).saturating_add(len) <= self.width {
@@ -274,7 +277,7 @@ impl<'a> RefPlane<'a> {
         for (i, d) in dst.iter_mut().enumerate() {
             let s = row[x_start.saturating_add(i as i32).clamp(0, last) as usize];
             debug_assert!(
-                (0..=i32::from(NARROW_MAX_SAMPLE)).contains(&s),
+                s <= u16::from(NARROW_MAX_SAMPLE),
                 "sample {s} is outside the eight-bit range the narrow interpolation path requires"
             );
             *d = s as i16;
@@ -327,8 +330,8 @@ impl<'a> RefPlane<'a> {
 
     /// Gathers the edge-extended `w` x `h` region whose top-left
     /// full-sample location is `( x0, y0 )`, row-major.
-    fn gather(&self, x0: i32, y0: i32, w: usize, h: usize) -> Vec<i32> {
-        let mut buf = vec![0i32; w * h];
+    fn gather(&self, x0: i32, y0: i32, w: usize, h: usize) -> Vec<u16> {
+        let mut buf = vec![0u16; w * h];
         for (r, row) in buf.chunks_exact_mut(w).enumerate() {
             self.copy_row(x0, y0 + r as i32, row);
         }
@@ -378,10 +381,10 @@ const NARROW_MIN_WIDTH_MIRRORED: usize = 32;
 /// [`interp_block`] takes the narrow path only at `bit_depth == 8`; the
 /// `debug_assert` is what holds a caller to that.
 #[inline]
-fn narrow_samples(src: &[i32], dst: &mut [i16]) {
+fn narrow_samples(src: &[u16], dst: &mut [i16]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         debug_assert!(
-            (0..=i32::from(NARROW_MAX_SAMPLE)).contains(&s),
+            s <= u16::from(NARROW_MAX_SAMPLE),
             "sample {s} is outside the eight-bit range the narrow interpolation path requires"
         );
         *d = s as i16;
@@ -979,10 +982,10 @@ fn interp_block_with_width<const N: usize>(
                 }
                 return out;
             }
-            let mut scratch = vec![0i32; span];
+            let mut scratch = vec![0u16; span];
             for y in 0..h {
                 let src = plane.row_window(x_int - halo, span, y_int + y as i32, &mut scratch);
-                let taps: [&[i32]; N] = std::array::from_fn(|t| &src[t..t + w]);
+                let taps: [&[u16]; N] = std::array::from_fn(|t| &src[t..t + w]);
                 simd::filter_taps(isa, &taps, hk, shift1, &mut out[y * w..(y + 1) * w]);
             }
         }
@@ -1008,7 +1011,7 @@ fn interp_block_with_width<const N: usize>(
             }
             let src = plane.gather(x_int, y_int - halo, w, h + N - 1);
             for y in 0..h {
-                let taps: [&[i32]; N] = std::array::from_fn(|t| &src[(y + t) * w..(y + t + 1) * w]);
+                let taps: [&[u16]; N] = std::array::from_fn(|t| &src[(y + t) * w..(y + t + 1) * w]);
                 simd::filter_taps(isa, &taps, vk, shift1, &mut out[y * w..(y + 1) * w]);
             }
         }
@@ -1056,7 +1059,7 @@ fn interp_block_with_width<const N: usize>(
                     );
                 }
             } else {
-                let mut scratch = vec![0i32; span];
+                let mut scratch = vec![0u16; span];
                 for row in 0..rows {
                     let src = plane.row_window(
                         x_int - halo,
@@ -1064,7 +1067,7 @@ fn interp_block_with_width<const N: usize>(
                         y_int - halo + row as i32,
                         &mut scratch,
                     );
-                    let taps: [&[i32]; N] = std::array::from_fn(|t| &src[t..t + w]);
+                    let taps: [&[u16]; N] = std::array::from_fn(|t| &src[t..t + w]);
                     simd::filter_taps(
                         isa,
                         &taps,

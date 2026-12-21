@@ -7,11 +7,12 @@
 //! writes into these planes; the DPB and any output cropping read out of
 //! them.
 //!
-//! Samples are stored one `i32` per pixel so the prediction + residual
-//! arithmetic of §8.4.4 / §8.6.2 (which works in the full `i32` range
-//! before the final `Clip1Y` / `Clip1C` clip) can write the clipped
-//! result without an intermediate type change. The stored values are
-//! always already clipped to `[0, (1 << bitDepth) − 1]`.
+//! Samples are stored one `u16` per pixel: the stored values are always
+//! already clipped to `[0, (1 << bitDepth) − 1]` and `BitDepth` never
+//! exceeds 16, so the narrow type holds every sample exactly at half the
+//! memory of an `i32` plane (#942). The prediction and residual
+//! arithmetic of §8.4.4 / §8.6.2 still works in `i32` and narrows only
+//! when it writes the clipped result back.
 
 /// One reconstructed picture: the luma plane and (unless monochrome) the
 /// two chroma planes, each row-major.
@@ -33,11 +34,11 @@ pub struct Picture {
     /// `BitDepthC`.
     bit_depth_chroma: u8,
     /// `SL[ x ][ y ]`, row-major (`luma[y * width_luma + x]`).
-    luma: Vec<i32>,
+    luma: Vec<u16>,
     /// `SCb[ x ][ y ]`, row-major; empty when monochrome.
-    cb: Vec<i32>,
+    cb: Vec<u16>,
     /// `SCr[ x ][ y ]`, row-major; empty when monochrome.
-    cr: Vec<i32>,
+    cr: Vec<u16>,
 }
 
 /// The three color components addressable in a [`Picture`].
@@ -88,9 +89,9 @@ impl Picture {
             let (sw, sh) = sub_wh_c(chroma_array_type);
             (width_luma / sw, height_luma / sh)
         };
-        let luma = vec![0i32; width_luma * height_luma];
-        let cb = vec![0i32; width_chroma * height_chroma];
-        let cr = vec![0i32; width_chroma * height_chroma];
+        let luma = vec![0u16; width_luma * height_luma];
+        let cb = vec![0u16; width_chroma * height_chroma];
+        let cr = vec![0u16; width_chroma * height_chroma];
         Self {
             width_luma,
             height_luma,
@@ -159,7 +160,7 @@ impl Picture {
     }
 
     #[inline]
-    fn plane_slice(&self, plane: Plane) -> (&[i32], usize) {
+    fn plane_slice(&self, plane: Plane) -> (&[u16], usize) {
         match plane {
             Plane::Luma => (&self.luma, self.width_luma),
             Plane::Cb => (&self.cb, self.width_chroma),
@@ -168,7 +169,7 @@ impl Picture {
     }
 
     #[inline]
-    fn plane_slice_mut(&mut self, plane: Plane) -> (&mut [i32], usize) {
+    fn plane_slice_mut(&mut self, plane: Plane) -> (&mut [u16], usize) {
         match plane {
             Plane::Luma => (&mut self.luma, self.width_luma),
             Plane::Cb => (&mut self.cb, self.width_chroma),
@@ -183,21 +184,23 @@ impl Picture {
     #[must_use]
     pub fn sample(&self, plane: Plane, x: usize, y: usize) -> i32 {
         let (buf, stride) = self.plane_slice(plane);
-        buf[y * stride + x]
+        i32::from(buf[y * stride + x])
     }
 
-    /// Write one sample at `(x, y)` of `plane`.
+    /// Write one sample at `(x, y)` of `plane`. `v` must already be
+    /// clipped to the plane's `[0, (1 << BitDepth) − 1]` range.
     ///
     /// # Panics
     /// Panics if `(x, y)` lies outside the plane.
     pub fn set_sample(&mut self, plane: Plane, x: usize, y: usize, v: i32) {
+        debug_assert!((0..=i32::from(u16::MAX)).contains(&v), "sample {v} out of range");
         let (buf, stride) = self.plane_slice_mut(plane);
-        buf[y * stride + x] = v;
+        buf[y * stride + x] = v as u16;
     }
 
     /// Borrow the raw row-major plane buffer (read-only).
     #[must_use]
-    pub fn plane(&self, plane: Plane) -> &[i32] {
+    pub fn plane(&self, plane: Plane) -> &[u16] {
         self.plane_slice(plane).0
     }
 
@@ -205,7 +208,7 @@ impl Picture {
     ///
     /// Used by the §8.7.2 deblocking driver to wrap a component plane in a
     /// [`crate::engine::deblock::SamplePlane`] for in-place edge filtering.
-    pub fn plane_mut(&mut self, plane: Plane) -> (&mut [i32], usize) {
+    pub fn plane_mut(&mut self, plane: Plane) -> (&mut [u16], usize) {
         self.plane_slice_mut(plane)
     }
 
@@ -235,15 +238,14 @@ impl Picture {
     /// buffer in `Y` then `Cb` then `Cr` order, each plane row-major —
     /// the `yuv420p10le` / `yuv422p10le` / `yuv444p10le` fixture layout
     /// for bit depths above 8. Samples are already clipped to
-    /// `[0, (1 << BitDepth) − 1]` by the reconstruction step so the
-    /// `u16` cast is exact.
+    /// `[0, (1 << BitDepth) − 1]` by the reconstruction step.
     #[must_use]
     pub fn to_planar_le16(&self) -> Vec<u8> {
         let n = self.luma.len() + self.cb.len() + self.cr.len();
         let mut out = Vec::with_capacity(n * 2);
         for plane in [&self.luma, &self.cb, &self.cr] {
             for &v in plane.iter() {
-                out.extend_from_slice(&(v as u16).to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
         out
