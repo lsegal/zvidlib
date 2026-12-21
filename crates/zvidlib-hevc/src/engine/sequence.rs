@@ -21,7 +21,7 @@ use crate::engine::bitreader::BitReader;
 use crate::engine::cabac::{CabacEngine, init_type};
 use crate::engine::ctx_init::SliceContexts;
 use crate::engine::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefParams};
-use crate::engine::dpb::{LongTermEntry, RefPicLists};
+use crate::engine::dpb::{LongTermEntry, RefPicLists, accumulate_delta_poc_msb_cycle_lt};
 use crate::engine::inter_pred::WpListWeights;
 use crate::engine::inter_recon::{
     InterSliceContext, PlacedInterCtu, RefListAccess, SliceWpTables, reconstruct_inter_picture,
@@ -573,17 +573,17 @@ impl SequenceDecoder {
         let max_poc_lsb = 1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
         let short_term_rps = materialize_slice_rps(&seg.header, sps)?;
         let mut long_term = Vec::new();
-        let num_long_term_sps = seg.header.num_long_term_sps.unwrap_or(0) as usize;
-        // §7.4.7.1 equation 7-52: `DeltaPocMsbCycleLt[i]` accumulates the
-        // signaled `delta_poc_msb_cycle_lt` within each of the SPS-indexed
-        // and in-slice groups.
-        let mut msb_cycle_lt = 0u32;
-        for (i, lt) in seg.header.long_term_ref_pics.iter().enumerate() {
-            msb_cycle_lt = if i == 0 || i == num_long_term_sps {
-                lt.delta_poc_msb_cycle_lt
-            } else {
-                msb_cycle_lt.saturating_add(lt.delta_poc_msb_cycle_lt)
-            };
+        let signaled: Vec<u32> = seg
+            .header
+            .long_term_ref_pics
+            .iter()
+            .map(|lt| lt.delta_poc_msb_cycle_lt)
+            .collect();
+        let msb_cycles = accumulate_delta_poc_msb_cycle_lt(
+            &signaled,
+            seg.header.num_long_term_sps.unwrap_or(0) as usize,
+        );
+        for (lt, &msb_cycle_lt) in seg.header.long_term_ref_pics.iter().zip(&msb_cycles) {
             let poc_lsb_lt = match lt.source {
                 SliceLongTermRefPicSource::Sps { lt_idx_sps } => {
                     sps.long_term_ref_pics

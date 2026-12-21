@@ -380,7 +380,7 @@ pub use decode::{PictureHeaderInfo, PictureRefState, PictureSequenceState, Slice
 #[doc(hidden)]
 pub use dpb::{
     Dpb, DpbEntry, LongTermEntry, Marking, RefPicListParams, RefPicLists, ResolvedRps, RpsPocLists,
-    build_rps_poc_lists, no_backward_pred_flag, select_col_pic,
+    accumulate_delta_poc_msb_cycle_lt, build_rps_poc_lists, no_backward_pred_flag, select_col_pic,
 };
 pub use hrd::HrdError;
 // internal — exposed for tests/fuzz; not part of the stable API

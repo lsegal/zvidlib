@@ -140,3 +140,15 @@ the cross-component prediction, RDPCM, extended precision, persistent Rice
 adaptation, transform-skip context and CABAC bypass alignment streams): each
 decodes to the MD5 its package gives for HM's reconstruction. Those streams
 are not vendored here.
+
+`LTRPSPS_A_Qualcomm_1_first128.bit`, `RPLM_A_qualcomm_4_first16.bit` and
+`RPS_E_qualcomm_5_first48.bit` are the first 128, 16 and 48 coded pictures of
+the ITU-T HEVC_v1 conformance bitstreams of those names
+(`draft_conformance/HEVC_v1` on the ITU-T site, as listed by Fluster's
+JCT-VC-HEVC_V1 suite), cut at an access-unit boundary so each prefix is a
+complete stream of its own. They exercise long-term reference pictures signaled
+in the SPS and in the slice header, reference picture list modification, and
+temporal motion-vector prediction across long-term references (#929). Each
+`<name>_yuv420p.sha256` lists the SHA-256 of every output frame, in output
+order, of FFmpeg 9.1's 8-bit `yuv420p` decode of that prefix. On the complete
+streams FFmpeg's output matches the conformance package's MD5.

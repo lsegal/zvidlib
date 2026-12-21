@@ -100,6 +100,24 @@ pub struct LongTermEntry {
     pub delta_poc_msb_cycle_lt: u32,
 }
 
+/// §7.4.7.1 equation 7-52 — `DeltaPocMsbCycleLt[i]` from the signaled
+/// `delta_poc_msb_cycle_lt[i]` values (0 where absent) of a slice header's
+/// long-term entries. Each value is a delta from the previous entry's
+/// cycle, restarting at the first SPS-indexed entry (`i == 0`) and at the
+/// first in-slice entry (`i == num_long_term_sps`).
+#[must_use]
+pub fn accumulate_delta_poc_msb_cycle_lt(signaled: &[u32], num_long_term_sps: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(signaled.len());
+    for (i, &delta) in signaled.iter().enumerate() {
+        let cycle = match out.last() {
+            Some(&previous) if i != num_long_term_sps => previous.saturating_add(delta),
+            _ => delta,
+        };
+        out.push(cycle);
+    }
+    out
+}
+
 /// Build the five §8.3.2 POC lists (equation 8-5) for the current
 /// picture from its current short-term RPS + long-term entries.
 ///
