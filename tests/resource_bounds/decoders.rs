@@ -163,10 +163,7 @@ fn decode_video(template: &VideoDecoderConfig, stream: &Stream<EncodedVideoSampl
     let _ = decoder.drain(&cancellation);
 }
 
-fn decode_audio(
-    open: &OpenAudio<'_>,
-    stream: &Stream<EncodedAudioSample>,
-) {
+fn decode_audio(open: &OpenAudio<'_>, stream: &Stream<EncodedAudioSample>) {
     let cancellation = CancellationToken::new();
     let Ok(mut decoder) = open(&stream.config) else {
         return;
