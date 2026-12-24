@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.1017 - 2026-12-24
+
 ## 0.5.1016 - 2026-12-24
 - `Mp4Demuxer::open` now rejects an MP4 whose sample tables or movie-fragment runs declare more samples than the file has bytes, or whose fixed-size `stsz` describes more data than the file holds. It also checks each track's fragment sample limit as every `trun` is read. A crafted file of a few hundred bytes could otherwise make the demuxer allocate gigabytes and run out of memory, because the limits only checked each allocation on its own (issue #948).
 
