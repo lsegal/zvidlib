@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- `Mp4Demuxer::open` now rejects an MP4 whose sample tables or movie-fragment runs declare more samples than the file has bytes, or whose fixed-size `stsz` describes more data than the file holds. It also checks each track's fragment sample limit as every `trun` is read. A crafted file of a few hundred bytes could otherwise make the demuxer allocate gigabytes and run out of memory, because the limits only checked each allocation on its own (issue #948).
 
 ## 0.5.1015 - 2026-12-21
 - The pure-Rust HEVC decoder stores decoded picture samples as 16-bit values instead of 32-bit ones, halving the memory each picture in the decoded picture buffer and the output queue takes; the 8440x1056 JCT-VC `PICSIZE_A_Bossen_1` stream's peak footprint drops from about 490 MB to about 300 MB, and decoded output is unchanged. `zvidlib_color::color_convert` now takes `u16` sample planes instead of `i32` ones.

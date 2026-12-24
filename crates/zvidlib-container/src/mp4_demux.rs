@@ -2139,6 +2139,19 @@ mod tests {
     }
 
     fn fragmented_fixture() -> Vec<u8> {
+        fragmented_fixture_with_stsz(&[0; 8])
+    }
+
+    /// A `moof` whose one `traf` holds `runs` runs of `count` samples that
+    /// carry no per-sample fields: 12 bytes of `trun` each.
+    fn bare_runs_moof(runs: usize, count: u32) -> Vec<u8> {
+        let tfhd = full_box(b"tfhd", 0, 0x020000, &1_u32.to_be_bytes());
+        let mut children = vec![tfhd];
+        children.extend((0..runs).map(|_| full_box(b"trun", 0, 0, &count.to_be_bytes())));
+        container(b"moof", &[container(b"traf", &children)])
+    }
+
+    fn fragmented_fixture_with_stsz(stsz_body: &[u8]) -> Vec<u8> {
         let mut mvhd = vec![0; 16];
         mvhd[8..12].copy_from_slice(&1_000_u32.to_be_bytes());
 
@@ -2166,7 +2179,7 @@ mod tests {
                 full_box(b"stsd", 0, 0, &stsd_body),
                 full_box(b"stts", 0, 0, &0_u32.to_be_bytes()),
                 full_box(b"stsc", 0, 0, &0_u32.to_be_bytes()),
-                full_box(b"stsz", 0, 0, &[0; 8]),
+                full_box(b"stsz", 0, 0, stsz_body),
                 full_box(b"stco", 0, 0, &0_u32.to_be_bytes()),
             ],
         );
@@ -2300,6 +2313,84 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        });
+    }
+
+    /// Issue #948: runs with no per-sample fields cost a few bytes each but
+    /// declare up to `max_samples_per_track` samples, so a file of a few
+    /// hundred bytes used to allocate gigabytes before any total was checked.
+    #[test]
+    fn fragment_runs_cannot_declare_more_samples_than_the_source_holds() {
+        block_on(async {
+            let mut bytes = fragmented_fixture();
+            bytes.extend_from_slice(&bare_runs_moof(16, 10_000_000));
+            assert!(bytes.len() < 1_000);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            assert!(
+                error
+                    .to_string()
+                    .contains("more samples than the source can hold")
+            );
+        });
+    }
+
+    /// Issue #948: the per-track limit holds across runs as each is parsed,
+    /// not only once every fragment has been kept.
+    #[test]
+    fn fragment_runs_are_charged_to_their_track_before_allocation() {
+        let options = Mp4DemuxerOptions {
+            max_samples_per_track: 5,
+            ..Mp4DemuxerOptions::default()
+        };
+        let mut budget = Budget::new(&options, 1_000);
+        let run = full_box(b"trun", 0, 0, &3_u32.to_be_bytes());
+        assert_eq!(
+            parse_trun(&run[8..], 1, &mut budget, &options)
+                .unwrap()
+                .samples
+                .len(),
+            3
+        );
+        // Another track has its own allowance.
+        parse_trun(&run[8..], 2, &mut budget, &options).unwrap();
+        let error = match parse_trun(&run[8..], 1, &mut budget, &options) {
+            Ok(_) => panic!("a sixth sample for track 1 was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert!(
+            error
+                .to_string()
+                .contains("fragment sample count limit exceeded")
+        );
+    }
+
+    /// Issue #948: a fixed-size `stsz` declares its samples in 12 bytes, so
+    /// they must fit in the source before every track's tables are expanded.
+    #[test]
+    fn fixed_sample_sizes_cannot_exceed_the_source_length() {
+        block_on(async {
+            let mut stsz = 1_u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&10_000_000_u32.to_be_bytes());
+            let bytes = fragmented_fixture_with_stsz(&stsz);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            assert!(error.to_string().contains("exceed the source length"));
+
+            // Samples that fit the source pass the budget and are judged by
+            // the rest of the sample table as before.
+            let mut stsz = 4_u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&2_u32.to_be_bytes());
+            let bytes = fragmented_fixture_with_stsz(&stsz);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::ResourceLimit);
         });
     }
 
