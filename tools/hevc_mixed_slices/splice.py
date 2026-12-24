@@ -20,15 +20,15 @@ import sys
 
 def nal_units(stream):
     """The NAL units of an Annex B stream, without start codes."""
-    return [unit.rstrip(b"\0") for unit in re.split(b"\0\0\1", stream)[1:]]
+    return [unit.rstrip(b"\x00") for unit in re.split(b"\x00\x00\x01", stream)[1:]]
 
 
 def to_rbsp(payload):
-    return re.sub(b"\0\0\3", b"\0\0", payload)
+    return payload.replace(b"\x00\x00\x03", b"\x00\x00")
 
 
 def to_payload(rbsp):
-    return re.sub(b"\0\0(?=[\0-\3])", b"\0\0\3", rbsp)
+    return re.sub(b"\x00\x00(?=[\x00-\x03])", b"\x00\x00\x03", rbsp)
 
 
 class Reader:
@@ -178,7 +178,7 @@ def main(p_path, i_path, out_path):
         p[3],
     ]
     with open(out_path, "wb") as f:
-        f.write(b"".join(b"\0\0\0\1" + unit for group in groups for unit in group))
+        f.write(b"".join(b"\x00\x00\x00\x01" + unit for group in groups for unit in group))
 
 
 if __name__ == "__main__":
