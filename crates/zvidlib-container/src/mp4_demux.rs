@@ -139,7 +139,7 @@ impl Mp4Demuxer {
             .len()
             .ok_or_else(|| unsupported("MP4 indexing requires a source length"))?;
         let mut cursor = 0_u64;
-        let mut budget = Budget::new(&options);
+        let mut budget = Budget::new(&options, source_len);
         let mut movie = None;
         let mut fragments = Vec::new();
         let mut media_ranges = Vec::new();
@@ -230,17 +230,60 @@ struct Header {
     kind: [u8; 4],
 }
 
+/// What one open may still parse: boxes, and samples the source can back.
 struct Budget {
     boxes: u32,
     max_boxes: u32,
+    /// Every sample must occupy at least one byte of the source, so the
+    /// samples every track and fragment declares can never outnumber them.
+    source_len: u64,
+    /// Samples declared so far by every sample table and fragment run.
+    samples: u64,
+    /// Samples declared so far by each track's fragment runs.
+    fragment_samples: BTreeMap<u32, u64>,
+    max_samples_per_track: u32,
 }
 
 impl Budget {
-    fn new(options: &Mp4DemuxerOptions) -> Self {
+    fn new(options: &Mp4DemuxerOptions, source_len: u64) -> Self {
         Self {
             boxes: 0,
             max_boxes: options.max_boxes,
+            source_len,
+            samples: 0,
+            fragment_samples: BTreeMap::new(),
+            max_samples_per_track: options.max_samples_per_track,
         }
+    }
+
+    /// Charges `count` samples against the whole open before their tables
+    /// are allocated, so many boxes or tracks that each pass the
+    /// per-allocation limit cannot add up to more samples than the source
+    /// has bytes (issue #948).
+    fn samples_declared(&mut self, count: usize) -> Result<()> {
+        self.samples = self
+            .samples
+            .checked_add(count as u64)
+            .ok_or_else(|| limit("MP4 sample count overflow"))?;
+        if self.samples > self.source_len {
+            return Err(limit("MP4 declares more samples than the source can hold"));
+        }
+        Ok(())
+    }
+
+    /// Charges a fragment run's samples to its track as well, so the
+    /// per-track limit holds before the run is allocated rather than only
+    /// once every fragment has been kept.
+    fn fragment_samples_declared(&mut self, track_id: u32, count: usize) -> Result<()> {
+        self.samples_declared(count)?;
+        let total = self.fragment_samples.entry(track_id).or_default();
+        *total = total
+            .checked_add(count as u64)
+            .ok_or_else(|| limit("fragment sample count overflow"))?;
+        if *total > u64::from(self.max_samples_per_track) {
+            return Err(limit("fragment sample count limit exceeded"));
+        }
+        Ok(())
     }
 
     fn box_seen(&mut self) -> Result<()> {
@@ -667,14 +710,14 @@ fn parse_stbl(
             b"stsz" => {
                 track.fixed_sizes = None;
                 track.sizes = Vec::new();
-                match parse_stsz(child.payload, options)? {
+                match parse_stsz(child.payload, budget, options)? {
                     Ok(sizes) => track.sizes = sizes,
                     Err(fixed) => track.fixed_sizes = Some(fixed),
                 }
             }
             b"stz2" => {
                 track.fixed_sizes = None;
-                track.sizes = parse_stz2(child.payload, options)?;
+                track.sizes = parse_stz2(child.payload, budget, options)?;
             }
             b"stco" => track.chunks = parse_offsets(child.payload, options, false)?,
             b"co64" => track.chunks = parse_offsets(child.payload, options, true)?,
@@ -1110,14 +1153,23 @@ fn parse_u32_triples(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Vec<
 /// [`finalize_track`] expands for every track but PCM.
 fn parse_stsz(
     payload: &[u8],
+    budget: &mut Budget,
     options: &Mp4DemuxerOptions,
 ) -> Result<std::result::Result<Vec<u32>, (u32, u32)>> {
     let (_, body) = full(payload)?;
     let fixed = be_u32(body, 0)?;
     if fixed != 0 {
-        return Ok(Err((fixed, be_u32(body, 4)?)));
+        let count = be_u32(body, 4)?;
+        // A fixed size costs no bytes per sample, so the samples it declares
+        // must fit in the source before `finalize_track` expands them.
+        if u64::from(fixed) * u64::from(count) > budget.source_len {
+            return Err(limit("fixed-size samples exceed the source length"));
+        }
+        budget.samples_declared(count as usize)?;
+        return Ok(Err((fixed, count)));
     }
     let count = count(body, 4, options.max_samples_per_track, "sample")?;
+    budget.samples_declared(count)?;
     ensure_allocation(count, std::mem::size_of::<u32>(), options, "sample sizes")?;
     Ok(Ok({
         require(body, 8, checked_product(count, 4, "sample sizes")?)?;
@@ -1127,10 +1179,15 @@ fn parse_stsz(
     }))
 }
 
-fn parse_stz2(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Vec<u32>> {
+fn parse_stz2(
+    payload: &[u8],
+    budget: &mut Budget,
+    options: &Mp4DemuxerOptions,
+) -> Result<Vec<u32>> {
     let (_, body) = full(payload)?;
     let field_size = slice(body, 3, 1)?[0];
     let count = count(body, 4, options.max_samples_per_track, "sample")?;
+    budget.samples_declared(count)?;
     ensure_allocation(count, std::mem::size_of::<u32>(), options, "sample sizes")?;
     let encoded_bytes = match field_size {
         4 => count.div_ceil(2),
@@ -1488,16 +1545,24 @@ fn parse_traf(
         base: moof_start,
         ..Traf::default()
     };
-    for child in children(bytes, 2, budget, options)? {
+    let children = children(bytes, 2, budget, options)?;
+    for child in &children {
         match &child.kind {
             b"tfhd" => parse_tfhd(child.payload, &mut traf, moof_start)?,
             b"tfdt" => parse_tfdt(child.payload, &mut traf)?,
-            b"trun" => traf.runs.push(parse_trun(child.payload, options)?),
             _ => {}
         }
     }
     if traf.track_id == 0 {
         return Err(malformed("fragment track ID is missing"));
+    }
+    // The track is known before any run is read, so each run is charged to
+    // it before its samples are allocated.
+    for child in &children {
+        if &child.kind == b"trun" {
+            let run = parse_trun(child.payload, traf.track_id, budget, options)?;
+            traf.runs.push(run);
+        }
     }
     Ok(traf)
 }
@@ -1539,9 +1604,15 @@ fn parse_tfdt(payload: &[u8], traf: &mut Traf) -> Result<()> {
     };
     Ok(())
 }
-fn parse_trun(payload: &[u8], options: &Mp4DemuxerOptions) -> Result<Run> {
+fn parse_trun(
+    payload: &[u8],
+    track_id: u32,
+    budget: &mut Budget,
+    options: &Mp4DemuxerOptions,
+) -> Result<Run> {
     let (version, flags, body) = full_flags(payload)?;
     let count = count(body, 0, options.max_samples_per_track, "fragment sample")?;
+    budget.fragment_samples_declared(track_id, count)?;
     ensure_allocation(
         count,
         std::mem::size_of::<FragSample>(),
@@ -2068,6 +2139,19 @@ mod tests {
     }
 
     fn fragmented_fixture() -> Vec<u8> {
+        fragmented_fixture_with_stsz(&[0; 8])
+    }
+
+    /// A `moof` whose one `traf` holds `runs` runs of `count` samples that
+    /// carry no per-sample fields: 12 bytes of `trun` each.
+    fn bare_runs_moof(runs: usize, count: u32) -> Vec<u8> {
+        let tfhd = full_box(b"tfhd", 0, 0x020000, &1_u32.to_be_bytes());
+        let mut children = vec![tfhd];
+        children.extend((0..runs).map(|_| full_box(b"trun", 0, 0, &count.to_be_bytes())));
+        container(b"moof", &[container(b"traf", &children)])
+    }
+
+    fn fragmented_fixture_with_stsz(stsz_body: &[u8]) -> Vec<u8> {
         let mut mvhd = vec![0; 16];
         mvhd[8..12].copy_from_slice(&1_000_u32.to_be_bytes());
 
@@ -2095,7 +2179,7 @@ mod tests {
                 full_box(b"stsd", 0, 0, &stsd_body),
                 full_box(b"stts", 0, 0, &0_u32.to_be_bytes()),
                 full_box(b"stsc", 0, 0, &0_u32.to_be_bytes()),
-                full_box(b"stsz", 0, 0, &[0; 8]),
+                full_box(b"stsz", 0, 0, stsz_body),
                 full_box(b"stco", 0, 0, &0_u32.to_be_bytes()),
             ],
         );
@@ -2232,6 +2316,84 @@ mod tests {
         });
     }
 
+    /// Issue #948: runs with no per-sample fields cost a few bytes each but
+    /// declare up to `max_samples_per_track` samples, so a file of a few
+    /// hundred bytes used to allocate gigabytes before any total was checked.
+    #[test]
+    fn fragment_runs_cannot_declare_more_samples_than_the_source_holds() {
+        block_on(async {
+            let mut bytes = fragmented_fixture();
+            bytes.extend_from_slice(&bare_runs_moof(16, 10_000_000));
+            assert!(bytes.len() < 1_000);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            assert!(
+                error
+                    .to_string()
+                    .contains("more samples than the source can hold")
+            );
+        });
+    }
+
+    /// Issue #948: the per-track limit holds across runs as each is parsed,
+    /// not only once every fragment has been kept.
+    #[test]
+    fn fragment_runs_are_charged_to_their_track_before_allocation() {
+        let options = Mp4DemuxerOptions {
+            max_samples_per_track: 5,
+            ..Mp4DemuxerOptions::default()
+        };
+        let mut budget = Budget::new(&options, 1_000);
+        let run = full_box(b"trun", 0, 0, &3_u32.to_be_bytes());
+        assert_eq!(
+            parse_trun(&run[8..], 1, &mut budget, &options)
+                .unwrap()
+                .samples
+                .len(),
+            3
+        );
+        // Another track has its own allowance.
+        parse_trun(&run[8..], 2, &mut budget, &options).unwrap();
+        let error = match parse_trun(&run[8..], 1, &mut budget, &options) {
+            Ok(_) => panic!("a sixth sample for track 1 was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert!(
+            error
+                .to_string()
+                .contains("fragment sample count limit exceeded")
+        );
+    }
+
+    /// Issue #948: a fixed-size `stsz` declares its samples in 12 bytes, so
+    /// they must fit in the source before every track's tables are expanded.
+    #[test]
+    fn fixed_sample_sizes_cannot_exceed_the_source_length() {
+        block_on(async {
+            let mut stsz = 1_u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&10_000_000_u32.to_be_bytes());
+            let bytes = fragmented_fixture_with_stsz(&stsz);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            assert!(error.to_string().contains("exceed the source length"));
+
+            // Samples that fit the source pass the budget and are judged by
+            // the rest of the sample table as before.
+            let mut stsz = 4_u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&2_u32.to_be_bytes());
+            let bytes = fragmented_fixture_with_stsz(&stsz);
+            let error = Mp4Demuxer::open(&MemorySource::new(bytes), Mp4DemuxerOptions::default())
+                .await
+                .unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::ResourceLimit);
+        });
+    }
+
     #[test]
     fn compact_sample_sizes_expand_at_every_supported_width() {
         let options = Mp4DemuxerOptions::default();
@@ -2244,8 +2406,9 @@ mod tests {
             body[3] = width;
             body.extend_from_slice(&count.to_be_bytes());
             body.extend_from_slice(&encoded);
+            let mut budget = Budget::new(&options, 1_000);
             assert_eq!(
-                parse_stz2(&full_box(b"stz2", 0, 0, &body)[8..], &options).unwrap(),
+                parse_stz2(&full_box(b"stz2", 0, 0, &body)[8..], &mut budget, &options).unwrap(),
                 expected
             );
         }
