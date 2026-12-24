@@ -1,1 +1,3 @@
-pub fn cases() -> Vec<crate::Case> { Vec::new() }
+pub fn cases() -> Vec<crate::Case> {
+    Vec::new()
+}

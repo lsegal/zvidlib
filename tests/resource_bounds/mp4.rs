@@ -34,7 +34,10 @@ pub fn container(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn be(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_be_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect()
 }
 
 /// A table box whose count is `count` and which holds `entries` copies of `entry`.
@@ -174,6 +177,18 @@ pub fn file(boxes: Vec<Vec<u8>>) -> Vec<u8> {
     bytes
 }
 
+/// A file of `moov` and an `mdat` of `samples` one-byte samples, laid out
+/// so the movie's single chunk points at them: as many samples as the
+/// source has bytes, the most #948's budget allows.
+pub fn dense_file(moov: impl Fn(u64) -> Vec<u8>, samples: usize) -> Vec<u8> {
+    let ftyp = boxed(b"ftyp", b"isom\0\0\0\0isom");
+    let offset = (ftyp.len() + moov(0).len() + 8) as u64;
+    let mut bytes = ftyp;
+    bytes.extend_from_slice(&moov(offset));
+    bytes.extend_from_slice(&boxed(b"mdat", vec![0_u8; samples]));
+    bytes
+}
+
 /// Opens `bytes` as MP4 with the default options, under the meter.
 pub fn open(meter: &mut Meter, label: &str, bytes: Vec<u8>) {
     let len = bytes.len();
@@ -181,6 +196,20 @@ pub fn open(meter: &mut Meter, label: &str, bytes: Vec<u8>) {
     meter.measure(label, len, || {
         block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default()))
     });
+}
+
+/// A row measured once per input `inputs` builds.
+fn many(
+    name: &str,
+    covers: &'static [&'static str],
+    inputs: impl Fn() -> Vec<Vec<u8>> + 'static,
+) -> Case {
+    let label = format!("mp4/{name}");
+    Case::new(label.clone(), covers, move |meter| {
+        for (index, bytes) in inputs().into_iter().enumerate() {
+            open(meter, &format!("{label} #{index}"), bytes);
+        }
+    })
 }
 
 fn case(
@@ -229,7 +258,9 @@ pub fn cases() -> Vec<Case> {
             "trun-flags0-across-tracks",
             &["mp4_demux:append_fragments:ensure_allocation:sample index"],
             || {
-                let traks = (1..=MAX_TRACKS).map(|id| trak(id, Stbl::default())).collect();
+                let traks = (1..=MAX_TRACKS)
+                    .map(|id| trak(id, Stbl::default()))
+                    .collect();
                 let trafs: Vec<_> = (1..=MAX_TRACKS)
                     .map(|id| traf(id, &[empty_trun(MAX_SAMPLES)]))
                     .collect();
@@ -261,7 +292,12 @@ pub fn cases() -> Vec<Case> {
                 "mp4_demux:finalize_track:ensure_allocation:expanded timing table",
                 "mp4_demux:open:ensure_allocation:presentation index",
             ],
-            || file(vec![moov(vec![trak(1, fixed_size_samples(MAX_SAMPLES))], 0)]),
+            || {
+                file(vec![moov(
+                    vec![trak(1, fixed_size_samples(MAX_SAMPLES))],
+                    0,
+                )])
+            },
         ),
         case(
             "stsz-fixed-across-tracks",
@@ -271,6 +307,41 @@ pub fn cases() -> Vec<Case> {
                     .map(|id| trak(id, fixed_size_samples(MAX_SAMPLES)))
                     .collect();
                 file(vec![moov(traks, 0)])
+            },
+        ),
+        // The densest tables #948 still allows: one sample per source byte,
+        // in a sample table and in fragment runs.
+        case(
+            "stsz-fixed-one-sample-per-byte",
+            &["mp4_demux:finalize_track:ensure_allocation:sample index"],
+            || {
+                let count = 1 << 23;
+                dense_file(
+                    |offset| {
+                        let mut stbl = fixed_size_samples(count);
+                        stbl.offsets = full_box(
+                            b"co64",
+                            0,
+                            0,
+                            &[&1_u32.to_be_bytes()[..], &offset.to_be_bytes()].concat(),
+                        );
+                        moov(vec![trak(1, stbl)], 0)
+                    },
+                    count as usize,
+                )
+            },
+        ),
+        case(
+            "trun-flags0-one-sample-per-byte",
+            &["mp4_demux:append_fragments:ensure_allocation:sample index"],
+            || {
+                let count = 1 << 23;
+                let mut bytes = file(vec![
+                    moov(vec![trak(1, Stbl::default())], 1),
+                    moof(&[traf(1, &[empty_trun(count)])]),
+                ]);
+                bytes.extend_from_slice(&boxed(b"mdat", vec![0_u8; count as usize]));
+                bytes
             },
         ),
         // Run-length tables whose runs claim far more samples than the
@@ -362,7 +433,9 @@ pub fn cases() -> Vec<Case> {
                 let count = 1 << 20;
                 let mut body = be(&[0, count]);
                 body.resize(body.len() + count as usize * 4, 0);
-                body.chunks_exact_mut(4).skip(2).for_each(|size| size[3] = 1);
+                body.chunks_exact_mut(4)
+                    .skip(2)
+                    .for_each(|size| size[3] = 1);
                 let stbl = Stbl {
                     sizes: full_box(b"stsz", 0, 0, &body),
                     ..fixed_size_samples(count)
@@ -437,7 +510,7 @@ pub fn cases() -> Vec<Case> {
         ),
         // Every count at its limit with no entries after it: each parser
         // must fail on the missing payload before allocating for it.
-        case(
+        many(
             "counts-at-limit-with-empty-tables",
             &[
                 "mp4_demux:parse_u32_pairs:count:label",
@@ -450,80 +523,79 @@ pub fn cases() -> Vec<Case> {
                 "mp4_demux:parse_edts:count:edit",
                 "mp4_demux:parse_stsd:count:sample description",
             ],
-            || Vec::new(),
-        )
-        .with_inputs(|| {
-            let limit = MAX_SAMPLES;
-            let mut inputs = Vec::new();
-            let variants: Vec<Stbl> = vec![
-                Stbl {
-                    stts: table(b"stts", limit, 0, &[]),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    ctts: Some(table(b"ctts", limit, 0, &[])),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    stsc: table(b"stsc", limit, 0, &[]),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    sizes: full_box(b"stsz", 0, 0, &be(&[0, limit])),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    sizes: full_box(b"stz2", 0, 0, &be(&[16, limit])),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    offsets: table(b"stco", limit, 0, &[]),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    offsets: table(b"co64", limit, 0, &[]),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    stss: Some(table(b"stss", limit, 0, &[])),
-                    ..Stbl::default()
-                },
-                Stbl {
-                    elst: Some(table(b"elst", limit, 0, &[])),
-                    ..Stbl::default()
-                },
-            ];
-            for stbl in variants {
-                let traks = (1..=MAX_TRACKS)
-                    .map(|id| {
-                        trak(
-                            id,
-                            Stbl {
-                                stts: stbl.stts.clone(),
-                                ctts: stbl.ctts.clone(),
-                                stsc: stbl.stsc.clone(),
-                                sizes: stbl.sizes.clone(),
-                                offsets: stbl.offsets.clone(),
-                                stss: stbl.stss.clone(),
-                                sdtp: None,
-                                elst: stbl.elst.clone(),
-                            },
-                        )
-                    })
-                    .collect();
-                inputs.push(file(vec![moov(traks, 0)]));
-            }
-            // An `stsd` claiming 2^32 - 1 entries.
-            let mut traks = trak(1, Stbl::default());
-            let at = traks
-                .windows(4)
-                .position(|window| window == b"stsd")
-                .expect("an stsd")
-                + 8;
-            traks[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-            inputs.push(file(vec![moov(vec![traks], 0)]));
-            inputs
-        }),
+            || {
+                let limit = MAX_SAMPLES;
+                let mut inputs = Vec::new();
+                let variants: Vec<Stbl> = vec![
+                    Stbl {
+                        stts: table(b"stts", limit, 0, &[]),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        ctts: Some(table(b"ctts", limit, 0, &[])),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        stsc: table(b"stsc", limit, 0, &[]),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        sizes: full_box(b"stsz", 0, 0, &be(&[0, limit])),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        sizes: full_box(b"stz2", 0, 0, &be(&[16, limit])),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        offsets: table(b"stco", limit, 0, &[]),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        offsets: table(b"co64", limit, 0, &[]),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        stss: Some(table(b"stss", limit, 0, &[])),
+                        ..Stbl::default()
+                    },
+                    Stbl {
+                        elst: Some(table(b"elst", limit, 0, &[])),
+                        ..Stbl::default()
+                    },
+                ];
+                for stbl in variants {
+                    let traks = (1..=MAX_TRACKS)
+                        .map(|id| {
+                            trak(
+                                id,
+                                Stbl {
+                                    stts: stbl.stts.clone(),
+                                    ctts: stbl.ctts.clone(),
+                                    stsc: stbl.stsc.clone(),
+                                    sizes: stbl.sizes.clone(),
+                                    offsets: stbl.offsets.clone(),
+                                    stss: stbl.stss.clone(),
+                                    sdtp: None,
+                                    elst: stbl.elst.clone(),
+                                },
+                            )
+                        })
+                        .collect();
+                    inputs.push(file(vec![moov(traks, 0)]));
+                }
+                // An `stsd` claiming 2^32 - 1 entries.
+                let mut traks = trak(1, Stbl::default());
+                let at = traks
+                    .windows(4)
+                    .position(|window| window == b"stsd")
+                    .expect("an stsd")
+                    + 8;
+                traks[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+                inputs.push(file(vec![moov(vec![traks], 0)]));
+                inputs
+            },
+        ),
         // Thousands of tiny boxes: the child-box lists and the `mdat` range
         // list grow by one entry per eight input bytes.
         case(
@@ -577,21 +649,4 @@ pub fn cases() -> Vec<Case> {
             },
         ),
     ]
-}
-
-trait WithInputs {
-    fn with_inputs(self, inputs: impl Fn() -> Vec<Vec<u8>> + 'static) -> Case;
-}
-
-impl WithInputs for Case {
-    /// Replaces the case's single input with several, each measured on its
-    /// own.
-    fn with_inputs(self, inputs: impl Fn() -> Vec<Vec<u8>> + 'static) -> Case {
-        let name = self.name.clone();
-        Case::new(self.name, self.covers, move |meter| {
-            for (index, bytes) in inputs().into_iter().enumerate() {
-                open(meter, &format!("{name} #{index}"), bytes);
-            }
-        })
-    }
 }

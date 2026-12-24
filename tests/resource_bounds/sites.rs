@@ -27,7 +27,11 @@ pub fn check(cases: &[crate::Case]) -> Result<usize, String> {
     }
     let covered: BTreeMap<&str, Vec<&str>> = cases
         .iter()
-        .flat_map(|case| case.covers.iter().map(move |site| (*site, case.name.as_str())))
+        .flat_map(|case| {
+            case.covers
+                .iter()
+                .map(move |site| (*site, case.name.as_str()))
+        })
         .fold(BTreeMap::new(), |mut map, (site, case)| {
             map.entry(site).or_insert_with(Vec::new).push(case);
             map
@@ -99,9 +103,16 @@ pub fn scan(stem: &str, source: &str) -> BTreeSet<String> {
         let end = at + bytes[at..].iter().take_while(|&&b| is_ident(b)).count();
         let word = &source[at..end];
         if word == "fn" {
-            let name_start = end + bytes[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
-            let name_end =
-                name_start + bytes[name_start..].iter().take_while(|&&b| is_ident(b)).count();
+            let name_start = end
+                + bytes[end..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+            let name_end = name_start
+                + bytes[name_start..]
+                    .iter()
+                    .take_while(|&&b| is_ident(b))
+                    .count();
             function = source[name_start..name_end].to_owned();
             at = name_end;
             continue;
@@ -221,6 +232,9 @@ fn self_test() {
     let sites: Vec<String> = scan("demo", source).into_iter().collect();
     assert_eq!(
         sites,
-        ["demo:parse:count:edit", "demo:parse:ensure_allocation:label"]
+        [
+            "demo:parse:count:edit",
+            "demo:parse:ensure_allocation:label"
+        ]
     );
 }

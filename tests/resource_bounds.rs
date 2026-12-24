@@ -24,7 +24,8 @@
 //! machine, and an abort costs one case rather than the run. The target is
 //! `test = false`, so `cargo test` skips it; CI's `resource-bounds` job runs
 //! it in release mode with `cargo test --release --test resource_bounds`.
-//! Arguments that do not start with `-` filter cases by substring.
+//! Arguments that do not start with `-` filter cases by substring, and
+//! `RESOURCE_BOUNDS_JOBS` sets how many cases run at once (default 4).
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -55,8 +56,9 @@ static ALLOCATOR: alloc::Tracking = alloc::Tracking;
 /// Bytes any entry point may allocate whatever its input: fixed tables,
 /// decoder state, one small picture.
 pub const BASE_BYTES: usize = 64 * 1024 * 1024;
-/// Bytes it may allocate per input byte.
-pub const BYTES_PER_INPUT_BYTE: usize = 64;
+/// Bytes it may allocate per input byte. The densest index #948 still
+/// allows, one fragment sample per source byte, costs about 72.
+pub const BYTES_PER_INPUT_BYTE: usize = 128;
 /// The longest one call may take.
 pub const CALL_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// The longest one case, all of its calls together, may take.
@@ -183,7 +185,11 @@ fn main() -> ExitCode {
     }
 
     let mut failures = Vec::new();
-    if filters.is_empty() || filters.iter().any(|filter| "call-site coverage".contains(filter)) {
+    if filters.is_empty()
+        || filters
+            .iter()
+            .any(|filter| "call-site coverage".contains(filter))
+    {
         match sites::check(&cases) {
             Ok(count) => println!("ok   call-site coverage ({count} call sites)"),
             Err(message) => {
@@ -193,18 +199,45 @@ fn main() -> ExitCode {
         }
     }
     let exe = std::env::current_exe().expect("the test binary's path");
-    for case in cases
+    let selected: Vec<&str> = cases
         .iter()
         .filter(|case| filters.is_empty() || filters.iter().any(|f| case.name.contains(f)))
-    {
-        match run_parent(&exe, &case.name) {
-            Ok(summary) => println!("ok   {} {summary}", case.name),
-            Err(message) => {
-                println!("FAIL {}\n{message}", case.name);
-                failures.push(case.name.clone());
-            }
+        .map(|case| case.name.as_str())
+        .collect();
+    // Cases run in parallel child processes; the largest peaks a few GB.
+    let jobs = std::env::var("RESOURCE_BOUNDS_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse().ok())
+        .unwrap_or(4_usize)
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(name) = selected.get(index) else {
+                        break;
+                    };
+                    let result = run_parent(&exe, name);
+                    match &result {
+                        Ok(summary) => println!("ok   {name} {summary}"),
+                        Err(message) => println!("FAIL {name}\n{message}"),
+                    }
+                    results.lock().unwrap().push((index, result.is_ok()));
+                }
+            });
         }
-    }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort();
+    failures.extend(
+        results
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(index, _)| selected[index].to_owned()),
+    );
     if failures.is_empty() {
         ExitCode::SUCCESS
     } else {
