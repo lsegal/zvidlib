@@ -156,6 +156,16 @@ path = "benches/vpx_decode.rs"
 harness = false
 required-features = ["av1-decoder", "vp8-decoder", "vp8-encoder", "vp9-decoder", "vp9-encoder"]
 
+# Peak memory against input size for every demuxer and decoder entry point
+# (#949). It has its own global allocator and harness, runs each case in a
+# child process, and is slow in a debug build, so `cargo test` leaves it to
+# CI's `resource-bounds` job: `cargo test --release --test resource_bounds`.
+[[test]]
+name = "resource_bounds"
+path = "tests/resource_bounds.rs"
+harness = false
+test = false
+
 # The integration tests that exercise a codec build only with its feature, so a
 # `--no-default-features` build of the test targets still compiles (#635).
 [[test]]
