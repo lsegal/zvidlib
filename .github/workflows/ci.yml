@@ -48,8 +48,8 @@ jobs:
   # touches nothing a job reads still paid for that job (#600). This decides
   # which of the jobs below a pull request has to run, from the files it
   # changes, and the others are skipped rather than failed: `Rust checks`,
-  # `WebAssembly checks`, `Rust tests (<package>)`, `Native tests (<os>)` and
-  # `macOS Swift runtime rpath`. The benchmark jobs are not gated; on a pull
+  # `WebAssembly checks`, `Rust tests (<package>)`, `Native tests (<os>)`,
+  # `macOS Swift runtime rpath` and `Resource bounds`. The benchmark jobs are not gated; on a pull
   # request the only one is the compile check.
   #
   # It also decides which workspace packages a pull request can affect (#604),
@@ -92,6 +92,7 @@ jobs:
       rust_tests: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.rust_tests == 'true' }}
       native_tests: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.native_tests == 'true' }}
       macos_swift_rpath: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.macos_swift_rpath == 'true' }}
+      resource_bounds: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.resource_bounds == 'true' }}
       packages: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true') && 'all' || steps.filter.outputs.changes }}
       crates: ${{ steps.crates.outputs.crates }}
     steps:
@@ -176,6 +177,28 @@ jobs:
               - 'src/**'
               - 'crates/**'
               - 'tests/macos_swift_runtime_rpath.rs'
+              - '!src/wasm_api.rs'
+              - '!src/web_audio_decoder.rs'
+              - '!src/web_decoder.rs'
+              - '!src/web_encoder.rs'
+              - '!src/web_previews.rs'
+            # The demuxers and every decoder the resource-bound matrix
+            # drives, the shared core under them, and the matrix itself.
+            resource_bounds:
+              - 'src/**'
+              - 'tests/resource_bounds.rs'
+              - 'tests/resource_bounds/**'
+              - 'tests/fixtures/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/*-decoder/**'
+              - 'crates/*-syntax/**'
+              - 'crates/zvidlib-av1/**'
+              - 'crates/zvidlib-h264/**'
+              - 'crates/zvidlib-hevc/**'
+              - 'crates/zvidlib-opus/**'
+              - 'crates/zvidlib-vp8/**'
+              - 'crates/zvidlib-vorbis-encoder/tests/support/**'
               - '!src/wasm_api.rs'
               - '!src/web_audio_decoder.rs'
               - '!src/web_decoder.rs'
@@ -1353,6 +1376,34 @@ jobs:
           cargo build --release --features native
           cargo test --release --features native --test macos_swift_runtime_rpath -- --nocapture
 
+  # Peak memory against input size for every demuxer and decoder entry point
+  # (#949): `tests/resource_bounds.rs` runs generated amplification inputs, a
+  # malformed corpus and a fixed-seed mutation pass, and fails any call whose
+  # peak allocation passes `A + K * input_len`, that panics, or that runs too
+  # long. The test target is `test = false`, so no other job runs it, and it
+  # runs in release, where the whole matrix takes a few minutes.
+  resource-bounds:
+    name: Resource bounds
+    needs: changes
+    if: needs.changes.outputs.resource_bounds == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup show
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Install native audio dependencies
+        timeout-minutes: 15
+        run: python3 .github/scripts/apt_install.py libasound2-dev
+      - name: Run the resource-bound matrix
+        run: cargo test --release --test resource_bounds
+
   # Dependabot pull requests merge themselves once everything else on them has
   # passed (#924), so nobody has to press the button on a routine bump. Every
   # update type qualifies, majors included, and so do pull requests that touch
@@ -1388,6 +1439,7 @@ jobs:
       - benchmark-report
       - native-tests
       - macos-swift-rpath
+      - resource-bounds
     if: >-
       always()
       && github.event_name == 'pull_request'
