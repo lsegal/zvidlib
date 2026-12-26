@@ -166,6 +166,9 @@ pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder, SoftwareEac3Decoder};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;
+#[cfg(feature = "alac-encoder")]
+#[doc(no_inline)]
+pub use alac::native_alac_audio_encoder_factory;
 #[doc(no_inline)]
 pub use alac::{
     ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,

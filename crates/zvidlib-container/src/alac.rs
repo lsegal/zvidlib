@@ -23,8 +23,10 @@ pub const ALAC_FRAME_HEADER_BYTES: usize = 7;
 /// encoder writes 4096; this bounds the decoder's buffers.
 pub const MAX_ALAC_FRAME_LENGTH: u32 = 1 << 16;
 
-/// The size of an `ALACSpecificConfig`.
-const COOKIE_BYTES: usize = 24;
+/// The size of an `ALACSpecificConfig`, the part of a magic cookie before
+/// its optional channel layout.
+pub const ALAC_SPECIFIC_CONFIG_BYTES: usize = 24;
+const COOKIE_BYTES: usize = ALAC_SPECIFIC_CONFIG_BYTES;
 /// The size of the optional `ALACChannelLayoutInfo` after it.
 const CHANNEL_LAYOUT_BYTES: usize = 24;
 /// A full box's size, type, version and flags.

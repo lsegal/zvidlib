@@ -1,0 +1,14 @@
+[package]
+name = "zvidlib-alac-encoder"
+description = "Pure-Rust Apple Lossless (ALAC) encoder for zvidlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+zvidlib-core = { workspace = true }
+zvidlib-container = { workspace = true }
