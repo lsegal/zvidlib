@@ -725,6 +725,15 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
     {
         body.extend_from_slice(&crate::colr::nclx_box(color, range));
     }
+    // AV1-ISOBMFF §2.3.4 recommends a `colr` box beside the `av1C` whenever
+    // the sequence header's `color_config` describes the color, and so does
+    // the HEVC rule above; an HDR or 10-bit track signals it there.
+    if track.config.encoder.codec == Codec::Av1
+        && let Some((color, range, _)) =
+            crate::colr::av1_signaled_color(&track.config.encoder.decoder_config)
+    {
+        body.extend_from_slice(&crate::colr::nclx_box(color, range));
+    }
     make_box(
         match track.config.encoder.codec {
             Codec::UncompressedVideo => {

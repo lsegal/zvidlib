@@ -43,6 +43,7 @@ pub(crate) const PIXEL_WIDTH: u32 = 0xB0;
 pub(crate) const PIXEL_HEIGHT: u32 = 0xBA;
 pub(crate) const COLOR: u32 = 0x55B0;
 pub(crate) const MATRIX_COEFFICIENTS: u32 = 0x55B1;
+pub(crate) const BITS_PER_CHANNEL: u32 = 0x55B2;
 pub(crate) const RANGE: u32 = 0x55B9;
 pub(crate) const TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
 pub(crate) const PRIMARIES: u32 = 0x55BB;
