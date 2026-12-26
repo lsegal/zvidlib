@@ -531,6 +531,7 @@ fn coefficient_probability_updates_shrink_key_frames_at_equal_quality() {
                         },
                         error_resilient: true,
                         full_range: false,
+                        color_space: SignaledColor::BT601,
                         loop_filter: true,
                     };
                     let coded = StreamState::default().code(&settings, &source, true, weighted);
@@ -1176,6 +1177,7 @@ fn encode_group_frames(
         tools: GROUP_TOOLS,
         error_resilient: true,
         full_range: false,
+        color_space: SignaledColor::BT601,
         loop_filter,
     };
     let coded = if loop_filter {
@@ -1375,6 +1377,7 @@ fn long_pans_keep_key_frame_detail_only_where_it_pays() {
                 tools: CodingTools::ALL,
                 error_resilient: true,
                 full_range: false,
+                color_space: SignaledColor::BT601,
                 loop_filter: true,
             };
             let pictures: Vec<Picture> = frames
@@ -1434,6 +1437,7 @@ fn the_lookahead_codes_each_key_frame_as_it_would_code_alone() {
             tools: CodingTools::ALL,
             error_resilient: true,
             full_range: false,
+            color_space: SignaledColor::BT601,
             loop_filter: true,
         };
         let mut stream = StreamState::default();
@@ -1476,6 +1480,7 @@ fn small_key_frame_weights_code_the_group_start_once() {
             tools: CodingTools::ALL,
             error_resilient: false,
             full_range: false,
+            color_space: SignaledColor::BT601,
             loop_filter: true,
         };
         let kept: Vec<Vec<u8>> = StreamState::default()
