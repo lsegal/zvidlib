@@ -604,3 +604,59 @@ fn profile_2_trades_rate_for_distortion_as_profile_0_does() {
         );
     }
 }
+
+/// A hardware encoder that takes 10-bit input but codes an 8-bit stream, or
+/// the reverse, is refused, so `Prefer` falls back to the software encoder.
+#[test]
+fn hardware_streams_must_code_the_profile_asked_for() {
+    let declared = |profile, bit_depth| EncoderConfig {
+        codec: Codec::Vp9,
+        timescale: 30,
+        decoder_config: vpcc_box_with(10, profile, bit_depth, false, (1, 1, 1)),
+    };
+    let ten = configuration(64, 48, PixelFormat::Yuv420p10);
+    let mut eight = ten.clone();
+    eight.profile = CodecProfile::Vp9Profile0;
+    assert!(hardware_profile_matches(&ten, &declared(2, 10)).is_ok());
+    assert!(hardware_profile_matches(&eight, &declared(0, 8)).is_ok());
+    for (config, profile, bit_depth) in [(&ten, 0, 8), (&ten, 2, 12), (&eight, 2, 10)] {
+        let error = hardware_profile_matches(config, &declared(profile, bit_depth)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+    let empty = EncoderConfig {
+        decoder_config: Vec::new(),
+        ..declared(2, 10)
+    };
+    assert!(hardware_profile_matches(&ten, &empty).is_err());
+}
+
+/// `Prefer` and `Require` take a hardware profile 2 encoder only where the
+/// host has one, as for profile 0, and a description no hardware encoder
+/// signals leaves `Prefer` to the software encoder.
+#[test]
+fn the_hardware_preference_selects_profile_2_hardware_only_where_the_host_has_it() {
+    let factory = native_vp9_video_encoder_factory();
+    let software = CodecSupport::Supported {
+        implementation: CodecImplementation::Software,
+    };
+    // `Yuv420p10` is the input every platform's profile 2 encoder takes.
+    let mut config = configuration(64, 48, PixelFormat::Yuv420p10);
+    config.hardware = HardwarePreference::Require;
+    let required = factory.capability(&config);
+    if required == CodecSupport::HardwareUnavailable {
+        let error = factory.create(&config, &Limits::default()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        config.hardware = HardwarePreference::Prefer;
+        assert_eq!(factory.capability(&config), software);
+    }
+    for preference in [HardwarePreference::Avoid, HardwarePreference::Prefer] {
+        config.hardware = preference;
+        let encoder = factory.create(&config, &Limits::default()).unwrap();
+        assert_eq!(&encoder.config().decoder_config[12..15], &[2, 10, 0xa2]);
+    }
+    config.color_description = Some(ColorDescription::HDR10);
+    config.hardware = HardwarePreference::Prefer;
+    assert_eq!(factory.capability(&config), software);
+    let encoder = factory.create(&config, &Limits::default()).unwrap();
+    assert_eq!(encoder.implementation(), CodecImplementation::Software);
+}

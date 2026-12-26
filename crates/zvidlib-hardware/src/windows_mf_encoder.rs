@@ -30,7 +30,9 @@
 //! MFT that does not offer it refuses that output type, so only the ones that
 //! do are used. Its YUV input is P010: `Yuv420p10` keeps its ten bits, moved to
 //! the high bits of each word, and RGBA or BGRA the hardware does not convert
-//! itself goes through the same 8-bit kernels and is widened.
+//! itself goes through the same 8-bit kernels and is widened. VP9 profile 2
+//! is asked for as `eAVEncVP9VProfile_420_10` and fed the same way, and its
+//! probe encode's key frame has to be a 10-bit profile 2 one.
 //!
 //! An HEVC stream configured with a [`ColorDescription`] converts RGB input
 //! with its matrix instead (BT.709 and BT.2020 non-constant luminance on the
@@ -2299,6 +2301,43 @@ mod tests {
         let error = unavailable(MftClass::Hardware, OutputFormat::Vp9, Vec::new());
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert!(error.message().contains("VP9"), "{}", error.message());
+    }
+
+    #[test]
+    fn vp9_profile_2_settings_ask_for_10_bits_and_feed_p010() {
+        let format = OutputFormat::Vp9Profile2;
+        assert_eq!(format.subtype(), MFVideoFormat_VP90);
+        assert_eq!(format.profile(), eAVEncVP9VProfile_420_10.0 as u32);
+        assert_eq!((format.codec(), format.nal()), (Codec::Vp9, None));
+        let with = |input_format| Settings {
+            format,
+            input_format,
+            quality: Some(70),
+            ..settings(30, 1)
+        };
+        for input in [
+            PixelFormat::Yuv420p10,
+            PixelFormat::Rgba8,
+            PixelFormat::Bgra8,
+        ] {
+            assert_eq!(with(input).unsupported_reason(), None, "{input:?}");
+        }
+        let reason = with(PixelFormat::Yuv420p8).unsupported_reason().unwrap();
+        assert!(reason.contains("Yuv420p10"), "{reason}");
+        let described = Settings {
+            color_description: Some(ColorDescription::HDR10),
+            ..with(PixelFormat::Yuv420p10)
+        };
+        assert!(described.unsupported_reason().is_some());
+        // 10-bit input is fed as P010, never as 8-bit NV12.
+        assert_eq!(
+            feeds(&with(PixelFormat::Yuv420p10), MftClass::Hardware),
+            &[Feed::P010]
+        );
+        assert_eq!(
+            feeds(&with(PixelFormat::Rgba8), MftClass::Software),
+            &[Feed::P010]
+        );
     }
 
     /// The first class of MFT this host has, as an encoder, or `None` to skip.

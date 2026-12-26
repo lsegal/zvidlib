@@ -1,8 +1,10 @@
 //! Native VP9 encoding: a dependency-free software encoder, and the
 //! platform's hardware encoder where the host has one.
 //!
-//! The software backend encodes VP9 profile 0 (8-bit 4:2:0) with key frames and
-//! inter frames. A key frame starts every group of pictures, and each inter
+//! The software backend encodes VP9 profile 0 (8-bit 4:2:0) and profile 2
+//! (10-bit 4:2:0) with key frames and inter frames. The frame encoder is
+//! generic over the sample type (see `sample`), and an 8-bit stream codes
+//! exactly as it did before 10-bit input was supported. A key frame starts every group of pictures, and each inter
 //! frame predicts from the frame before it, so every sample after a key frame
 //! up to the next one depends on the samples before it. See `frame` for the
 //! coding tools.
@@ -69,22 +71,32 @@ pub const FLAG_ERROR_RESILIENT: u8 = 1;
 /// than one tile column above this width.
 const MAX_WIDTH: u32 = 4096;
 
-/// Returns the native VP9 profile 0 encoder backend.
+/// Returns the native VP9 profile 0 and profile 2 encoder backend.
 ///
-/// `Avoid` always selects the software encoder, which encodes VP9 profile 0
-/// from `Yuv420p8`, `Rgba8`, `Bgra8` or `Gray8` frames up to 4096 pixels wide,
-/// entirely in Rust. RGB input is converted to 4:2:0 with the BT.601 matrix in
-/// the configured range.
+/// `Avoid` always selects the software encoder, entirely in Rust, for frames
+/// up to 4096 pixels wide. For [`CodecProfile::Vp9Profile0`] it encodes 8-bit
+/// 4:2:0 from `Yuv420p8`, `Rgba8`, `Bgra8` or `Gray8` frames, converting RGB
+/// input to 4:2:0 with the BT.601 matrix in the configured range, and signals
+/// BT.601. For [`CodecProfile::Vp9Profile2`] it encodes 10-bit 4:2:0 from
+/// `Yuv420p10` frames, or from limited-range `Rgba8` or `Bgra8` converted to
+/// 10 bits, with the same key frames, inter frames and configuration. A
+/// profile 2 stream signals [`VideoEncoderConfig::color_description`] when
+/// it has one: its `vpcC` declares it whole, the bitstream signals the VP9
+/// color space of its matrix, and RGB input is converted with that matrix,
+/// which has to be BT.601, BT.709 or BT.2020 non-constant luminance.
 ///
 /// `Prefer` and `Require` ask for a hardware encoder: on Windows the GPU
 /// vendor's Media Foundation VP9 encoder (for example Intel Quick Sync), which
-/// takes `Rgba8`, `Bgra8` or `Yuv420p8`, and on macOS VideoToolbox's, which
-/// takes `Rgba8` or `Bgra8`, in both cases limited-range input at even
-/// dimensions. Its output is a VP9 profile 0 stream like the software
-/// encoder's, with a `vpcC` built from its first key frame. `Prefer` falls
-/// back to the software encoder when no hardware encoder is usable, and
-/// `Require` reports [`CodecSupport::HardwareUnavailable`] instead. Linux has
-/// no hardware encoder yet. [`VideoEncoder::implementation`] and
+/// takes `Rgba8`, `Bgra8` or `Yuv420p8` for profile 0 and `Rgba8`, `Bgra8` or
+/// `Yuv420p10` for profile 2, and on macOS VideoToolbox's, which takes
+/// `Rgba8` or `Bgra8` for profile 0 and `Yuv420p10` for profile 2, in every
+/// case limited-range input at even dimensions and no color description for
+/// profile 2. Its output is a VP9 stream of the profile asked for, with a
+/// `vpcC` built from its first key frame; an encoder whose first key frame is
+/// another profile or bit depth is not used. `Prefer` falls back to the
+/// software encoder when no hardware encoder is usable, and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`] instead. Linux has no hardware
+/// encoder yet. [`VideoEncoder::implementation`] and
 /// [`VideoEncoder::backend_name`] report which one a created encoder is.
 pub fn native_vp9_video_encoder_factory() -> impl VideoEncoderFactory {
     NativeVp9EncoderFactory

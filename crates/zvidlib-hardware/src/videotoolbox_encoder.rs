@@ -824,7 +824,7 @@ impl VideoToolboxEncoder {
                 Output::Picture(picture) if vpcc.is_none() => {
                     vpcc = Some(
                         zvidlib_vp9_syntax::key_frame_vpcc(&picture.data, level).ok_or_else(
-                            || codec("VideoToolbox primed with no VP9 profile 0 key frame"),
+                            || codec("VideoToolbox primed with no VP9 profile 0 or 2 key frame"),
                         )?,
                     );
                 }
