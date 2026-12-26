@@ -22,6 +22,13 @@ const MAX_SYNC_FRAMES: usize = 72;
 /// Samples an AC-3 sync frame and a six-block E-AC-3 one decode to.
 pub const AC3_FRAME_SAMPLES: u32 = 1_536;
 
+/// The delay, in samples, of an AC-3 encoder's transform: each block's
+/// 512-sample window starts half a block ahead of the 256 samples it
+/// decodes to, so a stream's first 256 decoded samples precede the input.
+/// zvidlib's AC-3 encoder primes by exactly this much, as FFmpeg's does,
+/// and the Matroska muxer declares it as an `A_AC3` track's `CodecDelay`.
+pub const AC3_CODEC_DELAY: u32 = 256;
+
 /// AC-3 bit rates in kbit/s by `frmsizecod >> 1` (ATSC A/52 Table 5.18).
 const AC3_BIT_RATES: [u16; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,

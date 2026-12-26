@@ -45,7 +45,9 @@ use zvidlib_vorbis_syntax as vorbis;
 #[allow(unused_imports)]
 use zvidlib_vorbis_syntax::*;
 
-pub use ac3::{AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples};
+pub use ac3::{
+    AC3_CODEC_DELAY, AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples,
+};
 pub use alac::{
     ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,
     alac_frame_length,
