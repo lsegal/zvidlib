@@ -43,6 +43,7 @@ zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5
 zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.1018" }
 zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.1018" }
 zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.1018" }
+zvidlib-alac-encoder = { path = "crates/zvidlib-alac-encoder", version = "=0.5.1018" }
 zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.1018" }
 zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.1018" }
 zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.1018" }
