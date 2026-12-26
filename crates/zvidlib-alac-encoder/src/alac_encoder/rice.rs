@@ -131,10 +131,7 @@ mod tests {
         // A zero remainder takes k - 1 zero bits.
         assert_eq!(written(7, 3, 16), (vec![0b1000_0000], 4));
         // A quotient above eight escapes: nine ones and the plain value.
-        assert_eq!(
-            written(1000, 2, 16),
-            (vec![0xff, 0x81, 0xf4, 0x00], 25)
-        );
+        assert_eq!(written(1000, 2, 16), (vec![0xff, 0x81, 0xf4, 0x00], 25));
     }
 
     #[test]

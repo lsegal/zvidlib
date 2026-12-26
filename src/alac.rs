@@ -1,5 +1,5 @@
-//! Apple Lossless (ALAC) audio: decoder configuration, frame timing and
-//! native decoding.
+//! Apple Lossless (ALAC) audio: decoder configuration, frame timing, native
+//! decoding and encoding.
 //!
 //! An ALAC stream is described by its magic cookie, which MP4 carries in an
 //! `alac` sample entry's `alac` box (inside a `wave` box in QuickTime files)
@@ -8,15 +8,20 @@
 //! first element's header, which is how the WebM demuxer times an ALAC track
 //! exactly.
 //!
-//! Decoding runs on a pure-Rust ALAC decoder derived from Symphonia's, so it
-//! works on every target zvidlib builds for, `wasm32` included. It is built
-//! with the `alac-decoder` feature.
+//! Decoding runs on a pure-Rust ALAC decoder derived from Symphonia's, and
+//! encoding on zvidlib's own pure-Rust encoder, so both work on every target
+//! zvidlib builds for, `wasm32` included. They are built with the
+//! `alac-decoder` and `alac-encoder` features.
 
 #[doc(inline)]
 pub use zvidlib_container::alac::{
     ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,
     alac_frame_length,
 };
+
+#[cfg(feature = "alac-encoder")]
+#[doc(inline)]
+pub use zvidlib_alac_encoder::native_alac_audio_encoder_factory;
 
 #[cfg(feature = "alac-decoder")]
 mod decoder;

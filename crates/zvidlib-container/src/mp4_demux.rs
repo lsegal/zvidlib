@@ -765,7 +765,21 @@ fn parse_alac_entry(
                 .to_vec()
         }
     };
-    let alac = crate::AlacConfig::from_mp4_box(&config)?;
+    let mut alac = crate::AlacConfig::from_mp4_box(&config)?;
+    let mut config = config;
+    // Apple's muxers carry a multichannel stream's layout as a `chan` box
+    // beside the `alac` box rather than inside its cookie; keep it with the
+    // cookie, where Matroska and the CAF format carry it, when it agrees.
+    if alac.channel_layout_tag.is_none()
+        && let Some(chan) = nested.iter().find(|child| &child.kind == b"chan")
+    {
+        let mut cookie = alac.magic_cookie().to_vec();
+        cookie.extend_from_slice(chan.whole);
+        if let Ok(with_layout) = crate::AlacConfig::from_magic_cookie(&cookie) {
+            config = with_layout.to_mp4_box();
+            alac = with_layout;
+        }
+    }
     if u32::from(alac.channels) > u32::from(options.limits.max_audio_channels)
         || alac.sample_rate > options.limits.max_sample_rate
     {

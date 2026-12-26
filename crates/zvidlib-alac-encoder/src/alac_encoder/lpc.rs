@@ -67,7 +67,11 @@ pub(crate) fn lpc_coefficients(samples: &[i32], max_order: usize) -> Vec<Vec<f64
     let mut a: Vec<f64> = Vec::with_capacity(max_order);
     let mut error = r[0];
     for order in 1..=max_order {
-        let reflection = (r[order] - a.iter().enumerate().map(|(k, c)| c * r[order - 1 - k]).sum::<f64>())
+        let reflection = (r[order]
+            - a.iter()
+                .enumerate()
+                .map(|(k, c)| c * r[order - 1 - k])
+                .sum::<f64>())
             / error;
         if !reflection.is_finite() || reflection.abs() >= 1.0 {
             break;
@@ -97,7 +101,11 @@ pub(crate) fn quantize(lpc: &[f64]) -> (u32, Vec<i16>) {
     let scale = f64::from(1_u32 << shift);
     let coefficients = lpc
         .iter()
-        .map(|c| (c * scale).round().clamp(-COEFFICIENT_LIMIT, COEFFICIENT_LIMIT) as i16)
+        .map(|c| {
+            (c * scale)
+                .round()
+                .clamp(-COEFFICIENT_LIMIT, COEFFICIENT_LIMIT) as i16
+        })
         .collect();
     (shift, coefficients)
 }
@@ -200,7 +208,9 @@ mod tests {
                 .iter()
                 .rev()
                 .zip(&out[i - order..i])
-                .fold(0_i32, |sum, (&c, &s)| sum.wrapping_add(c.wrapping_mul(s - past0)));
+                .fold(0_i32, |sum, (&c, &s)| {
+                    sum.wrapping_add(c.wrapping_mul(s - past0))
+                });
             let value = sum.wrapping_add((1 << shift) >> 1) >> shift;
             out[i] = clip(out[i].wrapping_add(past0).wrapping_add(value), sample_bits);
             if residual == 0 {
@@ -232,7 +242,8 @@ mod tests {
             .map(|i| {
                 let t = i as f64;
                 (9000.0 * (t * 0.031).sin() + 2500.0 * (t * 0.17).sin()) as i32
-                    + (i as i32 * 7919 % 61) - 30
+                    + (i as i32 * 7919 % 61)
+                    - 30
             })
             .collect()
     }

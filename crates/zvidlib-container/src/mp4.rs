@@ -247,6 +247,7 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
         Codec::Aac => b"esds",
         Codec::Opus => b"dOps",
         Codec::Flac => b"dfLa",
+        Codec::Alac => b"alac",
         Codec::Vp9 => b"vpcC",
         // VP8-in-MP4 is not a standard mapping; VP8 is carried in WebM.
         Codec::Vp8 => return Err(invalid("VP8 is not an MP4 output codec")),
@@ -313,6 +314,22 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
             if u16::from(flac.channels) != channels {
                 return Err(invalid(
                     "the FLAC STREAMINFO channel count disagrees with the track format",
+                ));
+            }
+            Ok(())
+        }
+        (Codec::Alac, Mp4TrackFormat::Audio { channels }) => {
+            // Apple's "ALAC in ISO base media" mapping: the media timescale is
+            // the sample rate, so each frame's duration is its length.
+            let alac = crate::AlacConfig::from_mp4_box(&config.encoder.decoder_config)?;
+            if config.encoder.timescale != alac.sample_rate {
+                return Err(invalid(
+                    "an ALAC track's timescale must equal its magic cookie's sample rate",
+                ));
+            }
+            if u16::from(alac.channels) != channels {
+                return Err(invalid(
+                    "the ALAC magic cookie's channel count disagrees with the track format",
                 ));
             }
             Ok(())
@@ -775,6 +792,18 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
         }
         return make_box(entry, body);
     }
+    if track.config.encoder.codec == Codec::Alac {
+        // The `alac` box holds the bare `ALACSpecificConfig`, and a
+        // multichannel layout follows it as its own `chan` box, as Apple's
+        // muxers write them.
+        let alac = crate::AlacConfig::from_mp4_box(&track.config.encoder.decoder_config)?;
+        let (cookie, chan) = alac
+            .magic_cookie()
+            .split_at(crate::alac::ALAC_SPECIFIC_CONFIG_BYTES);
+        body.extend_from_slice(&full_box(*b"alac", 0, 0, cookie.to_vec())?);
+        body.extend_from_slice(chan);
+        return make_box(*b"alac", body);
+    }
     body.extend_from_slice(&track.config.encoder.decoder_config);
     make_box(
         match track.config.encoder.codec {
@@ -792,7 +821,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
 }
 
 /// The audio sample entry's `samplesize` field: 16 for every codec but FLAC,
-/// whose sample entry records the stream's bit depth.
+/// ALAC and PCM, whose sample entries record the stream's bit depth.
 fn sample_entry_size(track: &TrackState) -> Result<u16> {
     if track.config.encoder.codec == Codec::Flac {
         let flac = crate::FlacConfig::from_dfla(&track.config.encoder.decoder_config)?;
@@ -802,14 +831,18 @@ fn sample_entry_size(track: &TrackState) -> Result<u16> {
         let pcm = crate::PcmConfig::from_bytes(&track.config.encoder.decoder_config)?;
         return Ok(u16::from(pcm.bits_per_sample));
     }
+    if track.config.encoder.codec == Codec::Alac {
+        let alac = crate::AlacConfig::from_mp4_box(&track.config.encoder.decoder_config)?;
+        return Ok(u16::from(alac.bit_depth));
+    }
     Ok(16)
 }
 
 /// The audio sample entry's 16.16 fixed-point `samplerate` field. It holds
-/// at most 65,535 Hz, so a higher AAC or FLAC rate (88.2 or 96 kHz) is
+/// at most 65,535 Hz, so a higher AAC, FLAC or ALAC rate (88.2 or 96 kHz) is
 /// written as 0, as FFmpeg does, and the real rate is carried by the
-/// AudioSpecificConfig or the FLAC STREAMINFO. Shifting it into the field
-/// would wrap it to an unrelated rate.
+/// AudioSpecificConfig, the FLAC STREAMINFO or the ALAC magic cookie.
+/// Shifting it into the field would wrap it to an unrelated rate.
 fn sample_entry_rate(track: &TrackState) -> Result<u32> {
     let rate = track.config.encoder.timescale;
     match u16::try_from(rate) {
@@ -817,7 +850,7 @@ fn sample_entry_rate(track: &TrackState) -> Result<u32> {
         Err(_)
             if matches!(
                 track.config.encoder.codec,
-                Codec::Aac | Codec::Flac | Codec::Pcm
+                Codec::Aac | Codec::Flac | Codec::Pcm | Codec::Alac
             ) =>
         {
             Ok(0)

@@ -36,8 +36,20 @@ const ELEMENTS: [&[u32]; 8] = [
     &[ELEMENT_SCE, ELEMENT_CPE, ELEMENT_SCE],
     &[ELEMENT_SCE, ELEMENT_CPE, ELEMENT_CPE],
     &[ELEMENT_SCE, ELEMENT_CPE, ELEMENT_CPE, ELEMENT_SCE],
-    &[ELEMENT_SCE, ELEMENT_CPE, ELEMENT_CPE, ELEMENT_SCE, ELEMENT_SCE],
-    &[ELEMENT_SCE, ELEMENT_CPE, ELEMENT_CPE, ELEMENT_CPE, ELEMENT_SCE],
+    &[
+        ELEMENT_SCE,
+        ELEMENT_CPE,
+        ELEMENT_CPE,
+        ELEMENT_SCE,
+        ELEMENT_SCE,
+    ],
+    &[
+        ELEMENT_SCE,
+        ELEMENT_CPE,
+        ELEMENT_CPE,
+        ELEMENT_CPE,
+        ELEMENT_SCE,
+    ],
 ];
 
 /// Which input channel each coded channel, in element order, is: the
