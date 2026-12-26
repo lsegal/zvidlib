@@ -43,10 +43,13 @@ def find_path(data, start, end, path, chain):
 
 
 def main():
-    ogg = open(sys.argv[1], "rb").read()
-    mp4 = bytearray(open(sys.argv[2], "rb").read())
+    with open(sys.argv[1], "rb") as file:
+        ogg = file.read()
+    with open(sys.argv[2], "rb") as file:
+        mp4 = bytearray(file.read())
     head = opus_head(ogg)
-    assert head[18] == 3, "the Ogg file is not mapping family 3"
+    if head[18] != 3:
+        raise SystemExit("the Ogg file is not mapping family 3")
     path = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"Opus", b"dOps"]
     chain = find_path(mp4, 0, len(mp4), path, [])
     dops = chain[-1]
@@ -59,7 +62,8 @@ def main():
     for box in chain:
         old = struct.unpack(">I", mp4[box : box + 4])[0]
         mp4[box : box + 4] = struct.pack(">I", old + growth)
-    open(sys.argv[3], "wb").write(mp4)
+    with open(sys.argv[3], "wb") as file:
+        file.write(mp4)
 
 
 if __name__ == "__main__":
