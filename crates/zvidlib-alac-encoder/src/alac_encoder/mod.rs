@@ -443,7 +443,7 @@ mod tests {
         let encoder = AlacFrameEncoder::new(48_000, 8, 24).unwrap();
         let frame = encoder.encode(&vec![0; 4096 * 8]);
         assert!(frame.len() < 96, "{}", frame.len());
-        let partial = encoder.encode(&vec![0; 8 * 3]);
+        let partial = encoder.encode(&[0; 8 * 3]);
         // The first element is a partial single channel element.
         assert_eq!(partial[2] & 0b1_0000, 0b1_0000);
     }
