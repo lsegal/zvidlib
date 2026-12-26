@@ -1312,6 +1312,167 @@ mod nonlossless_tests {
         }
     }
 
+    /// The 10-bit encoder's own reconstruction, of key frames and of the inter frames that
+    /// predict from it, is exactly what libdav1d rebuilds from the stream, so a 10-bit encode
+    /// never drifts from a conforming decoder's. Skips itself where ffmpeg has no libdav1d.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_10_bit_reconstruction_is_what_dav1d_rebuilds() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let has_dav1d = Command::new("ffmpeg")
+            .args(["-hide_banner", "-decoders"])
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|word| word == "libdav1d")
+            });
+        if !has_dav1d {
+            eprintln!("skipping the dav1d decode because ffmpeg has no libdav1d");
+            return;
+        }
+        let (width, height) = (72_u32, 40_u32);
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        // A 10-bit frame from the 8-bit test content: the pattern shifted up two bits, with
+        // fine detail in the low bits, panning by `index` samples.
+        let content = test_pattern(width, height);
+        let plane = |pw: usize, ph: usize, index: usize, seed: usize| -> Vec<u16> {
+            (0..ph)
+                .flat_map(|y| {
+                    let content = &content;
+                    (0..pw).map(move |x| {
+                        let source = content[(y * h / ph) * w + ((x + index) % pw) * w / pw];
+                        (u16::from(source) << 2) | (((x + 2 * y + seed + index) % 4) as u16)
+                    })
+                })
+                .collect()
+        };
+        let frames: Vec<[Vec<u16>; 3]> = (0..3)
+            .map(|index| [plane(w, h, index, 0), plane(cw, ch, index, 1), plane(cw, ch, index, 2)])
+            .collect();
+        for qindex in [20_u8, 120, 255] {
+            let limits = Limits::default();
+            let dimensions = VideoDimensions::new(width, height, &limits).unwrap();
+            let configuration = VideoEncoderConfig {
+                coded_dimensions: dimensions,
+                input_format: PixelFormat::Yuv420p10,
+                configuration: vec![qindex, 0, 3],
+                ..super::tests::configuration()
+            };
+            let mut encoder = native_av1_video_encoder_factory()
+                .create(&configuration, &limits)
+                .unwrap();
+            let mut units = Vec::new();
+            for planes in &frames {
+                let words = |samples: &[u16]| -> Vec<u8> {
+                    samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
+                };
+                let frame = VideoFrame::new(
+                    dimensions,
+                    PixelFormat::Yuv420p10,
+                    configuration.color_range,
+                    vec![
+                        Plane {
+                            data: words(&planes[0]),
+                            stride: w * 2,
+                        },
+                        Plane {
+                            data: words(&planes[1]),
+                            stride: cw * 2,
+                        },
+                        Plane {
+                            data: words(&planes[2]),
+                            stride: cw * 2,
+                        },
+                    ],
+                    &limits,
+                )
+                .unwrap();
+                units.push(
+                    block_on(encoder.encode(
+                        FrameIndex(units.len() as u64),
+                        FrameSource::Cpu(CpuFrameSource {
+                            frame: &frame,
+                            orientation: Orientation::TopLeft,
+                        }),
+                    ))
+                    .unwrap()
+                    .remove(0)
+                    .data,
+                );
+            }
+
+            // The same frames through the tile coders directly, keeping each reconstruction.
+            let mut reconstructions: Vec<inter::Picture<u16>> = Vec::new();
+            for (index, planes) in frames.iter().enumerate() {
+                let (tile, picture) = match reconstructions.last() {
+                    None => tile::FrameEncoder::new(&planes[0], w, h, qindex)
+                        .with_chroma(tile::ChromaSource {
+                            u: &planes[1],
+                            v: &planes[2],
+                        })
+                        .encode_with_reconstruction(),
+                    Some(reference) => inter::InterFrameEncoder::new(
+                        vec![&planes[0], &planes[1], &planes[2]],
+                        reference,
+                        qindex,
+                    )
+                    .encode(),
+                };
+                assert!(units[index].ends_with(&tile), "q{qindex} frame {index}");
+                reconstructions.push(picture);
+            }
+
+            let mut ivf = Vec::new();
+            ivf.extend_from_slice(b"DKIF");
+            ivf.extend_from_slice(&0_u16.to_le_bytes());
+            ivf.extend_from_slice(&32_u16.to_le_bytes());
+            ivf.extend_from_slice(b"AV01");
+            ivf.extend_from_slice(&(width as u16).to_le_bytes());
+            ivf.extend_from_slice(&(height as u16).to_le_bytes());
+            ivf.extend_from_slice(&30_u32.to_le_bytes());
+            ivf.extend_from_slice(&1_u32.to_le_bytes());
+            ivf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            ivf.extend_from_slice(&0_u32.to_le_bytes());
+            for (index, unit) in units.iter().enumerate() {
+                ivf.extend_from_slice(&(unit.len() as u32).to_le_bytes());
+                ivf.extend_from_slice(&(index as u64).to_le_bytes());
+                ivf.extend_from_slice(unit);
+            }
+            let mut child = Command::new("ffmpeg")
+                .args(["-v", "error", "-c:v", "libdav1d", "-f", "ivf", "-i", "-"])
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&ivf).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success() && output.stderr.is_empty());
+            let decoded: Vec<u16> = output
+                .stdout
+                .chunks_exact(2)
+                .map(|word| u16::from_le_bytes([word[0], word[1]]))
+                .collect();
+            let frame_samples = w * h + 2 * cw * ch;
+            assert_eq!(decoded.len(), frame_samples * frames.len());
+            for (index, (decoded, picture)) in decoded
+                .chunks_exact(frame_samples)
+                .zip(&reconstructions)
+                .enumerate()
+            {
+                let expected: Vec<u16> = picture.planes.concat();
+                assert!(
+                    decoded == expected.as_slice(),
+                    "q{qindex} frame {index}: the 10-bit reconstruction differs from dav1d's"
+                );
+            }
+        }
+    }
+
     /// The quantizers the determinism tests sweep. The same six the round-trip bound uses, so
     /// the reproducibility assertions cover exactly the operating points that test measures.
     const DETERMINISM_QINDEXES: [u8; 6] = [1, 8, 32, 80, 160, 200];
@@ -4217,11 +4378,12 @@ mod nonlossless_tests {
     }
 
     #[test]
-    fn the_configuration_surface_is_empty_one_byte_or_three_bytes() {
+    fn the_configuration_surface_is_empty_one_byte_three_bytes_or_four() {
         let settings = |base_q_idx, key_frame_interval| {
             Some(Settings {
                 base_q_idx,
                 key_frame_interval,
+                bit_depth: None,
             })
         };
         assert_eq!(parse_configuration(&[]), settings(0, 1));
@@ -4231,9 +4393,22 @@ mod nonlossless_tests {
         assert_eq!(parse_configuration(&[40, 0, 0]), None);
         assert_eq!(parse_configuration(&[1, 2]), None);
         assert_eq!(parse_configuration(&[1, 2, 3, 4]), None);
+        assert_eq!(parse_configuration(&[1, 0, 3, 12]), None);
+        assert_eq!(parse_configuration(&[1, 0, 0, 10]), None);
+        assert_eq!(parse_configuration(&[1, 2, 3, 4, 5]), None);
+        for depth in [8, 10] {
+            assert_eq!(
+                parse_configuration(&[40, 0, 30, depth]),
+                Some(Settings {
+                    base_q_idx: 40,
+                    key_frame_interval: 30,
+                    bit_depth: Some(depth),
+                })
+            );
+        }
         let factory = native_av1_video_encoder_factory();
         let mut configuration = super::tests::configuration();
-        for invalid in [vec![1, 2], vec![1, 0, 0], vec![1, 2, 3, 4]] {
+        for invalid in [vec![1, 2], vec![1, 0, 0], vec![1, 2, 3, 4], vec![1, 0, 1, 10]] {
             configuration.configuration = invalid;
             assert!(matches!(
                 factory.capability(&configuration),
@@ -4241,6 +4416,9 @@ mod nonlossless_tests {
             ));
         }
         configuration.configuration = vec![1, 0, 30];
+        assert!(factory.capability(&configuration).is_supported());
+        // A Gray8 stream may say 8 bits; 10 is rejected above.
+        configuration.configuration = vec![1, 0, 30, 8];
         assert!(factory.capability(&configuration).is_supported());
     }
 }

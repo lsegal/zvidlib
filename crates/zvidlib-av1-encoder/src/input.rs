@@ -167,7 +167,9 @@ pub(crate) fn source_planes_10(
 
 /// Limited-range BT.601 RGB to 10-bit 4:2:0 over top-down rows of 4-byte pixels: the 8-bit
 /// conversion's coefficients with two more bits kept, luma from each pixel and chroma from each
-/// 2x2 block's channel sums, replicating the last column and row of an odd-sized frame.
+/// 2x2 block's channel sums, replicating the last column and row of an odd-sized frame. Luma is
+/// clamped to 64 through 940 and chroma to 64 through 960, the 10-bit studio swing, exactly as
+/// the HEVC Main 10 encoder's conversion clamps them.
 pub(crate) fn rgb_to_yuv420_10(rows: &[&[u8]], width: usize, bgra: bool) -> SourcePlanes<u16> {
     let height = rows.len();
     let (mut luma, mut cb, mut cr) = ([66, 129, 25], [-38, -74, 112], [112, -94, -18]);
@@ -183,7 +185,7 @@ pub(crate) fn rgb_to_yuv420_10(rows: &[&[u8]], width: usize, bgra: bool) -> Sour
     for row in rows {
         for pixel in row.chunks_exact(4) {
             let rgb = [pixel[0], pixel[1], pixel[2]].map(i32::from);
-            y_plane.push((((dot(luma, rgb) + 32) >> 6) + 64).clamp(0, 1023) as u16);
+            y_plane.push((((dot(luma, rgb) + 32) >> 6) + 64).clamp(64, 940) as u16);
         }
     }
     let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
@@ -202,8 +204,8 @@ pub(crate) fn rgb_to_yuv420_10(rows: &[&[u8]], width: usize, bgra: bool) -> Sour
             }
             // The sums carry four pixels, so `>> 8` is the luma path's per-pixel `>> 6`.
             let chroma = |coefficients| (dot(coefficients, sum) + (512 << 8) + 128) >> 8;
-            u_plane.push(chroma(cb).clamp(0, 1023) as u16);
-            v_plane.push(chroma(cr).clamp(0, 1023) as u16);
+            u_plane.push(chroma(cb).clamp(64, 960) as u16);
+            v_plane.push(chroma(cr).clamp(64, 960) as u16);
         }
     }
     SourcePlanes {
@@ -373,7 +375,7 @@ mod tests {
             ColorRange::Limited,
             vec![
                 Plane {
-                    data: words(&[64, 940, 1023, 2000, 0, 512, 9, 9]),
+                    data: words(&[64, 940, 1023, 7, 2000, 0, 512, 9]),
                     stride: 8,
                 },
                 Plane {
