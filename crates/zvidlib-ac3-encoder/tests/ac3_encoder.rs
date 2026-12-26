@@ -482,6 +482,7 @@ fn ffmpeg_decode(path: &std::path::Path) -> Vec<f32> {
         .collect()
 }
 
+/// The stream's codec, sample rate, channels and bit rate, `|`-separated.
 fn ffprobe(path: &std::path::Path) -> String {
     let output = Command::new("ffprobe")
         .args([
@@ -495,7 +496,15 @@ fn ffprobe(path: &std::path::Path) -> String {
         .arg(path)
         .output()
         .unwrap();
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
+    // Some ffprobe builds print empty extra fields for container streams,
+    // so only the fields that hold a value are compared.
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .split('|')
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 #[test]
