@@ -1090,10 +1090,13 @@ fn main_or_high(
     (units[2..].iter().map(Vec::len).sum(), psnr)
 }
 
+/// Draws picture `index` of a clip at a width and height.
+type Drawing = fn(usize, usize, usize) -> Picture;
+
 /// The synthetic clips the High profile comparisons code: smooth motion,
 /// uneven motion, partly still uneven motion, and gratings that 4x4 blocks
 /// predict better than larger ones.
-const HIGH_CLIPS: [(&str, fn(usize, usize, usize) -> Picture); 4] = [
+const HIGH_CLIPS: [(&str, Drawing); 4] = [
     ("moving", moving_picture),
     ("split motion", split_motion_picture),
     ("partly still", partly_still_picture),

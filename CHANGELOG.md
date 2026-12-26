@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust H.264 encoder writes High profile streams: `native_h264_video_encoder_factory` now takes `CodecProfile::H264High` on Linux, in WebAssembly, under `Avoid` and wherever no platform encoder takes a configuration. High streams are coded like Main ones, with CABAC and B-frames, and add 8x8 transforms and Intra8x8 prediction, chosen macroblock by macroblock where they cost less, so they are smaller at the same QP and look better at the same bit rate. Their `avcC` declares High profile, 4:2:0 at 8 bits. Baseline and Main output is unchanged (issue #959).
 
 ## 0.5.1018 - 2026-12-24
 
