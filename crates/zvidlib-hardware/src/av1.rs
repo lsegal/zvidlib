@@ -356,7 +356,9 @@ impl Av1EncodedTrack {
         let obu = obus
             .iter()
             .find(|obu| obu.obu_type == OBU_SEQUENCE_HEADER)
-            .ok_or_else(|| malformed("AV1 encoder did not open its stream with a sequence header"))?;
+            .ok_or_else(|| {
+                malformed("AV1 encoder did not open its stream with a sequence header")
+            })?;
         let sequence = parse_sequence(obu, limits)?;
         let color = &sequence.color_config;
         if sequence.support != Av1SyntaxSupport::MainProfile
@@ -717,7 +719,10 @@ mod tests {
                 .unwrap();
         let sync = |unit: &[u8]| track.sample(unit).unwrap().map(|sample| sample.is_sync);
         assert_eq!(sync(&[&[0x12, 0x00][..], &frame(KEY)].concat()), Some(true));
-        assert_eq!(sync(&[&[0x12, 0x00][..], &frame(INTER)].concat()), Some(false));
+        assert_eq!(
+            sync(&[&[0x12, 0x00][..], &frame(INTER)].concat()),
+            Some(false)
+        );
         assert_eq!(sync(&frame(SHOW_EXISTING)), Some(false));
         // A hidden key frame (show_frame 0) is not one either.
         assert_eq!(sync(&frame(0b0000_0000)), Some(false));
