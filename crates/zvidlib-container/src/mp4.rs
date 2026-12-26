@@ -1107,7 +1107,7 @@ mod tests {
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
-        match Box::pin(future).as_mut().poll(&mut context) {
+        match std::pin::pin!(future).poll(&mut context) {
             Poll::Ready(value) => value,
             Poll::Pending => panic!("MP4 muxer test unexpectedly returned a pending future"),
         }

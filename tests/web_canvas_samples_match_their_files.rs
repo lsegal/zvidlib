@@ -25,7 +25,7 @@ use zvidlib::io::MemorySource;
 use zvidlib::{Codec, Mp4Demuxer, Mp4DemuxerOptions, Track, TrackKind, derive_codec_string};
 
 fn block_on<F: Future>(future: F) -> F::Output {
-    let mut boxed = Box::pin(future);
+    let mut boxed = std::pin::pin!(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     match boxed.as_mut().poll(&mut context) {
