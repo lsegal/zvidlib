@@ -4,6 +4,9 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.1019 - 2026-12-26
+- The pure-Rust AV1 encoder encodes 10-bit AV1 Main (`high_bitdepth = 1`), so 10-bit and HDR video no longer has to be cut to 8 bits. `native_av1_video_encoder_factory()` encodes `PixelFormat::Yuv420p10` input as 10-bit, and limited-range `Rgba8` or `Bgra8` input too when the configuration ends in a bit-depth byte of `10` (`vec![base_q_idx, interval_high, interval_low, 10]`), converting it to 10-bit 4:2:0 as the HEVC Main 10 encoder does. Every operating point the 8-bit encoder has works at 10 bits: key and inter frames, lossless and quantized; lossless streams decode to exactly the input in libdav1d. The encoder now writes `VideoEncoderConfig::color_description` into the sequence header at either bit depth, and `Mp4Muxer` and `WebmMuxer` copy an AV1 track's color description into an MP4 `colr` box and a WebM `Color` element with its bit depth. 8-bit encoding is unchanged (issue #956).
+
 ## 0.5.1018 - 2026-12-24
 
 ## 0.5.1017 - 2026-12-24

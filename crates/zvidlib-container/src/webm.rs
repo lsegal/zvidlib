@@ -669,6 +669,37 @@ fn vp9_color(config: &Mp4TrackConfig) -> Result<Vec<u8>> {
     Ok(color)
 }
 
+/// The `Color` element for an AV1 track whose `av1C` sequence header
+/// describes its color: the bit depth, the range, and the primaries,
+/// transfer and matrix it signals, leaving out the unspecified ones as
+/// [`vp9_color`] does. `None` when the sequence header carries no color
+/// description.
+fn av1_color(config: &Mp4TrackConfig) -> Option<Vec<u8>> {
+    let (description, range, bit_depth) =
+        crate::colr::av1_signaled_color(&config.encoder.decoder_config)?;
+    let mut color = Vec::new();
+    write_uint(&mut color, ebml::BITS_PER_CHANNEL, u64::from(bit_depth));
+    for (id, value) in [
+        (ebml::MATRIX_COEFFICIENTS, description.matrix_coefficients),
+        (
+            ebml::TRANSFER_CHARACTERISTICS,
+            description.transfer_characteristics,
+        ),
+        (ebml::PRIMARIES, description.color_primaries),
+    ] {
+        if value != 2 {
+            write_uint(&mut color, id, u64::from(value));
+        }
+    }
+    // Matroska's Range is 1 for broadcast range and 2 for full range.
+    write_uint(
+        &mut color,
+        ebml::RANGE,
+        1 + u64::from(range == zvidlib_core::ColorRange::Full),
+    );
+    Some(color)
+}
+
 fn to_ticks(pts: u64, timescale: u32) -> Result<u64> {
     let ticks = (u128::from(pts) * u128::from(TICKS_PER_SECOND) + u128::from(timescale) / 2)
         / u128::from(timescale);
@@ -751,6 +782,11 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                 write_uint(&mut video, ebml::PIXEL_HEIGHT, u64::from(dimensions.height));
                 if config.encoder.codec == Codec::Vp9 {
                     write_element(&mut video, ebml::COLOR, &vp9_color(config)?);
+                }
+                if config.encoder.codec == Codec::Av1
+                    && let Some(color) = av1_color(config)
+                {
+                    write_element(&mut video, ebml::COLOR, &color);
                 }
                 write_element(&mut entry, ebml::VIDEO, &video);
             }

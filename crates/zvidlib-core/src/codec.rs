@@ -438,7 +438,7 @@ pub trait SampleProvider: Send {
 
 impl SampleProvider for Vec<EncodedVideoSample> {
     fn len(&self) -> usize {
-        <[_]>::len(self)
+        Vec::len(self)
     }
 
     fn is_random_access(&self, decode_index: usize) -> bool {
