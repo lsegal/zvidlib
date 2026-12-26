@@ -4,8 +4,8 @@
 //!
 //! [`native_ac3_audio_encoder_factory`] encodes AC-3 through Media
 //! Foundation's Dolby Digital encoder on Windows where it is installed, and
-//! everywhere else, the browser build included, through zvidlib's own
-//! pure-Rust A/52 encoder: mono through 5.1, at 32, 44.1 and 48 kHz and 32
+//! everywhere else, `wasm32` included, through zvidlib's own pure-Rust
+//! A/52 encoder: mono through 5.1, at 32, 44.1 and 48 kHz and 32
 //! to 640 kb/s. [`ac3_audio_encoder_factory`] takes an explicit
 //! [`HardwarePreference`](crate::HardwarePreference). MP4 output writes an
 //! `ac-3` sample entry with its `dac3` box, and Matroska output an `A_AC3`
