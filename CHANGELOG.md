@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1020 - 2026-12-26
 - The pure-Rust VP9 encoder encodes VP9 profile 2 (10-bit 4:2:0), so WebM and MP4 output can carry 10-bit and HDR video. `native_vp9_video_encoder_factory` selects it with `CodecProfile::Vp9Profile2`, from `PixelFormat::Yuv420p10` input or limited-range `Rgba8` or `Bgra8` converted to 10 bits, with the key frames, inter frames and quantizer configuration of profile 0. The stream's `vpcC` declares profile 2 at 10 bits with the configuration's `color_description`, which the MP4 muxer also writes as a `colr` box and the WebM muxer as its `Colour` element, with `BitsPerChannel`. `Prefer` and `Require` use a Media Foundation or VideoToolbox VP9 encoder that codes profile 2 where the host has one. Profile 0 output is unchanged (issue #958).
 
 ## 0.5.1019 - 2026-12-26
