@@ -1,5 +1,5 @@
-//! The fixed tables of H.264's 4x4 transform path and its CAVLC and CABAC
-//! entropy coding.
+//! The fixed tables of H.264's 4x4 and 8x8 transform paths and their CAVLC
+//! and CABAC entropy coding.
 //!
 //! The VLC tables are the code lengths and values of the standard's tables
 //! 9-5 (`coeff_token`), 9-7, 9-8 and 9-9 (`total_zeros`) and 9-10
@@ -12,6 +12,14 @@ pub(crate) use cabac::{CABAC_CONTEXTS, CABAC_INIT_I, CABAC_INIT_P, RANGE_TAB_LPS
 /// Frame zigzag scan of a 4x4 block: scan position to raster index
 /// (section 8.5.6, table 8-13).
 pub(crate) const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+/// Frame zigzag scan of an 8x8 block: scan position to raster index
+/// (section 8.5.7, table 8-14).
+pub(crate) const ZIGZAG_8X8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
 
 /// Position of each 4x4 luma block, `luma4x4BlkIdx` order (section 6.4.3), in
 /// units of 4 samples: equations 6-17 and 6-18, the 8x8 quadrant's position
@@ -57,6 +65,67 @@ pub(crate) const fn coefficient_class(raster: usize) -> usize {
         _ => 2,
     }
 }
+
+/// `normAdjust8x8` (section 8.5.9) by `QP % 6` and 8x8 coefficient class
+/// (see [`coefficient_class_8x8`]).
+pub(crate) const DEQUANT_V8: [[i32; 6]; 6] = [
+    [20, 18, 32, 19, 25, 24],
+    [22, 19, 35, 21, 28, 26],
+    [26, 23, 42, 24, 33, 31],
+    [28, 25, 45, 26, 35, 33],
+    [32, 28, 51, 30, 40, 38],
+    [36, 32, 58, 34, 46, 43],
+];
+
+/// Coefficient class of a raster position in an 8x8 block, as equation
+/// 8-318 groups `normAdjust8x8`.
+pub(crate) const fn coefficient_class_8x8(raster: usize) -> usize {
+    let (i, j) = (raster / 8, raster % 8);
+    if i % 4 == 0 && j % 4 == 0 {
+        0
+    } else if i % 2 == 1 && j % 2 == 1 {
+        1
+    } else if i % 4 == 2 && j % 4 == 2 {
+        2
+    } else if (i % 4 == 0 && j % 2 == 1) || (i % 2 == 1 && j % 4 == 0) {
+        3
+    } else if (i % 4 == 0 && j % 4 == 2) || (i % 4 == 2 && j % 4 == 0) {
+        4
+    } else {
+        5
+    }
+}
+
+/// The squared norm of row `i` of the 8x8 core transform matrix
+/// ([`crate::transform::forward_8x8`]): 512 for rows 0 and 4, 320 for rows
+/// 2 and 6, and 578 for the odd rows.
+const fn row_norm_8x8(i: usize) -> u64 {
+    match i % 4 {
+        0 => 512,
+        2 => 320,
+        _ => 578,
+    }
+}
+
+/// The forward quantizer multipliers of 8x8 blocks by `QP % 6` and raster
+/// position, for a quantizer shift of `22 + QP / 6`: the inverse of the
+/// scaling of section 8.5.13.1 with flat scaling lists and of the inverse
+/// transform's gain, `2^36 / (norm_i * norm_j * normAdjust8x8)`, rounded.
+pub(crate) const QUANT_MF8: [[i32; 64]; 6] = {
+    let mut table = [[0i32; 64]; 6];
+    let mut m = 0;
+    while m < 6 {
+        let mut raster = 0;
+        while raster < 64 {
+            let v = DEQUANT_V8[m][coefficient_class_8x8(raster)] as u64;
+            let divisor = row_norm_8x8(raster / 8) * row_norm_8x8(raster % 8) * v;
+            table[m][raster] = (((1u64 << 36) + divisor / 2) / divisor) as i32;
+            raster += 1;
+        }
+        m += 1;
+    }
+    table
+};
 
 /// `QPc` for `qPI` of 30 and above (table 8-15); below 30 it equals `qPI`.
 const CHROMA_QP_HIGH: [u8; 22] = [
