@@ -28,8 +28,8 @@ use super::cdf;
 use super::symbol::SymbolEncoder;
 use super::transform::forward_transform;
 use super::wht::fwht4x4;
-use crate::av1_intra::{Av1TxType, dq_denom, get_ac_quant, get_dc_quant, inverse_transform};
-use crate::av1_intra_pred::add_residual_row;
+use crate::av1_intra::{Av1TxType, dq_denom};
+use crate::pixel::Pixel;
 use crate::av1_simd::coeff;
 // `getDcSignCtx` (§8.3.2) is shared by every plane, so `chroma` and `inter` reach it here too.
 pub(crate) use zvidlib_av1::av1_coeff_ctx::dc_sign_ctx as dc_sign_ctx_of;
@@ -194,7 +194,7 @@ const TYPE_GAIN_SIZES: usize = 4;
 /// residual and so everything the search derives from it. Only the coverage measurement in
 /// `measure_probe_reuse_coverage` reads these back; see [`FrameEncoder::probe_keys`].
 #[cfg(test)]
-type ProbeKey = (usize, usize, usize, u8);
+type ProbeKey = (usize, usize, usize, u32);
 
 /// One transform size's accumulated probe measurement for the frame.
 #[derive(Clone, Copy, Default)]
@@ -528,10 +528,10 @@ fn type_gain_slot(tx_width: usize) -> usize {
 const MIN_PARTITION_WIDTH: usize = 16;
 
 /// Encoder for the single tile that spans the whole frame.
-pub(crate) struct FrameEncoder<'a> {
-    plane: &'a [u8],
+pub(crate) struct FrameEncoder<'a, P: Pixel = u8> {
+    plane: &'a [P],
     /// The 4:2:0 chroma planes and their coding state, or `None` for a monochrome frame.
-    chroma: Option<Box<Chroma<'a>>>,
+    chroma: Option<Box<Chroma<'a, P>>>,
     width: usize,
     height: usize,
     mi_cols: usize,
@@ -560,7 +560,7 @@ pub(crate) struct FrameEncoder<'a> {
     lambda: i64,
     /// The non-lossless reconstruction, `coded_w x coded_h`, which prediction reads exactly as
     /// the decoder reads its own. Empty for lossless frames, which predict from the source.
-    recon: Vec<u8>,
+    recon: Vec<P>,
     /// Every `(size, tx_type)` pair actually written to the bitstream, in coding order, so tests
     /// can assert what the round trip covered rather than assume it.
     #[cfg(test)]
@@ -765,7 +765,7 @@ pub(crate) struct FrameEncoder<'a> {
     probe_keys: Vec<ProbeKey>,
     /// `(size, prediction)` of every transform block the emitting pass wrote, by its position.
     #[cfg(test)]
-    emitted_blocks: std::collections::HashMap<(usize, usize), (usize, u8)>,
+    emitted_blocks: std::collections::HashMap<(usize, usize), (usize, u32)>,
     /// Coding blocks the emitting pass wrote, which bounds how many probes could ever be read
     /// back: a size trial probes one block, so no emitted coding block can consume more than one.
     #[cfg(test)]
@@ -785,12 +785,12 @@ pub(crate) struct FrameEncoder<'a> {
 
 /// What one encode of a tile did, for the tests that compare two searches against each other.
 #[cfg(test)]
-pub(crate) struct SearchReport {
+pub(crate) struct SearchReport<P: Pixel = u8> {
     pub(crate) tile: Vec<u8>,
-    pub(crate) reconstruction: Vec<u8>,
+    pub(crate) reconstruction: Vec<P>,
     pub(crate) coded_width: usize,
     /// The U and V reconstruction, `coded_width / 2` samples per row, on a color frame.
-    pub(crate) chroma_reconstruction: Option<[Vec<u8>; 2]>,
+    pub(crate) chroma_reconstruction: Option<[Vec<P>; 2]>,
     pub(crate) trace: Vec<(usize, Av1TxType)>,
     pub(crate) candidates_evaluated: u64,
     /// Every transform-size decision the frame's searches made, as `(row, column, block width,
@@ -805,8 +805,8 @@ pub(crate) struct SearchReport {
     pub(crate) consistent_trial_blocks: u64,
     /// The probe and emit key sets and the counts that bound their overlap, for
     /// `measure_probe_reuse_coverage`.
-    pub(crate) probe_keys: Vec<(usize, usize, usize, u8)>,
-    pub(crate) emitted_blocks: std::collections::HashMap<(usize, usize), (usize, u8)>,
+    pub(crate) probe_keys: Vec<(usize, usize, usize, u32)>,
+    pub(crate) emitted_blocks: std::collections::HashMap<(usize, usize), (usize, u32)>,
     pub(crate) emitted_coding_blocks: u64,
     pub(crate) probing_size_searches: u64,
     /// Every size search's smallest reachable transform width and whether it probed, in search
@@ -893,11 +893,11 @@ impl CoeffScratch {
 
 /// The block-local encoder state a speculative (non-emitting) trial mutates, saved so the trial
 /// can be rolled back and the winning candidate replayed from the same starting point.
-struct Snapshot {
+struct Snapshot<P> {
     x0: usize,
     y0: usize,
     recon_width: usize,
-    recon: Vec<u8>,
+    recon: Vec<P>,
     above_start: usize,
     above_level: Vec<u8>,
     above_dc: Vec<u8>,
@@ -905,18 +905,18 @@ struct Snapshot {
     left_level: Vec<u8>,
     left_dc: Vec<u8>,
     /// The chroma planes' share, on a color frame.
-    chroma: Option<chroma::ChromaSnapshot>,
+    chroma: Option<chroma::ChromaSnapshot<P>>,
 }
 
-impl<'a> FrameEncoder<'a> {
-    /// Creates an encoder over one tightly packed 8-bit monochrome plane at `qindex`
-    /// (`base_q_idx`); `0` selects the lossless profile.
-    pub(crate) fn new(plane: &'a [u8], width: usize, height: usize, qindex: u8) -> Self {
+impl<'a, P: Pixel> FrameEncoder<'a, P> {
+    /// Creates an encoder over one tightly packed monochrome plane of `P::BIT_DEPTH`-bit samples
+    /// at `qindex` (`base_q_idx`); `0` selects the lossless profile.
+    pub(crate) fn new(plane: &'a [P], width: usize, height: usize, qindex: u8) -> Self {
         let mi_cols = 2 * ((width + 7) >> 3);
         let mi_rows = 2 * ((height + 7) >> 3);
         let coded_w = mi_cols * 4;
         let coded_h = mi_rows * 4;
-        let ac_quant = get_ac_quant(qindex);
+        let ac_quant = P::ac_quant(qindex);
         Self {
             plane,
             chroma: None,
@@ -935,7 +935,7 @@ impl<'a> FrameEncoder<'a> {
             above_tx_width: vec![0; mi_cols],
             left_tx_height: vec![0; mi_rows],
             qindex,
-            dc_quant: get_dc_quant(qindex),
+            dc_quant: P::dc_quant(qindex),
             ac_quant,
             // Distortion is summed squared error in the sample domain and rate is counted in
             // bits, so the multiplier scales with the square of the quantization step, the
@@ -944,7 +944,7 @@ impl<'a> FrameEncoder<'a> {
             recon: if qindex == 0 {
                 Vec::new()
             } else {
-                vec![0; coded_w * coded_h]
+                vec![P::default(); coded_w * coded_h]
             },
             #[cfg(test)]
             emitted: Vec::new(),
@@ -1446,7 +1446,7 @@ impl<'a> FrameEncoder<'a> {
     /// candidates the searches evaluated - everything a test needs to compare one search against
     /// another on rate, distortion, coverage and cost at once.
     #[cfg(test)]
-    pub(crate) fn encode_with_report(mut self) -> SearchReport {
+    pub(crate) fn encode_with_report(mut self) -> SearchReport<P> {
         self.encode_superblocks();
         SearchReport {
             reconstruction: std::mem::take(&mut self.recon),
@@ -1484,7 +1484,7 @@ impl<'a> FrameEncoder<'a> {
     /// [`Self::encode`] plus the reconstructed picture, which is what the decoder holds after the
     /// frame and what the next inter frame predicts from. A lossless frame reconstructs its source
     /// exactly.
-    pub(crate) fn encode_with_reconstruction(mut self) -> (Vec<u8>, crate::inter::Picture) {
+    pub(crate) fn encode_with_reconstruction(mut self) -> (Vec<u8>, crate::inter::Picture<P>) {
         self.encode_superblocks();
         let picture = if self.qindex == 0 {
             let mut planes = vec![self.plane[..self.width * self.height].to_vec()];
@@ -1528,7 +1528,7 @@ impl<'a> FrameEncoder<'a> {
     fn sample(&self, x: usize, y: usize) -> i32 {
         let xx = x.min(self.width - 1);
         let yy = y.min(self.height - 1);
-        i32::from(self.plane[yy * self.width + xx])
+        self.plane[yy * self.width + xx].into()
     }
 
     /// Whether the whole `bw x bw` block at MI position `(r, c)` lies inside the coded frame.
@@ -2332,14 +2332,14 @@ impl<'a> FrameEncoder<'a> {
         let prediction = self.dc_prediction(x, y, size);
         #[cfg(test)]
         if emit {
-            self.emitted_blocks.insert((x, y), (size, prediction));
+            self.emitted_blocks.insert((x, y), (size, prediction.into()));
         }
 
         let mut residual = vec![0i32; size * size];
         for row in 0..size {
             for column in 0..size {
                 residual[row * size + column] =
-                    self.sample(x + column, y + row) - i32::from(prediction);
+                    self.sample(x + column, y + row) - Into::<i32>::into(prediction);
             }
         }
 
@@ -2425,7 +2425,7 @@ impl<'a> FrameEncoder<'a> {
             let coefficients = forward_transform(&residual, size, tx_type);
             let levels = self.quantize(&coefficients, size);
             let reconstructed =
-                inverse_transform(&levels, size, tx_type, self.dc_quant, self.ac_quant);
+                P::inverse_transform(&levels, size, tx_type, self.dc_quant, self.ac_quant);
             let mut distortion = 0i64;
             for (sample, &value) in residual.iter().zip(reconstructed.iter()) {
                 let error = i64::from(*sample) - i64::from(value);
@@ -2490,7 +2490,7 @@ impl<'a> FrameEncoder<'a> {
                 Self::accumulate(&mut self.column_gain[column], dct, best_of_set);
             }
             #[cfg(test)]
-            self.probe_keys.push((x, y, size, prediction));
+            self.probe_keys.push((x, y, size, prediction.into()));
         }
         let winner = best.expect("every transform size has at least one candidate type");
         let cost = self.write_candidate(x, y, block_width, size, prediction, &winner, &scan, emit);
@@ -2513,7 +2513,7 @@ impl<'a> FrameEncoder<'a> {
         y: usize,
         block_width: usize,
         size: usize,
-        prediction: u8,
+        prediction: P,
         candidate: &TxCandidate,
         scan: &[usize],
         emit: bool,
@@ -2522,7 +2522,7 @@ impl<'a> FrameEncoder<'a> {
             let start = (y + row) * self.coded_w + x;
             let destination = &mut self.recon[start..start + size];
             destination.fill(prediction);
-            add_residual_row(
+            P::add_residual_row(
                 &candidate.reconstructed[row * size..(row + 1) * size],
                 destination,
             );
@@ -2562,7 +2562,7 @@ impl<'a> FrameEncoder<'a> {
         y: usize,
         block_width: usize,
         size: usize,
-        prediction: u8,
+        prediction: P,
         scan: &[usize],
         energy: i64,
         emit: bool,
@@ -2617,15 +2617,16 @@ impl<'a> FrameEncoder<'a> {
 
     /// Spec §7.11.2 DC intra prediction over the reconstruction, for any `size x size` transform
     /// block: the rounded average of the `size` samples immediately above and/or to the left, or
-    /// 128 when neither neighbor is available. Mirrors the decoder's `dc_prediction_sized`.
-    fn dc_prediction(&self, x: usize, y: usize, size: usize) -> u8 {
+    /// `1 << (BitDepth - 1)` when neither neighbor is available. Mirrors the decoder's
+    /// `dc_prediction_sized`.
+    fn dc_prediction(&self, x: usize, y: usize, size: usize) -> P {
         dc_prediction_in(&self.recon, self.coded_w, x, y, size)
     }
 
     /// DC intra prediction for the lossless path, whose neighbors are the (padded) source
     /// samples because lossless reconstruction reproduces them exactly (§7.11.2.5).
     fn lossless_dc_avg(&self, sx: usize, sy: usize) -> i32 {
-        lossless_dc_of(|x, y| self.sample(x, y), sx, sy)
+        lossless_dc_of::<P>(|x, y| self.sample(x, y), sx, sy)
     }
 
     /// Codes one transform block's quantized coefficients (§5.11.39), returning whether the
@@ -2733,7 +2734,7 @@ impl<'a> FrameEncoder<'a> {
 
     /// Captures the reconstruction and coefficient-context state a `bw x bw` block at `(r, c)`
     /// can touch, so a speculative trial can be rolled back.
-    fn snapshot(&self, r: usize, c: usize, bw: usize) -> Snapshot {
+    fn snapshot(&self, r: usize, c: usize, bw: usize) -> Snapshot<P> {
         let (x0, y0) = (c * 4, r * 4);
         let recon_width = bw.min(self.coded_w - x0);
         let recon_height = bw.min(self.coded_h - y0);
@@ -2760,7 +2761,7 @@ impl<'a> FrameEncoder<'a> {
         }
     }
 
-    fn restore(&mut self, snapshot: Snapshot) {
+    fn restore(&mut self, snapshot: Snapshot<P>) {
         for (row, chunk) in snapshot
             .recon
             .chunks(snapshot.recon_width.max(1))
@@ -2785,35 +2786,28 @@ impl<'a> FrameEncoder<'a> {
 
 /// Spec §7.11.2 DC intra prediction over a plane's reconstruction (`stride` samples per row), for
 /// any `size x size` transform block: the rounded average of the `size` samples immediately above
-/// and/or to the left, or 128 when neither neighbor is available. Mirrors the decoder's
-/// `dc_prediction_sized`.
-fn dc_prediction_in(recon: &[u8], stride: usize, x: usize, y: usize, size: usize) -> u8 {
-    let above = |offset: usize| u32::from(recon[(y - 1) * stride + x + offset]);
-    let left = |offset: usize| u32::from(recon[(y + offset) * stride + x - 1]);
-    match (y > 0, x > 0) {
-        (true, true) => {
-            let sum = (0..size).map(above).sum::<u32>() + (0..size).map(left).sum::<u32>();
-            let count = 2 * size as u32;
-            ((sum + count / 2) / count) as u8
-        }
-        (false, true) => {
-            let sum = (0..size).map(left).sum::<u32>();
-            let count = size as u32;
-            ((sum + count / 2) / count) as u8
-        }
-        (true, false) => {
-            let sum = (0..size).map(above).sum::<u32>();
-            let count = size as u32;
-            ((sum + count / 2) / count) as u8
-        }
-        (false, false) => 128,
-    }
+/// and/or to the left, or `1 << (BitDepth - 1)` when neither neighbor is available. Mirrors the
+/// decoder's `dc_prediction_sized`.
+fn dc_prediction_in<P: Pixel>(recon: &[P], stride: usize, x: usize, y: usize, size: usize) -> P {
+    let above = |offset: usize| -> u32 { recon[(y - 1) * stride + x + offset].into() };
+    let left = |offset: usize| -> u32 { recon[(y + offset) * stride + x - 1].into() };
+    let (sum, count) = match (y > 0, x > 0) {
+        (true, true) => (
+            (0..size).map(above).sum::<u32>() + (0..size).map(left).sum::<u32>(),
+            2 * size as u32,
+        ),
+        (false, true) => ((0..size).map(left).sum::<u32>(), size as u32),
+        (true, false) => ((0..size).map(above).sum::<u32>(), size as u32),
+        (false, false) => return P::mid(),
+    };
+    // The average of in-range samples is in range, so the clip never binds.
+    P::clip(i64::from((sum + count / 2) / count))
 }
 
 /// DC intra prediction for a lossless 4x4 transform block at `(sx, sy)`, whose neighbors are the
 /// (padded) source samples `sample` returns, because lossless reconstruction reproduces them
 /// exactly (§7.11.2.5).
-fn lossless_dc_of(sample: impl Fn(usize, usize) -> i32, sx: usize, sy: usize) -> i32 {
+fn lossless_dc_of<P: Pixel>(sample: impl Fn(usize, usize) -> i32, sx: usize, sy: usize) -> i32 {
     match (sy > 0, sx > 0) {
         (true, true) => {
             let s: i32 = (0..4)
@@ -2823,7 +2817,7 @@ fn lossless_dc_of(sample: impl Fn(usize, usize) -> i32, sx: usize, sy: usize) ->
         }
         (false, true) => ((0..4).map(|k| sample(sx - 1, sy + k)).sum::<i32>() + 2) >> 2,
         (true, false) => ((0..4).map(|k| sample(sx + k, sy - 1)).sum::<i32>() + 2) >> 2,
-        (false, false) => 128, // 1 << (BitDepth - 1)
+        (false, false) => P::mid().into(), // 1 << (BitDepth - 1)
     }
 }
 

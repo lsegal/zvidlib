@@ -1,9 +1,12 @@
 //! Dependency-free native AV1 encoding.
 //!
-//! The backend is deliberately narrow and honest: 8-bit AV1 Main profile,
-//! monochrome for `Gray8` input and 4:2:0 color for `Yuv420p8`, `Rgba8` and
+//! The backend is deliberately narrow and honest: AV1 Main profile, 8-bit
+//! monochrome for `Gray8` input, 8-bit 4:2:0 color for `Yuv420p8`, `Rgba8` and
 //! `Bgra8` input (RGB is converted with the BT.601 matrix, which the sequence
-//! header signals). Every key frame is an independent temporal unit containing
+//! header signals), and 10-bit 4:2:0 color (`high_bitdepth = 1`) for
+//! `Yuv420p10` input or for limited-range `Rgba8` and `Bgra8` input when the
+//! configuration asks for ten bits. The coding tools are the same at both
+//! depths; see `pixel`. Every key frame is an independent temporal unit containing
 //! a sequence header, so MP4 random access does not depend on encoder-private
 //! state. Between key frames, inter frames predict from the previous frame
 //! (see `inter`).
@@ -13,7 +16,8 @@
 //! the 4x4 WHT, a single-byte configuration carrying a nonzero `base_q_idx`
 //! encodes non-lossless, which is what gives [`transform::forward_transform`] a
 //! caller, and both code every frame as a key frame; three bytes add a key
-//! frame interval and with it inter frames. See `parse_configuration`.
+//! frame interval and with it inter frames, and a fourth byte selects the bit
+//! depth. See `parse_configuration`.
 
 pub mod bench;
 #[allow(dead_code)]
@@ -25,6 +29,7 @@ mod input;
 mod inter;
 #[allow(dead_code)]
 mod leb128;
+mod pixel;
 #[allow(dead_code)]
 mod symbol;
 mod tile;
@@ -50,21 +55,46 @@ use zvidlib_av1_decoder::native_av1_video_decoder_factory;
 use zvidlib_container::*;
 
 use crate::{
-    Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
+    Codec, CodecImplementation, CodecProfile, CodecSupport, ColorDescription, ColorRange,
+    EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
     Limits, Orientation, PixelFormat, Result, SampleDependency, VideoDimensions, VideoEncoder,
     VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
 };
 use headers::Av1StillConfig;
+use pixel::Pixel;
 use tile::FrameEncoder;
 
 /// Returns the native software AV1 encoder backend.
 ///
-/// The backend encodes 8-bit AV1 Main profile: monochrome from `Gray8` input,
-/// and 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, losslessly or
+/// The backend encodes AV1 Main profile: 8-bit monochrome from `Gray8` input,
+/// 8-bit 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, and 10-bit
+/// 4:2:0 color (`high_bitdepth = 1`) from `Yuv420p10` input, losslessly or
 /// quantized. Every frame is a key frame unless the configuration names a key
 /// frame interval, which adds inter frames predicted from the previous frame
 /// between the key frames.
+///
+/// `Yuv420p10` input always encodes 10-bit. Limited-range `Rgba8` or `Bgra8`
+/// input encodes 10-bit when the configuration's fourth byte is `10` (see
+/// [`VideoEncoderConfig::configuration`] below), converted to 10-bit 4:2:0 with
+/// the BT.601 matrix as the HEVC Main 10 encoder converts it. A 10-bit stream
+/// codes every operating point an 8-bit one does: key and inter frames,
+/// lossless and quantized.
+///
+/// The configuration is empty (lossless key frames), one `base_q_idx` byte,
+/// `base_q_idx` and a big-endian `u16` key frame interval, or those three bytes
+/// and a bit depth, `8` or `10`: `vec![0, 0, 30, 10]` is a lossless 10-bit
+/// stream with a key frame every 30 frames.
+///
+/// [`VideoEncoderConfig::color_description`] is written into the sequence
+/// header's `color_config`, which [`zvidlib_container`]'s MP4 and WebM muxers
+/// copy into the `colr` box and the `Colour` element. `None` keeps the
+/// sequence header's earlier description: unspecified primaries and transfer,
+/// and the BT.601 matrix for color streams. RGB input is converted with BT.601,
+/// so with RGB input the description's matrix must be BT.601 (5 or 6) or
+/// unspecified (2); the identity matrix needs 4:4:4 and is never accepted.
+///
+/// [`zvidlib_container`]: https://docs.rs/zvidlib-container
 pub fn native_av1_video_encoder_factory() -> impl VideoEncoderFactory {
     NativeAv1EncoderFactory
 }
@@ -83,7 +113,11 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
     ) -> Result<Box<dyn VideoEncoder>> {
         self.capability(configuration)
             .into_result(&SUPPORT_MESSAGES)?;
-        validate_limits(configuration.coded_dimensions, limits)?;
+        let settings = parse_configuration(&configuration.configuration)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_ERROR))?;
+        let bit_depth = bit_depth(configuration, settings)
+            .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        validate_limits(configuration.coded_dimensions, limits, bit_depth)?;
 
         let level = headers::pick_level(
             configuration.coded_dimensions.width,
@@ -95,10 +129,10 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
             configuration.color_range,
             level,
             configuration.input_format == PixelFormat::Gray8,
+            bit_depth == 10,
+            configuration.color_description,
         );
         let decoder_config = make_av1c(configuration.coded_dimensions, &stream)?;
-        let settings = parse_configuration(&configuration.configuration)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_ERROR))?;
         Ok(Box::new(NativeAv1Encoder {
             declared: EncoderConfig {
                 codec: Codec::Av1,
@@ -137,14 +171,35 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     }
     if !input::is_supported_input(configuration.input_format) {
         return invalid_support(
-            "the native AV1 backend requires Gray8, Yuv420p8, Rgba8 or Bgra8 input",
+            "the native AV1 backend requires Gray8, Yuv420p8, Yuv420p10, Rgba8 or Bgra8 input",
         );
     }
     if configuration.timescale == 0 || configuration.frame_duration == 0 {
         return invalid_support("AV1 timescale and frame duration must be nonzero");
     }
-    if parse_configuration(&configuration.configuration).is_none() {
+    let Some(settings) = parse_configuration(&configuration.configuration) else {
         return invalid_support(CONFIGURATION_ERROR);
+    };
+    if let Err(reason) = bit_depth(configuration, settings) {
+        return invalid_support(reason);
+    }
+    if let Some(color) = configuration.color_description {
+        // MC_IDENTITY codes RGB as 4:4:4, which Main cannot carry.
+        if color.matrix_coefficients == 0 {
+            return invalid_support(
+                "the AV1 identity matrix needs 4:4:4, which the native encoder does not code",
+            );
+        }
+        if matches!(
+            configuration.input_format,
+            PixelFormat::Rgba8 | PixelFormat::Bgra8
+        ) && !matches!(color.matrix_coefficients, 2 | 5 | 6)
+        {
+            return invalid_support(
+                "the native AV1 encoder converts RGB input with BT.601, so its color \
+                 description's matrix must be BT.601 or unspecified",
+            );
+        }
     }
     if headers::pick_level(
         configuration.coded_dimensions.width,
@@ -168,6 +223,9 @@ struct Settings {
     base_q_idx: u8,
     /// A key frame every this many frames; `1` makes every frame a key frame.
     key_frame_interval: u16,
+    /// The bit depth the configuration's fourth byte names, `8` or `10`, or `None` to take it
+    /// from the input format.
+    bit_depth: Option<u8>,
 }
 
 /// The backend-private configuration this encoder accepts, or `None` when the blob is not one
@@ -179,22 +237,53 @@ struct Settings {
 /// are `base_q_idx` followed by the key frame interval as a big-endian `u16`, the layout the
 /// native VP9 encoder uses: `vec![32, 0, 30]` codes a key frame every 30 frames and inter frames
 /// predicted from the previous frame between them. An interval of 1 is all-intra and 0 is
-/// invalid.
+/// invalid. Four bytes are those three and the bit depth, `8` or `10`: `vec![32, 0, 30, 10]` is
+/// the same stream coded with 10-bit samples.
 fn parse_configuration(configuration: &[u8]) -> Option<Settings> {
-    let (base_q_idx, key_frame_interval) = match *configuration {
-        [] => (0, 1),
-        [base_q_idx] => (base_q_idx, 1),
-        [base_q_idx, high, low] => (base_q_idx, u16::from_be_bytes([high, low])),
+    let (base_q_idx, key_frame_interval, bit_depth) = match *configuration {
+        [] => (0, 1, None),
+        [base_q_idx] => (base_q_idx, 1, None),
+        [base_q_idx, high, low] => (base_q_idx, u16::from_be_bytes([high, low]), None),
+        [base_q_idx, high, low, depth @ (8 | 10)] => {
+            (base_q_idx, u16::from_be_bytes([high, low]), Some(depth))
+        }
         _ => return None,
     };
     (key_frame_interval != 0).then_some(Settings {
         base_q_idx,
         key_frame_interval,
+        bit_depth,
     })
 }
 
 const CONFIGURATION_ERROR: &str = "the native AV1 encoder's configuration is empty (lossless), a \
-     single base_q_idx byte, or base_q_idx followed by a nonzero big-endian u16 key frame interval";
+     single base_q_idx byte, base_q_idx followed by a nonzero big-endian u16 key frame interval, \
+     or those three bytes followed by a bit depth of 8 or 10";
+
+/// The bit depth `configuration` encodes at: 10 for `Yuv420p10` input or when the configuration
+/// asks for it, otherwise 8, or why the combination is invalid.
+fn bit_depth(
+    configuration: &VideoEncoderConfig,
+    settings: Settings,
+) -> std::result::Result<u32, &'static str> {
+    match (configuration.input_format, settings.bit_depth) {
+        (PixelFormat::Yuv420p10, None | Some(10)) => Ok(10),
+        (PixelFormat::Yuv420p10, Some(_)) => {
+            Err("the native AV1 encoder codes Yuv420p10 input as 10-bit only")
+        }
+        (PixelFormat::Rgba8 | PixelFormat::Bgra8, Some(10)) => {
+            if configuration.color_range == ColorRange::Limited {
+                Ok(10)
+            } else {
+                Err("native AV1 10-bit encoding of RGB input requires limited range")
+            }
+        }
+        (_, Some(10)) => Err(
+            "native AV1 10-bit encoding requires Yuv420p10, Rgba8 or Bgra8 input",
+        ),
+        _ => Ok(8),
+    }
+}
 
 fn invalid_support(reason: &str) -> CodecSupport {
     CodecSupport::InvalidConfiguration {
@@ -208,7 +297,7 @@ const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     hardware_unavailable: "the native AV1 encoder is software-only",
 };
 
-fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
+fn validate_limits(dimensions: VideoDimensions, limits: &Limits, bit_depth: u32) -> Result<()> {
     if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
         return Err(Error::new(
             ErrorKind::ResourceLimit,
@@ -218,8 +307,10 @@ fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     let pixels = u64::from(dimensions.width)
         .checked_mul(u64::from(dimensions.height))
         .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 frame size overflow"))?;
+    // 10-bit samples take two bytes each, so the working set doubles.
+    let bytes_per_pixel = if bit_depth > 8 { 16 } else { 8 };
     let bounded_working_allocation = pixels
-        .checked_mul(8)
+        .checked_mul(bytes_per_pixel)
         .and_then(|bytes| bytes.checked_add(64 * 1024))
         .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 allocation size overflow"))?;
     if bounded_working_allocation > limits.max_allocation_bytes {
@@ -231,24 +322,36 @@ fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-/// The sequence configuration for a monochrome (`Gray8`) or 4:2:0 color stream. Monochrome
-/// streams leave the color description unspecified; color streams signal the BT.601 matrix their
-/// RGB input is converted with, and with which a decoder converts back.
-fn stream_configuration(color_range: ColorRange, level: u8, monochrome: bool) -> Av1StillConfig {
+/// The sequence configuration for a monochrome (`Gray8`) or 4:2:0 color stream of 8- or 10-bit
+/// samples. Without a configured color description, monochrome streams leave it unspecified and
+/// color streams signal the BT.601 matrix their RGB input is converted with, and with which a
+/// decoder converts back; a configured one is signaled as given.
+fn stream_configuration(
+    color_range: ColorRange,
+    level: u8,
+    monochrome: bool,
+    high_bitdepth: bool,
+    color: Option<ColorDescription>,
+) -> Av1StillConfig {
+    let color = color.unwrap_or(ColorDescription {
+        color_primaries: 2,
+        transfer_characteristics: 2,
+        // MC_BT_601 (SMPTE 170M) for color, MC_UNSPECIFIED for monochrome.
+        matrix_coefficients: if monochrome { 2 } else { 6 },
+    });
     Av1StillConfig {
         seq_profile: 0,
         seq_level_idx_0: level,
         seq_tier_0: 0,
-        high_bitdepth: false,
+        high_bitdepth,
         twelve_bit: false,
         monochrome,
         chroma_subsampling_x: 1,
         chroma_subsampling_y: 1,
         chroma_sample_position: 0,
-        color_primaries: 2,
-        transfer_characteristics: 2,
-        // MC_BT_601 (SMPTE 170M) for color, MC_UNSPECIFIED for monochrome.
-        matrix_coefficients: if monochrome { 2 } else { 6 },
+        color_primaries: u16::from(color.color_primaries),
+        transfer_characteristics: u16::from(color.transfer_characteristics),
+        matrix_coefficients: u16::from(color.matrix_coefficients),
         full_range: color_range == ColorRange::Full,
     }
 }
@@ -305,7 +408,13 @@ struct NativeAv1Encoder {
     key_frame_interval: u64,
     /// The previous frame's reconstruction, which the next inter frame predicts from. Kept only
     /// when inter frames are enabled.
-    reference: Option<inter::Picture>,
+    reference: Option<Reference>,
+}
+
+/// A reconstructed reference picture at the stream's bit depth.
+enum Reference {
+    Eight(inter::Picture<u8>),
+    Ten(inter::Picture<u16>),
 }
 
 impl VideoEncoder for NativeAv1Encoder {
@@ -371,8 +480,70 @@ impl NativeAv1Encoder {
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 width overflow"))?;
         let height = usize::try_from(self.format.dimensions.height)
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 height overflow"))?;
-        let planes = input::source_planes(frame, source.orientation)?;
+        let inter_frames = self.key_frame_interval > 1;
+        let (data, key) = if self.stream.high_bitdepth {
+            let planes = input::source_planes_10(frame, source.orientation)?;
+            let reference = match &self.reference {
+                Some(Reference::Ten(picture)) => Some(picture),
+                _ => None,
+            };
+            let (data, key, picture) = self.code_frame(index, width, height, &planes, reference)?;
+            if inter_frames {
+                self.reference = picture.map(Reference::Ten);
+            }
+            (data, key)
+        } else {
+            let planes = input::source_planes(frame, source.orientation)?;
+            let reference = match &self.reference {
+                Some(Reference::Eight(picture)) => Some(picture),
+                _ => None,
+            };
+            let (data, key, picture) = self.code_frame(index, width, height, &planes, reference)?;
+            if inter_frames {
+                self.reference = picture.map(Reference::Eight);
+            }
+            (data, key)
+        };
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > self.limits.max_allocation_bytes {
+            return Err(Error::new(
+                ErrorKind::ResourceLimit,
+                "encoded AV1 access unit exceeds the configured allocation limit",
+            ));
+        }
 
+        let timestamp = i64::try_from(index.0)
+            .ok()
+            .and_then(|value| value.checked_mul(i64::from(self.frame_duration)))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 timestamp overflow"))?;
+        self.next_index = self
+            .next_index
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 frame index overflow"))?;
+        Ok(vec![EncodedSample {
+            data,
+            dts: timestamp,
+            pts: timestamp,
+            duration: self.frame_duration,
+            is_sync: key,
+            dependency: if key {
+                SampleDependency::INDEPENDENT
+            } else {
+                SampleDependency::DEPENDENT
+            },
+        }])
+    }
+
+    /// Codes one frame of `P::BIT_DEPTH`-bit `planes` as a key frame, or as an inter frame
+    /// predicting from `reference`, returning its temporal unit, whether it is a key frame, and,
+    /// when inter frames are enabled, the reconstruction the next frame predicts from.
+    fn code_frame<P: Pixel>(
+        &self,
+        index: FrameIndex,
+        width: usize,
+        height: usize,
+        planes: &input::SourcePlanes<P>,
+        reference: Option<&inter::Picture<P>>,
+    ) -> Result<(Vec<u8>, bool, Option<inter::Picture<P>>)> {
         let mi_cols = 2 * ((width + 7) >> 3);
         let mi_rows = 2 * ((height + 7) >> 3);
         let mi_cols = u32::try_from(mi_cols)
@@ -381,7 +552,7 @@ impl NativeAv1Encoder {
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AV1 MI height overflow"))?;
         let order_hint = (index.0 % u64::from(1u32 << headers::ORDER_HINT_BITS)) as u32;
         let inter_frames = self.key_frame_interval > 1;
-        let key = index.0 % self.key_frame_interval == 0 || self.reference.is_none();
+        let key = index.0 % self.key_frame_interval == 0 || reference.is_none();
         let (data, reconstruction) = if key {
             let sequence = headers::sequence_header_payload(
                 &self.stream,
@@ -413,10 +584,7 @@ impl NativeAv1Encoder {
                 reconstruction,
             )
         } else {
-            let reference = self
-                .reference
-                .as_ref()
-                .expect("an inter frame has a reference");
+            let reference = reference.expect("an inter frame has a reference");
             let mut frame_payload = headers::inter_frame_header_payload(
                 mi_cols,
                 mi_rows,
@@ -424,7 +592,7 @@ impl NativeAv1Encoder {
                 self.base_q_idx,
                 self.stream.monochrome,
             );
-            let mut source: Vec<&[u8]> = vec![&planes.luma];
+            let mut source: Vec<&[P]> = vec![&planes.luma];
             if let Some([u, v]) = &planes.chroma {
                 source.extend([u.as_slice(), v.as_slice()]);
             }
@@ -437,36 +605,7 @@ impl NativeAv1Encoder {
             headers::write_obu(&mut data, headers::OBU_FRAME, &frame_payload);
             (data, Some(picture))
         };
-        if u64::try_from(data.len()).unwrap_or(u64::MAX) > self.limits.max_allocation_bytes {
-            return Err(Error::new(
-                ErrorKind::ResourceLimit,
-                "encoded AV1 access unit exceeds the configured allocation limit",
-            ));
-        }
-
-        let timestamp = i64::try_from(index.0)
-            .ok()
-            .and_then(|value| value.checked_mul(i64::from(self.frame_duration)))
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 timestamp overflow"))?;
-        self.next_index = self
-            .next_index
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "AV1 frame index overflow"))?;
-        if inter_frames {
-            self.reference = reconstruction;
-        }
-        Ok(vec![EncodedSample {
-            data,
-            dts: timestamp,
-            pts: timestamp,
-            duration: self.frame_duration,
-            is_sync: key,
-            dependency: if key {
-                SampleDependency::INDEPENDENT
-            } else {
-                SampleDependency::DEPENDENT
-            },
-        }])
+        Ok((data, key, reconstruction))
     }
 }
 
