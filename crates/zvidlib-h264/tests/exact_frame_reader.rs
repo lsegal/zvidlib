@@ -90,7 +90,7 @@ const HIGH422P10: Case = Case {
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     let mut context = Context::from_waker(Waker::noop());
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         if let Poll::Ready(value) = Pin::new(&mut future).poll(&mut context) {
             return value;

@@ -3,13 +3,60 @@
 //! matrix coefficients and full-range flag.
 //!
 //! [`crate::mp4::Mp4Muxer`] writes one for an HEVC track whose `hvcC` SPS
-//! signals a color description in its VUI, and for a high-bit-depth VP9
-//! track whose `vpcC` declares one, so a player that reads color from the
-//! container rather than the bitstream sees the same values, and
-//! [`crate::Mp4Demuxer`] reads one back into [`crate::Track`].
+//! signals a color description in its VUI, for an AV1 track whose `av1C`
+//! sequence header signals one in its `color_config`, and for a
+//! high-bit-depth VP9 track whose `vpcC` declares one (see
+//! [`signaled_color`]), so a player that reads color from the container
+//! rather than the bitstream sees the same values, and [`crate::Mp4Demuxer`]
+//! reads one back into [`crate::Track`].
 
-use zvidlib_core::{ColorDescription, ColorRange};
+use zvidlib_av1_syntax::{Av1CodecConfigurationRecord, Av1Obu};
+use zvidlib_core::{Codec, ColorDescription, ColorRange, Limits};
 use zvidlib_hevc_syntax::{SeqParameterSet, parse_hvcc};
+
+/// The color a video track's codec configuration box signals, which an MP4
+/// sample entry repeats in a `colr` box: an HEVC `hvcC`'s VUI, an AV1
+/// `av1C`'s `color_config`, or a high-bit-depth VP9 `vpcC`. `None` for any
+/// other codec, or a configuration that signals no color.
+pub(crate) fn signaled_color(
+    codec: Codec,
+    decoder_config: &[u8],
+) -> Option<(ColorDescription, ColorRange)> {
+    match codec {
+        Codec::Hevc => hevc_signaled_color(decoder_config),
+        Codec::Av1 => av1_signaled_color(decoder_config).map(|(color, range, _)| (color, range)),
+        Codec::Vp9 => vp9_signaled_color(decoder_config),
+        _ => None,
+    }
+}
+
+/// The color, range and bit depth an AV1 `av1C` box's sequence header OBU
+/// signals in its `color_config` (AV1 §5.5.2), or `None` when the record
+/// does not parse, carries no sequence header, or its sequence header has no
+/// color description.
+pub(crate) fn av1_signaled_color(av1c_box: &[u8]) -> Option<(ColorDescription, ColorRange, u8)> {
+    let record = Av1CodecConfigurationRecord::parse(av1c_box, &Limits::default()).ok()?;
+    let sequence = record.config_obus.iter().find_map(|obu| match obu {
+        Av1Obu::SequenceHeader { sequence, .. } => Some(sequence),
+        _ => None,
+    })?;
+    let color = &sequence.color_config;
+    let (color_primaries, transfer_characteristics, matrix_coefficients) =
+        color.color_description?;
+    Some((
+        ColorDescription {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+        },
+        if color.color_range {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        },
+        color.bit_depth,
+    ))
+}
 
 /// The color an HEVC `hvcC` box's SPS signals in its §E.2.1 VUI, or `None`
 /// when the record has no SPS, the SPS does not parse, or its VUI carries no

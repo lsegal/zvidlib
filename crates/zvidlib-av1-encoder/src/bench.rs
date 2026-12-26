@@ -257,5 +257,5 @@ pub fn write_temporal_unit(
 fn bench_stream_configuration(width: u32, height: u32) -> Av1StillConfig {
     let level = headers::pick_level(width, height, 90_000, 3_000)
         .expect("benchmark dimensions are within level 6.0");
-    stream_configuration(ColorRange::Limited, level, true)
+    stream_configuration(ColorRange::Limited, level, true, false, None)
 }
