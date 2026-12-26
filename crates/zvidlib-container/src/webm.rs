@@ -664,7 +664,11 @@ fn vp9_color(config: &Mp4TrackConfig) -> Result<Vec<u8>> {
     // An 8-bit track leaves BitsPerChannel out, as it did before 10-bit
     // tracks were written.
     if vpcc.bit_depth > 8 {
-        write_uint(&mut color, ebml::BITS_PER_CHANNEL, u64::from(vpcc.bit_depth));
+        write_uint(
+            &mut color,
+            ebml::BITS_PER_CHANNEL,
+            u64::from(vpcc.bit_depth),
+        );
     }
     // Matroska's Range is 1 for broadcast range and 2 for full range.
     write_uint(

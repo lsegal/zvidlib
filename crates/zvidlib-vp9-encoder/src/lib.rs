@@ -53,8 +53,8 @@ use crate::{
     VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
 };
 use frame::{CodingTools, Geometry, Picture, SignaledColor};
-use sample::Sample;
 use lookahead::{CodedFrame, StreamSettings, StreamState};
+use sample::Sample;
 
 /// The quantizer index an empty configuration encodes at.
 pub const DEFAULT_BASE_Q_IDX: u8 = 80;
@@ -130,7 +130,9 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
             return Err(self.capability(configuration).into_error(&SUPPORT_MESSAGES));
         }
         if configuration.hardware != HardwarePreference::Avoid {
-            match platform::create(configuration, limits) {
+            match platform::create(configuration, limits).and_then(|encoder| {
+                hardware_profile_matches(configuration, encoder.config()).map(|()| encoder)
+            }) {
                 Ok(encoder) => return Ok(encoder),
                 Err(error) if configuration.hardware == HardwarePreference::Require => {
                     return Err(error);
@@ -144,7 +146,10 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
                 limits,
             )?));
         }
-        Ok(Box::new(NativeVp9Encoder::<u8>::new(configuration, limits)?))
+        Ok(Box::new(NativeVp9Encoder::<u8>::new(
+            configuration,
+            limits,
+        )?))
     }
 }
 
@@ -214,18 +219,50 @@ fn hardware_request(
     })
 }
 
+/// Refuses a hardware stream whose `vpcC`, read from its first key frame,
+/// is not the profile and bit depth `configuration` asks for: an encoder
+/// that takes 10-bit input may still code 8 bits.
+fn hardware_profile_matches(
+    configuration: &VideoEncoderConfig,
+    declared: &EncoderConfig,
+) -> Result<()> {
+    let (profile, bit_depth) = match configuration.profile {
+        CodecProfile::Vp9Profile2 => (2, 10),
+        _ => (0, 8),
+    };
+    let vpcc = &declared.decoder_config;
+    if vpcc.get(12) == Some(&profile) && vpcc.get(14).map(|byte| byte >> 4) == Some(bit_depth) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "hardware VP9 encoding is unavailable (the encoder does not code {bit_depth}-bit \
+             profile {profile})"
+        ),
+    ))
+}
+
 /// The hardware encoders, behind one interface so the factory reads the same
 /// on every target.
 #[cfg(all(feature = "hardware", windows))]
 mod platform {
-    use crate::{CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig};
+    use crate::{
+        CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
+        VideoEncoderConfig,
+    };
     use zvidlib_hardware::windows_mf_encoder::{self, MftClass, OutputFormat, Settings};
 
     /// The Media Foundation request `c` resolves to, or why it cannot be one.
     fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, String> {
         let request = super::hardware_request(c)?;
+        let profile_2 = c.profile == CodecProfile::Vp9Profile2;
         let settings = Settings {
-            format: OutputFormat::Vp9,
+            format: if profile_2 {
+                OutputFormat::Vp9Profile2
+            } else {
+                OutputFormat::Vp9
+            },
             width: c.coded_dimensions.width,
             height: c.coded_dimensions.height,
             input_format: c.input_format,
@@ -234,7 +271,10 @@ mod platform {
             bits_per_second: request.nominal_bits_per_second,
             quality: Some((request.quality * 100.0).round() as u32),
             keyframe_interval: request.keyframe_interval,
-            color_description: None,
+            // Profile 0 signals BT.601 whatever it is asked for, as the
+            // software encoder does; a profile 2 description the MFT cannot
+            // signal leaves the stream to the software encoder.
+            color_description: c.color_description.filter(|_| profile_2),
         };
         match settings.unsupported_reason() {
             Some(reason) => Err(reason),
@@ -272,15 +312,27 @@ mod platform {
 #[cfg(all(feature = "hardware", target_os = "macos"))]
 mod platform {
     use crate::{
-        Codec, CodecSupport, Error, ErrorKind, Limits, PixelFormat, Result, VideoEncoder,
-        VideoEncoderConfig,
+        Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, PixelFormat, Result,
+        VideoEncoder, VideoEncoderConfig,
     };
     use zvidlib_hardware::videotoolbox_encoder::{self, Settings};
 
     /// The VideoToolbox request `c` resolves to, or why it cannot be one.
+    ///
+    /// Profile 2 feeds the encoder 10-bit `Yuv420p10` input as P010 pixel
+    /// buffers, which a VP9 encoder that codes 10 bits takes; one that does
+    /// not opens its stream with a profile 0 key frame, which `create`
+    /// refuses.
     fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, String> {
         let request = super::hardware_request(c)?;
-        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+        if c.profile == CodecProfile::Vp9Profile2 {
+            if c.input_format != PixelFormat::Yuv420p10 {
+                return Err("VideoToolbox VP9 profile 2 encoding requires Yuv420p10 input".into());
+            }
+            if c.color_description.is_some() {
+                return Err("VideoToolbox VP9 encoding cannot signal a color description".into());
+            }
+        } else if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
             return Err("VideoToolbox VP9 encoding requires Rgba8 or Bgra8 input".into());
         }
         if i32::try_from(c.timescale).is_err() {
@@ -422,7 +474,9 @@ struct StreamColor {
 /// declares it whole, and the bitstream the VP9 color space of its matrix.
 /// Its RGB input is converted with that matrix, which has to be BT.601,
 /// BT.709 or BT.2020 non-constant luminance, and has to be limited range.
-fn stream_color(configuration: &VideoEncoderConfig) -> std::result::Result<StreamColor, &'static str> {
+fn stream_color(
+    configuration: &VideoEncoderConfig,
+) -> std::result::Result<StreamColor, &'static str> {
     const BT601: StreamColor = StreamColor {
         color_space: SignaledColor::BT601,
         description: (6, 6, 6),
@@ -452,15 +506,19 @@ fn stream_color(configuration: &VideoEncoderConfig) -> std::result::Result<Strea
         7 => 4, // CS_SMPTE_240
         9 => 5, // CS_BT_2020
         _ => {
-            return Err("VP9 signals only the BT.601, BT.709, SMPTE 170M, SMPTE 240M or BT.2020 \
-                        non-constant-luminance matrix coefficients");
+            return Err(
+                "VP9 signals only the BT.601, BT.709, SMPTE 170M, SMPTE 240M or BT.2020 \
+                        non-constant-luminance matrix coefficients",
+            );
         }
     };
     let weights = match zvidlib_color::colorconv::matrix_weights(matrix) {
         Some(weights) => weights,
         None if rgb => {
-            return Err("the native VP9 profile 2 encoder converts RGB input only with the \
-                        BT.601, BT.709 or BT.2020 non-constant-luminance matrix coefficients");
+            return Err(
+                "the native VP9 profile 2 encoder converts RGB input only with the \
+                        BT.601, BT.709 or BT.2020 non-constant-luminance matrix coefficients",
+            );
         }
         None => None,
     };
@@ -522,7 +580,11 @@ const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
 
 /// Checks a stream's working memory, at `sample_bytes` a sample, against
 /// `limits`.
-fn validate_limits(dimensions: VideoDimensions, limits: &Limits, sample_bytes: usize) -> Result<()> {
+fn validate_limits(
+    dimensions: VideoDimensions,
+    limits: &Limits,
+    sample_bytes: usize,
+) -> Result<()> {
     if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
         return Err(Error::new(
             ErrorKind::ResourceLimit,
@@ -1077,11 +1139,10 @@ fn source_picture_10(
                     for y in 0..height {
                         for x in 0..width {
                             let [r, g, b] = pixel(x, y).map(|value| value as f32);
-                            luma[y * stride + x] = (64.0 + (kr * r + kg * g + kb * b) * 876.0
-                                / 255.0)
-                                .round()
-                                .clamp(64.0, 940.0)
-                                as u16;
+                            luma[y * stride + x] =
+                                (64.0 + (kr * r + kg * g + kb * b) * 876.0 / 255.0)
+                                    .round()
+                                    .clamp(64.0, 940.0) as u16;
                         }
                     }
                 }

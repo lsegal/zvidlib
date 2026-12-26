@@ -10,7 +10,9 @@ use std::pin::pin;
 use std::process::Command;
 use std::task::{Context, Poll, Waker};
 use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
-use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions, WebmDemuxer, WebmDemuxerOptions, WebmMuxer};
+use zvidlib_container::{
+    Mp4Demuxer, Mp4DemuxerOptions, WebmDemuxer, WebmDemuxerOptions, WebmMuxer,
+};
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
     Codec, CodecProfile, ColorDescription, ColorRange, CpuFrameSource, EncodedSample, FrameIndex,
@@ -44,7 +46,10 @@ fn frame(index: u32, limits: &Limits) -> VideoFrame {
                 data.extend_from_slice(&sample(x, y).to_le_bytes());
             }
         }
-        Plane { data, stride: w * 2 }
+        Plane {
+            data,
+            stride: w * 2,
+        }
     };
     let square = 8 + index as usize * 3;
     VideoFrame::new(
@@ -157,7 +162,10 @@ fn assert_hdr10_profile_2(probe: &str) {
         "color_transfer=smpte2084",
         "color_primaries=bt2020",
     ] {
-        assert!(probe.lines().any(|probed| probed == line), "{line} in\n{probe}");
+        assert!(
+            probe.lines().any(|probed| probed == line),
+            "{line} in\n{probe}"
+        );
     }
 }
 

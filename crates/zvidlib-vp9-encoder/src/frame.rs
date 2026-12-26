@@ -50,12 +50,12 @@ use super::dsp::{
     InterScratch, IntraMode, ReferencePlane, TransformScratch, TxType, forward_transform,
     inverse_transform_add, predict_inter, predict_intra,
 };
+use super::sample::Sample;
 use super::simd::{self, Quantizer};
 use super::tables::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS, PARETO8_FULL};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use super::sample::Sample;
 use zvidlib_vp9_decoder::vp9_dec::loopfilter::{
     self, FilterPlane, FrameLayout, LoopFilterMask, MaskBlock,
 };
@@ -1425,7 +1425,13 @@ impl<'a, P: Sample> FrameEncoder<'a, P> {
     }
 
     /// Updates the nonzero and partition contexts as decoding the block does.
-    fn update_contexts(&mut self, mi_row: usize, mi_col: usize, bsl: usize, choice: &BlockChoice<P>) {
+    fn update_contexts(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        bsl: usize,
+        choice: &BlockChoice<P>,
+    ) {
         for plane in 0..3 {
             let ss = usize::from(plane > 0);
             let n4 = (2 << bsl) >> ss;
@@ -1643,9 +1649,8 @@ impl<'a, P: Sample> FrameEncoder<'a, P> {
                 x: x as u16,
                 y: y as u16,
                 prediction: block_rows(&self.recon, plane, x, y, n).fold(0, |hash, row| {
-                    row.chunks_exact(4).fold(hash, |hash, word| {
-                        fx_mix(hash, P::word(word))
-                    })
+                    row.chunks_exact(4)
+                        .fold(hash, |hash, word| fx_mix(hash, P::word(word)))
                 }),
             },
         };
@@ -2163,7 +2168,9 @@ impl<'a, P: Sample> FrameEncoder<'a, P> {
             let y = (y0 + row as isize).clamp(0, max_y) as usize;
             for (column, &source) in source_row.iter().enumerate() {
                 let x = (x0 + column as isize).clamp(0, max_x) as usize;
-                sad += source.to_i32().abs_diff(reference.planes[0][y * stride + x].to_i32());
+                sad += source
+                    .to_i32()
+                    .abs_diff(reference.planes[0][y * stride + x].to_i32());
             }
             if sad >= limit {
                 return sad;
@@ -3134,7 +3141,6 @@ fn energy_class(magnitude: u32) -> u8 {
 /// counts them as it does, from `levels` in raster order with `eob` the end
 /// of block in scan order. `block_type` is the plane type (luma or chroma)
 /// times two plus the reference type (intra or inter).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn write_coefficients<S: BoolSink>(
     sink: &mut S,

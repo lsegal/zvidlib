@@ -278,8 +278,10 @@ impl Sample for u16 {
         for row in 0..n {
             let source = &source[row * source_stride..][..n];
             let prediction = &prediction[row * prediction_stride..][..n];
-            for ((&source, &predicted), output) in
-                source.iter().zip(prediction).zip(&mut output[row * n..][..n])
+            for ((&source, &predicted), output) in source
+                .iter()
+                .zip(prediction)
+                .zip(&mut output[row * n..][..n])
             {
                 let difference = i32::from(source) - i32::from(predicted);
                 *output = difference;
@@ -301,8 +303,8 @@ impl Sample for u16 {
         for (row, &left) in left[..size].iter().enumerate() {
             let output = &mut block[row * stride..][..size];
             for (output, &above) in output.iter_mut().zip(above) {
-                *output = (i32::from(left) + i32::from(above) - i32::from(above_left))
-                    .clamp(0, max) as u16;
+                *output = (i32::from(left) + i32::from(above) - i32::from(above_left)).clamp(0, max)
+                    as u16;
             }
         }
     }
@@ -393,8 +395,14 @@ mod tests {
         // reaches either bit depth's clipping, so the 10-bit forms give what
         // the 8-bit ones do.
         let stride = 80;
-        let a16: Vec<u16> = samples(stride * 72, 1, 127).iter().map(|v| v + 64).collect();
-        let b16: Vec<u16> = samples(stride * 72, 2, 127).iter().map(|v| v + 64).collect();
+        let a16: Vec<u16> = samples(stride * 72, 1, 127)
+            .iter()
+            .map(|v| v + 64)
+            .collect();
+        let b16: Vec<u16> = samples(stride * 72, 2, 127)
+            .iter()
+            .map(|v| v + 64)
+            .collect();
         let a8: Vec<u8> = a16.iter().map(|&v| v as u8).collect();
         let b8: Vec<u8> = b16.iter().map(|&v| v as u8).collect();
         for size in [4, 8, 16, 32, 64] {

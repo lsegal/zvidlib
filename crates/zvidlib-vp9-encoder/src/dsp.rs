@@ -202,11 +202,8 @@ pub(super) fn forward_transform<P: Sample>(
     scratch: &mut TransformScratch,
 ) {
     if tx_size == 0 {
-        let coefficients = P::forward_transform_4x4(
-            residual,
-            tx_type.vertical_adst(),
-            tx_type.horizontal_adst(),
-        );
+        let coefficients =
+            P::forward_transform_4x4(residual, tx_type.vertical_adst(), tx_type.horizontal_adst());
         for (output, coefficient) in output.iter_mut().zip(coefficients) {
             *output = f64::from(coefficient);
         }

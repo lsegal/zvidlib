@@ -16,11 +16,10 @@ use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
 use crate::context::FrameContext;
-use crate::sample::Sample;
 use crate::frame::{
-    CodingTools, FrameEncoder, Geometry, ModeInfo, Picture, SignaledColor, key_frame_weight,
-    lambda,
+    CodingTools, FrameEncoder, Geometry, ModeInfo, Picture, SignaledColor, key_frame_weight, lambda,
 };
+use crate::sample::Sample;
 
 /// How much less, as a fraction of the unweighted coding's rate-distortion
 /// cost, the coding with the key frame weighted must cost for the encoder to

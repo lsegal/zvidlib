@@ -166,12 +166,7 @@ fn psnr_10(a: &[u8], b: &[u8]) -> f64 {
             .collect()
     };
     let (a, b) = (samples(a), samples(b));
-    let error = a
-        .iter()
-        .zip(&b)
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f64>()
-        / a.len() as f64;
+    let error = a.iter().zip(&b).map(|(x, y)| (x - y).powi(2)).sum::<f64>() / a.len() as f64;
     10.0 * (1023.0 * 1023.0 / error.max(1e-9)).log10()
 }
 
@@ -192,7 +187,11 @@ fn native_decode(samples: &[EncodedSample]) -> Vec<Vec<u8>> {
 #[test]
 fn the_factory_selects_profile_2_for_10_bit_input() {
     let factory = native_vp9_video_encoder_factory();
-    for format in [PixelFormat::Yuv420p10, PixelFormat::Rgba8, PixelFormat::Bgra8] {
+    for format in [
+        PixelFormat::Yuv420p10,
+        PixelFormat::Rgba8,
+        PixelFormat::Bgra8,
+    ] {
         assert_eq!(
             factory.capability(&configuration(17, 9, format)),
             CodecSupport::Supported {
@@ -217,7 +216,11 @@ fn the_factory_selects_profile_2_for_10_bit_input() {
         ) && factory.create(config, &Limits::default()).is_err()
     };
     // Profile 2 is 10-bit only, and profile 0 8-bit only.
-    for format in [PixelFormat::Yuv420p8, PixelFormat::Gray8, PixelFormat::Yuv420p12] {
+    for format in [
+        PixelFormat::Yuv420p8,
+        PixelFormat::Gray8,
+        PixelFormat::Yuv420p12,
+    ] {
         assert!(invalid(&configuration(64, 48, format)), "{format:?}");
     }
     let mut config = configuration(64, 48, PixelFormat::Yuv420p10);
@@ -252,11 +255,18 @@ fn the_vpcc_and_key_frames_declare_profile_2_at_10_bits() {
     let config = configuration(1920, 1080, PixelFormat::Yuv420p10);
     let encoder = NativeVp9Encoder::<u16>::new(&config, &Limits::default()).unwrap();
     let vpcc = &encoder.config().decoder_config;
-    assert_eq!(&vpcc[..12], &[0, 0, 0, 20, b'v', b'p', b'c', b'C', 1, 0, 0, 0]);
+    assert_eq!(
+        &vpcc[..12],
+        &[0, 0, 0, 20, b'v', b'p', b'c', b'C', 1, 0, 0, 0]
+    );
     assert_eq!(vpcc[12], 2, "profile");
     assert_eq!(vpcc[13], 40, "level 4 for 1080p30");
     assert_eq!(vpcc[14], 0xa2, "10-bit, 4:2:0 co-located, limited range");
-    assert_eq!(&vpcc[15..18], &[6, 6, 6], "BT.601, as the bitstream signals");
+    assert_eq!(
+        &vpcc[15..18],
+        &[6, 6, 6],
+        "BT.601, as the bitstream signals"
+    );
     let derived = crate::derive_codec_string(Codec::Vp9, vpcc).unwrap();
     assert_eq!(derived.codec_string, "vp09.02.40.10");
     assert_eq!(derived.profile, CodecProfile::Vp9Profile2);
@@ -337,7 +347,11 @@ fn profile_2_codes_extreme_10_bit_content_exactly() {
     let frames: Vec<VideoFrame> = (0..3)
         .map(|index| {
             let sample = |x: usize, y: usize| -> u16 {
-                if ((x + index * 3) / 5 + y / 7) % 2 == 0 { 0 } else { 1023 }
+                if ((x + index * 3) / 5 + y / 7) % 2 == 0 {
+                    0
+                } else {
+                    1023
+                }
             };
             let plane = |w: usize, h: usize| {
                 let mut data = Vec::with_capacity(w * h * 2);
@@ -423,11 +437,19 @@ fn profile_2_converts_limited_range_rgb_to_10_bits() {
     // centered, whatever the matrix.
     for weights in [None, Some((0.2126, 0.0722)), Some((0.2627, 0.0593))] {
         for (value, luma) in [(0_u8, 64), (255, 940)] {
-            let gray = frame(PixelFormat::Rgba8, vec![value; (width * height * 4) as usize]);
+            let gray = frame(
+                PixelFormat::Rgba8,
+                vec![value; (width * height * 4) as usize],
+            );
             let picture =
                 source_picture_10(&geometry, &gray, Orientation::TopLeft, weights).unwrap();
             assert!(picture.planes[0].iter().all(|&sample| sample == luma));
-            assert!(picture.planes[1..].iter().flatten().all(|&sample| sample == 512));
+            assert!(
+                picture.planes[1..]
+                    .iter()
+                    .flatten()
+                    .all(|&sample| sample == 512)
+            );
         }
     }
 
@@ -476,7 +498,16 @@ fn libvpx_decodes_profile_2_to_the_reconstruction() {
         ivf.extend_from_slice(&sample.data);
     }
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-c:v", "libvpx-vp9", "-f", "ivf", "-i", "pipe:0"])
+        .args([
+            "-v",
+            "error",
+            "-c:v",
+            "libvpx-vp9",
+            "-f",
+            "ivf",
+            "-i",
+            "pipe:0",
+        ])
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

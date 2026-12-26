@@ -79,6 +79,7 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
     eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
     eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncVP9VProfile_420_8,
+    eAVEncVP9VProfile_420_10,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -144,6 +145,8 @@ pub enum OutputFormat {
     H264(CodecProfile),
     /// VP9 profile 0, rate controlled to [`Settings::quality`].
     Vp9,
+    /// VP9 profile 2 at 10 bits, rate controlled to [`Settings::quality`].
+    Vp9Profile2,
 }
 
 impl OutputFormat {
@@ -151,7 +154,7 @@ impl OutputFormat {
         match self {
             Self::Hevc | Self::HevcMain10 => MFVideoFormat_HEVC,
             Self::H264(_) => MFVideoFormat_H264,
-            Self::Vp9 => MFVideoFormat_VP90,
+            Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
         }
     }
 
@@ -164,6 +167,7 @@ impl OutputFormat {
             Self::H264(CodecProfile::H264Main) => eAVEncH264VProfile_Main.0 as u32,
             Self::H264(_) => eAVEncH264VProfile_High.0 as u32,
             Self::Vp9 => eAVEncVP9VProfile_420_8.0 as u32,
+            Self::Vp9Profile2 => eAVEncVP9VProfile_420_10.0 as u32,
         }
     }
 
@@ -171,7 +175,7 @@ impl OutputFormat {
         match self {
             Self::Hevc | Self::HevcMain10 => Codec::Hevc,
             Self::H264(_) => Codec::H264,
-            Self::Vp9 => Codec::Vp9,
+            Self::Vp9 | Self::Vp9Profile2 => Codec::Vp9,
         }
     }
 
@@ -181,6 +185,7 @@ impl OutputFormat {
             Self::HevcMain10 => "HEVC Main 10",
             Self::H264(_) => "H.264",
             Self::Vp9 => "VP9",
+            Self::Vp9Profile2 => "VP9 profile 2",
         }
     }
 
@@ -189,7 +194,7 @@ impl OutputFormat {
         match self {
             Self::Hevc | Self::HevcMain10 => Some(NalCodec::Hevc),
             Self::H264(_) => Some(NalCodec::H264),
-            Self::Vp9 => None,
+            Self::Vp9 | Self::Vp9Profile2 => None,
         }
     }
 }
@@ -223,7 +228,9 @@ impl Settings {
     pub fn unsupported_reason(&self) -> Option<String> {
         let name = self.format.name();
         let (yuv, yuv_name) = match self.format {
-            OutputFormat::HevcMain10 => (PixelFormat::Yuv420p10, "Yuv420p10"),
+            OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2 => {
+                (PixelFormat::Yuv420p10, "Yuv420p10")
+            }
             _ => (PixelFormat::Yuv420p8, "Yuv420p8"),
         };
         if !matches!(self.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
@@ -376,8 +383,8 @@ fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
     );
     let gpu_rgb = rgb && class == MftClass::Hardware && settings.matrix_weights().is_none();
     match (settings.format, gpu_rgb) {
-        (OutputFormat::HevcMain10, true) => &[Feed::Argb32, Feed::P010],
-        (OutputFormat::HevcMain10, false) => &[Feed::P010],
+        (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, true) => &[Feed::Argb32, Feed::P010],
+        (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, false) => &[Feed::P010],
         (_, true) => &[Feed::Argb32, Feed::Nv12],
         (_, false) => &[Feed::Nv12],
     }
@@ -1400,8 +1407,20 @@ fn probe_vpcc(activate: IMFActivate, class: MftClass, settings: &Settings) -> Re
         .iter()
         .find(|output| !output.stream.is_empty())
         .ok_or_else(|| codec("encoder emitted nothing for its first VP9 frame"))?;
+    // An MFT that takes the profile 2 media type but codes 8 bits anyway
+    // would be a profile 0 stream behind a profile 2 configuration.
+    let (profile, bit_depth) = match settings.format {
+        OutputFormat::Vp9Profile2 => (2, 10),
+        _ => (0, 8),
+    };
     let vpcc = zvidlib_vp9_syntax::key_frame_vpcc(&first.stream, level)
-        .ok_or_else(|| codec("encoder did not open its stream with a VP9 profile 0 key frame"))?;
+        .filter(|vpcc| vpcc[12] == profile && vpcc[14] >> 4 == bit_depth)
+        .ok_or_else(|| {
+            codec(format!(
+                "encoder did not open its stream with a {bit_depth}-bit VP9 profile {profile} \
+                 key frame"
+            ))
+        })?;
     Ok(Declared::Vp9 { vpcc, level })
 }
 

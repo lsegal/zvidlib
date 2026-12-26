@@ -136,7 +136,11 @@ impl Quantizer {
     /// quantizer `step`.
     fn lane(&self, step: i32) -> (f64, i32, u32) {
         if self.half_step {
-            (f64::from(step) / 2.0, (2 * self.max_dequantized + 1) / step, 1)
+            (
+                f64::from(step) / 2.0,
+                (2 * self.max_dequantized + 1) / step,
+                1,
+            )
         } else {
             (f64::from(step), self.max_dequantized / step, 0)
         }
