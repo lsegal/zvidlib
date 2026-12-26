@@ -15,7 +15,7 @@ use zvidlib_core::{
 /// source at a moderate bit rate.
 const DEFAULT_QP: u8 = 26;
 
-/// B pictures between consecutive anchors of a Main stream.
+/// B pictures between consecutive anchors of a Main or High stream.
 const B_PICTURES: usize = 2;
 
 /// How many steps coarser B pictures are quantized than anchors: nothing
@@ -32,8 +32,9 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 
 /// Returns the native H.264 encoder backend.
 ///
-/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`]
-/// or [`CodecProfile::H264Main`] and limited-range [`PixelFormat::Rgba8`] or
+/// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`],
+/// [`CodecProfile::H264Main`] or [`CodecProfile::H264High`] and
+/// limited-range [`PixelFormat::Rgba8`] or
 /// [`PixelFormat::Bgra8`] CPU frames of even dimensions up to 16880 pixels a
 /// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
 /// or bottom-up. It emits one four-byte length-prefixed slice NAL unit per
@@ -53,16 +54,23 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// input frames' own, so the MP4 muxer writes a `ctts` box of signed
 /// composition offsets and the track starts at time zero, alongside its
 /// audio. A Main encoder holds up to two frames back until the anchor after
-/// them arrives, a key frame starts, or [`VideoEncoder::finish`].
+/// them arrives, a key frame starts, or [`VideoEncoder::finish`]. High
+/// configurations get a High stream, coded like a Main one but with 8x8
+/// transforms and Intra8x8 prediction too (flat scaling matrices), which
+/// cost fewer bits again at the same quality; its `avcC` record declares
+/// High 4:2:0 at 8 bits.
 ///
 /// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
 /// coding, IDR key frames of intra macroblocks, each predicted as one 16x16
-/// block or as sixteen 4x4 blocks in nine directions, whichever costs less in
-/// rate and distortion, P pictures predicted from the previous anchor, and B
+/// block, as sixteen 4x4 blocks in nine directions or, in High streams, as
+/// four 8x8 blocks in nine directions, whichever costs less in rate and
+/// distortion, P pictures predicted from the previous anchor, and B
 /// pictures predicted from the anchors either side, with skipped macroblocks,
 /// spatial direct prediction, 16x16 partitions with quarter-sample motion
 /// compensation from either anchor or both, and intra macroblocks where they
-/// are cheaper. The in-loop deblocking filter is on, and the encoder filters
+/// are cheaper. High streams code each inter macroblock's luma residual with
+/// 4x4 or 8x8 transforms, whichever costs less in rate and distortion. The
+/// in-loop deblocking filter is on, and the encoder filters
 /// its own reconstruction the same way, so decoders reconstruct exactly the
 /// pictures the encoder predicts from.
 ///
@@ -109,7 +117,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         if !matches!(
             c.profile,
-            CodecProfile::H264Baseline | CodecProfile::H264Main
+            CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
         ) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -160,7 +168,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native H.264 encoder requires the Baseline or Main profile",
+                    "native H.264 encoder requires the Baseline, Main or High profile",
                 ));
             }
             CodecSupport::HardwareUnavailable => {
@@ -189,10 +197,12 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         let mb_width = dimensions.width.div_ceil(16);
         let mb_height = dimensions.height.div_ceil(16);
-        let main = c.profile == CodecProfile::H264Main;
+        let high = c.profile == CodecProfile::H264High;
+        // High is Main with 8x8 transforms.
+        let main = high || c.profile == CodecProfile::H264Main;
         // The source, the picture being coded and the reference, each 4:2:0;
-        // Main also holds a second reference and the frames waiting for the
-        // anchor after them.
+        // Main and High also hold a second reference and the frames waiting
+        // for the anchor after them.
         let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * 384;
         let frames = if main { 4 + B_PICTURES as u64 } else { 3 };
         if frame_bytes.saturating_mul(frames) > limits.max_allocation_bytes {
@@ -233,9 +243,11 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 u64::from(mb_height),
                 frames_per_second,
                 target,
+                high,
             ),
             cabac: main,
             b_pictures: main,
+            transform_8x8: high,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -254,7 +266,8 @@ impl VideoEncoderFactory for H264EncoderFactory {
             next_decode: 0,
             finished: false,
             frames: FrameEncoder::new(mb_width as usize, mb_height as usize, main, main)
-                .with_level(parameters.level_idc),
+                .with_level(parameters.level_idc)
+                .with_transform_8x8(high),
             main,
             pending: Vec::new(),
             rate,
@@ -645,8 +658,11 @@ mod tests {
         let mut main = configuration(64, 48, vec![]);
         main.profile = CodecProfile::H264Main;
         assert_eq!(factory.capability(&main), supported);
+        let mut high = configuration(64, 48, vec![]);
+        high.profile = CodecProfile::H264High;
+        assert_eq!(factory.capability(&high), supported);
         let mut c = configuration(64, 48, vec![]);
-        c.profile = CodecProfile::H264High;
+        c.profile = CodecProfile::H264High10;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
 
         let invalid = |c: &VideoEncoderConfig| {
@@ -724,6 +740,36 @@ mod tests {
         };
         let (cavlc, cabac) = (size(&baseline), size(&main));
         assert!(cabac < cavlc, "CABAC {cabac} bytes, CAVLC {cavlc}");
+    }
+
+    #[test]
+    fn the_high_profile_declares_high_and_reorders_like_main() {
+        let mut main = configuration(64, 48, vec![26]);
+        main.profile = CodecProfile::H264Main;
+        let mut high = main.clone();
+        high.profile = CodecProfile::H264High;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&high, &Limits::default())
+            .unwrap();
+        let avcc = &encoder.config().decoder_config;
+        assert_eq!(&avcc[8..11], &[1, 100, 0], "High profile");
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFD, 0xF8, 0xF8, 0],
+            "4:2:0, 8 bits"
+        );
+        // The same pictures in the same order, with the same timestamps.
+        let (main, high) = (
+            encode_all(&main, 10, false, false),
+            encode_all(&high, 10, false, false),
+        );
+        assert_eq!(main.len(), high.len());
+        for (main, high) in main.iter().zip(&high) {
+            assert_eq!(
+                (main.pts, main.dts, main.is_sync),
+                (high.pts, high.dts, high.is_sync)
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,67 @@
-//! Whole-stream checks of the encoder against FFmpeg's H.264 decoder: the
-//! decoder must reproduce the encoder's reconstruction exactly, because the
-//! encoder predicts every later picture from it.
+//! Whole-stream checks of the encoder against FFmpeg's H.264 decoder and
+//! zvidlib's own: each decoder must reproduce the encoder's reconstruction
+//! exactly, because the encoder predicts every later picture from it.
 
 use crate::frame::{FrameEncoder, Picture, PictureType, ShapeCounts};
 use crate::params::StreamParameters;
 use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode};
+use zvidlib_h264::H264Decoder;
+
+/// The coding tools a test stream uses: CABAC or CAVLC, and whether
+/// macroblocks may use 8x8 transforms, which makes the stream High profile.
+/// A plain `bool` is a CABAC flag without 8x8 transforms.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tools {
+    pub(crate) cabac: bool,
+    pub(crate) transform_8x8: bool,
+}
+
+impl From<bool> for Tools {
+    fn from(cabac: bool) -> Self {
+        Self {
+            cabac,
+            transform_8x8: false,
+        }
+    }
+}
+
+/// A stream's NAL units, parameter sets first, decoded by zvidlib's own
+/// H.264 decoder into cropped 4:2:0 frames in output order, laid out as
+/// [`cropped`] lays them.
+pub(crate) fn zvidlib_decode(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut decoder = H264Decoder::new();
+    for unit in units {
+        decoder.decode_nal(unit).expect("zvidlib decodes the unit");
+        if unit[0] & 0x1F != 7 && unit[0] & 0x1F != 8 {
+            // Every picture is one slice.
+            decoder
+                .end_access_unit()
+                .expect("zvidlib finishes the picture");
+        }
+    }
+    decoder.flush().expect("zvidlib flushes the stream");
+    decoder
+        .take_output()
+        .into_iter()
+        .map(|picture| picture.planes.concat())
+        .collect()
+}
+
+/// Asserts that zvidlib's own decoder reproduces `expected` from `units`.
+fn assert_zvidlib_decodes(units: &[Vec<u8>], expected: &[Vec<u8>], what: &str) {
+    let decoded = zvidlib_decode(units);
+    assert_eq!(
+        decoded.len(),
+        expected.len(),
+        "{what}: zvidlib decoded a different frame count"
+    );
+    for (index, (decoded, expected)) in decoded.iter().zip(expected).enumerate() {
+        assert!(
+            decoded == expected,
+            "{what}: zvidlib's decode of output frame {index} differs from the reconstruction"
+        );
+    }
+}
 
 /// A textured picture with a bright square and a gradient that move by a
 /// different amount on each axis every frame, so motion vectors land on
@@ -192,12 +249,15 @@ pub(crate) fn coding_order(
     order
 }
 
-/// Intra4x4 macroblocks the encoder coded in I, P and B pictures.
+/// Intra4x4 macroblocks the encoder coded in I, P and B pictures, and with
+/// 8x8 transforms, Intra8x8 macroblocks in each and inter macroblocks.
 #[derive(Default)]
 pub(crate) struct Intra4x4Counts {
     i: usize,
     p: usize,
     b: usize,
+    intra8x8: [usize; 3],
+    inter8x8: usize,
 }
 
 /// Encodes `frames` pictures drawn by `picture`, returning the stream's NAL
@@ -213,24 +273,30 @@ pub(crate) fn encode_pictures(
     frames: usize,
     keyframe_interval: usize,
     b_pictures: usize,
-    cabac: bool,
+    tools: impl Into<Tools>,
     partitions: bool,
     qp: impl Fn(PictureType) -> u8,
     counts: &mut Intra4x4Counts,
 ) -> (Vec<Vec<u8>>, Vec<Picture>) {
+    let Tools {
+        cabac,
+        transform_8x8,
+    } = tools.into();
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc: 40,
         cabac,
         b_pictures: b_pictures > 0,
+        transform_8x8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
         height.div_ceil(16),
         cabac,
         b_pictures > 0,
-    );
+    )
+    .with_transform_8x8(transform_8x8);
     encoder.set_partitions(partitions);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
@@ -243,6 +309,13 @@ pub(crate) fn encode_pictures(
             PictureType::P => &mut counts.p,
             PictureType::B => &mut counts.b,
         } += encoder.intra4x4_macroblocks();
+        let [intra8x8, inter8x8] = encoder.transform_8x8_macroblocks();
+        counts.intra8x8[match kind {
+            PictureType::Idr => 0,
+            PictureType::P => 1,
+            PictureType::B => 2,
+        }] += intra8x8;
+        counts.inter8x8 += inter8x8;
         units.push(nal);
         reconstructions[index] = encoder.reconstruction().cloned();
     }
@@ -260,7 +333,7 @@ fn encode(
     keyframe_interval: usize,
     b_pictures: usize,
     qp: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     counts: &mut Intra4x4Counts,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let (units, reconstructions) = encode_pictures(
@@ -270,7 +343,7 @@ fn encode(
         frames,
         keyframe_interval,
         b_pictures,
-        cabac,
+        tools,
         true,
         |_| qp,
         counts,
@@ -291,9 +364,10 @@ fn encode_and_compare(
     keyframe_interval: usize,
     b_pictures: usize,
     qp: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     counts: &mut Intra4x4Counts,
 ) {
+    let tools = tools.into();
     let (units, expected) = encode(
         picture,
         width,
@@ -302,9 +376,11 @@ fn encode_and_compare(
         keyframe_interval,
         b_pictures,
         qp,
-        cabac,
+        tools,
         counts,
     );
+    let what = format!("{width}x{height} qp {qp} ({tools:?}, {b_pictures} B pictures)");
+    assert_zvidlib_decodes(&units, &expected, &what);
     let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -319,9 +395,8 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp} (CABAC {cabac}, {b_pictures} B pictures): output \
-                 frame {index} differs from the reconstruction first at sample {first} (luma \
-                 row {}, column {})",
+                "{what}: FFmpeg's output frame {index} differs from the reconstruction first \
+                 at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );
@@ -674,7 +749,7 @@ fn compare_split_motion(
     frames: usize,
     qp: u8,
     level_idc: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     b_pictures: usize,
 ) -> ShapeCounts {
     compare_split_motion_with(
@@ -683,7 +758,7 @@ fn compare_split_motion(
         frames,
         qp,
         level_idc,
-        cabac,
+        tools,
         b_pictures,
         false,
     )
@@ -696,16 +771,22 @@ fn compare_split_motion_with(
     frames: usize,
     qp: u8,
     level_idc: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     b_pictures: usize,
     cycle: bool,
 ) -> ShapeCounts {
+    let tools = tools.into();
+    let Tools {
+        cabac,
+        transform_8x8,
+    } = tools;
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc,
         cabac,
         b_pictures: b_pictures > 0,
+        transform_8x8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -713,7 +794,8 @@ fn compare_split_motion_with(
         cabac,
         b_pictures > 0,
     )
-    .with_level(level_idc);
+    .with_level(level_idc)
+    .with_transform_8x8(transform_8x8);
     if cycle {
         encoder = encoder.cycle_b_types();
     }
@@ -730,11 +812,13 @@ fn compare_split_motion_with(
             height,
         );
     }
+    let what =
+        format!("{width}x{height} qp {qp} level {level_idc} ({tools:?}, {b_pictures} B pictures)");
+    assert_zvidlib_decodes(&units, &expected, &what);
     let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert!(
         decoded == expected,
-        "{width}x{height} qp {qp} level {level_idc} (CABAC {cabac}, {b_pictures} B pictures): \
-         FFmpeg's decode differs from the reconstruction"
+        "{what}: FFmpeg's decode differs from the reconstruction"
     );
     encoder.shape_counts
 }
@@ -866,4 +950,220 @@ fn partitions_improve_quality_at_equal_bitrate_under_uneven_motion() {
             "qp {qp}: {psnr:.2} dB with partitions, {reference:.2} dB without at {bits} bits"
         );
     }
+}
+
+/// High profile tools: 8x8 transforms, with `cabac` or CAVLC.
+fn high(cabac: bool) -> Tools {
+    Tools {
+        cabac,
+        transform_8x8: true,
+    }
+}
+
+#[test]
+fn ffmpeg_and_zvidlib_reproduce_high_profile_exactly() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // As for Baseline and Main: key frames only, then long runs of P
+    // pictures, then two B pictures between anchors; fine to coarse
+    // quantizers; smooth and detailed content; a cropped size; and the
+    // deblocking filter's ranges, whose edges inside 8x8 transform blocks
+    // are not filtered. CAVLC codes each 8x8 block as four interleaved 4x4
+    // blocks, CABAC as one.
+    for cabac in [false, true] {
+        let counts = &mut Intra4x4Counts::default();
+        encode_and_compare(moving_picture, 64, 48, 3, 1, 0, 26, high(cabac), counts);
+        for qp in [0, 12, 26, 40, 51] {
+            for b_pictures in [0, 2] {
+                encode_and_compare(
+                    moving_picture,
+                    64,
+                    48,
+                    9,
+                    100,
+                    b_pictures,
+                    qp,
+                    high(cabac),
+                    counts,
+                );
+                encode_and_compare(
+                    detailed_picture,
+                    64,
+                    48,
+                    9,
+                    100,
+                    b_pictures,
+                    qp,
+                    high(cabac),
+                    counts,
+                );
+            }
+        }
+        encode_and_compare(moving_picture, 70, 38, 10, 4, 2, 22, high(cabac), counts);
+        encode_and_compare(detailed_picture, 70, 38, 10, 4, 0, 22, high(cabac), counts);
+        for qp in [15, 20, 30, 36, 45] {
+            encode_and_compare(moving_picture, 96, 64, 6, 6, 0, qp, high(cabac), counts);
+            encode_and_compare(moving_picture, 96, 64, 10, 100, 2, qp, high(cabac), counts);
+        }
+        assert!(
+            counts.intra8x8.iter().all(|&n| n > 0),
+            "CABAC {cabac}: Intra8x8 macroblocks in I, P and B pictures: {:?}",
+            counts.intra8x8
+        );
+        assert!(
+            counts.i > 0 && counts.p > 0,
+            "CABAC {cabac}: Intra4x4 still chosen where it costs less"
+        );
+        assert!(
+            counts.inter8x8 > 0,
+            "CABAC {cabac}: no inter macroblock with 8x8 transforms"
+        );
+    }
+}
+
+#[test]
+fn ffmpeg_and_zvidlib_reproduce_high_profile_partitions_exactly() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+        return;
+    }
+    // P_8x8 macroblocks with partitions smaller than 8x8 keep 4x4
+    // transforms; every other P and B type may use 8x8 ones.
+    for (cabac, b_pictures) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+        for (size, qp) in [((96, 64), 22), ((88, 54), 30)] {
+            let counts = compare_split_motion(size, 7, qp, 40, high(cabac), b_pictures);
+            assert!(
+                b_pictures > 0 || counts.sub_mb_types[1..].iter().any(|&n| n > 0),
+                "{size:?} qp {qp} (CABAC {cabac}): no sub-8x8 partitions: {counts:?}"
+            );
+        }
+    }
+    for cabac in [false, true] {
+        compare_split_motion_with(
+            partly_still_picture,
+            (96, 64),
+            10,
+            26,
+            40,
+            high(cabac),
+            2,
+            true,
+        );
+    }
+}
+
+/// The bytes of the slices of `frames` pictures drawn by `picture`, coded
+/// with CABAC and two B pictures between anchors at `qp`, with or without
+/// 8x8 transforms, and their mean luma PSNR.
+fn main_or_high(
+    picture: fn(usize, usize, usize) -> Picture,
+    (width, height): (usize, usize),
+    frames: usize,
+    qp: u8,
+    transform_8x8: bool,
+) -> (usize, f64) {
+    let tools = Tools {
+        cabac: true,
+        transform_8x8,
+    };
+    let counts = &mut Intra4x4Counts::default();
+    let (units, reconstructions) = encode_pictures(
+        picture,
+        width,
+        height,
+        frames,
+        30,
+        2,
+        tools,
+        true,
+        |_| qp,
+        counts,
+    );
+    let psnr = reconstructions
+        .iter()
+        .enumerate()
+        .map(|(index, recon)| luma_psnr(recon, &picture(width, height, index), width, height))
+        .sum::<f64>()
+        / frames as f64;
+    (units[2..].iter().map(Vec::len).sum(), psnr)
+}
+
+/// Draws picture `index` of a clip at a width and height.
+type Drawing = fn(usize, usize, usize) -> Picture;
+
+/// The synthetic clips the High profile comparisons code: smooth motion,
+/// uneven motion, partly still uneven motion, and gratings that 4x4 blocks
+/// predict better than larger ones.
+const HIGH_CLIPS: [(&str, Drawing); 4] = [
+    ("moving", moving_picture),
+    ("split motion", split_motion_picture),
+    ("partly still", partly_still_picture),
+    ("detailed", detailed_picture),
+];
+
+#[test]
+fn high_is_smaller_than_main_at_equal_qp() {
+    let mut larger = Vec::new();
+    for (name, picture) in HIGH_CLIPS {
+        for qp in [18, 22, 26, 30, 34] {
+            let (main, main_psnr) = main_or_high(picture, (96, 64), 16, qp, false);
+            let (high, high_psnr) = main_or_high(picture, (96, 64), 16, qp, true);
+            eprintln!(
+                "{name} qp {qp}: Main {main} bytes at {main_psnr:.2} dB, High {high} bytes at \
+                 {high_psnr:.2} dB"
+            );
+            // The gratings rarely gain from 8x8 transforms, so there High
+            // pays a few bytes a picture for `transform_size_8x8_flag`, whose
+            // contexts start out expecting 8x8 transforms, and only has to
+            // stay as good.
+            let smaller = if name == "detailed" {
+                high * 1000 <= main * 1005 && high_psnr >= main_psnr - 0.05
+            } else {
+                high < main
+            };
+            if !smaller {
+                larger.push(format!(
+                    "{name} qp {qp}: High {high} bytes at {high_psnr:.2} dB, Main {main} at \
+                     {main_psnr:.2} dB"
+                ));
+            }
+        }
+    }
+    assert!(larger.is_empty(), "{larger:#?}");
+}
+
+#[test]
+fn high_improves_quality_at_equal_bitrate() {
+    // Main's quality as a function of rate, from a sweep of quantizers, and
+    // the quality High reaches at the rates it spends, coarse quantizers
+    // included: there 8x8 transforms keep more of the picture, at a higher
+    // rate. The gratings, which only break even, are compared at equal QP
+    // instead, where interpolating between quantizers adds no error.
+    let mut gains = Vec::new();
+    for (name, picture) in &HIGH_CLIPS[..3] {
+        let picture = *picture;
+        let mut main: Vec<(f64, f64)> = (14..=46)
+            .step_by(2)
+            .map(|qp| {
+                let (bytes, psnr) = main_or_high(picture, (96, 64), 16, qp, false);
+                ((bytes * 8) as f64, psnr)
+            })
+            .collect();
+        main.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for qp in [20, 28, 36, 42] {
+            let (bytes, psnr) = main_or_high(picture, (96, 64), 16, qp, true);
+            let bits = (bytes * 8) as f64;
+            let gain = psnr - psnr_at(&main, bits);
+            eprintln!("{name} qp {qp}: High gains {gain:.2} dB at {bits} bits");
+            assert!(gain > 0.05, "{name} qp {qp}: High gains only {gain:.2} dB");
+            gains.push(gain);
+        }
+    }
+    let average = gains.iter().sum::<f64>() / gains.len() as f64;
+    assert!(
+        average > 0.3,
+        "High gains {average:.2} dB at equal bitrate on average"
+    );
 }
