@@ -599,7 +599,7 @@ jobs:
               echo "::endgroup::"
             done
           done
-          cargo clippy -p zvidlib-vp8 -p zvidlib-vp9-decoder -p zvidlib-vp9-encoder \
+          cargo clippy -p zvidlib-vp8 -p zvidlib-vp9-decoder -p zvidlib-vp9-encoder -p zvidlib-av1-encoder \
             -p zvidlib-hevc-decoder -p zvidlib-hevc-encoder -p zvidlib-h264-decoder \
             --all-targets --no-default-features -- -D warnings
       # `criterion_baseline.py` is where a benchmark regression threshold is
