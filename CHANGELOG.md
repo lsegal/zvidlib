@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The native AV1 encoder encodes in hardware when `HardwarePreference::Prefer` or `Require` asks for it: through Media Foundation on Windows (NVENC on RTX 40 and later, Quick Sync on Arc and later, AMF on RDNA 3 and later) and through VideoToolbox on Macs whose media engine has an AV1 encoder. It produces 8-bit 4:2:0 AV1 Main with an `av1C` (and WebM `CodecPrivate`) built from the encoder's sequence header, rate controlled by quality from the configured `base_q_idx`. Hardware encoders do not encode losslessly, so the default lossless configuration stays in software; `Prefer` falls back to the pure-Rust encoder when no hardware encoder is usable, and `Require` reports `HardwareUnavailable`. `VideoEncoder::implementation()` and `backend_name()` report the backend (issue #957).
 
 ## 0.5.1018 - 2026-12-24
 
