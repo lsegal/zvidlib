@@ -565,7 +565,7 @@ mod tests {
                     tx_type
                 };
                 let mut coefficients = vec![0.0; n * n];
-                forward_transform(
+                forward_transform::<u8>(
                     &residual,
                     tx_size,
                     tx_type,
@@ -596,7 +596,7 @@ mod tests {
             for value in [-60, -1, 1, 17, 90] {
                 let residual = vec![value; n * n];
                 let mut coefficients = vec![0.0; n * n];
-                forward_transform(
+                forward_transform::<u8>(
                     &residual,
                     tx_size,
                     TxType::DctDct,

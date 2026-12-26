@@ -971,7 +971,13 @@ impl<'a, P: Sample> FrameEncoder<'a, P> {
     /// that only just lowers this frame's error over-smooths the reference
     /// later frames predict from and makes them cost more.
     fn apply_loop_filter(&mut self) {
-        let mut guess = (i64::from(self.ac_q) * 20_723 + 1_015_158 + (1 << 17)) >> 18;
+        // libvpx's `vp9_pick_filter_level` guess for the bit depth's own
+        // quantizer step, which at 10 bits is four times the 8-bit one.
+        let mut guess = if P::BIT_DEPTH == 8 {
+            (i64::from(self.ac_q) * 20_723 + 1_015_158 + (1 << 17)) >> 18
+        } else {
+            (i64::from(self.ac_q) * 20_723 + 4_060_632 + (1 << 19)) >> 20
+        };
         if self.is_key() {
             guess -= 4;
         }

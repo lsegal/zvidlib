@@ -1179,6 +1179,9 @@ impl InputSample for u16 {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod profile2_tests;
+
 /// The SIMD dispatch sites in this crate, each with the instruction set it
 /// resolves to right now. `zvidlib::simd::active_by_site` reports every crate's
 /// sites together and documents what each one covers.

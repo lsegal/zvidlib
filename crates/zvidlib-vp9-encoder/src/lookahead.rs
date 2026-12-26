@@ -67,7 +67,7 @@ pub(super) struct StreamSettings {
 }
 
 /// One coded frame.
-pub(super) struct CodedFrame<P> {
+pub(super) struct CodedFrame<P = u8> {
     pub(super) data: Vec<u8>,
     pub(super) key: bool,
     /// The squared error of the visible reconstruction against the source,

@@ -204,7 +204,7 @@ fn encode_with(
     content: Frames,
     tools: CodingTools,
 ) -> (Vec<EncodedSample>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let mut encoder = NativeVp9Encoder::new(config, &Limits::default()).unwrap();
+    let mut encoder = NativeVp9Encoder::<u8>::new(config, &Limits::default()).unwrap();
     encoder.tools = tools;
     let mut samples = Vec::new();
     let mut sources = Vec::new();
@@ -396,7 +396,7 @@ fn key_frame_vpcc_finds_key_frames_and_their_color() {
         config.frame_duration,
     )
     .unwrap();
-    let declared = NativeVp9Encoder::new(&config, &Limits::default())
+    let declared = NativeVp9Encoder::<u8>::new(&config, &Limits::default())
         .unwrap()
         .declared
         .decoder_config;
@@ -596,7 +596,7 @@ fn vpcc_reads_color_from_a_key_frame() {
     assert_eq!(vpcc_from_key_frame(&samples[1].data, 10), None);
 
     config.color_range = ColorRange::Full;
-    let mut encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+    let mut encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
     let mut frame = moving_yuv_frame(32, 16, 0);
     frame.color_range = ColorRange::Full;
     let source = FrameSource::Cpu(CpuFrameSource {
@@ -810,7 +810,7 @@ fn smaller_and_sharper_than_the_8x8_only_encoder() {
         for (base_q_idx, baseline_bytes, baseline_quality) in baselines {
             let mut config = configuration(160, height, format);
             config.configuration = vec![base_q_idx, 0, 5];
-            let mut encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+            let mut encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
             let (mut bytes, mut decoded, mut sources) = (0, Vec::new(), Vec::new());
             for index in 0..10 {
                 let frame = content(160, height, index);
@@ -903,7 +903,7 @@ fn flat_frames_code_in_whole_superblocks() {
 #[test]
 fn rgba_input_converts_with_bt601() {
     let config = configuration(16, 16, PixelFormat::Rgba8);
-    let mut encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+    let mut encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
     let pixels = [255_u8, 0, 0, 255].repeat(16 * 16);
     let frame = VideoFrame::new(
         config.coded_dimensions,
@@ -933,7 +933,7 @@ fn rgba_input_converts_with_bt601() {
 #[test]
 fn rejects_out_of_order_frames_and_encoding_after_finish() {
     let config = configuration(16, 16, PixelFormat::Yuv420p8);
-    let mut encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+    let mut encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
     let frame = moving_yuv_frame(16, 16, 0);
     let source = || {
         FrameSource::Cpu(CpuFrameSource {
@@ -1504,7 +1504,7 @@ fn group_starts_are_emitted_once_the_lookahead_fills() {
     // and frames past the lookahead code as they arrive.
     let mut config = configuration(16, 16, PixelFormat::Yuv420p8);
     config.configuration = vec![60, 0, 3];
-    let mut encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+    let mut encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
     let frame_number = |sample: &EncodedSample| sample.pts / i64::from(sample.duration);
     let mut emitted = Vec::new();
     for index in 0..7 {
@@ -1537,7 +1537,7 @@ fn group_starts_are_emitted_once_the_lookahead_fills() {
     assert_eq!(drained, [6]);
 
     config.configuration = vec![60, 1, 0];
-    let encoder = NativeVp9Encoder::new(&config, &Limits::default()).unwrap();
+    let encoder = NativeVp9Encoder::<u8>::new(&config, &Limits::default()).unwrap();
     assert_eq!(encoder.lookahead, LOOKAHEAD_FRAMES);
 }
 
@@ -1687,7 +1687,7 @@ fn rgb_conversion_matches_the_per_pixel_bt601_reference_on_every_isa() {
 fn every_instruction_set_encodes_byte_identical_bitstreams() {
     let _guard = zvidlib_core::simd::test_lock();
     let encode = |config: &VideoEncoderConfig, content: &dyn Fn(u32) -> VideoFrame| {
-        let mut encoder = NativeVp9Encoder::new(config, &Limits::default()).unwrap();
+        let mut encoder = NativeVp9Encoder::<u8>::new(config, &Limits::default()).unwrap();
         let mut samples = Vec::new();
         for index in 0..4 {
             let frame = content(index);

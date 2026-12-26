@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(unchanged, context.coef);
 
         // Only the transform sizes the frame can code are updated.
-        assert_eq!(context.coef_updates(&counts, 1), context.coef);
+        assert_eq!(context.coef_updates(&counts, 1, &CAT6_PROBS), context.coef);
     }
 
     #[test]
@@ -647,10 +647,10 @@ mod tests {
         let mut counts = FrameCounts::default();
         counts.coef[0][0][0][1][0] = [0, 2000, 2000, 0];
         counts.larger_tokens[0][0][0][1][0][8] = 2000;
-        let cat6 = context.coef_updates(&counts, 1)[0][0][0][1][0][2];
+        let cat6 = context.coef_updates(&counts, 1, &CAT6_PROBS)[0][0][0][1][0][2];
         counts.larger_tokens[0][0][0][1][0] = [0; 9];
         counts.larger_tokens[0][0][0][1][0][0] = 2000;
-        let two = context.coef_updates(&counts, 1)[0][0][0][1][0][2];
+        let two = context.coef_updates(&counts, 1, &CAT6_PROBS)[0][0][0][1][0][2];
         assert!(
             cat6 < two,
             "pivot {cat6} for category 6 tokens, {two} for TWOs"

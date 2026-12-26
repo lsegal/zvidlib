@@ -389,11 +389,12 @@ mod tests {
 
     #[test]
     fn ten_bit_kernels_match_the_eight_bit_ones_on_eight_bit_values() {
-        // Below 256 nothing clips differently, so the 10-bit forms give what
+        // On values from 64 through 191 not even the filters' overshoot
+        // reaches either bit depth's clipping, so the 10-bit forms give what
         // the 8-bit ones do.
         let stride = 80;
-        let a16 = samples(stride * 72, 1, 255);
-        let b16 = samples(stride * 72, 2, 255);
+        let a16: Vec<u16> = samples(stride * 72, 1, 127).iter().map(|v| v + 64).collect();
+        let b16: Vec<u16> = samples(stride * 72, 2, 127).iter().map(|v| v + 64).collect();
         let a8: Vec<u8> = a16.iter().map(|&v| v as u8).collect();
         let b8: Vec<u8> = b16.iter().map(|&v| v as u8).collect();
         for size in [4, 8, 16, 32, 64] {
