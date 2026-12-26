@@ -290,7 +290,11 @@ fn a_packet_missing_streams_is_a_codec_error() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Codec);
     decoder.reset().unwrap();
-    assert!(decoder.decode(&packets[0], &CancellationToken::new()).is_ok());
+    assert!(
+        decoder
+            .decode(&packets[0], &CancellationToken::new())
+            .is_ok()
+    );
 }
 
 #[test]

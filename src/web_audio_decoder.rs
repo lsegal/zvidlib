@@ -800,7 +800,9 @@ pub(crate) mod tests {
             ),
             (
                 "opus_discrete_family255.webm",
-                include_bytes!("../crates/zvidlib-opus/tests/fixtures/opus_discrete_family255.webm"),
+                include_bytes!(
+                    "../crates/zvidlib-opus/tests/fixtures/opus_discrete_family255.webm"
+                ),
                 include_bytes!(
                     "../crates/zvidlib-opus/tests/fixtures/opus_discrete_family255_libopus.s16"
                 ),
