@@ -169,6 +169,9 @@ pub use ac3::{ac3_audio_encoder_factory, native_ac3_audio_encoder_factory};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;
+#[cfg(feature = "alac-encoder")]
+#[doc(no_inline)]
+pub use alac::native_alac_audio_encoder_factory;
 #[doc(no_inline)]
 pub use alac::{
     ALAC_FRAME_HEADER_BYTES, ALAC_PREROLL_PACKETS, AlacConfig, MAX_ALAC_FRAME_LENGTH,
@@ -284,7 +287,8 @@ pub use opus::NativeOpusDecoder;
 pub use opus::native_opus_audio_encoder_factory;
 #[doc(no_inline)]
 pub use opus::{
-    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusHead, opus_packet_samples, opus_preroll_packets,
+    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusChannelLayout, OpusHead, opus_packet_samples,
+    opus_preroll_packets,
 };
 #[doc(no_inline)]
 pub use output::{MediaOutput, OutputOptions};

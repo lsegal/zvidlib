@@ -390,10 +390,11 @@ impl BrowserAudioSource {
         .map_err(|error| normalize_js_error(error, "querying WebCodecs audio decoder support"))?
         .unchecked_into();
         let software = software_audio_decoder(&audio, limits)?;
-        // PCM converts exactly in software, so WebCodecs is only used when
-        // the build has no PCM decoder.
+        // PCM, and ambisonic and discrete Opus, decode correctly in
+        // software, so WebCodecs is only used for them when the build has no
+        // software decoder.
         let webcodecs_supported = support.get_supported().unwrap_or(false)
-            && !(audio.codec == Codec::Pcm && software.is_some());
+            && !(crate::web_audio_decoder::prefers_software(&audio) && software.is_some());
         if !webcodecs_supported && software.is_none() {
             return Err(Error::new(
                 ErrorKind::Unsupported,

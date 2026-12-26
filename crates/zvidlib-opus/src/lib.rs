@@ -9,6 +9,14 @@
 //! `OpusHead` pre-skip is the track's priming, and the end trimming an MP4
 //! edit list (or a container's discard padding) records is its padding, so an
 //! [`crate::AudioSampleReader`] returns exactly the samples that were encoded.
+//!
+//! The decoder takes every channel mapping family RFC 7845 and RFC 8486
+//! define: mono and stereo (0), the Vorbis surround orders (1), ambisonics
+//! mapped by a table (2) or mixed by a demixing matrix (3), and discrete
+//! channels (255). [`OpusHead::channel_layout`] says which kind of channels a
+//! stream decodes to.
+
+mod multistream;
 
 #[allow(unused_imports)]
 use zvidlib_core::*;
@@ -23,7 +31,8 @@ use crate::{
 
 #[doc(inline)]
 pub use zvidlib_opus_syntax::{
-    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusHead, opus_packet_samples, opus_preroll_packets,
+    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusChannelLayout, OpusHead, opus_packet_samples,
+    opus_preroll_packets,
 };
 
 /// The longest an Opus packet can last, 120 ms at 48 kHz.
@@ -40,6 +49,9 @@ enum DecoderBackend {
     Single(Box<opus_pure::OpusDecoder>),
     /// Mapping family 1: several streams in a Vorbis channel order.
     Multistream(opus_pure::OpusMSDecoder),
+    /// Mapping families 2, 3 and 255: any stream counts, routed by a channel
+    /// mapping table or mixed by a demixing matrix.
+    Mapped(multistream::MappedDecoder),
 }
 
 /// A native, pure-Rust Opus decoder producing interleaved `f32` PCM at 48 kHz.
@@ -87,6 +99,11 @@ impl NativeOpusDecoder {
                 }
                 DecoderBackend::Multistream(decoder)
             }
+            2 | 3 | 255 => DecoderBackend::Mapped(multistream::MappedDecoder::new(
+                head,
+                rate,
+                MAX_PACKET_SAMPLES,
+            )?),
             family => {
                 return Err(unsupported(format!(
                     "Opus channel mapping family {family} is unsupported"
@@ -113,14 +130,33 @@ impl AudioDecoder for NativeOpusDecoder {
             return Err(Error::new(ErrorKind::Canceled, "Opus decode canceled"));
         }
         let decoded = match &mut self.backend {
-            DecoderBackend::Single(decoder) => {
+            DecoderBackend::Single(decoder) => decoder
+                .decode(&sample.data, MAX_PACKET_SAMPLES, &mut self.scratch)
+                .map_err(malformed_packet),
+            DecoderBackend::Multistream(decoder) => decoder
+                .decode(&sample.data, MAX_PACKET_SAMPLES, &mut self.scratch)
+                .map_err(malformed_packet),
+            DecoderBackend::Mapped(decoder) => {
                 decoder.decode(&sample.data, MAX_PACKET_SAMPLES, &mut self.scratch)
             }
-            DecoderBackend::Multistream(decoder) => {
-                decoder.decode(&sample.data, MAX_PACKET_SAMPLES, &mut self.scratch)
-            }
+        }?;
+        self.finish_decode(sample, decoded)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match &mut self.backend {
+            DecoderBackend::Single(decoder) => decoder.reset_state(),
+            DecoderBackend::Multistream(decoder) => decoder.reset_state(),
+            DecoderBackend::Mapped(decoder) => return decoder.reset(),
         }
-        .map_err(|error| codec(format!("malformed Opus packet: {error}")))?;
+        .map_err(opus_error)
+    }
+}
+
+impl NativeOpusDecoder {
+    /// Checks a decoded packet's length against its indexed interval and
+    /// returns its samples with the output gain applied.
+    fn finish_decode(&self, sample: &EncodedAudioSample, decoded: usize) -> Result<AudioBuffer> {
         if decoded as u64 != sample.decoded_range.len() {
             return Err(codec(format!(
                 "Opus decoder produced {decoded} frames for an indexed {}-frame interval",
@@ -138,14 +174,6 @@ impl AudioDecoder for NativeOpusDecoder {
             samples,
             &self.limits,
         )
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        match &mut self.backend {
-            DecoderBackend::Single(decoder) => decoder.reset_state(),
-            DecoderBackend::Multistream(decoder) => decoder.reset_state(),
-        }
-        .map_err(opus_error)
     }
 }
 
@@ -389,6 +417,10 @@ impl AudioEncoder for NativeOpusEncoder {
             })
         })
     }
+}
+
+fn malformed_packet(error: opus_pure::Error) -> Error {
+    codec(format!("malformed Opus packet: {error}"))
 }
 
 fn opus_error(error: opus_pure::Error) -> Error {

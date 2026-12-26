@@ -213,6 +213,7 @@ jobs:
               - 'crates/zvidlib-ac3-decoder/**'
               - 'crates/zvidlib-ac3-encoder/**'
               - 'crates/zvidlib-aac-encoder/**'
+              - 'crates/zvidlib-alac-encoder/**'
               - 'crates/zvidlib-av1/**'
               - 'crates/zvidlib-av1-decoder/**'
               - 'crates/zvidlib-av1-encoder/**'
@@ -308,6 +309,15 @@ jobs:
               - 'examples/media/**'
             zvidlib-core:
               - 'crates/zvidlib-core/**'
+            zvidlib-alac-encoder:
+              - 'crates/zvidlib-alac-encoder/**'
+              - 'crates/zvidlib-av1-syntax/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/zvidlib-flac-syntax/**'
+              - 'crates/zvidlib-hevc-syntax/**'
+              - 'crates/zvidlib-opus-syntax/**'
+              - 'crates/zvidlib-vorbis-syntax/**'
             zvidlib-flac-encoder:
               - 'crates/zvidlib-av1-syntax/**'
               - 'crates/zvidlib-container/**'
@@ -506,6 +516,7 @@ jobs:
             zvidlib-aac-encoder
             zvidlib-ac3-decoder
             zvidlib-ac3-encoder
+            zvidlib-alac-encoder
             zvidlib-av1
             zvidlib-av1-decoder
             zvidlib-av1-encoder
@@ -591,7 +602,7 @@ jobs:
           cargo clippy -p zvidlib --all-targets --no-default-features --features native -- -D warnings
           for feature in h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder ac3-decoder ac3-encoder pcm-decoder pcm-encoder alac-decoder \
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder ac3-decoder ac3-encoder pcm-decoder pcm-encoder alac-decoder alac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac flac mp3 ac3 pcm alac all; do
             for hardware in "" hardware; do
               echo "::group::$feature $hardware"
@@ -668,7 +679,7 @@ jobs:
           set -euo pipefail
           for feature in "" h264-decoder av1-decoder av1-encoder vp8-decoder vp8-encoder \
             vp9-decoder vp9-encoder hevc-decoder hevc-encoder h264-encoder opus-decoder opus-encoder \
-            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder ac3-decoder ac3-encoder pcm-decoder pcm-encoder alac-decoder \
+            vorbis-decoder vorbis-encoder aac-decoder aac-encoder flac-decoder flac-encoder mp3-decoder ac3-decoder ac3-encoder pcm-decoder pcm-encoder alac-decoder alac-encoder \
             h264 av1 vp8 vp9 hevc opus vorbis aac flac mp3 ac3 pcm alac all; do
             echo "::group::web $feature"
             cargo check --target wasm32-unknown-unknown -p zvidlib --lib --tests --examples \
