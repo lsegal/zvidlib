@@ -56,6 +56,7 @@ pub fn forward_transform_quantize(
         ac_q: AC_QLOOKUP[BENCH_Q_IDX],
         half_step: tx_size == 3,
         rounding: 0.25,
+        max_dequantized: 32_767,
     };
     let mut residual = vec![0; n * n];
     let mut coefficients = vec![0.0; n * n];
@@ -78,7 +79,7 @@ pub fn forward_transform_quantize(
         } else {
             TYPES[index % 4]
         };
-        forward_transform(&residual, tx_size, tx_type, &mut coefficients, &mut scratch);
+        forward_transform::<u8>(&residual, tx_size, tx_type, &mut coefficients, &mut scratch);
         simd::quantize(&coefficients, &quantizer, &mut levels, &mut dequantized);
         output.extend(levels.iter().map(|&level| level as u8));
     }
