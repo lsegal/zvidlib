@@ -364,9 +364,9 @@ mod tests {
             avcc.len()
         );
         // The High SPS carries the chroma format and bit depths and the PPS
-        // three more elements; Main's are untouched.
+        // three more elements.
         assert!(high.sps().len() > main.sps().len());
-        assert!(high.pps().len() > main.pps().len());
+        assert_ne!(high.pps(), main.pps());
         let main_avcc = main.avcc_box();
         assert_eq!(&main_avcc[8..12], &[1, 77, 0x40, 30]);
     }

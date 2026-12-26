@@ -1,10 +1,65 @@
-//! Whole-stream checks of the encoder against FFmpeg's H.264 decoder: the
-//! decoder must reproduce the encoder's reconstruction exactly, because the
-//! encoder predicts every later picture from it.
+//! Whole-stream checks of the encoder against FFmpeg's H.264 decoder and
+//! zvidlib's own: each decoder must reproduce the encoder's reconstruction
+//! exactly, because the encoder predicts every later picture from it.
 
 use crate::frame::{FrameEncoder, Picture, PictureType, ShapeCounts};
 use crate::params::StreamParameters;
 use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode};
+use zvidlib_h264::H264Decoder;
+
+/// The coding tools a test stream uses: CABAC or CAVLC, and whether
+/// macroblocks may use 8x8 transforms, which makes the stream High profile.
+/// A plain `bool` is a CABAC flag without 8x8 transforms.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tools {
+    pub(crate) cabac: bool,
+    pub(crate) transform_8x8: bool,
+}
+
+impl From<bool> for Tools {
+    fn from(cabac: bool) -> Self {
+        Self {
+            cabac,
+            transform_8x8: false,
+        }
+    }
+}
+
+/// A stream's NAL units, parameter sets first, decoded by zvidlib's own
+/// H.264 decoder into cropped 4:2:0 frames in output order, laid out as
+/// [`cropped`] lays them.
+pub(crate) fn zvidlib_decode(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut decoder = H264Decoder::new();
+    for unit in units {
+        decoder.decode_nal(unit).expect("zvidlib decodes the unit");
+        if unit[0] & 0x1F != 7 && unit[0] & 0x1F != 8 {
+            // Every picture is one slice.
+            decoder.end_access_unit().expect("zvidlib finishes the picture");
+        }
+    }
+    decoder.flush().expect("zvidlib flushes the stream");
+    decoder
+        .take_output()
+        .into_iter()
+        .map(|picture| picture.planes.concat())
+        .collect()
+}
+
+/// Asserts that zvidlib's own decoder reproduces `expected` from `units`.
+fn assert_zvidlib_decodes(units: &[Vec<u8>], expected: &[Vec<u8>], what: &str) {
+    let decoded = zvidlib_decode(units);
+    assert_eq!(
+        decoded.len(),
+        expected.len(),
+        "{what}: zvidlib decoded a different frame count"
+    );
+    for (index, (decoded, expected)) in decoded.iter().zip(expected).enumerate() {
+        assert!(
+            decoded == expected,
+            "{what}: zvidlib's decode of output frame {index} differs from the reconstruction"
+        );
+    }
+}
 
 /// A textured picture with a bright square and a gradient that move by a
 /// different amount on each axis every frame, so motion vectors land on
@@ -192,12 +247,15 @@ pub(crate) fn coding_order(
     order
 }
 
-/// Intra4x4 macroblocks the encoder coded in I, P and B pictures.
+/// Intra4x4 macroblocks the encoder coded in I, P and B pictures, and with
+/// 8x8 transforms, Intra8x8 macroblocks in each and inter macroblocks.
 #[derive(Default)]
 pub(crate) struct Intra4x4Counts {
     i: usize,
     p: usize,
     b: usize,
+    intra8x8: [usize; 3],
+    inter8x8: usize,
 }
 
 /// Encodes `frames` pictures drawn by `picture`, returning the stream's NAL
@@ -213,24 +271,30 @@ pub(crate) fn encode_pictures(
     frames: usize,
     keyframe_interval: usize,
     b_pictures: usize,
-    cabac: bool,
+    tools: impl Into<Tools>,
     partitions: bool,
     qp: impl Fn(PictureType) -> u8,
     counts: &mut Intra4x4Counts,
 ) -> (Vec<Vec<u8>>, Vec<Picture>) {
+    let Tools {
+        cabac,
+        transform_8x8,
+    } = tools.into();
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc: 40,
         cabac,
         b_pictures: b_pictures > 0,
+        transform_8x8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
         height.div_ceil(16),
         cabac,
         b_pictures > 0,
-    );
+    )
+    .with_transform_8x8(transform_8x8);
     encoder.set_partitions(partitions);
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
@@ -243,6 +307,13 @@ pub(crate) fn encode_pictures(
             PictureType::P => &mut counts.p,
             PictureType::B => &mut counts.b,
         } += encoder.intra4x4_macroblocks();
+        let [intra8x8, inter8x8] = encoder.transform_8x8_macroblocks();
+        counts.intra8x8[match kind {
+            PictureType::Idr => 0,
+            PictureType::P => 1,
+            PictureType::B => 2,
+        }] += intra8x8;
+        counts.inter8x8 += inter8x8;
         units.push(nal);
         reconstructions[index] = encoder.reconstruction().cloned();
     }
@@ -260,7 +331,7 @@ fn encode(
     keyframe_interval: usize,
     b_pictures: usize,
     qp: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     counts: &mut Intra4x4Counts,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let (units, reconstructions) = encode_pictures(
@@ -270,7 +341,7 @@ fn encode(
         frames,
         keyframe_interval,
         b_pictures,
-        cabac,
+        tools,
         true,
         |_| qp,
         counts,
@@ -291,9 +362,10 @@ fn encode_and_compare(
     keyframe_interval: usize,
     b_pictures: usize,
     qp: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     counts: &mut Intra4x4Counts,
 ) {
+    let tools = tools.into();
     let (units, expected) = encode(
         picture,
         width,
@@ -302,9 +374,11 @@ fn encode_and_compare(
         keyframe_interval,
         b_pictures,
         qp,
-        cabac,
+        tools,
         counts,
     );
+    let what = format!("{width}x{height} qp {qp} ({tools:?}, {b_pictures} B pictures)");
+    assert_zvidlib_decodes(&units, &expected, &what);
     let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert_eq!(
         decoded.len(),
@@ -319,9 +393,8 @@ fn encode_and_compare(
                 .position(|(a, b)| a != b)
                 .unwrap();
             panic!(
-                "{width}x{height} qp {qp} (CABAC {cabac}, {b_pictures} B pictures): output \
-                 frame {index} differs from the reconstruction first at sample {first} (luma \
-                 row {}, column {})",
+                "{what}: FFmpeg's output frame {index} differs from the reconstruction first \
+                 at sample {first} (luma row {}, column {})",
                 first / width,
                 first % width
             );
@@ -674,7 +747,7 @@ fn compare_split_motion(
     frames: usize,
     qp: u8,
     level_idc: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     b_pictures: usize,
 ) -> ShapeCounts {
     compare_split_motion_with(
@@ -683,7 +756,7 @@ fn compare_split_motion(
         frames,
         qp,
         level_idc,
-        cabac,
+        tools,
         b_pictures,
         false,
     )
@@ -696,16 +769,22 @@ fn compare_split_motion_with(
     frames: usize,
     qp: u8,
     level_idc: u8,
-    cabac: bool,
+    tools: impl Into<Tools>,
     b_pictures: usize,
     cycle: bool,
 ) -> ShapeCounts {
+    let tools = tools.into();
+    let Tools {
+        cabac,
+        transform_8x8,
+    } = tools;
     let parameters = StreamParameters {
         width: width as u32,
         height: height as u32,
         level_idc,
         cabac,
         b_pictures: b_pictures > 0,
+        transform_8x8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -713,7 +792,8 @@ fn compare_split_motion_with(
         cabac,
         b_pictures > 0,
     )
-    .with_level(level_idc);
+    .with_level(level_idc)
+    .with_transform_8x8(transform_8x8);
     if cycle {
         encoder = encoder.cycle_b_types();
     }
@@ -730,11 +810,13 @@ fn compare_split_motion_with(
             height,
         );
     }
+    let what =
+        format!("{width}x{height} qp {qp} level {level_idc} ({tools:?}, {b_pictures} B pictures)");
+    assert_zvidlib_decodes(&units, &expected, &what);
     let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
     assert!(
         decoded == expected,
-        "{width}x{height} qp {qp} level {level_idc} (CABAC {cabac}, {b_pictures} B pictures): \
-         FFmpeg's decode differs from the reconstruction"
+        "{what}: FFmpeg's decode differs from the reconstruction"
     );
     encoder.shape_counts
 }
