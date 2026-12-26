@@ -18,6 +18,10 @@
 //! caller, and both code every frame as a key frame; three bytes add a key
 //! frame interval and with it inter frames, and a fourth byte selects the bit
 //! depth. See `parse_configuration`.
+//!
+//! With the `hardware` feature, `HardwarePreference::Prefer` and `Require` ask
+//! for the platform's hardware AV1 encoder instead: see
+//! [`native_av1_video_encoder_factory`].
 
 pub mod bench;
 #[allow(dead_code)]
@@ -64,7 +68,7 @@ use headers::Av1StillConfig;
 use pixel::Pixel;
 use tile::FrameEncoder;
 
-/// Returns the native software AV1 encoder backend.
+/// Returns the native AV1 encoder backend.
 ///
 /// The backend encodes AV1 Main profile: 8-bit monochrome from `Gray8` input,
 /// 8-bit 4:2:0 color from `Yuv420p8`, `Rgba8` or `Bgra8` input, and 10-bit
@@ -93,6 +97,21 @@ use tile::FrameEncoder;
 /// so with RGB input the description's matrix must be BT.601 (5 or 6) or
 /// unspecified (2); the identity matrix needs 4:4:4 and is never accepted.
 ///
+/// `Prefer` and `Require` ask for a hardware encoder: on Windows the GPU
+/// vendor's Media Foundation AV1 encoder (NVENC on RTX 40 and later, Quick
+/// Sync on Arc and later, AMF on RDNA 3 and later), which takes `Rgba8`,
+/// `Bgra8` or `Yuv420p8`, and on macOS VideoToolbox's where the media engine
+/// has one, which takes `Rgba8` or `Bgra8`, in both cases limited-range input
+/// at even dimensions, 8-bit, with a nonzero `base_q_idx`, since hardware
+/// encoders do not encode losslessly, and without a color description, which
+/// only the software encoder signals. The `base_q_idx` is mapped onto the
+/// encoder's quality-based rate control. Its output is an 8-bit 4:2:0 AV1 Main stream
+/// with an `av1C` built from its first key frame's sequence header. `Prefer`
+/// falls back to the software encoder when no hardware encoder is usable, and
+/// `Require` reports [`CodecSupport::HardwareUnavailable`] instead. Linux has no
+/// hardware encoder yet. [`VideoEncoder::implementation`] and
+/// [`VideoEncoder::backend_name`] report which one a created encoder is.
+///
 /// [`zvidlib_container`]: https://docs.rs/zvidlib-container
 pub fn native_av1_video_encoder_factory() -> impl VideoEncoderFactory {
     NativeAv1EncoderFactory
@@ -102,6 +121,22 @@ struct NativeAv1EncoderFactory;
 
 impl VideoEncoderFactory for NativeAv1EncoderFactory {
     fn capability(&self, configuration: &VideoEncoderConfig) -> CodecSupport {
+        if configuration.codec != Codec::Av1 {
+            return CodecSupport::UnsupportedCodec;
+        }
+        if configuration.profile != CodecProfile::Av1Main {
+            return CodecSupport::UnsupportedProfile;
+        }
+        if configuration.hardware != HardwarePreference::Avoid {
+            if platform::capability(configuration) {
+                return CodecSupport::Supported {
+                    implementation: CodecImplementation::Hardware,
+                };
+            }
+            if configuration.hardware == HardwarePreference::Require {
+                return platform::unavailable(configuration);
+            }
+        }
         validate_configuration(configuration)
     }
 
@@ -110,8 +145,19 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
         configuration: &VideoEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoEncoder>> {
-        self.capability(configuration)
-            .into_result(&SUPPORT_MESSAGES)?;
+        if configuration.codec != Codec::Av1 || configuration.profile != CodecProfile::Av1Main {
+            return Err(self.capability(configuration).into_error(&SUPPORT_MESSAGES));
+        }
+        if configuration.hardware != HardwarePreference::Avoid {
+            match platform::create(configuration, limits) {
+                Ok(encoder) => return Ok(encoder),
+                Err(error) if configuration.hardware == HardwarePreference::Require => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        validate_configuration(configuration).into_result(&SUPPORT_MESSAGES)?;
         let settings = parse_configuration(&configuration.configuration)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_ERROR))?;
         let bit_depth = bit_depth(configuration, settings)
@@ -155,15 +201,13 @@ impl VideoEncoderFactory for NativeAv1EncoderFactory {
     }
 }
 
+/// Whether the software encoder takes `configuration`, whatever hardware it asks for.
 fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     if configuration.codec != Codec::Av1 {
         return CodecSupport::UnsupportedCodec;
     }
     if configuration.profile != CodecProfile::Av1Main {
         return CodecSupport::UnsupportedProfile;
-    }
-    if configuration.hardware == HardwarePreference::Require {
-        return CodecSupport::HardwareUnavailable;
     }
     if configuration.coded_dimensions.width == 0 || configuration.coded_dimensions.height == 0 {
         return invalid_support("AV1 coded dimensions must be nonzero");
@@ -255,6 +299,207 @@ fn parse_configuration(configuration: &[u8]) -> Option<Settings> {
     })
 }
 
+/// What a hardware encoder is asked for, resolved from a configuration on
+/// every platform alike.
+#[cfg_attr(
+    not(all(feature = "hardware", any(windows, target_os = "macos"))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HardwareRequest {
+    /// `base_q_idx` mapped onto `0.0..=1.0`, best quality highest.
+    quality: f64,
+    /// A nominal bitrate for that quality, for encoders that want one declared
+    /// even when they are rate controlled by quality.
+    nominal_bits_per_second: u32,
+    keyframe_interval: u32,
+}
+
+/// The hardware request `configuration` resolves to, or why no hardware
+/// encoder can take it. Platform restrictions, such as the input formats a
+/// backend converts, are the backend's to add.
+#[cfg_attr(
+    not(all(feature = "hardware", any(windows, target_os = "macos"))),
+    allow(dead_code)
+)]
+fn hardware_request(
+    configuration: &VideoEncoderConfig,
+) -> std::result::Result<HardwareRequest, String> {
+    let dimensions = configuration.coded_dimensions;
+    if dimensions.width == 0 || dimensions.height == 0 {
+        return Err("AV1 coded dimensions must be nonzero".into());
+    }
+    if dimensions.width % 2 != 0 || dimensions.height % 2 != 0 {
+        return Err("hardware AV1 encoding requires even dimensions".into());
+    }
+    if configuration.color_range != ColorRange::Limited {
+        return Err("hardware AV1 encoding requires limited-range input".into());
+    }
+    if configuration.timescale == 0 || configuration.frame_duration == 0 {
+        return Err("AV1 timescale and frame duration must be nonzero".into());
+    }
+    let settings = parse_configuration(&configuration.configuration).ok_or(CONFIGURATION_ERROR)?;
+    if settings.bit_depth == Some(10) || configuration.input_format == PixelFormat::Yuv420p10 {
+        return Err("hardware AV1 encoding is 8-bit only".into());
+    }
+    if configuration.color_description.is_some() {
+        return Err("hardware AV1 encoders cannot signal a color description".into());
+    }
+    if settings.base_q_idx == 0 {
+        return Err(
+            "hardware AV1 encoders cannot encode losslessly; configure a nonzero base_q_idx".into(),
+        );
+    }
+    headers::pick_level(
+        dimensions.width,
+        dimensions.height,
+        configuration.timescale,
+        configuration.frame_duration,
+    )
+    .map_err(|_| "AV1 dimensions and frame rate exceed level 6.0 limits")?;
+    // `base_q_idx` 1 is the finest quantizer and 255 the coarsest.
+    let quality = f64::from(255 - settings.base_q_idx) / 254.0;
+    // The VP9 hardware path's curve: about 0.17 bits a pixel at a middling
+    // quantizer, rising steeply toward the finest one.
+    let bits_per_pixel = 0.05 + 0.25 * quality * quality;
+    let pixels_per_second = f64::from(dimensions.width)
+        * f64::from(dimensions.height)
+        * f64::from(configuration.timescale)
+        / f64::from(configuration.frame_duration);
+    Ok(HardwareRequest {
+        quality,
+        nominal_bits_per_second: (pixels_per_second * bits_per_pixel)
+            .clamp(100_000.0, f64::from(i32::MAX)) as u32,
+        keyframe_interval: u32::from(settings.key_frame_interval),
+    })
+}
+
+/// The hardware encoders, behind one interface so the factory reads the same
+/// on every target.
+#[cfg(all(feature = "hardware", windows))]
+mod platform {
+    use crate::{CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig};
+    use zvidlib_hardware::windows_mf_encoder::{self, MftClass, OutputFormat, Settings};
+
+    /// The Media Foundation request `c` resolves to, or why it cannot be one.
+    fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, String> {
+        let request = super::hardware_request(c)?;
+        let settings = Settings {
+            format: OutputFormat::Av1,
+            width: c.coded_dimensions.width,
+            height: c.coded_dimensions.height,
+            input_format: c.input_format,
+            timescale: c.timescale,
+            frame_duration: c.frame_duration,
+            bits_per_second: request.nominal_bits_per_second,
+            quality: Some((request.quality * 100.0).round() as u32),
+            keyframe_interval: request.keyframe_interval,
+            color_description: None,
+        };
+        match settings.unsupported_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(settings),
+        }
+    }
+
+    /// Whether a hardware AV1 MFT accepts `c`. Microsoft ships no software
+    /// AV1 encoder, and the native one is the fallback in any case.
+    pub(super) fn capability(c: &VideoEncoderConfig) -> bool {
+        settings(c)
+            .is_ok_and(|settings| windows_mf_encoder::probe(settings, MftClass::Hardware).is_ok())
+    }
+
+    /// Why `Require` cannot be met: a configuration no hardware encoder takes
+    /// is invalid, and one it would take on a host without one is unavailable.
+    pub(super) fn unavailable(c: &VideoEncoderConfig) -> CodecSupport {
+        match settings(c) {
+            Err(reason) => CodecSupport::InvalidConfiguration { reason },
+            Ok(_) => CodecSupport::HardwareUnavailable,
+        }
+    }
+
+    pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        windows_mf_encoder::create(settings, MftClass::Hardware, limits).map_err(|error| {
+            Error::new(
+                ErrorKind::Unsupported,
+                format!("hardware AV1 encoding is unavailable ({})", error.message()),
+            )
+        })
+    }
+}
+
+#[cfg(all(feature = "hardware", target_os = "macos"))]
+mod platform {
+    use crate::{
+        Codec, CodecSupport, Error, ErrorKind, Limits, PixelFormat, Result, VideoEncoder,
+        VideoEncoderConfig,
+    };
+    use zvidlib_hardware::videotoolbox_encoder::{self, Settings};
+
+    /// The VideoToolbox request `c` resolves to, or why it cannot be one.
+    fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, String> {
+        let request = super::hardware_request(c)?;
+        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+            return Err("VideoToolbox AV1 encoding requires Rgba8 or Bgra8 input".into());
+        }
+        if i32::try_from(c.timescale).is_err() {
+            return Err("VideoToolbox AV1 encoding requires a timescale below 2^31".into());
+        }
+        Ok(Settings {
+            bits_per_second: request.nominal_bits_per_second,
+            quality: Some(request.quality),
+            keyframe_interval: request.keyframe_interval,
+        })
+    }
+
+    pub(super) fn capability(c: &VideoEncoderConfig) -> bool {
+        settings(c).is_ok() && videotoolbox_encoder::is_available(Codec::Av1, c.coded_dimensions)
+    }
+
+    /// Why `Require` cannot be met: a configuration VideoToolbox cannot take
+    /// is invalid, and one it would take on a host without the hardware is
+    /// unavailable.
+    pub(super) fn unavailable(c: &VideoEncoderConfig) -> CodecSupport {
+        match settings(c) {
+            Err(reason) => CodecSupport::InvalidConfiguration { reason },
+            Ok(_) => CodecSupport::HardwareUnavailable,
+        }
+    }
+
+    pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        if !videotoolbox_encoder::is_available(Codec::Av1, c.coded_dimensions) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "hardware AV1 encoding is unavailable (VideoToolbox has no hardware AV1 \
+                 encoder for this size)",
+            ));
+        }
+        videotoolbox_encoder::create(c, limits, settings)
+    }
+}
+
+#[cfg(not(all(feature = "hardware", any(windows, target_os = "macos"))))]
+mod platform {
+    use crate::{CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig};
+
+    pub(super) fn capability(_: &VideoEncoderConfig) -> bool {
+        false
+    }
+
+    pub(super) fn unavailable(_: &VideoEncoderConfig) -> CodecSupport {
+        CodecSupport::HardwareUnavailable
+    }
+
+    pub(super) fn create(_: &VideoEncoderConfig, _: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "hardware AV1 encoding is unavailable (no platform encoder exists for this target)",
+        ))
+    }
+}
+
 const CONFIGURATION_ERROR: &str = "the native AV1 encoder's configuration is empty (lossless), a \
      single base_q_idx byte, base_q_idx followed by a nonzero big-endian u16 key frame interval, \
      or those three bytes followed by a bit depth of 8 or 10";
@@ -291,7 +536,7 @@ fn invalid_support(reason: &str) -> CodecSupport {
 const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     unsupported_codec: "unsupported encoder codec",
     unsupported_profile: "unsupported AV1 encoder profile",
-    hardware_unavailable: "the native AV1 encoder is software-only",
+    hardware_unavailable: "hardware AV1 encoding is unavailable on this host",
 };
 
 fn validate_limits(dimensions: VideoDimensions, limits: &Limits, bit_depth: u32) -> Result<()> {
@@ -681,11 +926,76 @@ mod tests {
             CodecSupport::InvalidConfiguration { .. }
         ));
 
+        // No hardware encoder takes the default, lossless, configuration.
         invalid = configuration();
         invalid.hardware = HardwarePreference::Require;
+        assert!(!factory.capability(&invalid).is_supported());
+        assert!(factory.create(&invalid, &Limits::default()).is_err());
+        invalid.hardware = HardwarePreference::Prefer;
         assert_eq!(
             factory.capability(&invalid),
-            CodecSupport::HardwareUnavailable
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Software
+            }
+        );
+    }
+
+    #[test]
+    fn hardware_requests_map_base_q_idx_onto_quality_and_refuse_what_hardware_cannot_take() {
+        let quantized = |configuration_bytes: Vec<u8>| VideoEncoderConfig {
+            coded_dimensions: VideoDimensions {
+                width: 1280,
+                height: 720,
+            },
+            input_format: PixelFormat::Rgba8,
+            color_range: ColorRange::Limited,
+            configuration: configuration_bytes,
+            ..configuration()
+        };
+        let finest = hardware_request(&quantized(vec![1, 0, 30])).unwrap();
+        assert_eq!(finest.quality, 1.0);
+        assert_eq!(finest.keyframe_interval, 30);
+        let coarsest = hardware_request(&quantized(vec![255])).unwrap();
+        assert_eq!(coarsest.quality, 0.0);
+        assert_eq!(coarsest.keyframe_interval, 1);
+        assert!(finest.nominal_bits_per_second > coarsest.nominal_bits_per_second);
+        assert!(coarsest.nominal_bits_per_second >= 100_000);
+
+        let refused = |configuration: VideoEncoderConfig| {
+            hardware_request(&configuration).expect_err("no hardware encoder takes this")
+        };
+        assert!(refused(quantized(Vec::new())).contains("losslessly"));
+        assert!(refused(quantized(vec![0])).contains("losslessly"));
+        assert!(refused(quantized(vec![1, 2])).contains("configuration"));
+        assert!(refused(quantized(vec![80, 0, 30, 10])).contains("8-bit"));
+        assert_eq!(
+            hardware_request(&quantized(vec![80, 0, 30, 8]))
+                .map(|request| request.keyframe_interval),
+            Ok(30)
+        );
+        assert!(
+            refused(VideoEncoderConfig {
+                color_description: Some(ColorDescription::HDR10),
+                ..quantized(vec![80])
+            })
+            .contains("color description")
+        );
+        assert!(
+            refused(VideoEncoderConfig {
+                color_range: ColorRange::Full,
+                ..quantized(vec![80])
+            })
+            .contains("limited-range")
+        );
+        assert!(
+            refused(VideoEncoderConfig {
+                coded_dimensions: VideoDimensions {
+                    width: 15,
+                    height: 16,
+                },
+                ..quantized(vec![80])
+            })
+            .contains("even")
         );
     }
 
