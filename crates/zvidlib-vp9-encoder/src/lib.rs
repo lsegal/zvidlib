@@ -44,7 +44,7 @@ use zvidlib_container::*;
 #[cfg(test)]
 #[allow(unused_imports)]
 use zvidlib_vp9_syntax::{key_frame_vpcc, vpcc_from_key_frame};
-pub(crate) use zvidlib_vp9_syntax::{pick_level, vpcc_box};
+pub(crate) use zvidlib_vp9_syntax::{pick_level, vpcc_box, vpcc_box_with};
 
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, EncodedSample,
@@ -52,7 +52,8 @@ use crate::{
     Limits, Orientation, PixelFormat, Result, SampleDependency, VideoDimensions, VideoEncoder,
     VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat, VideoFrame,
 };
-use frame::{CodingTools, Geometry, Picture};
+use frame::{CodingTools, Geometry, Picture, SignaledColor};
+use sample::Sample;
 use lookahead::{CodedFrame, StreamSettings, StreamState};
 
 /// The quantizer index an empty configuration encodes at.
@@ -96,7 +97,10 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
         if configuration.codec != Codec::Vp9 {
             return CodecSupport::UnsupportedCodec;
         }
-        if configuration.profile != CodecProfile::Vp9Profile0 {
+        if !matches!(
+            configuration.profile,
+            CodecProfile::Vp9Profile0 | CodecProfile::Vp9Profile2
+        ) {
             return CodecSupport::UnsupportedProfile;
         }
         if configuration.hardware != HardwarePreference::Avoid {
@@ -117,7 +121,12 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
         configuration: &VideoEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoEncoder>> {
-        if configuration.codec != Codec::Vp9 || configuration.profile != CodecProfile::Vp9Profile0 {
+        if configuration.codec != Codec::Vp9
+            || !matches!(
+                configuration.profile,
+                CodecProfile::Vp9Profile0 | CodecProfile::Vp9Profile2
+            )
+        {
             return Err(self.capability(configuration).into_error(&SUPPORT_MESSAGES));
         }
         if configuration.hardware != HardwarePreference::Avoid {
@@ -129,7 +138,13 @@ impl VideoEncoderFactory for NativeVp9EncoderFactory {
                 Err(_) => {}
             }
         }
-        Ok(Box::new(NativeVp9Encoder::new(configuration, limits)?))
+        if configuration.profile == CodecProfile::Vp9Profile2 {
+            return Ok(Box::new(NativeVp9Encoder::<u16>::new(
+                configuration,
+                limits,
+            )?));
+        }
+        Ok(Box::new(NativeVp9Encoder::<u8>::new(configuration, limits)?))
     }
 }
 
@@ -334,9 +349,11 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     if configuration.codec != Codec::Vp9 {
         return CodecSupport::UnsupportedCodec;
     }
-    if configuration.profile != CodecProfile::Vp9Profile0 {
-        return CodecSupport::UnsupportedProfile;
-    }
+    let ten_bit = match configuration.profile {
+        CodecProfile::Vp9Profile0 => false,
+        CodecProfile::Vp9Profile2 => true,
+        _ => return CodecSupport::UnsupportedProfile,
+    };
     let dimensions = configuration.coded_dimensions;
     if dimensions.width == 0 || dimensions.height == 0 {
         return invalid_support("VP9 coded dimensions must be nonzero");
@@ -344,7 +361,19 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     if dimensions.width > MAX_WIDTH || dimensions.height > 65_536 {
         return invalid_support("the native VP9 encoder supports frames up to 4096 pixels wide");
     }
-    if !matches!(
+    if ten_bit {
+        if !matches!(
+            configuration.input_format,
+            PixelFormat::Yuv420p10 | PixelFormat::Rgba8 | PixelFormat::Bgra8
+        ) {
+            return invalid_support(
+                "the native VP9 profile 2 encoder requires Yuv420p10, Rgba8 or Bgra8 input",
+            );
+        }
+        if let Err(reason) = stream_color(configuration) {
+            return invalid_support(reason);
+        }
+    } else if !matches!(
         configuration.input_format,
         PixelFormat::Yuv420p8 | PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Gray8
     ) {
@@ -370,6 +399,80 @@ fn validate_configuration(configuration: &VideoEncoderConfig) -> CodecSupport {
     CodecSupport::Supported {
         implementation: CodecImplementation::Software,
     }
+}
+
+/// The color a stream signals and converts RGB input with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StreamColor {
+    /// The VP9 `color_space` key frames signal.
+    color_space: u8,
+    /// The `vpcC`'s ISO/IEC 23091-2 color primaries, transfer
+    /// characteristics and matrix coefficients.
+    description: (u8, u8, u8),
+    /// The luma weights (`Kr`, `Kb`) RGB input is converted with, or `None`
+    /// for BT.601.
+    weights: Option<(f32, f32)>,
+}
+
+/// The color `configuration` signals, or why it cannot be signaled.
+///
+/// Profile 0 always signals BT.601, which its RGB conversion uses. Profile 2
+/// signals [`VideoEncoderConfig::color_description`] when there is one: the
+/// `vpcC` (and through it the MP4 `colr` box and the WebM `Colour` element)
+/// declares it whole, and the bitstream the VP9 color space of its matrix.
+/// Its RGB input is converted with that matrix, which has to be BT.601,
+/// BT.709 or BT.2020 non-constant luminance, and has to be limited range.
+fn stream_color(configuration: &VideoEncoderConfig) -> std::result::Result<StreamColor, &'static str> {
+    const BT601: StreamColor = StreamColor {
+        color_space: SignaledColor::BT601,
+        description: (6, 6, 6),
+        weights: None,
+    };
+    if configuration.profile != CodecProfile::Vp9Profile2 {
+        return Ok(BT601);
+    }
+    let rgb = matches!(
+        configuration.input_format,
+        PixelFormat::Rgba8 | PixelFormat::Bgra8
+    );
+    if rgb && configuration.color_range != ColorRange::Limited {
+        return Err("the native VP9 profile 2 encoder converts only limited-range RGB input");
+    }
+    let Some(color) = configuration.color_description else {
+        return Ok(BT601);
+    };
+    let matrix = color.matrix_coefficients;
+    // ISO/IEC 23091-2 matrix coefficients to the VP9 color space (section
+    // 7.2.2) that names them.
+    let color_space = match matrix {
+        1 => 2, // CS_BT_709
+        2 => 0, // CS_UNKNOWN
+        5 => 1, // CS_BT_601
+        6 => 3, // CS_SMPTE_170
+        7 => 4, // CS_SMPTE_240
+        9 => 5, // CS_BT_2020
+        _ => {
+            return Err("VP9 signals only the BT.601, BT.709, SMPTE 170M, SMPTE 240M or BT.2020 \
+                        non-constant-luminance matrix coefficients");
+        }
+    };
+    let weights = match zvidlib_color::colorconv::matrix_weights(matrix) {
+        Some(weights) => weights,
+        None if rgb => {
+            return Err("the native VP9 profile 2 encoder converts RGB input only with the \
+                        BT.601, BT.709 or BT.2020 non-constant-luminance matrix coefficients");
+        }
+        None => None,
+    };
+    Ok(StreamColor {
+        color_space,
+        description: (
+            color.color_primaries,
+            color.transfer_characteristics,
+            matrix,
+        ),
+        weights,
+    })
 }
 
 /// The settings a backend-private configuration selects.
@@ -417,7 +520,9 @@ const SUPPORT_MESSAGES: CodecSupportMessages = CodecSupportMessages {
     hardware_unavailable: "no hardware VP9 encoder is available",
 };
 
-fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
+/// Checks a stream's working memory, at `sample_bytes` a sample, against
+/// `limits`.
+fn validate_limits(dimensions: VideoDimensions, limits: &Limits, sample_bytes: usize) -> Result<()> {
     if dimensions.width > limits.max_width || dimensions.height > limits.max_height {
         return Err(Error::new(
             ErrorKind::ResourceLimit,
@@ -430,7 +535,7 @@ fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
     // the filtered copy and superblock-padded copy the loop filter search
     // holds alongside them, plus per-block mode information.
     let working = aligned
-        .checked_mul(8)
+        .checked_mul(8 * sample_bytes as u64)
         .and_then(|bytes| bytes.checked_add(64 * 1024))
         .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "VP9 allocation size overflow"))?;
     if working > limits.max_allocation_bytes {
@@ -446,10 +551,12 @@ fn validate_limits(dimensions: VideoDimensions, limits: &Limits) -> Result<()> {
 /// its key frame is coded: a whole group at the default interval.
 const LOOKAHEAD_FRAMES: usize = DEFAULT_KEYFRAME_INTERVAL as usize;
 
-struct NativeVp9Encoder {
+struct NativeVp9Encoder<P: InputSample = u8> {
     declared: EncoderConfig,
     format: VideoEncoderFormat,
     color_range: ColorRange,
+    /// The color key frames signal and RGB input is converted with.
+    color: StreamColor,
     frame_duration: u32,
     limits: Limits,
     geometry: Geometry,
@@ -459,21 +566,21 @@ struct NativeVp9Encoder {
     /// The partition and transform sizes the frame encoder searches.
     tools: CodingTools,
     /// What the next frame codes from.
-    stream: StreamState,
+    stream: StreamState<P>,
     /// How many frames at the start of a group are buffered before any of
     /// them is coded.
     lookahead: usize,
     /// The buffered start of the current group, from its key frame, with
     /// each picture's frame index.
-    pending: Vec<(u64, Picture)>,
+    pending: Vec<(u64, Picture<P>)>,
     /// The reconstruction of every frame emitted so far, in order.
     #[cfg(test)]
-    reconstructions: Vec<Picture>,
+    reconstructions: Vec<Picture<P>>,
     next_index: u64,
     finished: bool,
 }
 
-impl VideoEncoder for NativeVp9Encoder {
+impl<P: InputSample> VideoEncoder for NativeVp9Encoder<P> {
     fn config(&self) -> &EncoderConfig {
         &self.declared
     }
@@ -503,10 +610,22 @@ impl VideoEncoder for NativeVp9Encoder {
     }
 }
 
-impl NativeVp9Encoder {
+impl<P: InputSample> NativeVp9Encoder<P> {
     fn new(configuration: &VideoEncoderConfig, limits: &Limits) -> Result<Self> {
         validate_configuration(configuration).into_result(&SUPPORT_MESSAGES)?;
-        validate_limits(configuration.coded_dimensions, limits)?;
+        if configuration.profile != P::PROFILE {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "the VP9 profile does not match the encoder's bit depth",
+            ));
+        }
+        validate_limits(
+            configuration.coded_dimensions,
+            limits,
+            std::mem::size_of::<P>(),
+        )?;
+        let color = stream_color(configuration)
+            .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
         let settings = parse_configuration(&configuration.configuration)
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, CONFIGURATION_SHAPE))?;
         let level = pick_level(
@@ -529,14 +648,19 @@ impl NativeVp9Encoder {
             declared: EncoderConfig {
                 codec: Codec::Vp9,
                 timescale: configuration.timescale,
-                // The bitstream signals CS_BT_601.
-                decoder_config: vpcc_box(level, 1, full_range),
+                decoder_config: if P::BIT_DEPTH == 8 {
+                    // The bitstream signals CS_BT_601.
+                    vpcc_box(level, 1, full_range)
+                } else {
+                    vpcc_box_with(level, 2, P::BIT_DEPTH, full_range, color.description)
+                },
             },
             format: VideoEncoderFormat {
                 dimensions: configuration.coded_dimensions,
                 pixel_format: configuration.input_format,
             },
             color_range: configuration.color_range,
+            color,
             frame_duration: configuration.frame_duration,
             limits: *limits,
             geometry,
@@ -545,7 +669,12 @@ impl NativeVp9Encoder {
             error_resilient: settings.error_resilient,
             tools: CodingTools::ALL,
             stream: StreamState::default(),
-            lookahead: lookahead_frames(&geometry, u64::from(settings.keyframe_interval), limits),
+            lookahead: lookahead_frames(
+                &geometry,
+                u64::from(settings.keyframe_interval),
+                limits,
+                std::mem::size_of::<P>(),
+            ),
             pending: Vec::new(),
             #[cfg(test)]
             reconstructions: Vec::new(),
@@ -587,7 +716,12 @@ impl NativeVp9Encoder {
                 "VP9 input frame does not match the configured dimensions, format, and range",
             ));
         }
-        let picture = source_picture(&self.geometry, frame, source.orientation)?;
+        let picture = P::picture(
+            &self.geometry,
+            frame,
+            source.orientation,
+            self.color.weights,
+        )?;
         self.next_index = self
             .next_index
             .checked_add(1)
@@ -619,6 +753,7 @@ impl NativeVp9Encoder {
             tools: self.tools,
             error_resilient: self.error_resilient,
             full_range: self.color_range == ColorRange::Full,
+            color_space: self.color.color_space,
             loop_filter: true,
         }
     }
@@ -628,7 +763,7 @@ impl NativeVp9Encoder {
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
-        let (indexes, pictures): (Vec<u64>, Vec<Picture>) =
+        let (indexes, pictures): (Vec<u64>, Vec<Picture<P>>) =
             std::mem::take(&mut self.pending).into_iter().unzip();
         let coded = self.stream.code_group_start(&self.settings(), &pictures);
         indexes
@@ -639,7 +774,7 @@ impl NativeVp9Encoder {
     }
 
     /// The sample for frame `index`, coded as `coded`.
-    fn sample(&mut self, index: u64, coded: CodedFrame) -> Result<EncodedSample> {
+    fn sample(&mut self, index: u64, coded: CodedFrame<P>) -> Result<EncodedSample> {
         if u64::try_from(coded.data.len()).unwrap_or(u64::MAX) > self.limits.max_allocation_bytes {
             return Err(Error::new(
                 ErrorKind::ResourceLimit,
@@ -670,23 +805,23 @@ impl NativeVp9Encoder {
 /// How many frames to buffer at the start of a group: the whole group up to
 /// [`LOOKAHEAD_FRAMES`], and no more source pictures than the allocation
 /// limit holds.
-fn lookahead_frames(geometry: &Geometry, keyframe_interval: u64, limits: &Limits) -> usize {
-    let picture_bytes = (geometry.aligned_width * geometry.aligned_height * 3 / 2).max(1) as u64;
+fn lookahead_frames(
+    geometry: &Geometry,
+    keyframe_interval: u64,
+    limits: &Limits,
+    sample_bytes: usize,
+) -> usize {
+    let picture_bytes =
+        (geometry.aligned_width * geometry.aligned_height * 3 / 2 * sample_bytes).max(1) as u64;
     let affordable = (limits.max_allocation_bytes / picture_bytes).max(1);
     LOOKAHEAD_FRAMES
         .min(usize::try_from(keyframe_interval.min(affordable)).unwrap_or(usize::MAX))
         .max(1)
 }
 
-/// Converts a frame to an 8-aligned 4:2:0 picture, replicating the last row
-/// and column into the alignment padding.
-fn source_picture(
-    geometry: &Geometry,
-    frame: &VideoFrame,
-    orientation: Orientation,
-) -> Result<Picture> {
-    let (width, height) = (geometry.width, geometry.height);
-    let (chroma_width, chroma_height) = (geometry.chroma_width(), geometry.chroma_height());
+/// Checks that a frame's planes hold every row its format and dimensions
+/// need.
+fn check_planes(frame: &VideoFrame) -> Result<()> {
     let layouts = crate::media::required_plane_layouts(frame.dimensions, frame.pixel_format)?;
     if frame.planes.len() != layouts.len() {
         return Err(Error::new(
@@ -707,11 +842,28 @@ fn source_picture(
             ));
         }
     }
-    // The stored row of logical row `row` in a plane `rows` tall.
-    let stored = |row: usize, rows: usize| match orientation {
+    Ok(())
+}
+
+/// The stored row of logical row `row` in a plane `rows` tall.
+fn stored_row(orientation: Orientation, row: usize, rows: usize) -> usize {
+    match orientation {
         Orientation::TopLeft => row,
         Orientation::BottomLeft => rows - 1 - row,
-    };
+    }
+}
+
+/// Converts a frame to an 8-aligned 4:2:0 picture, replicating the last row
+/// and column into the alignment padding.
+fn source_picture(
+    geometry: &Geometry,
+    frame: &VideoFrame,
+    orientation: Orientation,
+) -> Result<Picture> {
+    let (width, height) = (geometry.width, geometry.height);
+    let (chroma_width, chroma_height) = (geometry.chroma_width(), geometry.chroma_height());
+    check_planes(frame)?;
+    let stored = |row: usize, rows: usize| stored_row(orientation, row, rows);
 
     let mut picture = Picture::new(geometry);
     let full = frame.color_range == ColorRange::Full;
@@ -815,7 +967,15 @@ fn source_picture(
         }
     }
 
-    // Replicate edges into the 8-aligned padding so it codes cheaply.
+    pad_edges(geometry, &mut picture);
+    Ok(picture)
+}
+
+/// Replicates a picture's last visible column and row into its 8-aligned
+/// padding, so the padding codes cheaply.
+fn pad_edges<P: Sample>(geometry: &Geometry, picture: &mut Picture<P>) {
+    let (width, height) = (geometry.width, geometry.height);
+    let (chroma_width, chroma_height) = (geometry.chroma_width(), geometry.chroma_height());
     for (index, (plane_width, plane_height)) in [
         (width, height),
         (chroma_width, chroma_height),
@@ -838,7 +998,182 @@ fn source_picture(
             );
         }
     }
+}
+
+/// Converts a frame to an 8-aligned 10-bit 4:2:0 picture for profile 2,
+/// replicating the last row and column into the alignment padding.
+///
+/// `Yuv420p10` samples are the low ten bits of little-endian 16-bit words,
+/// with anything above 1023 clipped to it. Limited-range RGBA and BGRA input
+/// is converted with the BT.601 studio-swing coefficients the 8-bit
+/// conversion uses, kept two more bits of, or with `weights`, the luma
+/// weights (`Kr`, `Kb`) of the matrix the stream signals: luma spans 64
+/// through 940 and chroma 64 through 960. Each chroma sample averages the
+/// 2x2 pixels it covers, the last column or row of an odd size averaged with
+/// itself.
+fn source_picture_10(
+    geometry: &Geometry,
+    frame: &VideoFrame,
+    orientation: Orientation,
+    weights: Option<(f32, f32)>,
+) -> Result<Picture<u16>> {
+    let (width, height) = (geometry.width, geometry.height);
+    let (chroma_width, chroma_height) = (geometry.chroma_width(), geometry.chroma_height());
+    check_planes(frame)?;
+    let stored = |row: usize, rows: usize| stored_row(orientation, row, rows);
+    let mut picture = Picture::<u16>::new(geometry);
+    match frame.pixel_format {
+        PixelFormat::Yuv420p10 => {
+            for (index, (plane_width, plane_height)) in [
+                (width, height),
+                (chroma_width, chroma_height),
+                (chroma_width, chroma_height),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let input = &frame.planes[index];
+                let stride = picture.strides[index];
+                for row in 0..plane_height {
+                    let start = stored(row, plane_height) * input.stride;
+                    let samples = input.data[start..start + plane_width * 2].chunks_exact(2);
+                    for (output, bytes) in picture.planes[index][row * stride..][..plane_width]
+                        .iter_mut()
+                        .zip(samples)
+                    {
+                        *output = u16::from_le_bytes([bytes[0], bytes[1]]).min(1023);
+                    }
+                }
+            }
+        }
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            let input = &frame.planes[0];
+            let order = if frame.pixel_format == PixelFormat::Bgra8 {
+                [2, 1, 0]
+            } else {
+                [0, 1, 2]
+            };
+            let pixel = |x: usize, y: usize| {
+                let start = stored(y, height) * input.stride + x * 4;
+                let pixel = &input.data[start..start + 4];
+                order.map(|channel| i32::from(pixel[channel]))
+            };
+            let stride = picture.strides[0];
+            let chroma_stride = picture.strides[1];
+            let [luma, cb, cr] = &mut picture.planes;
+            match weights {
+                None => {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let [r, g, b] = pixel(x, y);
+                            luma[y * stride + x] = (((66 * r + 129 * g + 25 * b + 32) >> 6) + 64)
+                                .clamp(64, 940)
+                                as u16;
+                        }
+                    }
+                }
+                Some((kr, kb)) => {
+                    let kg = 1.0 - kr - kb;
+                    for y in 0..height {
+                        for x in 0..width {
+                            let [r, g, b] = pixel(x, y).map(|value| value as f32);
+                            luma[y * stride + x] = (64.0 + (kr * r + kg * g + kb * b) * 876.0
+                                / 255.0)
+                                .round()
+                                .clamp(64.0, 940.0)
+                                as u16;
+                        }
+                    }
+                }
+            }
+            for y in 0..chroma_height {
+                for x in 0..chroma_width {
+                    // The 2x2 pixels' sums, an odd size's last column or row
+                    // counted twice.
+                    let mut sums = [0; 3];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let rgb = pixel((x * 2 + dx).min(width - 1), (y * 2 + dy).min(height - 1));
+                        for (sum, value) in sums.iter_mut().zip(rgb) {
+                            *sum += value;
+                        }
+                    }
+                    let [r, g, b] = sums;
+                    let at = y * chroma_stride + x;
+                    match weights {
+                        // The sums carry four pixels, so `>> 8` is the
+                        // per-pixel `>> 6` of the luma path; `512 << 8`
+                        // centers it.
+                        None => {
+                            cb[at] = ((-38 * r - 74 * g + 112 * b + (512 << 8) + 128) >> 8)
+                                .clamp(64, 960) as u16;
+                            cr[at] = ((112 * r - 94 * g - 18 * b + (512 << 8) + 128) >> 8)
+                                .clamp(64, 960) as u16;
+                        }
+                        Some((kr, kb)) => {
+                            let [r, g, b] = [r, g, b].map(|sum| sum as f32 / 4.0);
+                            let value = kr * r + (1.0 - kr - kb) * g + kb * b;
+                            let scale = 896.0 / 255.0;
+                            cb[at] = (512.0 + (b - value) / (2.0 * (1.0 - kb)) * scale)
+                                .round()
+                                .clamp(64.0, 960.0) as u16;
+                            cr[at] = (512.0 + (r - value) / (2.0 * (1.0 - kr)) * scale)
+                                .round()
+                                .clamp(64.0, 960.0) as u16;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the native VP9 profile 2 backend accepts Yuv420p10, Rgba8 or Bgra8 input",
+            ));
+        }
+    }
+    pad_edges(geometry, &mut picture);
     Ok(picture)
+}
+
+/// The sample types the encoder converts its input frames to.
+trait InputSample: Sample {
+    /// The VP9 profile a stream of these samples codes.
+    const PROFILE: CodecProfile;
+
+    /// `frame` as an encoder picture; `weights` is the luma weights RGB
+    /// input is converted with, or `None` for BT.601.
+    fn picture(
+        geometry: &Geometry,
+        frame: &VideoFrame,
+        orientation: Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Picture<Self>>;
+}
+
+impl InputSample for u8 {
+    const PROFILE: CodecProfile = CodecProfile::Vp9Profile0;
+
+    fn picture(
+        geometry: &Geometry,
+        frame: &VideoFrame,
+        orientation: Orientation,
+        _weights: Option<(f32, f32)>,
+    ) -> Result<Picture> {
+        source_picture(geometry, frame, orientation)
+    }
+}
+
+impl InputSample for u16 {
+    const PROFILE: CodecProfile = CodecProfile::Vp9Profile2;
+
+    fn picture(
+        geometry: &Geometry,
+        frame: &VideoFrame,
+        orientation: Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Picture<u16>> {
+        source_picture_10(geometry, frame, orientation, weights)
+    }
 }
 
 #[cfg(test)]
