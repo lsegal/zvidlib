@@ -74,7 +74,7 @@ pub trait AudioPacketProvider: Send {
 
 impl AudioPacketProvider for Vec<EncodedAudioSample> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        <[_]>::len(self)
     }
 
     fn decoded_range(&self, index: usize) -> SampleRange {
