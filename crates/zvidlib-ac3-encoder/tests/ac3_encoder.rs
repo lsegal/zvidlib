@@ -565,6 +565,7 @@ fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
             &input,
             &encoded,
             &ours,
+            Trim::Mp4,
             &format!("{name}.mp4"),
         );
 
@@ -580,6 +581,7 @@ fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
             &input,
             &encoded,
             &ours,
+            Trim::Matroska,
             &format!("{name}.mkv"),
         );
     }
@@ -590,26 +592,56 @@ fn snr_of_ours(encoded: &Encoded, input: &[f32], sample_rate: u32, channels: u16
     snr(input, &decode(encoded, sample_rate, channels), channels)
 }
 
-/// Checks FFmpeg's decode of a muxed track starts exactly at the input. Some
-/// FFmpeg builds (Ubuntu's) apply the encoder-delay trim but keep the end
-/// padding, so the decode is either the input's length or that plus the
-/// padding; either way its first `input.len()` samples must match the input
-/// as well as zvidlib's decode does, which a misplaced start trim would not.
-fn assert_trimmed(decoded: &[f32], input: &[f32], encoded: &Encoded, ours: &[f64], name: &str) {
+/// How much of a muxed track's trim a reader may leave in place. Every
+/// FFmpeg applies an MP4 edit list's start trim, but older builds such as
+/// Ubuntu's keep the end padding, and apply a Matroska `CodecDelay` only to
+/// Opus tracks though they honor `DiscardPadding`: on CI a 48,000-sample
+/// stereo track decodes to 48,256 samples, the 256 of priming kept and the
+/// 896 of padding cut.
+#[derive(Clone, Copy)]
+enum Trim {
+    Mp4,
+    Matroska,
+}
+
+/// Checks FFmpeg's decode of a muxed track is the input with, at most, the
+/// untrimmed priming ahead of it and the untrimmed padding after it, and
+/// that the input's samples, found at that offset, match it within 1 dB of
+/// zvidlib's own decode, which a misplaced trim would not.
+fn assert_trimmed(
+    decoded: &[f32],
+    input: &[f32],
+    encoded: &Encoded,
+    ours: &[f64],
+    trim: Trim,
+    name: &str,
+) {
     let width = ours.len();
-    let padded = input.len() + encoded.gapless.padding as usize * width;
+    let priming = encoded.gapless.priming as usize * width;
+    let padding = encoded.gapless.padding as usize * width;
+    let leads: &[usize] = match trim {
+        Trim::Mp4 => &[0],
+        Trim::Matroska => &[0, priming],
+    };
+    let channels = u16::try_from(width).unwrap();
+    let mut matched = false;
+    for &lead in leads {
+        for tail in [0, padding] {
+            if lead + input.len() + tail != decoded.len() {
+                continue;
+            }
+            let snr = snr(input, &decoded[lead..lead + input.len()], channels);
+            matched |= snr
+                .iter()
+                .zip(ours)
+                .all(|(theirs, ours)| (theirs - ours).abs() < 1.0);
+        }
+    }
     assert!(
-        decoded.len() == input.len() || decoded.len() == padded,
-        "{name}: {} samples, expected {} or {padded}",
+        matched,
+        "{name}: {} samples do not hold the {} input samples behind an untrimmed \
+         priming of {priming} or ahead of an untrimmed padding of {padding}",
         decoded.len(),
         input.len()
     );
-    let channels = u16::try_from(ours.len()).unwrap();
-    let snr = snr(input, &decoded[..input.len()], channels);
-    for (theirs, ours) in snr.iter().zip(ours) {
-        assert!(
-            (theirs - ours).abs() < 1.0,
-            "{name}: FFmpeg {snr:?}, zvidlib {ours:?}"
-        );
-    }
 }
