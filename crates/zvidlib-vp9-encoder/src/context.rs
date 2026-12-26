@@ -285,8 +285,14 @@ impl FrameContext {
     /// to the value between its own and the counts' that saves the most
     /// bits once its update is paid for, and a transform size takes its
     /// updates only when together they save more than declining every one
-    /// costs; otherwise it keeps `self`'s probabilities.
-    pub(super) fn coef_updates(&self, counts: &FrameCounts, tx_sizes: usize) -> [CoefProbs; 4] {
+    /// costs; otherwise it keeps `self`'s probabilities. `cat6` is the
+    /// `CAT6` token's extra-bit probabilities at the frame's bit depth.
+    pub(super) fn coef_updates(
+        &self,
+        counts: &FrameCounts,
+        tx_sizes: usize,
+        cat6: &[u8],
+    ) -> [CoefProbs; 4] {
         let keep = bit_cost(false, DIFF_UPDATE_PROB);
         let update = bit_cost(true, DIFF_UPDATE_PROB);
         let mut coded = self.coef;
@@ -312,7 +318,7 @@ impl FrameContext {
                         for (&count, &magnitude) in larger.iter().zip(&LARGER_TOKEN_MAGNITUDES) {
                             if count != 0 {
                                 let mut sink = BitCost::default();
-                                write_magnitude(&mut sink, magnitude, probability);
+                                write_magnitude(&mut sink, magnitude, probability, cat6);
                                 bits += f64::from(count) * sink.0;
                             }
                         }
@@ -497,6 +503,7 @@ fn merge_tree(tree: &[i8], probs: &mut [u8], counts: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tables::CAT6_PROBS;
 
     #[test]
     fn merging_follows_libvpx_rounding() {
@@ -607,19 +614,19 @@ mod tests {
     fn coefficient_updates_follow_the_tokens_only_where_they_pay() {
         let context = FrameContext::default();
         let mut counts = FrameCounts::default();
-        assert_eq!(context.coef_updates(&counts, 4), context.coef);
+        assert_eq!(context.coef_updates(&counts, 4, &CAT6_PROBS), context.coef);
 
         // A handful of tokens cannot pay for an update.
         counts.coef[1][0][0][1][0] = [3, 0, 0, 0];
         counts.eob_branch[1][0][0][1][0] = 3;
-        assert_eq!(context.coef_updates(&counts, 4), context.coef);
+        assert_eq!(context.coef_updates(&counts, 4, &CAT6_PROBS), context.coef);
 
         // Thousands of zeros in one context, none of them ending the block,
         // pay for raising the probability of ZERO there and lowering that of
         // the end of block; nothing else changes.
         counts.coef[1][0][0][1][0] = [4000, 0, 0, 0];
         counts.eob_branch[1][0][0][1][0] = 4000;
-        let updated = context.coef_updates(&counts, 4);
+        let updated = context.coef_updates(&counts, 4, &CAT6_PROBS);
         let (old, new) = (context.coef[1][0][0][1][0], updated[1][0][0][1][0]);
         assert!(new[0] < old[0] && new[1] > old[1], "{old:?} to {new:?}");
         assert_eq!(new[2], old[2]);
@@ -628,7 +635,7 @@ mod tests {
         assert_eq!(unchanged, context.coef);
 
         // Only the transform sizes the frame can code are updated.
-        assert_eq!(context.coef_updates(&counts, 1), context.coef);
+        assert_eq!(context.coef_updates(&counts, 1, &CAT6_PROBS), context.coef);
     }
 
     #[test]
@@ -640,10 +647,10 @@ mod tests {
         let mut counts = FrameCounts::default();
         counts.coef[0][0][0][1][0] = [0, 2000, 2000, 0];
         counts.larger_tokens[0][0][0][1][0][8] = 2000;
-        let cat6 = context.coef_updates(&counts, 1)[0][0][0][1][0][2];
+        let cat6 = context.coef_updates(&counts, 1, &CAT6_PROBS)[0][0][0][1][0][2];
         counts.larger_tokens[0][0][0][1][0] = [0; 9];
         counts.larger_tokens[0][0][0][1][0][0] = 2000;
-        let two = context.coef_updates(&counts, 1)[0][0][0][1][0][2];
+        let two = context.coef_updates(&counts, 1, &CAT6_PROBS)[0][0][0][1][0][2];
         assert!(
             cat6 < two,
             "pivot {cat6} for category 6 tokens, {two} for TWOs"

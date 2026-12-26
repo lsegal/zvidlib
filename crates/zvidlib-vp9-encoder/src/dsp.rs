@@ -8,6 +8,7 @@
 //! approximation of the inverse: the 4x4 one follows libvpx's `vp9_fht4x4_c`,
 //! and the larger ones are exact floating-point transforms.
 
+use super::sample::Sample;
 use super::simd;
 use super::tables::SUBPEL_FILTERS_REGULAR;
 use std::sync::OnceLock;
@@ -193,7 +194,7 @@ fn bases() -> &'static Bases {
 /// expects, so that dequantized levels reconstruct the residual: eight times
 /// orthonormal, or four times for 32x32, whose dequantization halves the
 /// level. 32x32 blocks are always DCT_DCT.
-pub(super) fn forward_transform(
+pub(super) fn forward_transform<P: Sample>(
     residual: &[i32],
     tx_size: usize,
     tx_type: TxType,
@@ -201,11 +202,8 @@ pub(super) fn forward_transform(
     scratch: &mut TransformScratch,
 ) {
     if tx_size == 0 {
-        let coefficients = simd::forward_transform_4x4(
-            residual,
-            tx_type.vertical_adst(),
-            tx_type.horizontal_adst(),
-        );
+        let coefficients =
+            P::forward_transform_4x4(residual, tx_type.vertical_adst(), tx_type.horizontal_adst());
         for (output, coefficient) in output.iter_mut().zip(coefficients) {
             *output = f64::from(coefficient);
         }
@@ -255,15 +253,15 @@ impl TransformScratch {
 /// Adds the inverse transform of dequantized `coefficients` (raster order,
 /// with `eob` the end of block in scan order) to an `n` x `n` block of
 /// `pixels` with row stride `stride`, exactly as the decoder does.
-pub(super) fn inverse_transform_add(
+pub(super) fn inverse_transform_add<P: Sample>(
     coefficients: &[i32],
     tx_size: usize,
     tx_type: TxType,
     eob: usize,
-    pixels: &mut [u8],
+    pixels: &mut [P],
     stride: usize,
 ) {
-    zvidlib_vp9_decoder::vp9_dec::recon::inverse_transform_add(
+    P::inverse_transform_add(
         coefficients,
         pixels,
         stride,
@@ -271,6 +269,7 @@ pub(super) fn inverse_transform_add(
         tx_type as u8,
         eob,
         false,
+        P::BIT_DEPTH,
     );
 }
 
@@ -306,8 +305,8 @@ impl IntraMode {
 /// none of these modes reads the samples above and to the right, so none of
 /// the frame-edge extension of `build_intra_predictors` applies.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn predict_intra(
-    plane: &mut [u8],
+pub(super) fn predict_intra<P: Sample>(
+    plane: &mut [P],
     stride: usize,
     x: usize,
     y: usize,
@@ -316,14 +315,18 @@ pub(super) fn predict_intra(
     have_above: bool,
     have_left: bool,
 ) {
-    let mut above = [127_u8; 32];
-    let mut above_left = 127_u8;
-    let mut left = [129_u8; 32];
+    // libvpx's `build_intra_predictors`: an edge that is not available is one
+    // below (above) or one above (left) the middle of the range.
+    let below = P::from_i32(P::middle() - 1);
+    let beyond = P::from_i32(P::middle() + 1);
+    let mut above = [below; 32];
+    let mut above_left = below;
+    let mut left = [beyond; 32];
     let (above, left) = (&mut above[..size], &mut left[..size]);
     if have_above {
         let start = (y - 1) * stride + x;
         above.copy_from_slice(&plane[start..start + size]);
-        above_left = if have_left { plane[start - 1] } else { 129 };
+        above_left = if have_left { plane[start - 1] } else { beyond };
     }
     if have_left {
         for (row, value) in left.iter_mut().enumerate() {
@@ -332,34 +335,35 @@ pub(super) fn predict_intra(
     }
     if mode == IntraMode::Tm {
         let block = &mut plane[y * stride + x..];
-        simd::predict_tm(block, stride, size, above, left, above_left);
+        P::predict_tm(block, stride, size, above, left, above_left);
         return;
     }
     let log2 = size.trailing_zeros();
     let dc = if mode == IntraMode::Dc {
-        let above_sum: u32 = above.iter().map(|&value| u32::from(value)).sum();
-        let left_sum: u32 = left.iter().map(|&value| u32::from(value)).sum();
+        let above_sum: u32 = above.iter().map(|&value| value.to_i32() as u32).sum();
+        let left_sum: u32 = left.iter().map(|&value| value.to_i32() as u32).sum();
         let half = (size / 2) as u32;
         (match (have_above, have_left) {
             (true, true) => (above_sum + left_sum + size as u32) >> (log2 + 1),
             (true, false) => (above_sum + half) >> log2,
             (false, true) => (left_sum + half) >> log2,
-            (false, false) => 128,
-        }) as u8
+            (false, false) => P::middle() as u32,
+        }) as i32
     } else {
         0
     };
+    let dc = P::from_i32(dc);
     // Rows of a width the compiler sees are filled in place; a row of an
     // unknown width was a library call each.
-    fn rows<const SIZE: usize>(
-        block: &mut [u8],
+    fn rows<P: Sample, const SIZE: usize>(
+        block: &mut [P],
         stride: usize,
         mode: IntraMode,
-        dc: u8,
-        above: &[u8],
-        left: &[u8],
+        dc: P,
+        above: &[P],
+        left: &[P],
     ) {
-        let above: &[u8; SIZE] = above.try_into().expect("a whole edge");
+        let above: &[P; SIZE] = above.try_into().expect("a whole edge");
         for (row, &left) in left.iter().enumerate() {
             block[row * stride..][..SIZE].copy_from_slice(&match mode {
                 IntraMode::Dc => [dc; SIZE],
@@ -371,26 +375,26 @@ pub(super) fn predict_intra(
     }
     let block = &mut plane[y * stride + x..];
     match size {
-        4 => rows::<4>(block, stride, mode, dc, above, left),
-        8 => rows::<8>(block, stride, mode, dc, above, left),
-        16 => rows::<16>(block, stride, mode, dc, above, left),
-        32 => rows::<32>(block, stride, mode, dc, above, left),
+        4 => rows::<P, 4>(block, stride, mode, dc, above, left),
+        8 => rows::<P, 8>(block, stride, mode, dc, above, left),
+        16 => rows::<P, 16>(block, stride, mode, dc, above, left),
+        32 => rows::<P, 32>(block, stride, mode, dc, above, left),
         _ => unreachable!("transform blocks are 4 to 32 samples wide"),
     }
 }
 
 /// A reference plane read with VP9's edge clamping: samples outside the
 /// visible `width` x `height` repeat the nearest edge sample.
-pub(super) struct ReferencePlane<'a> {
-    pub(super) pixels: &'a [u8],
+pub(super) struct ReferencePlane<'a, P = u8> {
+    pub(super) pixels: &'a [P],
     pub(super) stride: usize,
     pub(super) width: usize,
     pub(super) height: usize,
 }
 
-impl ReferencePlane<'_> {
+impl<P: Sample> ReferencePlane<'_, P> {
     #[cfg(test)]
-    fn sample(&self, x: isize, y: isize) -> u8 {
+    fn sample(&self, x: isize, y: isize) -> P {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.pixels[y * self.stride + x]
@@ -398,7 +402,7 @@ impl ReferencePlane<'_> {
 
     /// Fills `out` with the samples of row `y` from column `x` on, clamped
     /// to the plane like [`Self::sample`], copying the part inside in one go.
-    fn clamped_row(&self, x: isize, y: isize, out: &mut [u8]) {
+    fn clamped_row(&self, x: isize, y: isize, out: &mut [P]) {
         let y = y.clamp(0, self.height as isize - 1) as usize;
         let row = &self.pixels[y * self.stride..][..self.width];
         let len = out.len() as isize;
@@ -423,15 +427,15 @@ impl ReferencePlane<'_> {
 /// to 8 bits before the vertical pass, and a whole-sample component filters
 /// with the identity kernel.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn predict_inter(
-    reference: &ReferencePlane<'_>,
+pub(super) fn predict_inter<P: Sample>(
+    reference: &ReferencePlane<'_, P>,
     x: usize,
     y: usize,
     size: usize,
     mv_row_q4: i32,
     mv_col_q4: i32,
-    scratch: &mut InterScratch,
-    output: &mut [u8],
+    scratch: &mut InterScratch<P>,
+    output: &mut [P],
 ) {
     let x0 = x as isize + (mv_col_q4 >> 4) as isize - 3;
     let y0 = y as isize + (mv_row_q4 >> 4) as isize - 3;
@@ -460,7 +464,7 @@ pub(super) fn predict_inter(
         && y0 >= 0
         && x0 as usize + span <= reference.width
         && y0 as usize + span <= reference.height;
-    let (window, stride): (&[u8], usize) = if inside {
+    let (window, stride): (&[P], usize) = if inside {
         let start = y0 as usize * reference.stride + x0 as usize;
         (&reference.pixels[start..], reference.stride)
     } else {
@@ -470,7 +474,7 @@ pub(super) fn predict_inter(
         }
         (window, span)
     };
-    simd::convolve8(
+    P::convolve8(
         window,
         stride,
         size,
@@ -485,18 +489,18 @@ pub(super) fn predict_inter(
 /// Working memory for [`predict_inter`], kept between calls for the same
 /// reason as [`TransformScratch`]: the motion search predicts many candidate
 /// vectors for every block.
-pub(super) struct InterScratch {
+pub(super) struct InterScratch<P = u8> {
     /// The edge-clamped window of a block near the plane's edges.
-    window: [u8; (64 + 7) * (64 + 7)],
+    window: [P; (64 + 7) * (64 + 7)],
     /// The horizontal pass of the 8-tap filter.
-    intermediate: [u8; (64 + 7) * 64],
+    intermediate: [P; (64 + 7) * 64],
 }
 
-impl InterScratch {
+impl<P: Sample> InterScratch<P> {
     pub(super) fn new() -> Box<Self> {
         Box::new(Self {
-            window: [0; (64 + 7) * (64 + 7)],
-            intermediate: [0; (64 + 7) * 64],
+            window: [P::default(); (64 + 7) * (64 + 7)],
+            intermediate: [P::default(); (64 + 7) * 64],
         })
     }
 }
@@ -558,7 +562,7 @@ mod tests {
                     tx_type
                 };
                 let mut coefficients = vec![0.0; n * n];
-                forward_transform(
+                forward_transform::<u8>(
                     &residual,
                     tx_size,
                     tx_type,
@@ -589,7 +593,7 @@ mod tests {
             for value in [-60, -1, 1, 17, 90] {
                 let residual = vec![value; n * n];
                 let mut coefficients = vec![0.0; n * n];
-                forward_transform(
+                forward_transform::<u8>(
                     &residual,
                     tx_size,
                     TxType::DctDct,

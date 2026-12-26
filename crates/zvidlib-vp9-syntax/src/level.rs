@@ -32,37 +32,59 @@ pub fn pick_level(dimensions: VideoDimensions, timescale: u32, frame_duration: u
         .map(|&(level, _, _)| level)
 }
 
-/// The complete `vpcC` box (`VPCodecConfigurationBox`, version 1) for an
-/// 8-bit 4:2:0 profile 0 stream whose bitstream color space is `color_space`
-/// (VP9 section 7.2.2).
-pub fn vpcc_box(level: u8, color_space: u8, full_range: bool) -> Vec<u8> {
-    // ISO/IEC 23091-2 color primaries, transfer characteristics and matrix
-    // coefficients for each VP9 color space; unknown and reserved values
-    // map to "unspecified".
-    let (primaries, transfer, matrix) = match color_space {
+/// The ISO/IEC 23091-2 color primaries, transfer characteristics and matrix
+/// coefficients a VP9 bitstream color space (section 7.2.2) stands for;
+/// unknown and reserved values map to "unspecified".
+pub fn color_space_description(color_space: u8) -> (u8, u8, u8) {
+    match color_space {
         1 | 3 => (6, 6, 6), // BT.601, SMPTE 170M
         2 => (1, 1, 1),     // BT.709
         4 => (7, 7, 7),     // SMPTE 240M
         5 => (9, 14, 9),    // BT.2020 non-constant luminance
         7 => (1, 13, 0),    // sRGB
         _ => (2, 2, 2),
-    };
+    }
+}
+
+/// The complete `vpcC` box (`VPCodecConfigurationBox`, version 1) for an
+/// 8-bit 4:2:0 profile 0 stream whose bitstream color space is `color_space`
+/// (VP9 section 7.2.2).
+pub fn vpcc_box(level: u8, color_space: u8, full_range: bool) -> Vec<u8> {
+    vpcc_box_with(
+        level,
+        0,
+        8,
+        full_range,
+        color_space_description(color_space),
+    )
+}
+
+/// The complete `vpcC` box (version 1) for a 4:2:0 stream of `profile` (0
+/// or 2) at `bit_depth`, declaring `(primaries, transfer, matrix)` as its
+/// ISO/IEC 23091-2 color description.
+pub fn vpcc_box_with(
+    level: u8,
+    profile: u8,
+    bit_depth: u8,
+    full_range: bool,
+    (primaries, transfer, matrix): (u8, u8, u8),
+) -> Vec<u8> {
     let mut output = Vec::with_capacity(20);
     output.extend_from_slice(&20_u32.to_be_bytes());
     output.extend_from_slice(b"vpcC");
     output.extend_from_slice(&[1, 0, 0, 0]); // version 1, flags 0
-    output.push(0); // profile
+    output.push(profile);
     output.push(level);
-    // bitDepth 8, chromaSubsampling 1 (4:2:0 co-located with luma), range.
-    output.push((8 << 4) | (1 << 1) | u8::from(full_range));
+    // bitDepth, chromaSubsampling 1 (4:2:0 co-located with luma), range.
+    output.push((bit_depth << 4) | (1 << 1) | u8::from(full_range));
     output.extend_from_slice(&[primaries, transfer, matrix]);
     output.extend_from_slice(&0_u16.to_be_bytes()); // codecInitializationDataSize
     output
 }
 
-/// Builds the `vpcC` for a stream from its first key frame, reading the color
-/// space and range the encoder signaled, or `None` when `frame` is not a
-/// profile 0 key frame.
+/// Builds the `vpcC` for a stream from its first key frame, reading the
+/// profile, bit depth, color space and range the encoder signaled, or `None`
+/// when `frame` is not a profile 0 or profile 2 key frame.
 ///
 /// The browser encoder needs this because `WebCodecs` reports no decoder
 /// configuration for VP9: like AV1, everything travels in band.
@@ -79,21 +101,36 @@ pub fn vpcc_from_key_frame(frame: &[u8], level: u8) -> Option<Vec<u8>> {
     };
     // frame_marker, profile_low_bit, profile_high_bit, show_existing_frame,
     // frame_type, show_frame, error_resilient_mode, then the sync code.
-    if literal(0, 2)? != 2 || literal(2, 2)? != 0 || bit(4)? != 0 || bit(5)? != 0 {
+    // Profiles 1 and 3 are not 4:2:0, and profile 3 has a reserved bit
+    // before show_existing_frame.
+    let profile = (bit(3)? << 1) | bit(2)?;
+    if literal(0, 2)? != 2 || !matches!(profile, 0 | 2) || bit(4)? != 0 || bit(5)? != 0 {
         return None;
     }
     if literal(8, 24)? != 0x49_83_42 {
         return None;
     }
-    let color_space = literal(32, 3)? as u8;
-    // sRGB is always full range and has no range bit; profile 0 has no
-    // subsampling bits.
-    let full_range = color_space == 7 || bit(35)? == 1;
-    Some(vpcc_box(level, color_space, full_range))
+    // Profile 2 signals ten_or_twelve_bit before the color space.
+    let (bit_depth, color) = if profile == 2 {
+        (if bit(32)? == 1 { 12 } else { 10 }, 33)
+    } else {
+        (8, 32)
+    };
+    let color_space = literal(color, 3)? as u8;
+    // sRGB is always full range and has no range bit; profiles 0 and 2 have
+    // no subsampling bits.
+    let full_range = color_space == 7 || bit(color + 3)? == 1;
+    Some(vpcc_box_with(
+        level,
+        profile,
+        bit_depth,
+        full_range,
+        color_space_description(color_space),
+    ))
 }
 
 /// The `vpcC` a chunk's first frame signals, or `None` when that frame is not
-/// a profile 0 key frame. A hardware encoder's sample is a sync sample exactly
+/// a profile 0 or profile 2 key frame. A hardware encoder's sample is a sync sample exactly
 /// when this is `Some`, and every key frame has to signal what the track
 /// declares.
 pub fn key_frame_vpcc(chunk: &[u8], level: u8) -> Option<Vec<u8>> {
