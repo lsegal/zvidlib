@@ -368,8 +368,7 @@ impl Neighbors8 {
             p_top[0] = i32::from(corner);
             p_left[0] = i32::from(corner);
         }
-        let (has_top, has_left, has_top_left) =
-            (top.is_some(), left.is_some(), top_left.is_some());
+        let (has_top, has_left, has_top_left) = (top.is_some(), left.is_some(), top_left.is_some());
         let mut ft = p_top;
         let mut fl = p_left;
         if has_top {

@@ -753,7 +753,11 @@ mod tests {
             .unwrap();
         let avcc = &encoder.config().decoder_config;
         assert_eq!(&avcc[8..11], &[1, 100, 0], "High profile");
-        assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xF8, 0xF8, 0], "4:2:0, 8 bits");
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFD, 0xF8, 0xF8, 0],
+            "4:2:0, 8 bits"
+        );
         // The same pictures in the same order, with the same timestamps.
         let (main, high) = (
             encode_all(&main, 10, false, false),

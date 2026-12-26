@@ -19,7 +19,7 @@
 //! that costs less in rate and distortion than 4x4 ones.
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
-use crate::cabac::{BlockCat, CabacWriter, MbTypeSuffix, cabac_zero_words, ctx};
+use crate::cabac::{Bins, BlockCat, CabacWriter, MbTypeSuffix, cabac_zero_words, ctx};
 use crate::cavlc::write_block;
 use crate::deblock::{MbEdgeInfo, deblock_picture};
 use crate::inter::{
@@ -1485,10 +1485,20 @@ impl PictureCoder<'_> {
                 forward_8x8(&mut levels);
                 quantize_8x8(&mut levels, self.qp, true);
                 let (level_bits, block_totals) = self.bits_8x8(&totals, mbx, mby, index, &levels);
+                // Under CABAC, the rate of its 64-coefficient block instead.
+                let level_bits = match &self.cabac {
+                    Some(cabac) if levels.iter().any(|&v| v != 0) => {
+                        let mut cost = cabac.cost();
+                        cost.residual_block(BlockCat::Luma8x8, 0, &scan_8x8(&levels));
+                        cost.bits()
+                    }
+                    Some(_) => 0.0,
+                    None => f64::from(level_bits),
+                };
                 let mut recon = [0u8; 64];
                 reconstruct_8x8(&levels, self.qp, &prediction, &mut recon, 8, 0, 0);
                 let rd_cost = ssd(&source_block, &recon) as f64
-                    + self.rd_lambda * f64::from(mode_bits + level_bits);
+                    + self.rd_lambda * (f64::from(mode_bits) + level_bits);
                 if best.as_ref().is_none_or(|b| rd_cost < b.rd_cost) {
                     best = Some(Intra8Trial {
                         mode,
@@ -1567,12 +1577,56 @@ impl PictureCoder<'_> {
             }
             for &(bx, by) in &LUMA_BLOCK_XY[index * 4..index * 4 + 4] {
                 let (left, top) = self.luma_neighbors(&totals, mbx, mby, bx, by);
-                let (block_bits, total) = block_bits(&luma.blocks[by * 4 + bx], combine_nc(left, top));
+                let (block_bits, total) =
+                    block_bits(&luma.blocks[by * 4 + bx], combine_nc(left, top));
                 bits += block_bits;
                 totals.luma[by * 4 + bx] = total;
             }
         }
         bits
+    }
+
+    /// The rate of the coded blocks of `luma` in an intra or inter
+    /// macroblock: their CABAC bins as the slice's contexts stand, or their
+    /// CAVLC bits.
+    fn luma_rate(&self, mbx: usize, mby: usize, luma: &LumaResidual, intra: bool) -> f64 {
+        let Some(cabac) = &self.cabac else {
+            return f64::from(self.luma_bits(mbx, mby, luma));
+        };
+        let mut cost = cabac.cost();
+        // The luma bins of `coded_block_pattern`, and the transform flag of
+        // an inter macroblock with coded luma.
+        for (b8, inc) in self
+            .cbp_luma_incs(mbx, mby, luma.cbp)
+            .into_iter()
+            .enumerate()
+        {
+            cost.decision(ctx::CBP_LUMA + inc, (luma.cbp >> b8) & 1 != 0);
+        }
+        if !intra && luma.cbp != 0 {
+            let inc = self.transform_8x8_inc(mbx, mby);
+            cost.decision(ctx::TRANSFORM_SIZE_8X8 + inc, luma.transform_8x8);
+        }
+        let mut current = MbState::default();
+        for index in 0..4 {
+            if luma.cbp & (1 << index) == 0 {
+                continue;
+            }
+            if luma.transform_8x8 {
+                cost.residual_block(BlockCat::Luma8x8, 0, &scan_8x8(&luma.blocks8[index]));
+                continue;
+            }
+            for &(bx, by) in &LUMA_BLOCK_XY[index * 4..index * 4 + 4] {
+                // As `write_residual` selects `coded_block_flag`'s context.
+                let (left, top) = self.luma_neighbors(&current, mbx, mby, bx, by);
+                let flag = |n: Option<u8>| usize::from(n.map_or(intra, |count| count != 0));
+                let block = &luma.blocks[by * 4 + bx];
+                let scan: [i32; 16] = std::array::from_fn(|k| block[ZIGZAG_4X4[k]]);
+                current.luma[by * 4 + bx] =
+                    cost.residual_block(BlockCat::Luma4x4, flag(left) + 2 * flag(top), &scan);
+            }
+        }
+        cost.bits()
     }
 
     /// The luma residual of an inter macroblock: with 4x4 transforms, or,
@@ -1592,8 +1646,7 @@ impl PictureCoder<'_> {
         }
         let luma8 = code_luma_inter8(source, prediction, self.qp);
         let cost = |luma: &LumaResidual| {
-            ssd(source, &luma.recon) as f64
-                + self.rd_lambda * f64::from(self.luma_bits(mbx, mby, luma))
+            ssd(source, &luma.recon) as f64 + self.rd_lambda * self.luma_rate(mbx, mby, luma, false)
         };
         if cost(&luma8) < cost(&luma4) {
             luma8
@@ -1621,21 +1674,70 @@ impl PictureCoder<'_> {
                 + ue_bits(u32::from(INTRA_CBP_TO_CODE[usize::from(cbp)]))
         };
         let intra4_rd = intra4.rd_cost + self.rd_lambda * f64::from(nxn_bits(intra4.cbp));
-        let mut best = if intra4_rd < intra16_rd {
-            let cost = intra4.cost;
-            (IntraLuma::Intra4(Box::new(intra4)), cost, intra4_rd)
-        } else {
-            (IntraLuma::Intra16(mode), intra16_cost, intra16_rd)
-        };
+        let mut nxn = (intra4.cost, intra4_rd);
+        let mut luma = IntraLuma::Intra4(Box::new(intra4));
         if self.transform_8x8 {
-            let intra8 = self.intra8_luma(mbx, mby, source);
-            let intra8_rd = intra8.rd_cost + self.rd_lambda * f64::from(nxn_bits(intra8.cbp));
-            if intra8_rd < best.2 {
-                let cost = intra8.cost;
-                best = (IntraLuma::Intra8(Box::new(intra8)), cost, intra8_rd);
+            let intra8 = IntraLuma::Intra8(Box::new(self.intra8_luma(mbx, mby, source)));
+            let IntraLuma::Intra8(eight) = &intra8 else {
+                unreachable!()
+            };
+            let intra8_rd = eight.rd_cost + self.rd_lambda * f64::from(nxn_bits(eight.cbp));
+            let better = if self.cabac.is_some() {
+                // CABAC codes an 8x8 block far better than CAVLC's four
+                // interleaved 4x4 ones, so the two are compared by CABAC's
+                // rate.
+                self.nxn_cabac_rd(mbx, mby, source, &intra8)
+                    < self.nxn_cabac_rd(mbx, mby, source, &luma)
+            } else {
+                intra8_rd < intra4_rd
+            };
+            if better {
+                nxn = (eight.cost, intra8_rd);
+                luma = intra8;
             }
         }
-        (best.0, best.1)
+        if nxn.1 < intra16_rd {
+            (luma, nxn.0)
+        } else {
+            (IntraLuma::Intra16(mode), intra16_cost)
+        }
+    }
+
+    /// Squared error plus CABAC rate of an Intra4x4 or Intra8x8 coding of the
+    /// macroblock's luma: its levels' bins and roughly its modes' (one bin
+    /// for a predicted mode, four for another).
+    fn nxn_cabac_rd(&self, mbx: usize, mby: usize, source: &[u8; 256], luma: &IntraLuma) -> f64 {
+        let mut residual = LumaResidual {
+            transform_8x8: false,
+            blocks: [[0; 16]; 16],
+            blocks8: [[0; 64]; 4],
+            dc: [0; 16],
+            cbp: 0,
+            recon: [0; 256],
+        };
+        let mode_bits = |modes: &[u8], predicted: &[u8]| -> u32 {
+            modes
+                .iter()
+                .zip(predicted)
+                .map(|(mode, predicted)| if mode == predicted { 1 } else { 4 })
+                .sum()
+        };
+        let modes = match luma {
+            IntraLuma::Intra4(luma) => {
+                (residual.blocks, residual.cbp, residual.recon) =
+                    (luma.blocks, luma.cbp, luma.recon);
+                mode_bits(&luma.modes, &luma.predicted)
+            }
+            IntraLuma::Intra8(luma) => {
+                residual.transform_8x8 = true;
+                (residual.blocks8, residual.cbp, residual.recon) =
+                    (luma.blocks, luma.cbp, luma.recon);
+                mode_bits(&luma.modes, &luma.predicted)
+            }
+            IntraLuma::Intra16(_) => unreachable!("Intra16x16 is not I_NxN"),
+        };
+        ssd(source, &residual.recon) as f64
+            + self.rd_lambda * (f64::from(modes) + self.luma_rate(mbx, mby, &residual, true))
     }
 
     /// Squared error plus rate of coding the luma as Intra16x16 in `mode`.
@@ -2411,27 +2513,12 @@ impl PictureCoder<'_> {
                 state.mvds[0][index] = (mvd.0.unsigned_abs(), mvd.1.unsigned_abs());
             }
         }
-        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
-        // available, not skipped and has no residual.
-        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
-            neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
-        };
         let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
             neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
         };
+        let luma_incs = self.cbp_luma_incs(mbx, mby, cbp);
         let cabac = self.cabac_writer();
-        for b8 in 0..4 {
-            let empty_left = if b8 % 2 == 1 {
-                (cbp >> (b8 - 1)) & 1 == 0
-            } else {
-                luma_empty(left, b8 + 1)
-            };
-            let empty_top = if b8 >= 2 {
-                (cbp >> (b8 - 2)) & 1 == 0
-            } else {
-                luma_empty(top, b8 + 2)
-            };
-            let inc = usize::from(empty_left) + 2 * usize::from(empty_top);
+        for (b8, inc) in luma_incs.into_iter().enumerate() {
             cabac.decision(ctx::CBP_LUMA + inc, (cbp >> b8) & 1 != 0);
         }
         let chroma = cbp >> 4;
@@ -2567,20 +2654,16 @@ impl PictureCoder<'_> {
         self.neighbor_count(mbx, mby, |s| s.intra && s.chroma_mode != 0)
     }
 
-    /// The CABAC `coded_block_pattern` (section 9.3.3.1.1.4).
-    fn write_cabac_cbp(&mut self, mbx: usize, mby: usize, cbp: u8) {
+    /// The increments of the luma bins of the CABAC `coded_block_pattern`
+    /// `cbp` (section 9.3.3.1.1.4): each bin counts a neighboring 8x8 block
+    /// that is available, not skipped and has no residual.
+    fn cbp_luma_incs(&self, mbx: usize, mby: usize, cbp: u8) -> [usize; 4] {
         let (x, y) = (mbx as isize, mby as isize);
-        let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
-        // A luma 8x8 block's bin counts a neighboring 8x8 block that is
-        // available, not skipped and has no residual.
-        let luma_empty = |neighbor: Option<MbState>, b8: usize| {
+        let (left, top) = (self.state(x - 1, y), self.state(x, y - 1));
+        let luma_empty = |neighbor: Option<&MbState>, b8: usize| {
             neighbor.is_some_and(|s| s.skip || (s.cbp >> b8) & 1 == 0)
         };
-        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
-            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
-        };
-        let cabac = self.cabac_writer();
-        for b8 in 0..4 {
+        std::array::from_fn(|b8| {
             let empty_left = if b8 % 2 == 1 {
                 (cbp >> (b8 - 1)) & 1 == 0
             } else {
@@ -2591,7 +2674,20 @@ impl PictureCoder<'_> {
             } else {
                 luma_empty(top, b8 + 2)
             };
-            let inc = usize::from(empty_left) + 2 * usize::from(empty_top);
+            usize::from(empty_left) + 2 * usize::from(empty_top)
+        })
+    }
+
+    /// The CABAC `coded_block_pattern` (section 9.3.3.1.1.4).
+    fn write_cabac_cbp(&mut self, mbx: usize, mby: usize, cbp: u8) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
+        let chroma_coded = |neighbor: Option<MbState>, minimum: u8| {
+            neighbor.is_some_and(|s| !s.skip && s.cbp >> 4 >= minimum)
+        };
+        let luma_incs = self.cbp_luma_incs(mbx, mby, cbp);
+        let cabac = self.cabac_writer();
+        for (b8, inc) in luma_incs.into_iter().enumerate() {
             cabac.decision(ctx::CBP_LUMA + inc, (cbp >> b8) & 1 != 0);
         }
         let chroma = cbp >> 4;
