@@ -822,7 +822,7 @@ fn invalid(message: impl Into<String>) -> Error {
 /// Drives a future to completion. `Mp4Demuxer::open` never actually suspends against a
 /// `MemorySource`, so a single poll always resolves.
 fn block_on<F: Future>(future: F) -> F::Output {
-    let mut boxed = Box::pin(future);
+    let mut boxed = std::pin::pin!(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     match boxed.as_mut().poll(&mut context) {
