@@ -1,4 +1,4 @@
-//! Windows Media Foundation HEVC Main and Main 10, H.264 and VP9 profile 0 encode: the GPU
+//! Windows Media Foundation HEVC Main and Main 10, H.264, VP9 profile 0 and AV1 Main encode: the GPU
 //! vendor's hardware MFT when one is registered (NVENC, Quick Sync, AMF), else,
 //! for HEVC, Microsoft's software HEVC MFT from the HEVC Video Extensions, and
 //! for H.264, the software H.264 MFT Windows ships.
@@ -20,6 +20,13 @@
 //! only the bitstream says which color space the MFT signals. VP9 is rate
 //! controlled by quality, from the `base_q_idx` the native VP9 encoder takes,
 //! rather than to a bitrate.
+//!
+//! AV1 (8-bit 4:2:0 Main, from the hardware MFTs of NVENC, Quick Sync and AMF)
+//! is rate controlled by quality the same way, from the native AV1 encoder's
+//! `base_q_idx`. Its `av1C` is built from the sequence header of a probe
+//! encode's key frame, since an MFT need not publish one on its output type,
+//! and every temporal unit loses its temporal delimiter on the way to the
+//! track and is held to that sequence header.
 //!
 //! RGBA and BGRA input is handed to a hardware MFT as ARGB32 when it accepts
 //! that, so the color conversion runs on the GPU; everything else is
@@ -72,16 +79,16 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_H264,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_AV1, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT470_2_SysBG, MFVideoPrimaries_BT709,
     MFVideoPrimaries_BT2020, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
     MFVideoTransFunc_2020, MFVideoTransFunc_2084, MFVideoTransFunc_HLG,
     MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
-    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncVP9VProfile_420_8,
-    eAVEncVP9VProfile_420_10,
+    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
+    eAVEncVP9VProfile_420_8, eAVEncVP9VProfile_420_10,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -90,6 +97,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 use super::annexb::{self, NalCodec, ParameterSets};
+use super::av1::Av1EncodedTrack;
 use crate::{
     Codec, CodecImplementation, CodecProfile, ColorDescription, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation,
@@ -147,6 +155,8 @@ pub enum OutputFormat {
     H264(CodecProfile),
     /// VP9 profile 0, rate controlled to [`Settings::quality`].
     Vp9,
+    /// AV1 Main, 8-bit 4:2:0, rate controlled to [`Settings::quality`].
+    Av1,
     /// VP9 profile 2 at 10 bits, rate controlled to [`Settings::quality`].
     Vp9Profile2,
 }
@@ -157,6 +167,7 @@ impl OutputFormat {
             Self::Hevc | Self::HevcMain10 => MFVideoFormat_HEVC,
             Self::H264(_) => MFVideoFormat_H264,
             Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
+            Self::Av1 => MFVideoFormat_AV1,
         }
     }
 
@@ -169,6 +180,7 @@ impl OutputFormat {
             Self::H264(CodecProfile::H264Main) => eAVEncH264VProfile_Main.0 as u32,
             Self::H264(_) => eAVEncH264VProfile_High.0 as u32,
             Self::Vp9 => eAVEncVP9VProfile_420_8.0 as u32,
+            Self::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
             Self::Vp9Profile2 => eAVEncVP9VProfile_420_10.0 as u32,
         }
     }
@@ -178,6 +190,7 @@ impl OutputFormat {
             Self::Hevc | Self::HevcMain10 => Codec::Hevc,
             Self::H264(_) => Codec::H264,
             Self::Vp9 | Self::Vp9Profile2 => Codec::Vp9,
+            Self::Av1 => Codec::Av1,
         }
     }
 
@@ -187,6 +200,7 @@ impl OutputFormat {
             Self::HevcMain10 => "HEVC Main 10",
             Self::H264(_) => "H.264",
             Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
             Self::Vp9Profile2 => "VP9 profile 2",
         }
     }
@@ -196,7 +210,7 @@ impl OutputFormat {
         match self {
             Self::Hevc | Self::HevcMain10 => Some(NalCodec::Hevc),
             Self::H264(_) => Some(NalCodec::H264),
-            Self::Vp9 | Self::Vp9Profile2 => None,
+            Self::Vp9 | Self::Vp9Profile2 | Self::Av1 => None,
         }
     }
 }
@@ -1103,6 +1117,8 @@ enum Declared {
     /// The `vpcC`, and the level it names, as the probe's key frame signaled
     /// them.
     Vp9 { vpcc: Vec<u8>, level: u8 },
+    /// The `av1C`, from the sequence header the probe's key frame opened with.
+    Av1(Av1EncodedTrack),
 }
 
 impl Declared {
@@ -1116,6 +1132,7 @@ impl Declared {
                 .decoder_config(),
             (Self::Nal(sets), None) => sets.decoder_config(),
             (Self::Vp9 { vpcc, .. }, _) => Some(vpcc.clone()),
+            (Self::Av1(track), _) => Some(track.av1c().to_vec()),
         }
     }
 }
@@ -1143,7 +1160,7 @@ impl Core {
         let mut reasons = Vec::new();
         for activate in candidates(class, settings.format)? {
             let name = friendly_name(&activate);
-            match Self::open_with(activate, class, settings) {
+            match Self::open_with(activate, class, settings, &limits) {
                 Ok((mft, declared)) => {
                     return Ok(Self {
                         mft,
@@ -1168,6 +1185,7 @@ impl Core {
         activate: IMFActivate,
         class: MftClass,
         settings: Settings,
+        limits: &Limits,
     ) -> Result<(Mft, Declared)> {
         let mut mft = Mft::open(activate.clone(), class, &settings)?;
         let declared = match settings.format.nal() {
@@ -1197,10 +1215,14 @@ impl Core {
                 declared
             }
             None => {
-                // VP9 carries everything in band, so the color space the
-                // `vpcC` declares is whatever the encoder's key frames signal.
+                // VP9 and AV1 carry everything in band, so what the `vpcC`
+                // or `av1C` declares is whatever the encoder's key frames
+                // signal.
                 drop(mft);
-                let declared = probe_vpcc(activate.clone(), class, &settings)?;
+                let declared = match settings.format {
+                    OutputFormat::Av1 => probe_av1c(activate.clone(), class, &settings, limits)?,
+                    _ => probe_vpcc(activate.clone(), class, &settings)?,
+                };
                 mft = Mft::open(activate, class, &settings)?;
                 declared
             }
@@ -1299,6 +1321,12 @@ impl Core {
                     }
                     (output.stream, key.is_some())
                 }
+                Declared::Av1(track) => match track.sample(&output.stream)? {
+                    // Only a shown key frame makes an AV1 sample a sync
+                    // sample, whatever the MFT marks as a clean point.
+                    Some(sample) => (sample.data, sample.is_sync),
+                    None => continue,
+                },
             };
             if data.len() as u64 > self.limits.max_allocation_bytes {
                 return Err(Error::new(
@@ -1424,6 +1452,24 @@ fn probe_vpcc(activate: IMFActivate, class: MftClass, settings: &Settings) -> Re
             ))
         })?;
     Ok(Declared::Vp9 { vpcc, level })
+}
+
+/// Encodes one black frame on a throwaway instance to learn the sequence
+/// header an AV1 MFT's key frames carry, as the `av1C` declaring it.
+fn probe_av1c(
+    activate: IMFActivate,
+    class: MftClass,
+    settings: &Settings,
+    limits: &Limits,
+) -> Result<Declared> {
+    let outputs = probe_encode(activate, class, settings)?;
+    let first = outputs
+        .iter()
+        .find(|output| !output.stream.is_empty())
+        .ok_or_else(|| codec("encoder emitted nothing for its first AV1 frame"))?;
+    Av1EncodedTrack::from_key_frame(&first.stream, limits)
+        .map(Declared::Av1)
+        .map_err(|error| codec(format!("encoder's first AV1 frame: {}", error.message())))
 }
 
 /// Encodes one black frame on a throwaway instance of `activate`, returning
@@ -1973,7 +2019,8 @@ mod tests {
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows::Win32::Media::MediaFoundation::{
         IMFAttributes, IMFTransform_Impl, MF_E_INVALIDMEDIATYPE, MFT_INPUT_STREAM_INFO,
-        MFT_MESSAGE_TYPE, MFT_OUTPUT_STREAM_INFO, eAVEncH265VProfile,
+        MFT_MESSAGE_TYPE, MFT_OUTPUT_STREAM_INFO, eAVEncAV1VProfile_Main_420_10,
+        eAVEncH265VProfile,
     };
     use windows::core::{Ref, implement};
 
@@ -2816,6 +2863,16 @@ mod tests {
         inputs: &[GUID],
     ) -> (std::result::Result<Feed, String>, Negotiation) {
         let profiles: Vec<u32> = profiles.iter().map(|profile| profile.0 as u32).collect();
+        negotiate_with_profiles(settings, class, profiles, inputs)
+    }
+
+    /// [`negotiate_with`] for `MF_MT_MPEG2_PROFILE` values of any codec.
+    fn negotiate_with_profiles(
+        settings: Settings,
+        class: MftClass,
+        profiles: Vec<u32>,
+        inputs: &[GUID],
+    ) -> (std::result::Result<Feed, String>, Negotiation) {
         let inputs = inputs.to_vec();
         run_on_mf_thread("zvidlib-mf-encode-negotiation-test", move || {
             let seen = Rc::<RefCell<Negotiation>>::default();
@@ -2831,6 +2888,59 @@ mod tests {
             Ok((chosen, seen.take()))
         })
         .unwrap()
+    }
+
+    fn av1_settings(input_format: PixelFormat) -> Settings {
+        Settings {
+            format: OutputFormat::Av1,
+            quality: Some(70),
+            ..round_trip_settings(input_format)
+        }
+    }
+
+    /// AV1 is asked for as 8-bit 4:2:0 Main, and takes NV12, or ARGB32 where a
+    /// hardware MFT converts RGB itself, as the other 8-bit formats do.
+    #[test]
+    fn av1_asks_for_the_main_420_8_profile_and_feeds_nv12_or_argb32() {
+        let main = vec![eAVEncAV1VProfile_Main_420_8.0 as u32];
+        let (chosen, seen) = negotiate_with_profiles(
+            av1_settings(PixelFormat::Rgba8),
+            MftClass::Hardware,
+            main.clone(),
+            &[MFVideoFormat_ARGB32, MFVideoFormat_NV12],
+        );
+        assert_eq!(chosen, Ok(Feed::Argb32));
+        assert_eq!(seen.profiles, main);
+        let (chosen, seen) = negotiate_with_profiles(
+            av1_settings(PixelFormat::Yuv420p8),
+            MftClass::Hardware,
+            main.clone(),
+            &[MFVideoFormat_NV12],
+        );
+        assert_eq!(chosen, Ok(Feed::Nv12));
+        assert_eq!(seen.inputs, [MFVideoFormat_NV12]);
+        // An MFT without Main 4:2:0 8-bit is not used.
+        let (chosen, _) = negotiate_with_profiles(
+            av1_settings(PixelFormat::Yuv420p8),
+            MftClass::Hardware,
+            vec![eAVEncAV1VProfile_Main_420_10.0 as u32],
+            &[MFVideoFormat_NV12],
+        );
+        assert!(chosen.is_err());
+
+        assert_eq!(OutputFormat::Av1.subtype(), MFVideoFormat_AV1);
+        assert_eq!(OutputFormat::Av1.codec(), Codec::Av1);
+        assert_eq!(OutputFormat::Av1.nal(), None);
+        assert_eq!(av1_settings(PixelFormat::Bgra8).unsupported_reason(), None);
+        let gray = av1_settings(PixelFormat::Gray8)
+            .unsupported_reason()
+            .unwrap();
+        assert!(gray.contains("AV1") && gray.contains("Yuv420p8"), "{gray}");
+        let colored = Settings {
+            color_description: Some(ColorDescription::HDR10),
+            ..av1_settings(PixelFormat::Yuv420p8)
+        };
+        assert!(colored.unsupported_reason().is_some());
     }
 
     #[test]

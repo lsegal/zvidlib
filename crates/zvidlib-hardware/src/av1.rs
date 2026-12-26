@@ -11,6 +11,11 @@
 //! record's `configOBUs` carry instead. A platform decoder only learns of it from the stream, so
 //! the configured sequence header is put in front of the first temporal unit after the decoder
 //! is created or reset whenever that unit has none of its own.
+//!
+//! The hardware AV1 encoders (Media Foundation and VideoToolbox) go the other way with
+//! [`Av1EncodedTrack`]: the sequence header of a probe encode's first key frame becomes the
+//! track's `av1C` record, and every temporal unit after it is held to that sequence header and
+//! rewritten into what an MP4 or WebM sample carries.
 
 use std::borrow::Cow;
 
@@ -20,9 +25,11 @@ use zvidlib_av1_syntax::{
 };
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
 const OBU_FRAME_HEADER: u8 = 3;
 const OBU_FRAME: u8 = 6;
 const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+const OBU_PADDING: u8 = 15;
 
 /// `matrix_coefficients` when a sequence header has no color description: unspecified.
 const MATRIX_UNSPECIFIED: u8 = 2;
@@ -322,6 +329,130 @@ fn parse_sequence(obu: &Obu<'_>, limits: &Limits) -> Result<Av1SequenceHeader> {
     }
 }
 
+/// What a hardware AV1 encoder's track declares: the `av1C` record built from the sequence
+/// header its stream opens with, which every later sequence header has to repeat.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Av1EncodedTrack {
+    av1c: Vec<u8>,
+    /// The declared sequence header OBU's payload.
+    sequence: Vec<u8>,
+    reduced_still_picture_header: bool,
+}
+
+/// One temporal unit of a hardware encoder's stream as a track sample carries it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Av1EncodedSample {
+    /// The temporal unit without its temporal delimiter or padding, every OBU with a size field.
+    pub data: Vec<u8>,
+    /// Whether the unit opens with a shown key frame, which makes it a sync sample.
+    pub is_sync: bool,
+}
+
+impl Av1EncodedTrack {
+    /// Reads the sequence header of `temporal_unit`, which has to be a key frame of an 8- or
+    /// 10-bit 4:2:0 Main-profile stream, into the `av1C` record a track of it declares.
+    pub fn from_key_frame(temporal_unit: &[u8], limits: &Limits) -> Result<Self> {
+        let obus = obus(temporal_unit)?;
+        let obu = obus
+            .iter()
+            .find(|obu| obu.obu_type == OBU_SEQUENCE_HEADER)
+            .ok_or_else(|| {
+                malformed("AV1 encoder did not open its stream with a sequence header")
+            })?;
+        let sequence = parse_sequence(obu, limits)?;
+        let color = &sequence.color_config;
+        if sequence.support != Av1SyntaxSupport::MainProfile
+            || color.monochrome
+            || !(color.subsampling_x && color.subsampling_y)
+            || !matches!(color.bit_depth, 8 | 10)
+        {
+            return Err(unsupported(
+                "AV1 encoder did not produce an 8- or 10-bit 4:2:0 Main-profile sequence",
+            ));
+        }
+        let point = sequence
+            .operating_points
+            .first()
+            .ok_or_else(|| malformed("AV1 sequence header has no operating point"))?;
+        let config_obus = obu.with_size_field();
+        let box_len = u32::try_from(12 + config_obus.len())
+            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "av1C box is too large"))?;
+        let mut av1c = Vec::with_capacity(box_len as usize);
+        av1c.extend_from_slice(&box_len.to_be_bytes());
+        av1c.extend_from_slice(b"av1C");
+        // marker and version 1
+        av1c.push(0x81);
+        av1c.push((sequence.seq_profile << 5) | (point.level & 0x1f));
+        av1c.push(
+            (u8::from(point.tier) << 7)
+                | (u8::from(color.bit_depth > 8) << 6)
+                | (u8::from(color.subsampling_x) << 3)
+                | (u8::from(color.subsampling_y) << 2)
+                | (color.chroma_sample_position & 3),
+        );
+        // no initial presentation delay
+        av1c.push(0);
+        av1c.extend_from_slice(&config_obus);
+        let track = Self {
+            av1c,
+            sequence: obu.payload.to_vec(),
+            reduced_still_picture_header: sequence.reduced_still_picture_header,
+        };
+        if !track
+            .sample(temporal_unit)?
+            .is_some_and(|sample| sample.is_sync)
+        {
+            return Err(malformed(
+                "AV1 encoder did not open its stream with a key frame",
+            ));
+        }
+        Ok(track)
+    }
+
+    /// The complete `av1C` box, size and type included, which is the track's decoder
+    /// configuration in MP4 and, without its box header, WebM's `CodecPrivate`.
+    pub fn av1c(&self) -> &[u8] {
+        &self.av1c
+    }
+
+    /// The sample `temporal_unit` becomes: its OBUs without the temporal delimiter, which an MP4
+    /// or WebM sample does not carry, or padding, each with a size field. `None` for a unit with
+    /// no frame in it. A sequence header other than the declared one is an error, since the track
+    /// cannot carry a second.
+    pub fn sample(&self, temporal_unit: &[u8]) -> Result<Option<Av1EncodedSample>> {
+        let mut data = Vec::with_capacity(temporal_unit.len() + 8);
+        let mut is_sync = None;
+        for obu in obus(temporal_unit)? {
+            match obu.obu_type {
+                OBU_TEMPORAL_DELIMITER | OBU_PADDING => continue,
+                OBU_SEQUENCE_HEADER if obu.payload != self.sequence.as_slice() => {
+                    return Err(Error::new(
+                        ErrorKind::Codec,
+                        "AV1 encoder changed its sequence header mid-stream, which an av01 track \
+                         cannot carry",
+                    ));
+                }
+                OBU_FRAME | OBU_FRAME_HEADER if is_sync.is_none() => {
+                    is_sync = Some(self.is_shown_key_frame(obu.payload));
+                }
+                _ => {}
+            }
+            data.extend_from_slice(&obu.with_size_field());
+        }
+        Ok(is_sync.map(|is_sync| Av1EncodedSample { data, is_sync }))
+    }
+
+    /// Whether an uncompressed frame header (AV1 §5.9.2) starts a shown key frame: not
+    /// `show_existing_frame`, `frame_type` `KEY_FRAME` and `show_frame`.
+    fn is_shown_key_frame(&self, header: &[u8]) -> bool {
+        if self.reduced_still_picture_header {
+            return true;
+        }
+        // show_existing_frame (1 bit), frame_type (2 bits), show_frame (1 bit).
+        header.first().is_some_and(|&byte| byte >> 4 == 0b0001)
+    }
+}
+
 fn malformed(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::MalformedMedia, message)
 }
@@ -544,5 +675,103 @@ mod tests {
         let parsed = obus(&unsized_obu).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].with_size_field(), sequence);
+    }
+
+    /// A frame OBU, with a size field, whose uncompressed header opens with `first_byte`.
+    fn frame(first_byte: u8) -> Vec<u8> {
+        vec![OBU_FRAME << 3 | 0b10, 2, first_byte, 0xAA]
+    }
+
+    const KEY: u8 = 0b0001_0000;
+    const INTER: u8 = 0b0011_0000;
+    const SHOW_EXISTING: u8 = 0b1000_0000;
+
+    #[test]
+    fn a_hardware_key_frame_declares_its_sequence_header_as_the_av1c() {
+        let limits = Limits::default();
+        for bit_depth in [8, 10] {
+            let sequence = sequence_header(bit_depth, false);
+            let unit = [&[0x12, 0x00][..], &sequence, &frame(KEY)].concat();
+            let track = Av1EncodedTrack::from_key_frame(&unit, &limits).unwrap();
+            assert_eq!(track.av1c(), av1c(bit_depth, &sequence));
+            let record = Av1CodecConfigurationRecord::parse(track.av1c(), &limits).unwrap();
+            assert_eq!(record.high_bitdepth, bit_depth == 10);
+            assert_eq!(record.config_obus.len(), 1);
+            assert_eq!(
+                configured_bit_depth(&config(track.av1c().to_vec()), &limits),
+                Some(bit_depth)
+            );
+            // The hardware decoders read the declared track back.
+            Av1Stream::new(&config(track.av1c().to_vec()), &limits).unwrap();
+            // The sample drops the temporal delimiter and keeps the sequence header.
+            let sample = track.sample(&unit).unwrap().unwrap();
+            assert_eq!(sample.data, [sequence, frame(KEY)].concat());
+            assert!(sample.is_sync);
+        }
+    }
+
+    #[test]
+    fn only_a_shown_key_frame_is_a_sync_sample() {
+        let limits = Limits::default();
+        let sequence = sequence_header(8, false);
+        let track =
+            Av1EncodedTrack::from_key_frame(&[sequence.clone(), frame(KEY)].concat(), &limits)
+                .unwrap();
+        let sync = |unit: &[u8]| track.sample(unit).unwrap().map(|sample| sample.is_sync);
+        assert_eq!(sync(&[&[0x12, 0x00][..], &frame(KEY)].concat()), Some(true));
+        assert_eq!(
+            sync(&[&[0x12, 0x00][..], &frame(INTER)].concat()),
+            Some(false)
+        );
+        assert_eq!(sync(&frame(SHOW_EXISTING)), Some(false));
+        // A hidden key frame (show_frame 0) is not one either.
+        assert_eq!(sync(&frame(0b0000_0000)), Some(false));
+        // Only the first frame of a unit decides.
+        assert_eq!(sync(&[frame(INTER), frame(KEY)].concat()), Some(false));
+        // A unit of only a temporal delimiter and padding is no sample at all.
+        assert_eq!(sync(&[0x12, 0x00, OBU_PADDING << 3 | 0b10, 1, 0]), None);
+    }
+
+    #[test]
+    fn a_hardware_sample_gains_size_fields_and_keeps_its_sequence_header() {
+        let limits = Limits::default();
+        let sequence = sequence_header(8, false);
+        let track =
+            Av1EncodedTrack::from_key_frame(&[sequence.clone(), frame(KEY)].concat(), &limits)
+                .unwrap();
+        // The last OBU of a low-overhead unit may leave out its size field.
+        let unsized_frame = [OBU_FRAME << 3, INTER, 0xAA];
+        let sample = track
+            .sample(&[&[0x12, 0x00][..], &unsized_frame].concat())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.data, frame(INTER));
+        assert!(!sample.is_sync);
+    }
+
+    #[test]
+    fn a_stream_that_does_not_open_on_a_main_profile_key_frame_or_changes_its_sequence_is_refused()
+    {
+        let limits = Limits::default();
+        let sequence = sequence_header(8, false);
+        let opening = |unit: &[u8]| {
+            Av1EncodedTrack::from_key_frame(unit, &limits)
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(opening(&frame(KEY)), ErrorKind::MalformedMedia);
+        assert_eq!(
+            opening(&[sequence.clone(), frame(INTER)].concat()),
+            ErrorKind::MalformedMedia
+        );
+        assert_eq!(opening(&sequence), ErrorKind::MalformedMedia);
+
+        let track =
+            Av1EncodedTrack::from_key_frame(&[sequence.clone(), frame(KEY)].concat(), &limits)
+                .unwrap();
+        // The same sequence header again is fine; another one is not.
+        assert!(track.sample(&[sequence, frame(KEY)].concat()).is_ok());
+        let changed = [sequence_header(8, true), frame(KEY)].concat();
+        assert_eq!(track.sample(&changed).unwrap_err().kind(), ErrorKind::Codec);
     }
 }

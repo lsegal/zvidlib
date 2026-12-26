@@ -1,4 +1,4 @@
-//! macOS VideoToolbox hardware HEVC Main and Main 10, H.264 and VP9 profile 0 encoder.
+//! macOS VideoToolbox hardware HEVC Main and Main 10, H.264, VP9 profile 0 and AV1 Main encoder.
 //!
 //! A `VTCompressionSession` that is required to be hardware-backed, in real-time mode, with frame
 //! reordering off so decode order is presentation order and every sample's DTS equals its PTS.
@@ -27,6 +27,11 @@
 //! frame signals, and every later key frame has to signal the same. VP9 is rate controlled by
 //! quality rather than to a bitrate, and its samples are already one chunk each.
 //!
+//! An AV1 stream, on a media engine that has an AV1 encoder, is declared the same way: its `av1C`
+//! comes from the sequence header the priming key frame carries, which every later one has to
+//! repeat. It is rate controlled by quality as VP9 is, and each sample is its temporal unit
+//! without the temporal delimiter.
+//!
 //! # Dropped frames
 //!
 //! Real-time mode lets VideoToolbox drop a frame it cannot keep up with. An MP4 track's decode
@@ -46,6 +51,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use super::annexb::{NalCodec, ParameterSets, reframe_length_prefixed};
+use super::av1::Av1EncodedTrack;
 use crate::{
     Codec, CodecImplementation, CodecProfile, ColorDescription, ColorRange, EncodedSample,
     EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, Limits, Orientation,
@@ -89,6 +95,8 @@ const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 const H264: u32 = u32::from_be_bytes(*b"avc1");
 /// `kCMVideoCodecType_VP9`.
 const VP9: u32 = u32::from_be_bytes(*b"vp09");
+/// `kCMVideoCodecType_AV1`.
+const AV1: u32 = u32::from_be_bytes(*b"av01");
 /// `kCVPixelFormatType_32BGRA`.
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 /// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`: P010.
@@ -306,7 +314,7 @@ pub fn supports_color_description(color: ColorDescription) -> bool {
     color_properties(color).is_some()
 }
 
-/// What the HEVC, H.264 or VP9 factory resolved from a configuration for the hardware path.
+/// What the HEVC, H.264, VP9 or AV1 factory resolved from a configuration for the hardware path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)]
 pub struct Settings {
@@ -324,6 +332,7 @@ fn codec_type(codec: Codec) -> Option<u32> {
         Codec::Hevc => Some(HEVC),
         Codec::H264 => Some(H264),
         Codec::Vp9 => Some(VP9),
+        Codec::Av1 => Some(AV1),
         _ => None,
     }
 }
@@ -331,6 +340,7 @@ fn codec_type(codec: Codec) -> Option<u32> {
 fn codec_name(codec: Codec) -> &'static str {
     match codec {
         Codec::Vp9 => "VP9",
+        Codec::Av1 => "AV1",
         Codec::H264 => "H.264",
         _ => "HEVC",
     }
@@ -485,6 +495,8 @@ enum Declared {
     Nal(ParameterSets),
     /// The `vpcC`, and the level it names, as the priming key frame signaled them.
     Vp9 { vpcc: Vec<u8>, level: u8 },
+    /// The `av1C`, from the sequence header the priming key frame carried.
+    Av1(Av1EncodedTrack),
 }
 
 struct VideoToolboxEncoder {
@@ -513,7 +525,7 @@ impl VideoToolboxEncoder {
         let height = i32::try_from(dimensions.height)
             .map_err(|_| limit("frame height exceeds VideoToolbox's range"))?;
         let codec_type = codec_type(configuration.codec)
-            .ok_or_else(|| unsupported("VideoToolbox encodes HEVC, H.264 or VP9 only"))?;
+            .ok_or_else(|| unsupported("VideoToolbox encodes HEVC, H.264, VP9 or AV1 only"))?;
         let name = codec_name(configuration.codec);
         let shared = Arc::new(Shared {
             nal: nal_codec(configuration.codec),
@@ -770,8 +782,10 @@ impl VideoToolboxEncoder {
         let buffer = self.pixel_buffer(&black, Orientation::TopLeft)?;
         self.submit(&buffer, 0, true)?;
         self.complete()?;
-        if self.configuration.codec == Codec::Vp9 {
-            return self.prime_vp9();
+        match self.configuration.codec {
+            Codec::Vp9 => return self.prime_vp9(),
+            Codec::Av1 => return self.prime_av1(),
+            _ => {}
         }
         let name = self.name();
         let nal = nal_codec(self.configuration.codec).unwrap_or_default();
@@ -839,6 +853,37 @@ impl VideoToolboxEncoder {
             decoder_config: vpcc.clone(),
         };
         self.declared = Declared::Vp9 { vpcc, level };
+        Ok(())
+    }
+
+    /// Declares the `av1C` the priming key frame's sequence header describes.
+    fn prime_av1(&mut self) -> Result<()> {
+        let mut track = None;
+        for output in self.take_outputs() {
+            match output {
+                Output::Picture(picture) if track.is_none() => {
+                    track = Some(
+                        Av1EncodedTrack::from_key_frame(&picture.data, &self.limits).map_err(
+                            |error| {
+                                codec(format!(
+                                    "VideoToolbox primed with no usable AV1 key frame ({})",
+                                    error.message()
+                                ))
+                            },
+                        )?,
+                    );
+                }
+                Output::Picture(_) | Output::Dropped => {}
+                Output::Failed(error) => return Err(codec(error)),
+            }
+        }
+        let track = track.ok_or_else(|| codec("VideoToolbox dropped its AV1 priming frame"))?;
+        self.config = EncoderConfig {
+            codec: Codec::Av1,
+            timescale: self.configuration.timescale,
+            decoder_config: track.av1c().to_vec(),
+        };
+        self.declared = Declared::Av1(track);
         Ok(())
     }
 
@@ -1097,6 +1142,12 @@ impl VideoToolboxEncoder {
                     }
                     (picture.data, key.is_some())
                 }
+                Declared::Av1(track) => match track.sample(&picture.data)? {
+                    // Only a shown key frame makes an AV1 sample a sync sample.
+                    Some(sample) => (sample.data, sample.is_sync),
+                    // A unit with no frame in it still covers its time; see the module notes.
+                    None => continue,
+                },
             };
             if data.len() as u64 > self.limits.max_allocation_bytes {
                 return Err(limit(format!(
@@ -1178,6 +1229,7 @@ impl VideoEncoder for VideoToolboxEncoder {
     fn backend_name(&self) -> &str {
         match self.configuration.codec {
             Codec::Vp9 => "VideoToolbox VP9",
+            Codec::Av1 => "VideoToolbox AV1",
             Codec::H264 => "VideoToolbox H.264",
             _ => "VideoToolbox HEVC",
         }
