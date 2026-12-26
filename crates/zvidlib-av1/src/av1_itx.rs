@@ -484,10 +484,22 @@ pub(crate) fn inverse_2d(
     row: Tx1d,
     residual: &mut [i64],
 ) {
-    const BIT_DEPTH: u32 = 8;
+    inverse_2d_at(dequantized, size, column, row, residual, 8);
+}
+
+/// [`inverse_2d`] for `bit_depth`-bit dequantized coefficients, whose row and
+/// column clamps (§7.13.3) widen with the bit depth.
+pub(crate) fn inverse_2d_at(
+    dequantized: &[i64],
+    size: usize,
+    column: Tx1d,
+    row: Tx1d,
+    residual: &mut [i64],
+    bit_depth: u32,
+) {
     let n = size.trailing_zeros();
-    let row_clamp = BIT_DEPTH + 8;
-    let column_clamp = (BIT_DEPTH + 6).max(16);
+    let row_clamp = bit_depth + 8;
+    let column_clamp = (bit_depth + 6).max(16);
     let lo = -(1i64 << (column_clamp - 1));
     let hi = (1i64 << (column_clamp - 1)) - 1;
     let shift = row_shift(size);
