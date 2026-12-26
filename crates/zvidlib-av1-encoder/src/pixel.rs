@@ -210,15 +210,19 @@ mod tests {
             .collect();
         let mut mc = McContext::new();
         for size in [4usize, 8, 16] {
-            for (x, y) in [(0, 0), (-5, 3), (width as i32 - 6, height as i32 - 2), (7, -9)] {
+            for (x, y) in [
+                (0, 0),
+                (-5, 3),
+                (width as i32 - 6, height as i32 - 2),
+                (7, -9),
+            ] {
                 for subpel_x in [0, 3, 8, 15] {
                     for subpel_y in [0, 5, 8, 12] {
                         let shared = u8::predict(
                             &mut mc, &plane, width, height, x, y, size, subpel_x, subpel_y,
                         );
-                        let scalar = predict_scalar(
-                            &plane, width, height, x, y, size, subpel_x, subpel_y,
-                        );
+                        let scalar =
+                            predict_scalar(&plane, width, height, x, y, size, subpel_x, subpel_y);
                         assert_eq!(shared, scalar, "{size} at ({x}, {y}) {subpel_x}/{subpel_y}");
                     }
                 }

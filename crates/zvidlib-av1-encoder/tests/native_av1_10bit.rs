@@ -3,7 +3,7 @@
 //! through the native decoder and decodes through dav1d, where ffmpeg has it,
 //! with key and inter frames, lossless (identical to the input) and quantized
 //! (identical to the native decode), raw and through MP4 and WebM, whose
-//! `colr` box and `Colour` element carry the configured color description.
+//! `colr` box and `Color` element carry the configured color description.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -18,9 +18,9 @@ use zvidlib_container::{Mp4Demuxer, Mp4DemuxerOptions, WebmDemuxer, WebmDemuxerO
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
     CancellationToken, Codec, CodecProfile, CodecSupport, ColorDescription, ColorRange,
-    CpuFrameSource, EncodedSample, EncodedVideoSample, FrameIndex, FrameSource,
-    HardwarePreference, Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig,
-    VideoDecoderFactory, VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
+    CpuFrameSource, EncodedSample, EncodedVideoSample, FrameIndex, FrameSource, HardwarePreference,
+    Limits, Orientation, PixelFormat, Plane, VideoDecoderConfig, VideoDecoderFactory,
+    VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -73,7 +73,10 @@ fn planes(dimensions: VideoDimensions, index: u32) -> [Vec<u16>; 3] {
 }
 
 fn words(samples: &[u16]) -> Vec<u8> {
-    samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
 }
 
 fn rgba_pixels(dimensions: VideoDimensions, index: u32) -> Vec<u8> {
@@ -150,10 +153,7 @@ fn blob(base_q_idx: u8, interval: u16) -> Vec<u8> {
     vec![base_q_idx, high, low, 10]
 }
 
-fn encode(
-    configuration: &VideoEncoderConfig,
-    frames: u32,
-) -> (Mp4TrackConfig, Vec<EncodedSample>) {
+fn encode(configuration: &VideoEncoderConfig, frames: u32) -> (Mp4TrackConfig, Vec<EncodedSample>) {
     let mut encoder = native_av1_video_encoder_factory()
         .create(configuration, &Limits::default())
         .unwrap();
@@ -190,7 +190,11 @@ fn units(samples: &[EncodedSample]) -> Vec<Vec<u8>> {
 
 /// Decodes temporal units with the native decoder into `Yuv420p10` planes,
 /// each tightly packed.
-fn decode_native(dimensions: VideoDimensions, av1c: &[u8], units: &[Vec<u8>]) -> Vec<[Vec<u16>; 3]> {
+fn decode_native(
+    dimensions: VideoDimensions,
+    av1c: &[u8],
+    units: &[Vec<u8>],
+) -> Vec<[Vec<u16>; 3]> {
     let limits = Limits::default();
     let mut decoder = native_av1_video_decoder_factory()
         .create(
@@ -280,7 +284,15 @@ fn dav1d(
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-c:v", "libdav1d"])
         .args(format)
-        .args(["-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"])
+        .args([
+            "-i",
+            input,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "pipe:1",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -371,12 +383,7 @@ fn lossless_10_bit_streams_reproduce_their_input() {
     for (width, height) in [(37_u32, 21_u32), (72, 40)] {
         let dimensions = VideoDimensions::new(width, height, &limits).unwrap();
         for interval in [1, INTERVAL] {
-            let config = configuration(
-                dimensions,
-                PixelFormat::Yuv420p10,
-                blob(0, interval),
-                None,
-            );
+            let config = configuration(dimensions, PixelFormat::Yuv420p10, blob(0, interval), None);
             let (track, samples) = encode(&config, FRAMES);
             let all = units(&samples);
             let decoded = decode_native(dimensions, &track.encoder.decoder_config, &all);
@@ -439,7 +446,10 @@ fn quantized_10_bit_streams_decode_alike_in_dav1d_and_the_native_decoder() {
                 }
                 if dav1d_available {
                     let decoded = dav1d(dimensions, "-", &ivf(dimensions, &all), &["-f", "ivf"]);
-                    assert!(decoded == native, "{context}: dav1d and the native decoder differ");
+                    assert!(
+                        decoded == native,
+                        "{context}: dav1d and the native decoder differ"
+                    );
                 }
             }
         }
@@ -545,7 +555,11 @@ fn the_factory_rejects_combinations_it_cannot_code() {
 /// The bytes of a Matroska unsigned-integer element `id` holding `value`, as
 /// the muxer writes them: the shortest big-endian payload, one size byte.
 fn ebml_uint(id: u32, value: u64) -> Vec<u8> {
-    let mut element: Vec<u8> = id.to_be_bytes().into_iter().skip_while(|&b| b == 0).collect();
+    let mut element: Vec<u8> = id
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|&b| b == 0)
+        .collect();
     let payload: Vec<u8> = value
         .to_be_bytes()
         .into_iter()
@@ -596,7 +610,7 @@ fn hdr10_metadata_reaches_mp4_and_webm() {
         block_on(muxer.write_sample(0, sample)).unwrap();
     }
     let webm = block_on(muxer.finish()).unwrap().into_inner();
-    // Colour: BitsPerChannel 10, MatrixCoefficients 9, TransferCharacteristics
+    // Color: BitsPerChannel 10, MatrixCoefficients 9, TransferCharacteristics
     // 16, Primaries 9, Range 1 (broadcast).
     let color: Vec<u8> = [
         ebml_uint(0x55B2, 10),
@@ -610,7 +624,7 @@ fn hdr10_metadata_reaches_mp4_and_webm() {
     element.extend(&color);
     assert!(
         webm.windows(element.len()).any(|window| window == element),
-        "the WebM track has no 10-bit HDR10 Colour element"
+        "the WebM track has no 10-bit HDR10 Color element"
     );
     let demuxer = block_on(WebmDemuxer::open(
         &MemorySource::new(webm.clone()),

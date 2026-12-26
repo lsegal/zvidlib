@@ -147,7 +147,9 @@ pub(crate) fn source_planes_10(
                 chroma: Some([pack(1), pack(2)]),
             })
         }
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 if frame.color_range == crate::ColorRange::Limited => {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8
+            if frame.color_range == crate::ColorRange::Limited =>
+        {
             let (width, height) = (layouts[0].0 / 4, layouts[0].1);
             let rows: Vec<&[u8]> = (0..height)
                 .map(|logical| row(0, logical, height, width * 4))
@@ -347,7 +349,12 @@ mod tests {
                     .zip(ten)
                     .all(|(&e, &t)| (i32::from(e) * 4 - i32::from(t)).abs() <= 3)
         };
-        assert!(close(&eight.luma, &ten.luma), "{:?} {:?}", eight.luma, ten.luma);
+        assert!(
+            close(&eight.luma, &ten.luma),
+            "{:?} {:?}",
+            eight.luma,
+            ten.luma
+        );
         let ([u8_, v8], [u10, v10]) = (eight.chroma.unwrap(), ten.chroma.unwrap());
         assert!(close(&u8_, &u10) && close(&v8, &v10));
         // White and black land on the 10-bit studio-swing limits.

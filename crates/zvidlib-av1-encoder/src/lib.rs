@@ -56,10 +56,9 @@ use zvidlib_container::*;
 
 use crate::{
     Codec, CodecImplementation, CodecProfile, CodecSupport, ColorDescription, ColorRange,
-    EncodedSample,
-    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource, HardwarePreference,
-    Limits, Orientation, PixelFormat, Result, SampleDependency, VideoDimensions, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
+    EncodedSample, EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, FrameSource,
+    HardwarePreference, Limits, Orientation, PixelFormat, Result, SampleDependency,
+    VideoDimensions, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
 };
 use headers::Av1StillConfig;
 use pixel::Pixel;
@@ -88,7 +87,7 @@ use tile::FrameEncoder;
 ///
 /// [`VideoEncoderConfig::color_description`] is written into the sequence
 /// header's `color_config`, which [`zvidlib_container`]'s MP4 and WebM muxers
-/// copy into the `colr` box and the `Colour` element. `None` keeps the
+/// copy into the `colr` box and the `Color` element. `None` keeps the
 /// sequence header's earlier description: unspecified primaries and transfer,
 /// and the BT.601 matrix for color streams. RGB input is converted with BT.601,
 /// so with RGB input the description's matrix must be BT.601 (5 or 6) or
@@ -278,9 +277,7 @@ fn bit_depth(
                 Err("native AV1 10-bit encoding of RGB input requires limited range")
             }
         }
-        (_, Some(10)) => Err(
-            "native AV1 10-bit encoding requires Yuv420p10, Rgba8 or Bgra8 input",
-        ),
+        (_, Some(10)) => Err("native AV1 10-bit encoding requires Yuv420p10, Rgba8 or Bgra8 input"),
         _ => Ok(8),
     }
 }
@@ -1350,7 +1347,13 @@ mod nonlossless_tests {
                 .collect()
         };
         let frames: Vec<[Vec<u16>; 3]> = (0..3)
-            .map(|index| [plane(w, h, index, 0), plane(cw, ch, index, 1), plane(cw, ch, index, 2)])
+            .map(|index| {
+                [
+                    plane(w, h, index, 0),
+                    plane(cw, ch, index, 1),
+                    plane(cw, ch, index, 2),
+                ]
+            })
             .collect();
         for qindex in [20_u8, 120, 255] {
             let limits = Limits::default();
@@ -1367,7 +1370,10 @@ mod nonlossless_tests {
             let mut units = Vec::new();
             for planes in &frames {
                 let words = |samples: &[u16]| -> Vec<u8> {
-                    samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
+                    samples
+                        .iter()
+                        .flat_map(|sample| sample.to_le_bytes())
+                        .collect()
                 };
                 let frame = VideoFrame::new(
                     dimensions,
@@ -4408,7 +4414,12 @@ mod nonlossless_tests {
         }
         let factory = native_av1_video_encoder_factory();
         let mut configuration = super::tests::configuration();
-        for invalid in [vec![1, 2], vec![1, 0, 0], vec![1, 2, 3, 4], vec![1, 0, 1, 10]] {
+        for invalid in [
+            vec![1, 2],
+            vec![1, 0, 0],
+            vec![1, 2, 3, 4],
+            vec![1, 0, 1, 10],
+        ] {
             configuration.configuration = invalid;
             assert!(matches!(
                 factory.capability(&configuration),

@@ -26,8 +26,8 @@ use mvstack::{Grid, MvStack, find_mv_stack};
 
 use crate::av1_intra::{Av1TxType, dq_denom};
 use crate::av1_mc::McContext;
-use crate::pixel::Pixel;
 use crate::cdf;
+use crate::pixel::Pixel;
 use crate::symbol::SymbolEncoder;
 use crate::tile::{
     CoeffScratch, CoefficientBlock, dc_sign_ctx_of, estimate_rate, partition_cdf,
@@ -173,6 +173,10 @@ struct BlockCoding<P> {
     /// Whether any transform block of the coded residual carries a coefficient.
     any_coefficient: bool,
 }
+
+/// A mode candidate of [`InterFrameEncoder::encode_block`]: its mode, motion vector, coding,
+/// whether it is coded skipped, and its cost.
+type Candidate<P> = (Mode, [i32; 2], BlockCoding<P>, bool, i64);
 
 /// A partition search decision for one block position and size.
 #[derive(Clone, Copy, Debug)]
@@ -428,14 +432,7 @@ impl<'a, P: Pixel> InterFrameEncoder<'a, P> {
 
     /// The inter prediction (§7.11.3) of the `size x size` block of `plane` at `(x0, y0)` with
     /// motion vector `mv`, through the specification's eight-tap regular filter.
-    fn predict(
-        &mut self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        size: usize,
-        mv: [i32; 2],
-    ) -> Vec<P> {
+    fn predict(&mut self, plane: usize, x0: usize, y0: usize, size: usize, mv: [i32; 2]) -> Vec<P> {
         let reference = self.reference;
         let (pw, ph) = reference.plane_size(plane);
         // A luma vector is in 1/8 luma samples and positions are in 1/16 samples, so luma doubles
@@ -852,7 +849,7 @@ impl<'a, P: Pixel> InterFrameEncoder<'a, P> {
         if diff.iter().all(|component| component.abs() < MAX_MV_DIFF) {
             candidates.push((Mode::New, searched));
         }
-        let mut best: Option<(Mode, [i32; 2], BlockCoding<P>, bool, i64)> = None;
+        let mut best: Option<Candidate<P>> = None;
         for (mode, mv) in candidates {
             if best.as_ref().is_some_and(|best| best.1 == mv) {
                 continue;

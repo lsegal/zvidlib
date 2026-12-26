@@ -29,8 +29,8 @@ use super::symbol::SymbolEncoder;
 use super::transform::forward_transform;
 use super::wht::fwht4x4;
 use crate::av1_intra::{Av1TxType, dq_denom};
-use crate::pixel::Pixel;
 use crate::av1_simd::coeff;
+use crate::pixel::Pixel;
 // `getDcSignCtx` (§8.3.2) is shared by every plane, so `chroma` and `inter` reach it here too.
 pub(crate) use zvidlib_av1::av1_coeff_ctx::dc_sign_ctx as dc_sign_ctx_of;
 use zvidlib_av1::av1_coeff_ctx::{coeff_base_ctx, coeff_base_eob_ctx, coeff_br_ctx, txb_skip_ctx};
@@ -2332,7 +2332,8 @@ impl<'a, P: Pixel> FrameEncoder<'a, P> {
         let prediction = self.dc_prediction(x, y, size);
         #[cfg(test)]
         if emit {
-            self.emitted_blocks.insert((x, y), (size, prediction.into()));
+            self.emitted_blocks
+                .insert((x, y), (size, prediction.into()));
         }
 
         let mut residual = vec![0i32; size * size];
