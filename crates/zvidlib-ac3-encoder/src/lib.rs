@@ -233,7 +233,8 @@ mod tests {
     fn capability_rejects_what_ac3_cannot_carry() {
         let factory = ac3_audio_encoder_factory(HardwarePreference::Avoid);
         assert_eq!(factory.capability(&configuration()), SOFTWARE);
-        let cases: [(fn(&mut AudioEncoderConfig), bool); 7] = [
+        type Change = fn(&mut AudioEncoderConfig);
+        let cases: [(Change, bool); 7] = [
             (|c| c.codec = Codec::Aac, false),
             (|c| c.profile = CodecProfile::AacLowComplexity, false),
             (|c| c.configuration = vec![1], true),
@@ -281,7 +282,11 @@ mod tests {
             factory.capability(&configuration()),
             CodecSupport::HardwareUnavailable
         );
-        assert!(factory.create(&configuration(), &Limits::default()).is_err());
+        assert!(
+            factory
+                .create(&configuration(), &Limits::default())
+                .is_err()
+        );
         let prefer = native_ac3_audio_encoder_factory();
         assert_eq!(prefer.capability(&configuration()), SOFTWARE);
         assert!(prefer.create(&configuration(), &Limits::default()).is_ok());

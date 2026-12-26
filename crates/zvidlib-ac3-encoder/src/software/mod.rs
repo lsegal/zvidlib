@@ -29,21 +29,20 @@ mod exponents;
 mod frame;
 
 use crate::{
-    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderFormat, AudioGapless, Codec,
-    EncodedSample, EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, Limits, Result,
-    SampleDependency,
+    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderFormat, AudioGapless, Codec, EncodedSample,
+    EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, Limits, Result, SampleDependency,
 };
 use zvidlib_container::Ac3Config;
 
 use self::analysis::BLOCK;
-pub(crate) use self::frame::{
-    BSID, Layout, bit_rate, bit_rate_code, default_bit_rate, fscod,
-};
+pub(crate) use self::frame::{BSID, Layout, bit_rate, bit_rate_code, default_bit_rate, fscod};
 use self::frame::{FRAME_INPUT, FRAME_SAMPLES, FrameEncoder};
 
 /// The encoder delay: samples of silence ahead of the input in the first
-/// frame.
-pub(crate) const PRIMING: u32 = BLOCK as u32;
+/// frame, half a window, which is the delay the Matroska muxer declares for
+/// every AC-3 track.
+pub(crate) const PRIMING: u32 = zvidlib_container::AC3_CODEC_DELAY;
+const _: () = assert!(PRIMING as usize == BLOCK);
 
 /// The pure-Rust AC-3 encoder.
 pub struct SoftwareAc3Encoder {

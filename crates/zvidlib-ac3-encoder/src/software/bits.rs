@@ -25,7 +25,10 @@ impl BitWriter {
 
     /// Writes the low `count` bits of `value`.
     pub(crate) fn put(&mut self, count: u32, value: u32) {
-        debug_assert!(count == 32 || value >> count == 0, "{value} overflows {count} bits");
+        debug_assert!(
+            count == 32 || value >> count == 0,
+            "{value} overflows {count} bits"
+        );
         for bit in (0..count).rev() {
             if self.bits % 8 == 0 {
                 self.bytes.push(0);

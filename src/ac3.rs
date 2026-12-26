@@ -1,6 +1,15 @@
 //! AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus): decoder
-//! configuration, packet timing and, with the `ac3-decoder` feature, native
-//! decoding.
+//! configuration, packet timing, native decoding with the `ac3-decoder`
+//! feature, and AC-3 encoding with the `ac3-encoder` feature.
+//!
+//! [`native_ac3_audio_encoder_factory`] encodes AC-3 through Media
+//! Foundation's Dolby Digital encoder on Windows where it is installed, and
+//! everywhere else, the browser build included, through zvidlib's own
+//! pure-Rust A/52 encoder: mono through 5.1, at 32, 44.1 and 48 kHz and 32
+//! to 640 kb/s. [`ac3_audio_encoder_factory`] takes an explicit
+//! [`HardwarePreference`](crate::HardwarePreference). MP4 output writes an
+//! `ac-3` sample entry with its `dac3` box, and Matroska output an `A_AC3`
+//! track.
 //!
 //! [`NativeAc3Decoder`] decodes through the operating system's decoder where
 //! it has one: AudioToolbox on macOS and Media Foundation's Dolby decoder on
@@ -23,7 +32,7 @@
 
 #[doc(inline)]
 pub use zvidlib_container::ac3::{
-    AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples,
+    AC3_CODEC_DELAY, AC3_FRAME_SAMPLES, Ac3Config, Eac3Config, Eac3Substream, ac3_packet_samples,
 };
 
 /// How many packets an AC-3 or E-AC-3 read decodes ahead of the first one it
@@ -44,3 +53,6 @@ pub use native::NativeAc3Decoder;
 #[cfg(feature = "ac3-decoder")]
 #[doc(inline)]
 pub use zvidlib_ac3_decoder::{SoftwareAc3Decoder, SoftwareEac3Decoder};
+#[cfg(feature = "ac3-encoder")]
+#[doc(inline)]
+pub use zvidlib_ac3_encoder::{ac3_audio_encoder_factory, native_ac3_audio_encoder_factory};

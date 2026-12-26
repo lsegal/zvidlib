@@ -303,8 +303,8 @@ aac = ["aac-decoder", "aac-encoder"]
 flac = ["flac-decoder", "flac-encoder"]
 # MP3 is decode-only, so its shorthand is its decoder.
 mp3 = ["mp3-decoder"]
-# AC-3 and E-AC-3 are decode-only, so their shorthand is the decoder.
-ac3 = ["ac3-decoder"]
+# AC-3 encodes as well as decodes; E-AC-3 decodes only.
+ac3 = ["ac3-decoder", "ac3-encoder"]
 pcm = ["pcm-decoder", "pcm-encoder"]
 # ALAC is decode-only, so its shorthand is its decoder.
 alac = ["alac-decoder"]
@@ -354,6 +354,10 @@ mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
 # other target and wherever the platform's decoder refuses a stream (#809);
 # E-AC-3 is unsupported without a platform decoder.
 ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows", "dep:zvidlib-ac3-decoder"]
+# AC-3 encodes through Media Foundation's Dolby Digital encoder on Windows
+# where it is installed, and through zvidlib's own pure-Rust encoder on every
+# other target and for any configuration the platform encoder refuses.
+ac3-encoder = ["dep:zvidlib-ac3-encoder"]
 # Uncompressed PCM is converted in pure Rust on every target; the features
 # need no dependency, since the format code is built with the containers.
 pcm-decoder = []
@@ -414,6 +418,7 @@ zvidlib-vorbis-encoder = { workspace = true, optional = true }
 zvidlib-flac-syntax = { workspace = true }
 zvidlib-flac-decoder = { workspace = true, optional = true }
 zvidlib-ac3-decoder = { workspace = true, optional = true }
+zvidlib-ac3-encoder = { workspace = true, optional = true }
 zvidlib-flac-encoder = { workspace = true, optional = true }
 zvidlib-aac-encoder = { workspace = true, optional = true }
 zvidlib-container = { workspace = true }

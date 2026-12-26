@@ -74,7 +74,6 @@ impl Layout {
     pub(crate) fn full_bandwidth(&self) -> usize {
         FULL_BANDWIDTH_CHANNELS[usize::from(self.acmod)]
     }
-
 }
 
 /// The `fscod` of a sample rate AC-3 carries.
@@ -210,14 +209,23 @@ impl FrameEncoder {
         let budget = words * 16 - 18; // auxdatae, crcrsv and crc2 end the frame
         let analysis = self.analyze(input);
         let mut exponents = plan_exponents(&analysis, false);
-        let mut side = self.write(&analysis, &exponents, frame_size_code, 0).position();
+        let mut side = self
+            .write(&analysis, &exponents, frame_size_code, 0)
+            .position();
         if side > budget {
             // Even with no mantissas the side information overflows: send
             // each channel's exponents once a frame, as coarsely as possible.
             exponents = plan_exponents(&analysis, true);
-            side = self.write(&analysis, &exponents, frame_size_code, 0).position();
+            side = self
+                .write(&analysis, &exponents, frame_size_code, 0)
+                .position();
         }
-        let snr = best_snr_code(&analysis, &exponents, self.fscod, budget.saturating_sub(side));
+        let snr = best_snr_code(
+            &analysis,
+            &exponents,
+            self.fscod,
+            budget.saturating_sub(side),
+        );
         let w = self.write(&analysis, &exponents, frame_size_code, snr);
         debug_assert!(w.position() <= budget, "the frame overflows its size");
         // Zero auxbits fill the frame up to auxdatae and crcrsv, both zero,
@@ -480,8 +488,7 @@ fn mantissa_bits(
     let mut baps = vec![[0_u8; BLOCK]; analysis.channels.len()];
     let mut bits = 0;
     for block in 0..BLOCKS {
-        for ((channel, exponents), bap) in analysis.channels.iter().zip(exponents).zip(&mut baps)
-        {
+        for ((channel, exponents), bap) in analysis.channels.iter().zip(exponents).zip(&mut baps) {
             if block == 0 || exponents.strategy[block] != REUSE {
                 channel_baps(parameters, channel, &exponents.decoded[block], snr, bap);
             }
@@ -678,8 +685,7 @@ fn write_mantissas(
     for ((channel, exponents), bap) in analysis.channels.iter().zip(exponents).zip(baps) {
         let decoded = &exponents.decoded[block];
         for bin in 0..channel.end {
-            let mantissa =
-                channel.values[block][bin] * 2.0_f32.powi(i32::from(decoded[bin]));
+            let mantissa = channel.values[block][bin] * 2.0_f32.powi(i32::from(decoded[bin]));
             match bap[bin] {
                 0 => {}
                 1 => put_grouped(w, &mut group1, symmetric(mantissa, 3), 3, 3, 5),

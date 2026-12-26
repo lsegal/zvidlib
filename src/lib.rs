@@ -157,12 +157,15 @@ pub use web_playback::WasmOnDemandPlayback;
 
 #[doc(no_inline)]
 pub use ac3::{
-    AC3_FRAME_SAMPLES, AC3_PREROLL_PACKETS, Ac3Config, Eac3Config, Eac3Substream,
+    AC3_CODEC_DELAY, AC3_FRAME_SAMPLES, AC3_PREROLL_PACKETS, Ac3Config, Eac3Config, Eac3Substream,
     ac3_packet_samples,
 };
 #[cfg(feature = "ac3-decoder")]
 #[doc(no_inline)]
 pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder, SoftwareEac3Decoder};
+#[cfg(feature = "ac3-encoder")]
+#[doc(no_inline)]
+pub use ac3::{ac3_audio_encoder_factory, native_ac3_audio_encoder_factory};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;

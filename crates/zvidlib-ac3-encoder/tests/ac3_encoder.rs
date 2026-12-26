@@ -34,7 +34,9 @@ fn config(sample_rate: u32, channels: u16, bit_rate: Option<u32>) -> AudioEncode
         sample_rate,
         channels,
         timescale: sample_rate,
-        configuration: bit_rate.map(|rate| rate.to_be_bytes().to_vec()).unwrap_or_default(),
+        configuration: bit_rate
+            .map(|rate| rate.to_be_bytes().to_vec())
+            .unwrap_or_default(),
     }
 }
 
@@ -171,4 +173,23 @@ fn surround_5_1_round_trips_through_zvidlibs_decoder() {
     let snr = round_trip(48_000, 6, Some(448_000), 1.5);
     eprintln!("5.1 448 kb/s SNR {snr:?}");
     assert!(snr.iter().all(|&db| db > 18.0), "{snr:?}");
+}
+
+#[test]
+#[ignore]
+fn dump_streams() {
+    for (rate, channels, bit_rate) in [
+        (48_000, 2, 192_000),
+        (44_100, 6, 384_000),
+        (32_000, 1, 32_000),
+        (48_000, 6, 32_000),
+        (48_000, 3, 640_000),
+    ] {
+        let input = test_signal(rate as usize * 2, channels, rate);
+        let encoded = encode(&input, rate, channels, Some(bit_rate));
+        let bytes: Vec<u8> = encoded.frames.iter().flat_map(|f| f.data.clone()).collect();
+        let raw: Vec<u8> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(format!("/tmp/ac3_{rate}_{channels}_{bit_rate}.f32"), raw).unwrap();
+        std::fs::write(format!("/tmp/ac3_{rate}_{channels}_{bit_rate}.ac3"), bytes).unwrap();
+    }
 }

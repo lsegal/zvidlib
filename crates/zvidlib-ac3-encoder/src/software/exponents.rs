@@ -21,7 +21,7 @@ const REUSE_THRESHOLD: u32 = 500;
 /// to `[0.5, 1)` unless the value is too small for any exponent.
 pub(crate) fn exponent(value: f32) -> u8 {
     let magnitude = value.abs();
-    if !(magnitude > 0.0) {
+    if magnitude.is_nan() || magnitude == 0.0 {
         return MAX_EXPONENT;
     }
     let mut exponent = 0;
@@ -38,7 +38,12 @@ pub(crate) fn exponent(value: f32) -> u8 {
 /// the previous block's, or that switches to short transforms, sends new
 /// exponents, and each run of blocks sharing them is coded more coarsely
 /// the fewer blocks it spans. `lfe` channels only have D15.
-pub(crate) fn strategies(exponents: &[[u8; 256]; 6], end: usize, short: &[bool; 6], lfe: bool) -> [u8; 6] {
+pub(crate) fn strategies(
+    exponents: &[[u8; 256]; 6],
+    end: usize,
+    short: &[bool; 6],
+    lfe: bool,
+) -> [u8; 6] {
     let mut strategy = [REUSE; 6];
     strategy[0] = D15;
     for block in 1..6 {
@@ -104,7 +109,11 @@ pub(crate) fn code(exponents: &[u8; 256], end: usize, strategy: u8) -> CodedExpo
         let start = 1 + j * repeat;
         let stop = (start + repeat).min(end);
         values[j + 1] = if start < end {
-            exponents[start..stop].iter().copied().min().unwrap_or(MAX_EXPONENT)
+            exponents[start..stop]
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(MAX_EXPONENT)
         } else {
             values[j]
         };
@@ -197,9 +206,18 @@ mod tests {
         assert_eq!(strategies(&flat, 253, &short, false), [D15, 0, 0, 0, 0, 0]);
         let mut switched = short;
         switched[3] = true;
-        assert_eq!(strategies(&flat, 253, &switched, false), [D25, 0, 0, D25, 0, 0]);
+        assert_eq!(
+            strategies(&flat, 253, &switched, false),
+            [D25, 0, 0, D25, 0, 0]
+        );
         switched[4] = true;
-        assert_eq!(strategies(&flat, 253, &switched, false), [D25, 0, 0, D45, D25, 0]);
-        assert_eq!(strategies(&flat, 7, &switched, true), [D15, 0, 0, D15, D15, 0]);
+        assert_eq!(
+            strategies(&flat, 253, &switched, false),
+            [D25, 0, 0, D45, D25, 0]
+        );
+        assert_eq!(
+            strategies(&flat, 7, &switched, true),
+            [D15, 0, 0, D15, D15, 0]
+        );
     }
 }
