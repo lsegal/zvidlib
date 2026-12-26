@@ -7,48 +7,48 @@ use crate::tables::{BAND_START, BAP, BIN_TO_BAND, HEARING_THRESHOLD, LOG_ADD};
 use crate::{Error, ErrorKind, Result};
 
 /// The 50 critical bands of A/52 Table 7.12.
-pub(crate) const BANDS: usize = 50;
+pub const BANDS: usize = 50;
 
 /// The frame-wide bit allocation parameters.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct AllocationParameters {
-    pub(crate) fscod: usize,
-    pub(crate) slow_decay: i32,
-    pub(crate) fast_decay: i32,
-    pub(crate) slow_gain: i32,
-    pub(crate) db_per_bit: i32,
-    pub(crate) floor: i32,
-    pub(crate) coupling_fast_leak: i32,
-    pub(crate) coupling_slow_leak: i32,
+pub struct AllocationParameters {
+    pub fscod: usize,
+    pub slow_decay: i32,
+    pub fast_decay: i32,
+    pub slow_gain: i32,
+    pub db_per_bit: i32,
+    pub floor: i32,
+    pub coupling_fast_leak: i32,
+    pub coupling_slow_leak: i32,
 }
 
 /// A channel's delta bit allocation (A/52 section 7.2.2.6).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DeltaAllocation {
+pub struct DeltaAllocation {
     /// `deltbae`: 0 reuse, 1 new, 2 none; 3 is reserved and rejected.
-    pub(crate) mode: u8,
-    pub(crate) segments: usize,
-    pub(crate) offsets: [u8; 8],
-    pub(crate) lengths: [u8; 8],
-    pub(crate) values: [u8; 8],
+    pub mode: u8,
+    pub segments: usize,
+    pub offsets: [u8; 8],
+    pub lengths: [u8; 8],
+    pub values: [u8; 8],
 }
 
-pub(crate) struct ChannelAllocation<'a> {
-    pub(crate) exponents: &'a [i8; 256],
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) fast_gain: i32,
-    pub(crate) snr_offset: i32,
-    pub(crate) lfe: bool,
-    pub(crate) delta: &'a DeltaAllocation,
+pub struct ChannelAllocation<'a> {
+    pub exponents: &'a [i8; 256],
+    pub start: usize,
+    pub end: usize,
+    pub fast_gain: i32,
+    pub snr_offset: i32,
+    pub lfe: bool,
+    pub delta: &'a DeltaAllocation,
     /// Whether the channel uses the adaptive hybrid transform, whose
     /// pointers come from the high-efficiency table (Annex E Table E.2.1).
-    pub(crate) high_efficiency: bool,
+    pub high_efficiency: bool,
 }
 
 /// Computes the bit allocation pointers, or for an AHT channel the
 /// high-efficiency ones, for one channel's `start..end`.
-pub(crate) fn allocate(
+pub fn allocate(
     parameters: &AllocationParameters,
     channel: &ChannelAllocation<'_>,
     bap: &mut [u8; 256],

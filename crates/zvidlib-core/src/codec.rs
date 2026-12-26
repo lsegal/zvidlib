@@ -149,6 +149,10 @@ pub trait VideoEncoder {
 /// * Vorbis: `native_vorbis_audio_encoder_factory` runs zvidlib's own port of
 ///   the libvorbis 1.3.7 encoder, whose packets are bit-identical to
 ///   libvorbis's for the same input and quality.
+/// * AC-3: `native_ac3_audio_encoder_factory` runs zvidlib's own pure-Rust
+///   A/52 encoder on every target, sharing its bit allocation with zvidlib's
+///   AC-3 decoder, and Media Foundation's Dolby Digital encoder on Windows
+///   where it is installed (issue #962).
 ///
 /// `crate::MediaOutput` muxes an audio track given any `AudioEncoder`, so a
 /// caller with an encoder of its own still plugs it in here.
@@ -216,6 +220,8 @@ pub enum CodecProfile {
     /// Uncompressed PCM has a single profile; its sample format is in its
     /// configuration.
     Pcm,
+    /// AC-3 (ATSC A/52) has a single profile.
+    Ac3,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.

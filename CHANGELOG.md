@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- AC-3 (Dolby Digital) encoding: `native_ac3_audio_encoder_factory()` and `ac3_audio_encoder_factory(HardwarePreference)`, behind a new `ac3-encoder` feature that the `ac3` shorthand (and so `all`) now includes. zvidlib's own pure-Rust A/52 encoder runs on every target: mono through 5.1, 32, 44.1 and 48 kHz, and constant bit rates from 32 to 640 kb/s, with block switching, stereo rematrixing and the same bit allocation as zvidlib's AC-3 decoder. On Windows, Media Foundation's Dolby Digital encoder is used for `Prefer` and `Require` where it is installed. `Mp4Muxer` writes AC-3 tracks as `ac-3` sample entries with a `dac3` box, and `WebmMuxer` as Matroska `A_AC3` tracks with the encoder's 256-sample delay as their `CodecDelay` (issue #962).
 
 ## 0.5.1024 - 2026-12-26
 - zvidlib encodes Apple Lossless (ALAC) audio. `native_alac_audio_encoder_factory()`, behind the new `alac-encoder` feature (now part of the `alac` shorthand and so of `all`), is a pure-Rust encoder for 16- and 24-bit audio of one to eight channels that runs on every target, WebAssembly included. Its output decodes bit-exactly with zvidlib's and FFmpeg's ALAC decoders. `Mp4Muxer` writes it as an `alac` sample entry, with a `chan` layout for more than two channels, and `WebmMuxer` as a Matroska `A_ALAC` track. `Mp4Demuxer` now keeps an `alac` sample entry's sibling `chan` layout in the track's ALAC configuration (issue #960).

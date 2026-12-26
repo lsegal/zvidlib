@@ -13,8 +13,8 @@
 //! player would accept. Uncompressed PCM audio is written too, as Matroska's
 //! `A_PCM/INT/LIT`, `A_PCM/INT/BIG` or `A_PCM/FLOAT/IEEE`; a file with a PCM
 //! track declares the `matroska` document type, since WebM does not list
-//! PCM. Apple Lossless is written as Matroska's `A_ALAC` under the
-//! `matroska` document type too.
+//! PCM. Apple Lossless is written as Matroska's `A_ALAC` and AC-3 as
+//! `A_AC3`, both under the `matroska` document type too.
 //!
 //! An audio track's encoder delay is written as its `CodecDelay` and its end
 //! padding as its last block's `DiscardPadding`, so a reader trims the decoded
@@ -149,7 +149,7 @@ impl<S: ByteSink> WebmMuxer<S> {
 
         let matroska = configs
             .iter()
-            .any(|config| matches!(config.encoder.codec, Codec::Pcm | Codec::Alac));
+            .any(|config| matches!(config.encoder.codec, Codec::Pcm | Codec::Alac | Codec::Ac3));
         sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
             .await?;
         let mut segment = Vec::new();
@@ -553,6 +553,19 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 ));
             }
         }
+        (Codec::Ac3, Mp4TrackFormat::Audio { channels }) => {
+            let ac3 = crate::Ac3Config::from_dac3(&config.encoder.decoder_config)?;
+            if ac3.channels() != channels {
+                return Err(invalid(
+                    "the audio codec configuration's channel count disagrees with the track format",
+                ));
+            }
+            if config.encoder.timescale != ac3.sample_rate() {
+                return Err(invalid(
+                    "an AC-3 track's timescale must equal its sample rate",
+                ));
+            }
+        }
         (Codec::Aac, _) | (_, Mp4TrackFormat::Audio { .. }) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -576,12 +589,13 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
 }
 
 /// The decoded samples a track's `CodecDelay` declares: an Opus stream's
-/// pre-skip, and none for any other codec.
+/// pre-skip, an AC-3 stream's transform delay, and none for any other codec.
 fn codec_delay(config: &Mp4TrackConfig) -> Result<u32> {
     match config.encoder.codec {
         Codec::Opus => Ok(u32::from(
             OpusHead::from_dops(&config.encoder.decoder_config)?.pre_skip,
         )),
+        Codec::Ac3 => Ok(crate::AC3_CODEC_DELAY),
         _ => Ok(0),
     }
 }
@@ -643,6 +657,9 @@ fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
             crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?.matroska_codec_id()?,
             Vec::new(),
         )),
+        // Matroska's AC-3 mapping has no CodecPrivate: every sync frame
+        // describes itself.
+        Codec::Ac3 => Ok(("A_AC3", Vec::new())),
         // The Matroska ALAC mapping's CodecPrivate is the magic cookie, its
         // channel layout included.
         Codec::Alac => Ok((
@@ -836,6 +853,11 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                         / u64::from(crate::OPUS_SAMPLE_RATE);
                     write_uint(&mut entry, ebml::CODEC_DELAY, delay_ns);
                     write_uint(&mut entry, ebml::SEEK_PRE_ROLL, OPUS_SEEK_PRE_ROLL_NS);
+                } else if delay != 0 {
+                    let delay_ns = (u64::from(delay) * NANOSECONDS_PER_SECOND
+                        + u64::from(config.encoder.timescale) / 2)
+                        / u64::from(config.encoder.timescale);
+                    write_uint(&mut entry, ebml::CODEC_DELAY, delay_ns);
                 }
                 let mut audio = Vec::new();
                 write_float(

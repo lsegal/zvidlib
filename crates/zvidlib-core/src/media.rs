@@ -103,7 +103,8 @@ pub enum Codec {
     /// with no `CodecPrivate`. The demuxers give every AC-3 track a `dac3`
     /// configuration, read from its first sync frame when the container has
     /// none. See `crate::Ac3Config`. Tracks decode with `NativeAc3Decoder`,
-    /// built with the `ac3-decoder` feature.
+    /// built with the `ac3-decoder` feature, and encode with
+    /// `native_ac3_audio_encoder_factory`, built with `ac3-encoder`.
     Ac3,
     /// E-AC-3 (Dolby Digital Plus) audio. MP4 carries it in an `ec-3` sample
     /// entry whose decoder configuration is a `dec3` box, or in an `mp4a`
