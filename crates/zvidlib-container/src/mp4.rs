@@ -725,6 +725,14 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
     {
         body.extend_from_slice(&crate::colr::nclx_box(color, range));
     }
+    // A 10-bit VP9 sample entry carries the `vpcC`'s color in a `colr` box
+    // too, where HDR players look for its transfer characteristics.
+    if track.config.encoder.codec == Codec::Vp9
+        && let Some((color, range)) =
+            crate::colr::vp9_signaled_color(&track.config.encoder.decoder_config)
+    {
+        body.extend_from_slice(&crate::colr::nclx_box(color, range));
+    }
     make_box(
         match track.config.encoder.codec {
             Codec::UncompressedVideo => {

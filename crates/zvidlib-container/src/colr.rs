@@ -3,8 +3,9 @@
 //! matrix coefficients and full-range flag.
 //!
 //! [`crate::mp4::Mp4Muxer`] writes one for an HEVC track whose `hvcC` SPS
-//! signals a color description in its VUI, so a player that reads color from
-//! the container rather than the bitstream sees the same values, and
+//! signals a color description in its VUI, and for a high-bit-depth VP9
+//! track whose `vpcC` declares one, so a player that reads color from the
+//! container rather than the bitstream sees the same values, and
 //! [`crate::Mp4Demuxer`] reads one back into [`crate::Track`].
 
 use zvidlib_core::{ColorDescription, ColorRange};
@@ -29,6 +30,35 @@ pub(crate) fn hevc_signaled_color(hvcc_box: &[u8]) -> Option<(ColorDescription, 
             matrix_coefficients: color.matrix_coeffs,
         },
         if signal.video_full_range_flag {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        },
+    ))
+}
+
+/// The color a VP9 profile 2 or 3 track's `vpcC` box declares, or `None`
+/// for an 8-bit track, a box that does not parse, or one whose primaries,
+/// transfer and matrix are all unspecified.
+///
+/// HDR players take a 10-bit track's transfer characteristics from the
+/// container, and the VP9 bitstream has no field for them. An 8-bit track
+/// writes no `colr` box, as it did before 10-bit tracks were written.
+pub(crate) fn vp9_signaled_color(vpcc_box: &[u8]) -> Option<(ColorDescription, ColorRange)> {
+    let vpcc = crate::Vp9CodecConfig::parse_vpcc(vpcc_box).ok()?;
+    let color = ColorDescription {
+        color_primaries: vpcc.color_primaries,
+        transfer_characteristics: vpcc.transfer_characteristics,
+        matrix_coefficients: vpcc.matrix_coefficients,
+    };
+    let unspecified = [
+        color.color_primaries,
+        color.transfer_characteristics,
+        color.matrix_coefficients,
+    ] == [2; 3];
+    (vpcc.bit_depth > 8 && !unspecified).then_some((
+        color,
+        if vpcc.video_full_range {
             ColorRange::Full
         } else {
             ColorRange::Limited
@@ -109,6 +139,29 @@ mod tests {
         let mut reserved = b"nclx".to_vec();
         reserved.extend_from_slice(&[1, 0, 0, 16, 0, 9, 0]);
         assert_eq!(parse_colr(&reserved), None);
+    }
+
+    #[test]
+    fn only_a_high_bit_depth_vpcc_signals_color() {
+        let vpcc = |profile: u8, depth: u8, range: u8, color: [u8; 3]| {
+            let mut whole = vec![0, 0, 0, 20];
+            whole.extend_from_slice(b"vpcC");
+            whole.extend_from_slice(&[1, 0, 0, 0, profile, 31, (depth << 4) | 2 | range]);
+            whole.extend_from_slice(&color);
+            whole.extend_from_slice(&[0, 0]);
+            whole
+        };
+        assert_eq!(
+            vp9_signaled_color(&vpcc(2, 10, 0, [9, 16, 9])),
+            Some((ColorDescription::HDR10, ColorRange::Limited))
+        );
+        assert_eq!(
+            vp9_signaled_color(&vpcc(2, 10, 1, [1, 1, 1])),
+            Some((ColorDescription::BT709, ColorRange::Full))
+        );
+        assert_eq!(vp9_signaled_color(&vpcc(0, 8, 0, [6, 6, 6])), None);
+        assert_eq!(vp9_signaled_color(&vpcc(2, 10, 0, [2, 2, 2])), None);
+        assert_eq!(vp9_signaled_color(&[]), None);
     }
 
     #[test]
