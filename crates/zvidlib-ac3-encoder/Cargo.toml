@@ -1,0 +1,23 @@
+[package]
+name = "zvidlib-ac3-encoder"
+description = "AC-3 (Dolby Digital) encoding for zvidlib: a pure-Rust encoder, or Media Foundation's on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Tests are not needed to build the crate.
+exclude = ["/tests"]
+
+[dependencies]
+zvidlib-ac3-decoder = { workspace = true }
+zvidlib-container = { workspace = true }
+zvidlib-core = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[dev-dependencies]
+zvidlib-container = { path = "../zvidlib-container" }

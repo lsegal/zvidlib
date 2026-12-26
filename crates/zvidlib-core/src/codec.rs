@@ -216,6 +216,8 @@ pub enum CodecProfile {
     /// Uncompressed PCM has a single profile; its sample format is in its
     /// configuration.
     Pcm,
+    /// AC-3 (ATSC A/52) has a single profile.
+    Ac3,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.
