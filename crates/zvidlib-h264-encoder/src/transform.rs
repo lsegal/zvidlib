@@ -1,8 +1,11 @@
-//! The 4x4 integer transform, its Hadamard DC transforms, quantization, and
-//! the normative scaling and inverse transform (H.264 section 8.5.12) the
-//! encoder reconstructs with, so its reference pictures are the decoder's.
+//! The 4x4 and 8x8 integer transforms, the 4x4 Hadamard DC transforms,
+//! quantization, and the normative scaling and inverse transforms (H.264
+//! sections 8.5.12 and 8.5.13) the encoder reconstructs with, so its
+//! reference pictures are the decoder's.
 
-use crate::tables::{DEQUANT_V, QUANT_MF, coefficient_class};
+use crate::tables::{
+    DEQUANT_V, DEQUANT_V8, QUANT_MF, QUANT_MF8, coefficient_class, coefficient_class_8x8,
+};
 
 /// The largest magnitude a coefficient level is clamped to: the largest CAVLC
 /// can code with `level_prefix` at most 15, as Baseline requires.
@@ -161,6 +164,105 @@ pub(crate) fn inverse_4x4(block: &mut [i32; 16]) {
     }
 }
 
+/// The 8x8 core transform matrix: row `i` is the `i`-th basis function, in
+/// eighths, of the inverse transform of section 8.5.13.2.
+const CORE_8X8: [[i32; 8]; 8] = [
+    [8, 8, 8, 8, 8, 8, 8, 8],
+    [12, 10, 6, 3, -3, -6, -10, -12],
+    [8, 4, -4, -8, -8, -4, 4, 8],
+    [10, -3, -12, -6, 6, 12, 3, -10],
+    [8, -8, -8, 8, 8, -8, -8, 8],
+    [6, -12, 3, 10, -10, -3, 12, -6],
+    [4, -8, 8, -4, -4, 8, -8, 4],
+    [3, -6, 10, -12, 12, -10, 6, -3],
+];
+
+/// Forward core transform `C X C^T` of an 8x8 residual in raster order,
+/// with [`CORE_8X8`] as `C`. Its rows are orthogonal, so
+/// [`quantize_8x8`] divides out their norms.
+pub(crate) fn forward_8x8(block: &mut [i32; 64]) {
+    let mut rows = [0i32; 64];
+    for y in 0..8 {
+        for (k, basis) in CORE_8X8.iter().enumerate() {
+            rows[y * 8 + k] = (0..8).map(|x| basis[x] * block[y * 8 + x]).sum();
+        }
+    }
+    for x in 0..8 {
+        for (k, basis) in CORE_8X8.iter().enumerate() {
+            block[k * 8 + x] = (0..8).map(|y| basis[y] * rows[y * 8 + x]).sum();
+        }
+    }
+}
+
+/// Quantizes the coefficients of a transformed 8x8 block in place.
+pub(crate) fn quantize_8x8(block: &mut [i32; 64], qp: u8, intra: bool) {
+    let qbits = 22 + u32::from(qp / 6);
+    let offset = rounding(qbits, intra);
+    let mf = &QUANT_MF8[usize::from(qp % 6)];
+    for (value, &mf) in block.iter_mut().zip(mf) {
+        *value = quantize(*value, mf, offset, qbits);
+    }
+}
+
+/// Scales 8x8 coefficient levels back (section 8.5.13.1) with flat scaling
+/// lists.
+pub(crate) fn dequantize_8x8(block: &mut [i32; 64], qp: u8) {
+    let q6 = u32::from(qp / 6);
+    let v = &DEQUANT_V8[usize::from(qp % 6)];
+    for (raster, value) in block.iter_mut().enumerate() {
+        let scale = 16 * v[coefficient_class_8x8(raster)];
+        *value = if q6 >= 6 {
+            (*value * scale) << (q6 - 6)
+        } else {
+            (*value * scale + (1 << (5 - q6))) >> (6 - q6)
+        };
+    }
+}
+
+/// The normative 8x8 inverse transform (section 8.5.13.2), returning the
+/// residual `(h + 32) >> 6`.
+pub(crate) fn inverse_8x8(block: &mut [i32; 64]) {
+    fn transform(d: [i32; 8]) -> [i32; 8] {
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = d;
+        let e0 = d0 + d4;
+        let e1 = -d3 + d5 - d7 - (d7 >> 1);
+        let e2 = d0 - d4;
+        let e3 = d1 + d7 - d3 - (d3 >> 1);
+        let e4 = (d2 >> 1) - d6;
+        let e5 = -d1 + d7 + d5 + (d5 >> 1);
+        let e6 = d2 + (d6 >> 1);
+        let e7 = d3 + d5 + d1 + (d1 >> 1);
+        let f0 = e0 + e6;
+        let f1 = e1 + (e7 >> 2);
+        let f2 = e2 + e4;
+        let f3 = e3 + (e5 >> 2);
+        let f4 = e2 - e4;
+        let f5 = (e3 >> 2) - e5;
+        let f6 = e0 - e6;
+        let f7 = e7 - (e1 >> 2);
+        [
+            f0 + f7,
+            f2 + f5,
+            f4 + f3,
+            f6 + f1,
+            f6 - f1,
+            f4 - f3,
+            f2 - f5,
+            f0 - f7,
+        ]
+    }
+    for y in 0..8 {
+        let row: [i32; 8] = std::array::from_fn(|x| block[y * 8 + x]);
+        block[y * 8..y * 8 + 8].copy_from_slice(&transform(row));
+    }
+    for x in 0..8 {
+        let column: [i32; 8] = std::array::from_fn(|y| block[y * 8 + x]);
+        for (y, value) in transform(column).into_iter().enumerate() {
+            block[y * 8 + x] = (value + 32) >> 6;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +308,51 @@ mod tests {
         quantize_4x4(&mut block, 0, true, false);
         assert_eq!(block[0], MAX_LEVEL);
         assert_eq!(block[1], -MAX_LEVEL);
+    }
+
+    #[test]
+    fn quantization_round_trips_an_8x8_residual_within_the_step() {
+        let mut residual = [0i32; 64];
+        for (i, value) in residual.iter_mut().enumerate() {
+            *value = (i as i32 * 37 % 61) - 30;
+        }
+        for qp in [0u8, 6, 12, 20, 28, 36, 40] {
+            let mut block = residual;
+            forward_8x8(&mut block);
+            quantize_8x8(&mut block, qp, true);
+            dequantize_8x8(&mut block, qp);
+            inverse_8x8(&mut block);
+            let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+            let error = block
+                .iter()
+                .zip(&residual)
+                .map(|(a, b)| f64::from((a - b).pow(2)))
+                .sum::<f64>()
+                / 64.0;
+            assert!(
+                error.sqrt() <= step.max(1.0),
+                "qp {qp}: RMS error {:.2} against step {step:.2}",
+                error.sqrt()
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_8x8_residual_quantizes_to_dc_only_and_back() {
+        for qp in [0u8, 10, 24, 36, 45] {
+            let mut block = [9i32; 64];
+            forward_8x8(&mut block);
+            assert!(block[1..].iter().all(|&v| v == 0), "only DC survives");
+            quantize_8x8(&mut block, qp, false);
+            dequantize_8x8(&mut block, qp);
+            inverse_8x8(&mut block);
+            let level = block[0];
+            assert!(block.iter().all(|&v| v == level), "qp {qp}: not flat");
+            let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+            assert!(
+                f64::from((level - 9).abs()) <= step.max(1.0),
+                "qp {qp}: {level}"
+            );
+        }
     }
 }

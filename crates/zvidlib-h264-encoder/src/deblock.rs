@@ -75,8 +75,11 @@ pub(crate) struct MbEdgeInfo {
     /// order, for each list used.
     pub(crate) mvs: [[(i32, i32); 16]; 2],
     /// Whether each 4x4 luma block, in raster order, has nonzero
-    /// coefficients.
+    /// coefficients, or lies in an 8x8 transform block that has.
     pub(crate) coded: [bool; 16],
+    /// `transform_size_8x8_flag`: the luma edges inside each 8x8 block are
+    /// not transform block edges, so they are not filtered.
+    pub(crate) transform_8x8: bool,
 }
 
 /// The thresholds of one plane at one quantizer.
@@ -265,7 +268,11 @@ pub(crate) fn deblock_picture(
                 for (edge, slot) in strengths.iter_mut().enumerate() {
                     *slot = edge_strengths(infos, mb_width, mbx, mby, vertical, edge);
                 }
+                let transform_8x8 = infos[mby * mb_width + mbx].transform_8x8;
                 for (edge, edge_strengths) in strengths.iter().enumerate() {
+                    if transform_8x8 && edge % 2 == 1 {
+                        continue;
+                    }
                     if let Some(s) = edge_strengths {
                         let (x, y) = (mbx * 16, mby * 16);
                         filter_edge(

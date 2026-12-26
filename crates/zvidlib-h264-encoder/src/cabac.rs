@@ -14,6 +14,7 @@ pub(crate) enum BlockCat {
     Luma4x4 = 2,
     ChromaDc = 3,
     ChromaAc = 4,
+    Luma8x8 = 5,
 }
 
 /// The `ctxIdxOffset`s of the syntax elements the encoder writes (table
@@ -37,16 +38,31 @@ pub(crate) mod ctx {
     pub(crate) const CBP_LUMA: usize = 73;
     pub(crate) const CBP_CHROMA: usize = 77;
     pub(crate) const CODED_BLOCK_FLAG: usize = 85;
-    pub(crate) const SIGNIFICANT: usize = 105;
-    pub(crate) const LAST_SIGNIFICANT: usize = 166;
-    pub(crate) const ABS_LEVEL: usize = 227;
+    pub(crate) const TRANSFORM_SIZE_8X8: usize = 399;
 }
 
-/// Per `ctxBlockCat`: `ctxIdxBlockCatOffset` of `coded_block_flag`,
-/// of the significance maps, and of `coeff_abs_level_minus1` (table 9-40).
+/// Per `ctxBlockCat`: `ctxIdxBlockCatOffset` of `coded_block_flag` (table
+/// 9-40; 8x8 blocks of 4:2:0 streams code none), and the first `ctxIdx` of
+/// frame coded `significant_coeff_flag`, `last_significant_coeff_flag` and
+/// `coeff_abs_level_minus1` (tables 9-34 and 9-40): 8x8 blocks have contexts
+/// of their own from ctxIdx 402.
 const CODED_BLOCK_FLAG_CAT: [usize; 5] = [0, 4, 8, 12, 16];
-const SIGNIFICANT_CAT: [usize; 5] = [0, 15, 29, 44, 47];
-const ABS_LEVEL_CAT: [usize; 5] = [0, 10, 20, 30, 39];
+const SIGNIFICANT: [usize; 6] = [105, 120, 134, 149, 152, 402];
+const LAST_SIGNIFICANT: [usize; 6] = [166, 181, 195, 210, 213, 417];
+const ABS_LEVEL: [usize; 6] = [227, 237, 247, 257, 266, 426];
+
+/// `ctxIdxInc` of `significant_coeff_flag` and of
+/// `last_significant_coeff_flag` in a frame coded 8x8 block by scan position
+/// (table 9-43).
+const SIGNIFICANT_8X8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+const LAST_SIGNIFICANT_8X8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
 
 /// The context variables of a slice: `pStateIdx << 1 | valMPS`.
 fn init_contexts(slice_qp: u8, intra: bool) -> [u8; CABAC_CONTEXTS] {
@@ -137,14 +153,11 @@ impl CabacWriter {
         let mps = state & 1 == 1;
         let lps = u32::from(RANGE_TAB_LPS[p_state][((self.range >> 6) & 3) as usize]);
         self.range -= lps;
-        if bin == mps {
-            self.contexts[ctx_idx] = (((p_state + 1).min(62) as u8) << 1) | u8::from(mps);
-        } else {
+        if bin != mps {
             self.low += self.range;
             self.range = lps;
-            let mps = if p_state == 0 { !mps } else { mps };
-            self.contexts[ctx_idx] = (TRANS_IDX_LPS[p_state] << 1) | u8::from(mps);
         }
+        self.contexts[ctx_idx] = next_state(state, bin);
         self.renormalize();
     }
 
@@ -191,16 +204,16 @@ impl CabacWriter {
 
     /// The `k`-th order Exp-Golomb bypass suffix of `value` (section
     /// 9.3.2.3).
-    fn exp_golomb(&mut self, mut value: u32, mut k: u32) {
-        while value >= 1 << k {
-            self.bypass(true);
-            value -= 1 << k;
-            k += 1;
-        }
-        self.bypass(false);
-        while k > 0 {
-            k -= 1;
-            self.bypass((value >> k) & 1 == 1);
+    fn exp_golomb(&mut self, value: u32, k: u32) {
+        exp_golomb(self, value, k);
+    }
+
+    /// A snapshot of the context states, to estimate what coding choices
+    /// would cost from here.
+    pub(crate) fn cost(&self) -> CabacCost {
+        CabacCost {
+            contexts: self.contexts,
+            bits: 0.0,
         }
     }
 
@@ -294,71 +307,173 @@ impl CabacWriter {
     /// One residual block (section 7.3.5.3.3): its `coded_block_flag`
     /// with the increment `inc`, then, for a block with nonzero levels, the
     /// significance map and the levels. `coefficients` are in scan order.
-    /// Returns the number of nonzero coefficients.
+    /// An 8x8 block codes no `coded_block_flag`, so it must have a nonzero
+    /// level. Returns the number of nonzero coefficients.
     pub(crate) fn residual_block(&mut self, cat: BlockCat, inc: usize, coefficients: &[i32]) -> u8 {
-        let cat_index = cat as usize;
-        let coded = coefficients.iter().filter(|&&v| v != 0).count();
-        self.decision(
+        residual_block(self, cat, inc, coefficients)
+    }
+}
+
+/// Where bins go: the arithmetic encoder, or an estimate of its rate.
+pub(crate) trait Bins {
+    fn decision(&mut self, ctx_idx: usize, bin: bool);
+    fn bypass(&mut self, bin: bool);
+}
+
+impl Bins for CabacWriter {
+    fn decision(&mut self, ctx_idx: usize, bin: bool) {
+        CabacWriter::decision(self, ctx_idx, bin);
+    }
+
+    fn bypass(&mut self, bin: bool) {
+        CabacWriter::bypass(self, bin);
+    }
+}
+
+/// The context state after coding `bin` in `state`, `pStateIdx << 1 |
+/// valMPS` (section 9.3.4.2).
+fn next_state(state: u8, bin: bool) -> u8 {
+    let p_state = usize::from(state >> 1);
+    let mps = state & 1 == 1;
+    if bin == mps {
+        (((p_state + 1).min(62) as u8) << 1) | u8::from(mps)
+    } else {
+        let mps = if p_state == 0 { !mps } else { mps };
+        (TRANS_IDX_LPS[p_state] << 1) | u8::from(mps)
+    }
+}
+
+/// The `k`-th order Exp-Golomb bypass suffix of `value` (section 9.3.2.3).
+fn exp_golomb(bins: &mut impl Bins, mut value: u32, mut k: u32) {
+    while value >= 1 << k {
+        bins.bypass(true);
+        value -= 1 << k;
+        k += 1;
+    }
+    bins.bypass(false);
+    while k > 0 {
+        k -= 1;
+        bins.bypass((value >> k) & 1 == 1);
+    }
+}
+
+/// See [`CabacWriter::residual_block`].
+fn residual_block(bins: &mut impl Bins, cat: BlockCat, inc: usize, coefficients: &[i32]) -> u8 {
+    let cat_index = cat as usize;
+    let coded = coefficients.iter().filter(|&&v| v != 0).count();
+    if cat == BlockCat::Luma8x8 {
+        debug_assert!(coded != 0, "a coded 8x8 block has a nonzero level");
+    } else {
+        bins.decision(
             ctx::CODED_BLOCK_FLAG + CODED_BLOCK_FLAG_CAT[cat_index] + inc,
             coded != 0,
         );
-        if coded == 0 {
-            return 0;
-        }
-        let last_index = coefficients.len() - 1;
-        let last = coefficients
-            .iter()
-            .rposition(|&v| v != 0)
-            .expect("the block has a nonzero level");
-        let significant = ctx::SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
-        let last_significant = ctx::LAST_SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
-        for (i, &value) in coefficients[..last_index].iter().enumerate() {
-            // Chroma DC of 4:2:0 shares one context from the third
-            // coefficient on.
-            let inc = if cat == BlockCat::ChromaDc {
-                i.min(2)
-            } else {
-                i
-            };
-            self.decision(significant + inc, value != 0);
-            if value != 0 {
-                self.decision(last_significant + inc, i == last);
-                if i == last {
-                    break;
-                }
+    }
+    if coded == 0 {
+        return 0;
+    }
+    let last_index = coefficients.len() - 1;
+    let last = coefficients
+        .iter()
+        .rposition(|&v| v != 0)
+        .expect("the block has a nonzero level");
+    let significant = SIGNIFICANT[cat_index];
+    let last_significant = LAST_SIGNIFICANT[cat_index];
+    for (i, &value) in coefficients[..last_index].iter().enumerate() {
+        // Chroma DC of 4:2:0 shares one context from the third
+        // coefficient on, and 8x8 blocks map positions to contexts.
+        let (inc, last_inc) = match cat {
+            BlockCat::ChromaDc => (i.min(2), i.min(2)),
+            BlockCat::Luma8x8 => (
+                usize::from(SIGNIFICANT_8X8[i]),
+                usize::from(LAST_SIGNIFICANT_8X8[i]),
+            ),
+            _ => (i, i),
+        };
+        bins.decision(significant + inc, value != 0);
+        if value != 0 {
+            bins.decision(last_significant + last_inc, i == last);
+            if i == last {
+                break;
             }
         }
-        let abs_level = ctx::ABS_LEVEL + ABS_LEVEL_CAT[cat_index];
-        let greater_cap = if cat == BlockCat::ChromaDc { 3 } else { 4 };
-        let (mut equal_one, mut greater_one) = (0usize, 0usize);
-        for &value in coefficients[..=last].iter().rev().filter(|&&v| v != 0) {
-            let minus1 = value.unsigned_abs() - 1;
-            let first = if greater_one != 0 {
-                0
-            } else {
-                (1 + equal_one).min(4)
-            };
-            self.decision(abs_level + first, minus1 != 0);
-            if minus1 != 0 {
-                let ctx = abs_level + 5 + greater_one.min(greater_cap);
-                let prefix = minus1.min(14);
-                for _ in 1..prefix {
-                    self.decision(ctx, true);
-                }
-                if prefix < 14 {
-                    self.decision(ctx, false);
-                } else {
-                    self.exp_golomb(minus1 - 14, 0);
-                }
-                greater_one += 1;
-            } else {
-                equal_one += 1;
+    }
+    let abs_level = ABS_LEVEL[cat_index];
+    let greater_cap = if cat == BlockCat::ChromaDc { 3 } else { 4 };
+    let (mut equal_one, mut greater_one) = (0usize, 0usize);
+    for &value in coefficients[..=last].iter().rev().filter(|&&v| v != 0) {
+        let minus1 = value.unsigned_abs() - 1;
+        let first = if greater_one != 0 {
+            0
+        } else {
+            (1 + equal_one).min(4)
+        };
+        bins.decision(abs_level + first, minus1 != 0);
+        if minus1 != 0 {
+            let ctx = abs_level + 5 + greater_one.min(greater_cap);
+            let prefix = minus1.min(14);
+            for _ in 1..prefix {
+                bins.decision(ctx, true);
             }
-            self.bypass(value < 0);
+            if prefix < 14 {
+                bins.decision(ctx, false);
+            } else {
+                exp_golomb(bins, minus1 - 14, 0);
+            }
+            greater_one += 1;
+        } else {
+            equal_one += 1;
         }
-        coded as u8
+        bins.bypass(value < 0);
+    }
+    coded as u8
+}
+
+/// The bits CABAC would spend on bins, estimated from a snapshot of the
+/// context states that it updates as the encoder would: each decision costs
+/// `-log2` of the probability its context gives the bin, and each bypass
+/// bin one bit.
+#[derive(Clone)]
+pub(crate) struct CabacCost {
+    contexts: [u8; CABAC_CONTEXTS],
+    bits: f64,
+}
+
+impl CabacCost {
+    /// The bits of the bins so far.
+    pub(crate) fn bits(&self) -> f64 {
+        self.bits
+    }
+
+    /// See [`CabacWriter::residual_block`].
+    pub(crate) fn residual_block(&mut self, cat: BlockCat, inc: usize, coefficients: &[i32]) -> u8 {
+        residual_block(self, cat, inc, coefficients)
     }
 }
+
+impl Bins for CabacCost {
+    fn decision(&mut self, ctx_idx: usize, bin: bool) {
+        let state = self.contexts[ctx_idx];
+        let mps = state & 1 == 1;
+        self.bits += STATE_BITS[usize::from(state >> 1)][usize::from(bin == mps)];
+        self.contexts[ctx_idx] = next_state(state, bin);
+    }
+
+    fn bypass(&mut self, _bin: bool) {
+        self.bits += 1.0;
+    }
+}
+
+/// By `pStateIdx`, the bits of a least and a most probable bin: the
+/// probability of the least probable symbol is `0.5 * alpha^pStateIdx` with
+/// `alpha = (0.01875 / 0.5)^(1/63)` (section 9.3.1.1, note).
+static STATE_BITS: std::sync::LazyLock<[[f64; 2]; 64]> = std::sync::LazyLock::new(|| {
+    let alpha = (0.01875f64 / 0.5).powf(1.0 / 63.0);
+    std::array::from_fn(|state| {
+        let lps = 0.5 * alpha.powi(state as i32);
+        [-lps.log2(), -(1.0 - lps).log2()]
+    })
+});
 
 /// The `cabac_zero_word`s to append to a slice NAL unit of `nal_bytes`
 /// holding `bins` bins in a picture of `macroblocks` macroblocks, so the bin

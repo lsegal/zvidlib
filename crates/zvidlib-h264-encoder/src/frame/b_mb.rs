@@ -10,8 +10,8 @@
 //! motion is too.
 
 use super::{
-    Field, MbChoice, MbState, NOT_DECODED, PictureCoder, code_chroma, code_luma_inter, field_mvs,
-    field_uses, satd, se_bits,
+    Field, MbChoice, MbState, NOT_DECODED, PictureCoder, code_chroma, field_mvs, field_uses, satd,
+    se_bits,
 };
 use crate::cabac::ctx;
 use crate::inter::{
@@ -614,7 +614,9 @@ impl PictureCoder<'_> {
         let source = self.source_luma(mbx, mby);
         let source_chroma = self.source_chroma(mbx, mby);
         let (prediction, chroma_prediction) = self.field_prediction(mbx, mby, field);
-        let luma = code_luma_inter(&source, &prediction, self.qp);
+        // Every B partition is at least 8x8, and direct motion is uniform
+        // over each 8x8 quarter, so any macroblock may use 8x8 transforms.
+        let luma = self.inter_luma(mbx, mby, &source, &prediction, true);
         let chroma = code_chroma(
             [&source_chroma[0], &source_chroma[1]],
             [&chroma_prediction[0], &chroma_prediction[1]],
@@ -653,11 +655,16 @@ impl PictureCoder<'_> {
             }
         }
         let cbp = luma.cbp | (chroma.cbp << 4);
+        let transform_flag = (self.transform_8x8 && luma.cbp != 0).then_some(luma.transform_8x8);
+        if luma.transform_8x8 {
+            self.transform_8x8_macroblocks[1] += 1;
+        }
         let mut state = MbState {
             direct: kind == BType::Direct,
             uses: field_uses(field),
             mvs: field_mvs(field),
             cbp,
+            transform_8x8: luma.transform_8x8,
             ..MbState::default()
         };
         for (list, mvds) in mvds.iter().enumerate() {
@@ -668,7 +675,7 @@ impl PictureCoder<'_> {
             }
         }
         if self.cabac.is_some() {
-            self.write_cabac_b_header(mbx, mby, kind, &mvds, &state);
+            self.write_cabac_b_header(mbx, mby, kind, &mvds, &state, transform_flag);
         } else {
             self.writer.ue(kind.mb_type());
             if let BType::Eighths(subs) = kind {
@@ -682,17 +689,21 @@ impl PictureCoder<'_> {
             }
             self.writer
                 .ue(u32::from(INTER_CBP_TO_CODE[usize::from(cbp)]));
+            if let Some(flag) = transform_flag {
+                self.write_transform_flag(mbx, mby, flag);
+            }
             if cbp != 0 {
                 self.writer.se(0); // mb_qp_delta
             }
         }
-        self.write_luma_4x4(&luma.blocks, luma.cbp, &mut state, mbx, mby);
+        self.write_luma(&luma, &mut state, mbx, mby);
         self.write_chroma(&chroma, &mut state, mbx, mby);
         self.store(mbx, mby, &luma.recon, &chroma.recon, state);
     }
 
     /// The CABAC `mb_type`, `sub_mb_type`, `mvd_l0`, `mvd_l1` and
-    /// `coded_block_pattern` of a B slice inter macroblock, and its
+    /// `coded_block_pattern` of a B slice inter macroblock, its
+    /// `transform_size_8x8_flag` when `transform_flag` holds one, and its
     /// `mb_qp_delta` when it has residual (sections 9.3.2.5, 9.3.3.1.1.3,
     /// 9.3.3.1.1.4, 9.3.3.1.1.7 and 9.3.3.1.2). `state` holds the vector
     /// difference magnitudes of every block of the macroblock; a partition's
@@ -704,6 +715,7 @@ impl PictureCoder<'_> {
         kind: BType,
         mvds: &[Vec<(Partition, Mv)>; 2],
         state: &MbState,
+        transform_flag: Option<bool>,
     ) {
         let (x, y) = (mbx as isize, mby as isize);
         let (left, top) = (self.state(x - 1, y).copied(), self.state(x, y - 1).copied());
@@ -754,6 +766,9 @@ impl PictureCoder<'_> {
         }
         let cbp = state.cbp;
         self.write_cabac_cbp(mbx, mby, cbp);
+        if let Some(flag) = transform_flag {
+            self.write_transform_flag(mbx, mby, flag);
+        }
         if cbp != 0 {
             self.cabac_writer().zero_mb_qp_delta();
         }
