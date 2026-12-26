@@ -55,15 +55,50 @@ pub struct OpusHead {
     /// Gain to apply to the decoded output, in Q7.8 decibels.
     pub output_gain: i16,
     /// The channel mapping family: 0 for mono or stereo in one stream, 1 for
-    /// the Vorbis channel orders of up to eight channels in several streams.
+    /// the Vorbis channel orders of up to eight channels in several streams,
+    /// 2 and 3 for ambisonics (RFC 8486), mapped by a channel mapping table or
+    /// mixed by a demixing matrix, and 255 for channels with no assigned
+    /// meaning. [`Self::channel_layout`] says what the channels are.
     pub channel_mapping_family: u8,
     /// The number of Opus streams in each packet.
     pub stream_count: u8,
     /// How many of those streams are coupled stereo pairs.
     pub coupled_count: u8,
     /// For each output channel, the decoded stream channel that feeds it, or
-    /// 255 for silence.
+    /// 255 for silence. Empty for mapping family 3, whose output channels
+    /// [`Self::demixing_matrix`] mixes instead.
     pub channel_mapping: Vec<u8>,
+    /// Mapping family 3's demixing matrix (RFC 8486 section 3.2), empty for
+    /// every other family: `channels` rows by `stream_count + coupled_count`
+    /// columns, one column per decoded stream channel, stored column by
+    /// column. Output channel `row` is the sum over each decoded channel
+    /// `column` of that channel times `demixing_matrix[column * channels +
+    /// row] / 32768`.
+    pub demixing_matrix: Vec<i16>,
+}
+
+/// What an Opus stream's output channels are, which its channel mapping
+/// family decides.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OpusChannelLayout {
+    /// Loudspeaker channels: mono, stereo, or mapping family 1's Vorbis
+    /// channel orders.
+    Speakers,
+    /// Mapping family 2 or 3: ambisonic channels in ACN order with SN3D
+    /// normalization (RFC 8486), of the given order, optionally followed by a
+    /// non-diegetic stereo pair meant to be played unrotated.
+    Ambisonic {
+        /// The ambisonic order, 0 to 14: the stream has `(order + 1)²`
+        /// ambisonic channels.
+        order: u8,
+        /// Whether two non-diegetic (head-locked) stereo channels follow the
+        /// ambisonic ones.
+        non_diegetic_stereo: bool,
+    },
+    /// Mapping family 255, or a family this crate does not know: channels in
+    /// mapping order with no assigned meaning.
+    Unassigned,
 }
 
 impl OpusHead {
@@ -81,7 +116,24 @@ impl OpusHead {
             stream_count: 1,
             coupled_count: channels - 1,
             channel_mapping: (0..channels).collect(),
+            demixing_matrix: Vec::new(),
         })
+    }
+
+    /// What the output channels are: loudspeakers, ambisonic components, or
+    /// channels with no assigned meaning.
+    pub fn channel_layout(&self) -> OpusChannelLayout {
+        match self.channel_mapping_family {
+            0 | 1 => OpusChannelLayout::Speakers,
+            2 | 3 => match ambisonic_layout(self.channels) {
+                Some((order, non_diegetic_stereo)) => OpusChannelLayout::Ambisonic {
+                    order,
+                    non_diegetic_stereo,
+                },
+                None => OpusChannelLayout::Unassigned,
+            },
+            _ => OpusChannelLayout::Unassigned,
+        }
     }
 
     /// Parses a complete `dOps` box, size and type included, as the Opus
@@ -198,15 +250,43 @@ impl OpusHead {
                 ..Self::new(channels, pre_skip, input_sample_rate)?
             });
         }
-        let table = mapping_table
-            .get(..2 + usize::from(channels))
+        if matches!(channel_mapping_family, 2 | 3) && ambisonic_layout(channels).is_none() {
+            return Err(malformed(format!(
+                "an Opus ambisonic stream cannot have {channels} channels"
+            )));
+        }
+        let counts = mapping_table
+            .get(..2)
             .ok_or_else(|| malformed("Opus channel mapping table is truncated"))?;
-        let (stream_count, coupled_count) = (table[0], table[1]);
-        if stream_count == 0 || coupled_count > stream_count {
+        let (stream_count, coupled_count) = (counts[0], counts[1]);
+        let decoded_channels = u16::from(stream_count) + u16::from(coupled_count);
+        if stream_count == 0 || coupled_count > stream_count || decoded_channels > 255 {
             return Err(malformed("Opus channel mapping has invalid stream counts"));
         }
-        let decoded_channels = u16::from(stream_count) + u16::from(coupled_count);
-        let channel_mapping = table[2..].to_vec();
+        if channel_mapping_family == 3 {
+            let length = 2 * usize::from(channels) * usize::from(decoded_channels);
+            let matrix = mapping_table
+                .get(2..2 + length)
+                .ok_or_else(|| malformed("Opus demixing matrix is truncated"))?;
+            return Ok(Self {
+                channels,
+                pre_skip,
+                input_sample_rate,
+                output_gain,
+                channel_mapping_family,
+                stream_count,
+                coupled_count,
+                channel_mapping: Vec::new(),
+                demixing_matrix: matrix
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .collect(),
+            });
+        }
+        let channel_mapping = mapping_table
+            .get(2..2 + usize::from(channels))
+            .ok_or_else(|| malformed("Opus channel mapping table is truncated"))?
+            .to_vec();
         if channel_mapping
             .iter()
             .any(|&index| index != 255 && u16::from(index) >= decoded_channels)
@@ -224,17 +304,43 @@ impl OpusHead {
             stream_count,
             coupled_count,
             channel_mapping,
+            demixing_matrix: Vec::new(),
         })
     }
 
+    /// Writes the mapping family and, for every family but 0, the stream
+    /// counts and then the channel mapping table or, for family 3, the
+    /// demixing matrix. The matrix is little-endian in both forms: RFC 8486
+    /// defines it inside the `OpusHead` packet, and a `dOps` box carries
+    /// those bytes as they are, which is how FFmpeg's MP4 demuxer reads them.
     fn push_mapping(&self, out: &mut Vec<u8>) {
         out.push(self.channel_mapping_family);
         if self.channel_mapping_family != 0 {
             out.push(self.stream_count);
             out.push(self.coupled_count);
             out.extend_from_slice(&self.channel_mapping);
+            for coefficient in &self.demixing_matrix {
+                out.extend_from_slice(&coefficient.to_le_bytes());
+            }
         }
     }
+}
+
+/// The ambisonic order of a mapping family 2 or 3 stream with `channels`
+/// channels, and whether a non-diegetic stereo pair follows the ambisonic
+/// channels: RFC 8486 allows `(order + 1)²` or `(order + 1)² + 2` channels
+/// for orders 0 to 14.
+fn ambisonic_layout(channels: u8) -> Option<(u8, bool)> {
+    (0..=14_u8).find_map(|order| {
+        let ambisonic = (u16::from(order) + 1).pow(2);
+        if u16::from(channels) == ambisonic {
+            Some((order, false))
+        } else if u16::from(channels) == ambisonic + 2 {
+            Some((order, true))
+        } else {
+            None
+        }
+    })
 }
 
 /// The number of 48 kHz samples one Opus packet decodes to, read from its

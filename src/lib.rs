@@ -281,7 +281,8 @@ pub use opus::NativeOpusDecoder;
 pub use opus::native_opus_audio_encoder_factory;
 #[doc(no_inline)]
 pub use opus::{
-    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusHead, opus_packet_samples, opus_preroll_packets,
+    OPUS_PREROLL_SAMPLES, OPUS_SAMPLE_RATE, OpusChannelLayout, OpusHead, opus_packet_samples,
+    opus_preroll_packets,
 };
 #[doc(no_inline)]
 pub use output::{MediaOutput, OutputOptions};
