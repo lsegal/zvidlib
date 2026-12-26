@@ -734,22 +734,16 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
     body.extend_from_slice(&0x0018_u16.to_be_bytes());
     body.extend_from_slice(&u16::MAX.to_be_bytes());
     body.extend_from_slice(&track.config.encoder.decoder_config);
-    // ISO/IEC 14496-15 §8.4.1: an HEVC sample entry may carry a `colr` box
-    // beside its `hvcC`; write one whenever the SPS signals a color
-    // description, so the container agrees with the bitstream.
-    if track.config.encoder.codec == Codec::Hevc
-        && let Some((color, range)) =
-            crate::colr::hevc_signaled_color(&track.config.encoder.decoder_config)
-    {
-        body.extend_from_slice(&crate::colr::nclx_box(color, range));
-    }
-    // AV1-ISOBMFF §2.3.4 recommends a `colr` box beside the `av1C` whenever
-    // the sequence header's `color_config` describes the color, and so does
-    // the HEVC rule above; an HDR or 10-bit track signals it there.
-    if track.config.encoder.codec == Codec::Av1
-        && let Some((color, range, _)) =
-            crate::colr::av1_signaled_color(&track.config.encoder.decoder_config)
-    {
+    // ISO/IEC 14496-15 §8.4.1 lets an HEVC sample entry carry a `colr` box
+    // beside its `hvcC`, and AV1-ISOBMFF §2.3.4 recommends one beside the
+    // `av1C` whenever the sequence header describes the color; a 10-bit VP9
+    // entry repeats its `vpcC`'s color there too, where HDR players look for
+    // the transfer characteristics. Each is written whenever the codec
+    // configuration signals a color, so the container agrees with it.
+    if let Some((color, range)) = crate::colr::signaled_color(
+        track.config.encoder.codec,
+        &track.config.encoder.decoder_config,
+    ) {
         body.extend_from_slice(&crate::colr::nclx_box(color, range));
     }
     make_box(

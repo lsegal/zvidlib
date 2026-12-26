@@ -12,12 +12,14 @@
 //! and keeps whichever costs less in the frames' own rate-distortion terms,
 //! the weighted key frame only by a margin.
 
+use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
 use crate::context::FrameContext;
 use crate::frame::{
-    CodingTools, FrameEncoder, Geometry, ModeInfo, Picture, key_frame_weight, lambda,
+    CodingTools, FrameEncoder, Geometry, ModeInfo, Picture, SignaledColor, key_frame_weight, lambda,
 };
+use crate::sample::Sample;
 
 /// How much less, as a fraction of the unweighted coding's rate-distortion
 /// cost, the coding with the key frame weighted must cost for the encoder to
@@ -56,28 +58,32 @@ pub(super) struct StreamSettings {
     pub(super) error_resilient: bool,
     /// The color range key frames signal.
     pub(super) full_range: bool,
+    /// The VP9 `color_space` key frames signal.
+    pub(super) color_space: u8,
     /// Whether frames choose a loop filter level; cleared only to compare
     /// against an unfiltered encode.
     pub(super) loop_filter: bool,
 }
 
 /// One coded frame.
-pub(super) struct CodedFrame {
+pub(super) struct CodedFrame<P = u8> {
     pub(super) data: Vec<u8>,
     pub(super) key: bool,
     /// The squared error of the visible reconstruction against the source,
     /// over every plane.
     pub(super) distortion: u64,
     #[cfg(test)]
-    pub(super) reconstruction: Picture,
+    pub(super) reconstruction: Picture<P>,
+    /// The sample type of the picture coded.
+    pub(super) sample: PhantomData<P>,
 }
 
 /// What the next frame codes from.
 #[derive(Clone, Default)]
-pub(super) struct StreamState {
+pub(super) struct StreamState<P = u8> {
     /// The previous frame's reconstruction, which the next inter frame
     /// predicts from.
-    pub(super) reference: Option<Picture>,
+    pub(super) reference: Option<Picture<P>>,
     /// The probabilities the next frame codes with: the decoder's frame
     /// context 0, which every frame that is not error resilient adapts and
     /// saves.
@@ -88,16 +94,16 @@ pub(super) struct StreamState {
     previous_was_key: bool,
 }
 
-impl StreamState {
+impl<P: Sample> StreamState<P> {
     /// Codes `picture`, as a key frame when `key` is set, at a key frame
     /// lambda lowered by [`crate::frame::key_frame_weight`] when `weighted`.
     pub(super) fn code(
         &mut self,
         settings: &StreamSettings,
-        picture: &Picture,
+        picture: &Picture<P>,
         key: bool,
         weighted: bool,
-    ) -> CodedFrame {
+    ) -> CodedFrame<P> {
         let reference = if key { None } else { self.reference.as_ref() };
         // Key frames and error-resilient frames reset every frame context to
         // the defaults (`setup_past_independence`).
@@ -124,7 +130,10 @@ impl StreamState {
         if !settings.loop_filter {
             encoder = encoder.without_loop_filter();
         }
-        let encoded = encoder.encode(settings.full_range);
+        let encoded = encoder.encode(SignaledColor {
+            color_space: settings.color_space,
+            full_range: settings.full_range,
+        });
         if !settings.error_resilient {
             // refresh_frame_context = 1, frame_parallel_decoding_mode = 0.
             self.context = self.context.adapted(
@@ -147,6 +156,7 @@ impl StreamState {
             distortion,
             #[cfg(test)]
             reconstruction,
+            sample: PhantomData,
         }
     }
 
@@ -167,8 +177,8 @@ impl StreamState {
     pub(super) fn code_group_start(
         &mut self,
         settings: &StreamSettings,
-        pictures: &[Picture],
-    ) -> Vec<CodedFrame> {
+        pictures: &[Picture<P>],
+    ) -> Vec<CodedFrame<P>> {
         // A key frame coded alone has nothing to keep its detail for, and a
         // small weight keeps none worth a second coding.
         if pictures.len() < 2 || key_frame_weight(settings.base_q_idx) < MIN_KEY_FRAME_WEIGHT {
@@ -193,8 +203,8 @@ impl StreamState {
         );
         weighted.extend(weighted_rest);
         unweighted.extend(unweighted_rest);
-        let lambda = lambda(settings.base_q_idx);
-        let cost = |frames: &[CodedFrame]| {
+        let lambda = lambda::<P>(settings.base_q_idx);
+        let cost = |frames: &[CodedFrame<P>]| {
             frames
                 .iter()
                 .map(|frame| frame.distortion as f64 + lambda * 8.0 * frame.data.len() as f64)
@@ -213,9 +223,9 @@ impl StreamState {
     fn code_frames(
         &mut self,
         settings: &StreamSettings,
-        pictures: &[Picture],
+        pictures: &[Picture<P>],
         key_first: bool,
-    ) -> Vec<CodedFrame> {
+    ) -> Vec<CodedFrame<P>> {
         pictures
             .iter()
             .enumerate()
@@ -259,7 +269,11 @@ fn join<A: Send, B>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B
 
 /// The squared error of `reconstruction` against `source` over the visible
 /// part of every plane.
-fn visible_error(geometry: &Geometry, reconstruction: &Picture, source: &Picture) -> u64 {
+fn visible_error<P: Sample>(
+    geometry: &Geometry,
+    reconstruction: &Picture<P>,
+    source: &Picture<P>,
+) -> u64 {
     let mut error = 0_u64;
     for (plane, width, height) in [
         (0, geometry.width, geometry.height),
@@ -272,7 +286,7 @@ fn visible_error(geometry: &Geometry, reconstruction: &Picture, source: &Picture
             error += reconstruction.planes[plane][range.clone()]
                 .iter()
                 .zip(&source.planes[plane][range])
-                .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+                .map(|(&a, &b)| u64::from(a.to_i32().abs_diff(b.to_i32())).pow(2))
                 .sum::<u64>();
         }
     }

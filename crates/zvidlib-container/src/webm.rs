@@ -654,7 +654,8 @@ fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
 }
 
 /// The `Color` element for a VP9 track: the range and color description its
-/// `vpcC` declares, which the WebM `CodecPrivate` has no field for.
+/// `vpcC` declares, and above 8 bits its bit depth, which the WebM
+/// `CodecPrivate` has no field for.
 ///
 /// Chrome takes a WebM VP9 track's color space from this element rather than
 /// from the bitstream, and without it rejects a full-range stream such as its
@@ -676,6 +677,15 @@ fn vp9_color(config: &Mp4TrackConfig) -> Result<Vec<u8>> {
         if value != 2 {
             write_uint(&mut color, id, u64::from(value));
         }
+    }
+    // An 8-bit track leaves BitsPerChannel out, as it did before 10-bit
+    // tracks were written.
+    if vpcc.bit_depth > 8 {
+        write_uint(
+            &mut color,
+            ebml::BITS_PER_CHANNEL,
+            u64::from(vpcc.bit_depth),
+        );
     }
     // Matroska's Range is 1 for broadcast range and 2 for full range.
     write_uint(
