@@ -182,6 +182,24 @@ impl WebAudioDecoderConfig {
     }
 }
 
+/// Whether `track` decodes through the crate's software decoder whenever the
+/// build has one, rather than through `WebCodecs` where the browser takes it.
+///
+/// PCM converts exactly in software. Opus channel mapping families other than
+/// 0 and 1 (ambisonics and discrete channels) have no `WebCodecs` channel
+/// order to rely on, and a browser that accepts a family 3 description can
+/// decode it without applying its demixing matrix, which plays the wrong
+/// audio with no error to fall back on.
+pub(crate) fn prefers_software(track: &Track) -> bool {
+    match track.codec {
+        Codec::Pcm => true,
+        Codec::Opus => track
+            .opus_config()
+            .is_ok_and(|head| !matches!(head.channel_mapping_family, 0 | 1)),
+        _ => false,
+    }
+}
+
 /// Which decoders [`WebAudioDecodeSession::open_with`] may choose between.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BackendChoice {
@@ -302,9 +320,10 @@ impl WebAudioDecodeSession {
         };
 
         let webcodecs_supported = match choice {
-            // PCM converts exactly in software, so the browser is only asked
-            // when the build has no PCM decoder.
-            BackendChoice::Automatic if track.codec == Codec::Pcm && software.is_some() => false,
+            // PCM converts exactly in software, and ambisonic and discrete
+            // Opus decode correctly only there, so the browser is only asked
+            // when the build has no software decoder for them.
+            BackendChoice::Automatic if prefers_software(&track) && software.is_some() => false,
             BackendChoice::Automatic => {
                 let support: AudioDecoderSupport = JsFuture::from(js_to_promise(
                     JsAudioDecoder::is_config_supported(&config.to_js()),
@@ -756,6 +775,55 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
             assert!(largest < 1e-3, "[{start}, {end}) differs by {largest}");
+        }
+    }
+
+    /// Issue #961: ambisonic (mapping families 2 and 3) and discrete (255)
+    /// Opus tracks decode through the software decoder even where the
+    /// browser accepts their description, and give libopus's samples.
+    #[wasm_bindgen_test]
+    async fn ambisonic_and_discrete_opus_decode_in_software() {
+        let fixtures: [(&str, &[u8], &[u8]); 3] = [
+            (
+                "opus_foa_family2.mp4",
+                include_bytes!("../crates/zvidlib-opus/tests/fixtures/opus_foa_family2.mp4"),
+                include_bytes!(
+                    "../crates/zvidlib-opus/tests/fixtures/opus_foa_family2_libopus.s16"
+                ),
+            ),
+            (
+                "opus_foa_family3.mp4",
+                include_bytes!("../crates/zvidlib-opus/tests/fixtures/opus_foa_family3.mp4"),
+                include_bytes!(
+                    "../crates/zvidlib-opus/tests/fixtures/opus_foa_family3_libopus.s16"
+                ),
+            ),
+            (
+                "opus_discrete_family255.webm",
+                include_bytes!("../crates/zvidlib-opus/tests/fixtures/opus_discrete_family255.webm"),
+                include_bytes!(
+                    "../crates/zvidlib-opus/tests/fixtures/opus_discrete_family255_libopus.s16"
+                ),
+            ),
+        ];
+        for (name, bytes, reference) in fixtures {
+            let mut session = WebAudioDecodeSession::open(bytes, 0, &Limits::default())
+                .await
+                .unwrap();
+            assert!(session.is_software(), "{name}");
+            let length = session.presentation_length();
+            let got = read(&mut session, 0, length).await;
+            let reference: Vec<f32> = reference
+                .chunks_exact(2)
+                .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])))
+                .collect();
+            assert_eq!(got.len(), reference.len(), "{name}");
+            let largest = got
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| ((a * 32_768.0).round() - b).abs())
+                .fold(0.0, f32::max);
+            assert!(largest <= 2.0, "{name} differs from libopus by {largest}");
         }
     }
 
