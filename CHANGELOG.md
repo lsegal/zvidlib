@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1023 - 2026-12-26
 - The native Opus decoder decodes channel mapping families 2 and 3 (ambisonics, RFC 8486), which 360-degree and spatial-audio video carries, and 255 (discrete channels), which multitrack recordings use; it reported them `Unsupported` before (issue #961). Family 2 and 255 streams take any stream counts and channel mapping table, and family 3 streams are mixed to their ambisonic channels by the demixing matrix in their header. `OpusHead` reads and writes that matrix in both its `OpusHead` and MP4 `dOps` forms, and the new `OpusHead::channel_layout` reports a stream's channels as `OpusChannelLayout::Speakers`, `Ambisonic` (with its order and whether a non-diegetic stereo pair follows) or `Unassigned`. In the browser these streams always decode through the software decoder when the build has one, because `WebCodecs` gives no channel order for them and a browser can accept a family 3 stream without applying its matrix. Families other than 0, 1, 2, 3 and 255 are still `Unsupported`. **Breaking:** `OpusHead` has a new `demixing_matrix` field, and an ambisonic header whose channel count is not `(order + 1)²` or `(order + 1)² + 2`, or whose stream counts total more than 255 channels, is now rejected as `MALFORMED_MEDIA`.
 
 ## 0.5.1022 - 2026-12-26
