@@ -560,7 +560,13 @@ fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
             ffprobe(&mp4),
             format!("ac3|{sample_rate}|{channels}|{bit_rate}")
         );
-        assert_eq!(ffmpeg_decode(&mp4).len(), input.len(), "{name}.mp4");
+        assert_trimmed(
+            &ffmpeg_decode(&mp4),
+            &input,
+            &encoded,
+            &ours,
+            &format!("{name}.mp4"),
+        );
 
         let (mkv_bytes, _) = matroska_round_trip(&encoded, channels);
         let mkv = directory.join(format!("{name}.mkv"));
@@ -569,11 +575,41 @@ fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
             ffprobe(&mkv),
             format!("ac3|{sample_rate}|{channels}|{bit_rate}")
         );
-        assert_eq!(ffmpeg_decode(&mkv).len(), input.len(), "{name}.mkv");
+        assert_trimmed(
+            &ffmpeg_decode(&mkv),
+            &input,
+            &encoded,
+            &ours,
+            &format!("{name}.mkv"),
+        );
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
 fn snr_of_ours(encoded: &Encoded, input: &[f32], sample_rate: u32, channels: u16) -> Vec<f64> {
     snr(input, &decode(encoded, sample_rate, channels), channels)
+}
+
+/// Checks FFmpeg's decode of a muxed track starts exactly at the input. Some
+/// FFmpeg builds (Ubuntu's) apply the encoder-delay trim but keep the end
+/// padding, so the decode is either the input's length or that plus the
+/// padding; either way its first `input.len()` samples must match the input
+/// as well as zvidlib's decode does, which a misplaced start trim would not.
+fn assert_trimmed(decoded: &[f32], input: &[f32], encoded: &Encoded, ours: &[f64], name: &str) {
+    let width = ours.len();
+    let padded = input.len() + encoded.gapless.padding as usize * width;
+    assert!(
+        decoded.len() == input.len() || decoded.len() == padded,
+        "{name}: {} samples, expected {} or {padded}",
+        decoded.len(),
+        input.len()
+    );
+    let channels = u16::try_from(ours.len()).unwrap();
+    let snr = snr(input, &decoded[..input.len()], channels);
+    for (theirs, ours) in snr.iter().zip(ours) {
+        assert!(
+            (theirs - ours).abs() < 1.0,
+            "{name}: FFmpeg {snr:?}, zvidlib {ours:?}"
+        );
+    }
 }
