@@ -1,4 +1,4 @@
-//! Intra prediction (H.264 sections 8.3.3 and 8.3.4) and inter prediction
+//! Intra prediction (H.264 sections 8.3.1 to 8.3.4) and inter prediction
 //! sample interpolation (section 8.4.2.2), exactly as a decoder forms them.
 
 /// One 8-bit sample plane.
@@ -309,6 +309,194 @@ pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, out: &mut [u8; 16]) {
                     }
                 }
             };
+        }
+    }
+}
+
+impl Intra4Mode {
+    /// Whether the samples `mode` predicts an 8x8 block from are available:
+    /// Intra8x8 shares the nine Intra4x4 directions and their rules.
+    pub(crate) fn available_8x8(self, n: &Neighbors8) -> bool {
+        let all = n.has_top && n.has_left && n.has_top_left;
+        match self {
+            Self::Vertical | Self::DiagonalDownLeft | Self::VerticalLeft => n.has_top,
+            Self::Horizontal | Self::HorizontalUp => n.has_left,
+            Self::Dc => true,
+            Self::DiagonalDownRight | Self::VerticalRight | Self::HorizontalDown => all,
+        }
+    }
+}
+
+/// The reference samples an 8x8 luma block is intra predicted from, after
+/// the filtering of section 8.3.2.2.1: `top[k + 1]` is `p'[k, -1]` for `k`
+/// in -1..16 (the corner first, then the block's own eight and the eight to
+/// its top right), and `left[k + 1]` is `p'[-1, k]` for `k` in -1..8.
+pub(crate) struct Neighbors8 {
+    top: [i32; 17],
+    left: [i32; 9],
+    pub(crate) has_top: bool,
+    pub(crate) has_left: bool,
+    pub(crate) has_top_left: bool,
+}
+
+impl Neighbors8 {
+    /// Filters the available samples, repeating the last top sample over
+    /// the top-right ones when those are unavailable but the top row is
+    /// (section 8.3.2.2).
+    pub(crate) fn new(
+        top: Option<[u8; 8]>,
+        top_right: Option<[u8; 8]>,
+        left: Option<[u8; 8]>,
+        top_left: Option<u8>,
+    ) -> Self {
+        // Unfiltered samples, laid out like the filtered ones.
+        let mut p_top = [0i32; 17];
+        let mut p_left = [0i32; 9];
+        if let Some(top) = top {
+            let right = top_right.unwrap_or([top[7]; 8]);
+            for k in 0..8 {
+                p_top[k + 1] = i32::from(top[k]);
+                p_top[k + 9] = i32::from(right[k]);
+            }
+        }
+        if let Some(left) = left {
+            for k in 0..8 {
+                p_left[k + 1] = i32::from(left[k]);
+            }
+        }
+        if let Some(corner) = top_left {
+            p_top[0] = i32::from(corner);
+            p_left[0] = i32::from(corner);
+        }
+        let (has_top, has_left, has_top_left) = (top.is_some(), left.is_some(), top_left.is_some());
+        let mut ft = p_top;
+        let mut fl = p_left;
+        if has_top {
+            ft[1] = if has_top_left {
+                (p_top[0] + 2 * p_top[1] + p_top[2] + 2) >> 2
+            } else {
+                (3 * p_top[1] + p_top[2] + 2) >> 2
+            };
+            for k in 1..15 {
+                ft[k + 1] = (p_top[k] + 2 * p_top[k + 1] + p_top[k + 2] + 2) >> 2;
+            }
+            ft[16] = (p_top[15] + 3 * p_top[16] + 2) >> 2;
+        }
+        if has_top_left {
+            let corner = match (has_top, has_left) {
+                (true, true) => (p_top[1] + 2 * p_top[0] + p_left[1] + 2) >> 2,
+                (true, false) => (3 * p_top[0] + p_top[1] + 2) >> 2,
+                (false, true) => (3 * p_top[0] + p_left[1] + 2) >> 2,
+                (false, false) => p_top[0],
+            };
+            ft[0] = corner;
+            fl[0] = corner;
+        }
+        if has_left {
+            fl[1] = if has_top_left {
+                (p_left[0] + 2 * p_left[1] + p_left[2] + 2) >> 2
+            } else {
+                (3 * p_left[1] + p_left[2] + 2) >> 2
+            };
+            for k in 1..7 {
+                fl[k + 1] = (p_left[k] + 2 * p_left[k + 1] + p_left[k + 2] + 2) >> 2;
+            }
+            fl[8] = (p_left[7] + 3 * p_left[8] + 2) >> 2;
+        }
+        Self {
+            top: ft,
+            left: fl,
+            has_top,
+            has_left,
+            has_top_left,
+        }
+    }
+}
+
+/// Forms the 8x8 luma prediction for `mode`, which must be available
+/// (equations 8-85 to 8-121), from the filtered reference samples.
+pub(crate) fn intra8(mode: Intra4Mode, n: &Neighbors8, out: &mut [u8; 64]) {
+    let t = |k: i32| n.top[(k + 1) as usize];
+    let l = |k: i32| n.left[(k + 1) as usize];
+    let three = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+    let two = |a: i32, b: i32| (a + b + 1) >> 1;
+    let dc = {
+        let sum_top = (0..8).map(t).sum::<i32>();
+        let sum_left = (0..8).map(l).sum::<i32>();
+        match (n.has_top, n.has_left) {
+            (true, true) => (sum_top + sum_left + 8) >> 4,
+            (false, true) => (sum_left + 4) >> 3,
+            (true, false) => (sum_top + 4) >> 3,
+            (false, false) => 128,
+        }
+    };
+    for y in 0..8i32 {
+        for x in 0..8i32 {
+            let value = match mode {
+                Intra4Mode::Vertical => t(x),
+                Intra4Mode::Horizontal => l(y),
+                Intra4Mode::Dc => dc,
+                Intra4Mode::DiagonalDownLeft => {
+                    if x == 7 && y == 7 {
+                        (t(14) + 3 * t(15) + 2) >> 2
+                    } else {
+                        three(t(x + y), t(x + y + 1), t(x + y + 2))
+                    }
+                }
+                Intra4Mode::DiagonalDownRight => match x.cmp(&y) {
+                    std::cmp::Ordering::Greater => three(t(x - y - 2), t(x - y - 1), t(x - y)),
+                    std::cmp::Ordering::Less => three(l(y - x - 2), l(y - x - 1), l(y - x)),
+                    std::cmp::Ordering::Equal => three(t(0), t(-1), l(0)),
+                },
+                Intra4Mode::VerticalRight => {
+                    let z = 2 * x - y;
+                    let k = x - (y >> 1);
+                    if z >= 0 && z % 2 == 0 {
+                        two(t(k - 1), t(k))
+                    } else if z >= 0 {
+                        three(t(k - 2), t(k - 1), t(k))
+                    } else if z == -1 {
+                        three(l(0), l(-1), t(0))
+                    } else {
+                        three(l(y - 2 * x - 1), l(y - 2 * x - 2), l(y - 2 * x - 3))
+                    }
+                }
+                Intra4Mode::HorizontalDown => {
+                    let z = 2 * y - x;
+                    let k = y - (x >> 1);
+                    if z >= 0 && z % 2 == 0 {
+                        two(l(k - 1), l(k))
+                    } else if z >= 0 {
+                        three(l(k - 2), l(k - 1), l(k))
+                    } else if z == -1 {
+                        three(l(0), l(-1), t(0))
+                    } else {
+                        three(t(x - 2 * y - 1), t(x - 2 * y - 2), t(x - 2 * y - 3))
+                    }
+                }
+                Intra4Mode::VerticalLeft => {
+                    let k = x + (y >> 1);
+                    if y % 2 == 0 {
+                        two(t(k), t(k + 1))
+                    } else {
+                        three(t(k), t(k + 1), t(k + 2))
+                    }
+                }
+                Intra4Mode::HorizontalUp => {
+                    let z = x + 2 * y;
+                    let k = y + (x >> 1);
+                    if z < 13 && z % 2 == 0 {
+                        two(l(k), l(k + 1))
+                    } else if z < 13 {
+                        three(l(k), l(k + 1), l(k + 2))
+                    } else if z == 13 {
+                        (l(6) + 3 * l(7) + 2) >> 2
+                    } else {
+                        l(7)
+                    }
+                }
+            };
+            out[(y * 8 + x) as usize] = clip(value);
         }
     }
 }

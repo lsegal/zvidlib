@@ -1,8 +1,8 @@
 //! H.264/AVC encoding through the platform encoders (#716), VideoToolbox on
 //! macOS and Media Foundation on Windows, in the same order the HEVC factory
-//! tries them, and then the pure-Rust Baseline and Main encoder (#718, #747)
-//! as the last fallback, as the HEVC factory falls back to its software
-//! encoder.
+//! tries them, and then the pure-Rust Baseline, Main and High encoder (#718,
+//! #747, #959) as the last fallback, as the HEVC factory falls back to its
+//! software encoder.
 
 use crate::{
     Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
@@ -18,8 +18,8 @@ use crate::{
 /// second). Samples are four-byte length-prefixed access units, and the
 /// encoder's [`crate::EncoderConfig::decoder_config`] is the `avcC` box an
 /// `avc1` MP4 track carries. The platform encoders write no B-frames, so every
-/// sample's DTS equals its PTS; the pure-Rust encoder's Main streams have
-/// B-frames, described below.
+/// sample's DTS equals its PTS; the pure-Rust encoder's Main and High streams
+/// have B-frames, described below.
 ///
 /// On macOS, `Prefer` and `Require` select VideoToolbox's hardware encoder,
 /// which takes limited-range `Rgba8` or `Bgra8` input at even dimensions. On
@@ -31,15 +31,16 @@ use crate::{
 /// fallback: `Prefer` uses it where no platform encoder takes a configuration,
 /// as on Linux, and `Avoid` uses it first. It takes
 /// [`CodecProfile::H264Baseline`], which it writes as Constrained Baseline
-/// with CAVLC, and [`CodecProfile::H264Main`], which it writes with CABAC and
-/// two B-frames between anchor frames, but not [`CodecProfile::H264High`],
-/// with limited-range `Rgba8` or `Bgra8` input at even dimensions, and
-/// besides the target-bitrate forms it takes an empty configuration (QP 26)
-/// or one byte of fixed QP from 0 to 51. Main samples come in decoding order,
-/// with DTS counting up from zero and each frame's own PTS, so an MP4 track
-/// records signed composition offsets and still starts at zero; the encoder
-/// holds up to two frames until the frame they predict from is encoded or
-/// [`VideoEncoder::finish`] is called.
+/// with CAVLC, [`CodecProfile::H264Main`], which it writes with CABAC and two
+/// B-frames between anchor frames, and [`CodecProfile::H264High`], which it
+/// writes like Main with 8x8 transforms and Intra8x8 prediction too, with
+/// limited-range `Rgba8` or `Bgra8` input at even dimensions, and besides
+/// the target-bitrate forms it takes an empty configuration (QP 26) or one
+/// byte of fixed QP from 0 to 51. Main and High samples come in decoding
+/// order, with DTS counting up from zero and each frame's own PTS, so an MP4
+/// track records signed composition offsets and still starts at zero; the
+/// encoder holds up to two frames until the frame they predict from is
+/// encoded or [`VideoEncoder::finish`] is called.
 /// `Avoid` falls back to Windows' software Media Foundation encoder for what
 /// the pure-Rust encoder does not take. Where nothing accepts a
 /// configuration, `Require` reports [`CodecSupport::HardwareUnavailable`] and
@@ -369,7 +370,9 @@ mod tests {
             let error = factory.create(c, &Limits::default()).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::Unsupported);
         }
-        for configuration in [vec![], vec![30], vec![0, 0, 0, 0], vec![0; 5]] {
+        // No encoder takes a zero bit rate or five bytes. (The empty and
+        // one-byte fixed-QP forms go to the pure-Rust encoder.)
+        for configuration in [vec![0, 0, 0, 0], vec![0; 5]] {
             let c = config(HardwarePreference::Prefer, configuration);
             assert!(matches!(
                 factory.capability(&c),
@@ -449,18 +452,30 @@ mod tests {
             assert_eq!(encoder.backend_name(), "zvidlib");
             assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
         }
-        // Main too, with B-frames.
-        let mut main = config(HardwarePreference::Avoid, vec![30]);
-        main.profile = CodecProfile::H264Main;
-        assert_eq!(factory.capability(&main), software);
-        let encoder = factory.create(&main, &Limits::default()).unwrap();
-        assert_eq!(encoder.backend_name(), "zvidlib");
-        assert_eq!(encoder.config().decoder_config[9], 77, "profile_idc");
+        // Main and High too, with B-frames.
+        for (profile, profile_idc) in [(CodecProfile::H264Main, 77), (CodecProfile::H264High, 100)]
+        {
+            let mut c = config(HardwarePreference::Avoid, vec![30]);
+            c.profile = profile;
+            assert_eq!(factory.capability(&c), software);
+            let encoder = factory.create(&c, &Limits::default()).unwrap();
+            assert_eq!(encoder.backend_name(), "zvidlib");
+            assert_eq!(
+                encoder.config().decoder_config[9],
+                profile_idc,
+                "profile_idc"
+            );
+        }
+        // A fixed QP, which no platform encoder takes, reaches it for High
+        // under `Prefer` too.
+        let high = config(HardwarePreference::Prefer, vec![30]);
+        assert_eq!(factory.capability(&high), software);
         // Never under `Require`, and never for the profiles it does not write.
         let require = baseline(HardwarePreference::Require, vec![30]);
         assert!(!factory.capability(&require).is_supported());
-        let high = config(HardwarePreference::Prefer, vec![30]);
-        assert!(!factory.capability(&high).is_supported());
+        let mut high10 = config(HardwarePreference::Prefer, vec![30]);
+        high10.profile = CodecProfile::H264High10;
+        assert!(!factory.capability(&high10).is_supported());
     }
 
     /// A target-bitrate configuration no encoder takes is reported as invalid

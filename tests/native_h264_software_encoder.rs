@@ -1,7 +1,8 @@
 //! `put(n)` through the native H.264 encoder under `HardwarePreference::Avoid`
 //! writes an MP4 that FFmpeg plays: a Constrained Baseline (CAVLC) `avc1`
-//! track, or a Main (CABAC) one with B-frames, that decodes close to the
-//! source frames in presentation order, with the Opus audio beside it
+//! track, a Main (CABAC) one with B-frames, or a High one with 8x8
+//! transforms too, that decodes close to the source frames in presentation
+//! order, with the Opus audio beside it
 //! covering the same span. On macOS AVFoundation has to decode the Main
 //! track's B-frames in presentation order too.
 
@@ -228,10 +229,12 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     // The default quality, then a fine fixed QP, each with its own bound. RGB
     // PSNR tops out near 39 dB even at fine quantizers, because 4:2:0 halves
     // the chroma resolution.
-    // Baseline streams are CAVLC coded and Main streams CABAC coded.
+    // Baseline streams are CAVLC coded, and Main and High streams CABAC
+    // coded.
     for (profile, name) in [
         (CodecProfile::H264Baseline, "Constrained Baseline"),
         (CodecProfile::H264Main, "Main"),
+        (CodecProfile::H264High, "High"),
     ] {
         for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
             let path = write_temp(&record(profile, configuration.clone()), "h264.mp4");
@@ -252,20 +255,26 @@ fn put_writes_an_h264_mp4_ffmpeg_decodes_close_to_the_source() {
     }
 }
 
-/// Main B-frames decode in presentation order: every decoded frame, in the
-/// order FFmpeg presents them, has to be close to the source frame of that
-/// index, which a frame out of order is not.
+/// Main and High B-frames decode in presentation order: every decoded frame,
+/// in the order FFmpeg presents them, has to be close to the source frame of
+/// that index, which a frame out of order is not.
 #[test]
 fn put_writes_main_b_frames_ffmpeg_decodes_in_presentation_order() {
     if !ffmpeg_available() {
         eprintln!("skipping the H.264 MP4 check because ffmpeg is unavailable");
         return;
     }
+    for (profile, name) in [
+        (CodecProfile::H264Main, "Main"),
+        (CodecProfile::H264High, "High"),
+    ] {
+        check_b_frames(profile, name);
+    }
+}
+
+fn check_b_frames(profile: CodecProfile, name: &str) {
     for (configuration, bound) in [(Vec::new(), 33.0), (vec![14], 37.0)] {
-        let path = write_temp(
-            &record(CodecProfile::H264Main, configuration.clone()),
-            "h264-main.mp4",
-        );
+        let path = write_temp(&record(profile, configuration.clone()), "h264-b.mp4");
         let video = ffprobe(
             &path,
             "v:0",
@@ -273,14 +282,14 @@ fn put_writes_main_b_frames_ffmpeg_decodes_in_presentation_order() {
         );
         assert_eq!(
             video,
-            ["h264", "Main", "100", "58", "1", "45"],
-            "{configuration:?}"
+            ["h264", name, "100", "58", "1", "45"],
+            "{profile:?} {configuration:?}"
         );
         let psnr = decoded_psnr(&path);
         let worst = psnr.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(
             worst >= bound,
-            "{configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
+            "{profile:?} {configuration:?}: worst frame PSNR {worst:.2} dB, all {psnr:?}"
         );
         std::fs::remove_file(&path).unwrap();
     }
@@ -349,7 +358,11 @@ fn audio_and_video_cover_the_same_span() {
         eprintln!("skipping the H.264 MP4 check because ffmpeg is unavailable");
         return;
     }
-    for profile in [CodecProfile::H264Baseline, CodecProfile::H264Main] {
+    for profile in [
+        CodecProfile::H264Baseline,
+        CodecProfile::H264Main,
+        CodecProfile::H264High,
+    ] {
         check_audio_and_video_span(profile);
     }
 }
