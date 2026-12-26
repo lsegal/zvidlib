@@ -4,6 +4,11 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - AC-3 (Dolby Digital) encoding: `native_ac3_audio_encoder_factory()` and `ac3_audio_encoder_factory(HardwarePreference)`, behind a new `ac3-encoder` feature that the `ac3` shorthand (and so `all`) now includes. zvidlib's own pure-Rust A/52 encoder runs on every target: mono through 5.1, 32, 44.1 and 48 kHz, and constant bit rates from 32 to 640 kb/s, with block switching, stereo rematrixing and the same bit allocation as zvidlib's AC-3 decoder. On Windows, Media Foundation's Dolby Digital encoder is used for `Prefer` and `Require` where it is installed. `Mp4Muxer` writes AC-3 tracks as `ac-3` sample entries with a `dac3` box, and `WebmMuxer` as Matroska `A_AC3` tracks with the encoder's 256-sample delay as their `CodecDelay` (issue #962).
+
+## 0.5.1022 - 2026-12-26
+- The native AV1 encoder encodes in hardware when `HardwarePreference::Prefer` or `Require` asks for it: through Media Foundation on Windows (NVENC on RTX 40 and later, Quick Sync on Arc and later, AMF on RDNA 3 and later) and through VideoToolbox on Macs whose media engine has an AV1 encoder. It produces 8-bit 4:2:0 AV1 Main with an `av1C` (and WebM `CodecPrivate`) built from the encoder's sequence header, rate controlled by quality from the configured `base_q_idx`. Hardware encoders do not encode losslessly, at 10 bits, or with a color description, so the default lossless configuration and those stay in software; `Prefer` falls back to the pure-Rust encoder when no hardware encoder is usable, and `Require` reports `HardwareUnavailable`. `VideoEncoder::implementation()` and `backend_name()` report the backend (issue #957).
+
+## 0.5.1021 - 2026-12-26
 - The pure-Rust H.264 encoder writes High profile streams: `native_h264_video_encoder_factory` now takes `CodecProfile::H264High` on Linux, in WebAssembly, under `Avoid` and wherever no platform encoder takes a configuration. High streams are coded like Main ones, with CABAC and B-frames, and add 8x8 transforms and Intra8x8 prediction, chosen macroblock by macroblock where they cost less, so they are smaller at the same QP and look better at the same bit rate. Their `avcC` declares High profile, 4:2:0 at 8 bits. Baseline and Main output is unchanged (issue #959).
 
 ## 0.5.1020 - 2026-12-26
