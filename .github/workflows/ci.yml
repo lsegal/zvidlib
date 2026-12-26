@@ -779,7 +779,7 @@ jobs:
       # runner and its dependency tree on every run. cargo-llvm-cov records the
       # coverage that is uploaded to Qlty at the end of the job.
       - name: Install cargo-nextest and cargo-llvm-cov
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: nextest,cargo-llvm-cov
       # The twelve official Opus decoder test vectors (RFC 8251) are 75 MB, so
@@ -1277,7 +1277,7 @@ jobs:
       - name: Lint native target
         run: cargo clippy --workspace --all-targets --features native -- -D warnings
       - name: Install cargo-nextest and cargo-llvm-cov
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: nextest,cargo-llvm-cov
       # Instrumented for coverage as in `rust-tests`, on every run so the
