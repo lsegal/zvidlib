@@ -30,6 +30,7 @@ mod context;
 mod dsp;
 mod frame;
 mod lookahead;
+mod sample;
 #[doc(hidden)]
 pub mod simd;
 mod tables;

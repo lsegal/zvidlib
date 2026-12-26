@@ -126,6 +126,9 @@ pub(super) struct Quantizer {
     pub(super) half_step: bool,
     /// Added to the magnitude over the step before it is floored.
     pub(super) rounding: f64,
+    /// The largest dequantized magnitude the bit depth allows: 32767 at 8
+    /// bits and 131071 at 10.
+    pub(super) max_dequantized: i32,
 }
 
 impl Quantizer {
@@ -133,9 +136,9 @@ impl Quantizer {
     /// quantizer `step`.
     fn lane(&self, step: i32) -> (f64, i32, u32) {
         if self.half_step {
-            (f64::from(step) / 2.0, 65535 / step, 1)
+            (f64::from(step) / 2.0, (2 * self.max_dequantized + 1) / step, 1)
         } else {
-            (f64::from(step), 32767 / step, 0)
+            (f64::from(step), self.max_dequantized / step, 0)
         }
     }
 }
@@ -144,7 +147,7 @@ impl Quantizer {
 /// decoder will reconstruct from them; the first coefficient is DC.
 ///
 /// Every level is clamped so that its dequantized value stays inside the
-/// 16-bit range the decoder stores coefficients in.
+/// range VP9 allows coefficients at the bit depth, 16 bits at 8.
 pub(super) fn quantize(
     coefficients: &[f64],
     quantizer: &Quantizer,
@@ -2624,6 +2627,12 @@ mod tests {
                                 ac_q,
                                 half_step,
                                 rounding,
+                                // Both bit depths' limits, across the steps.
+                                max_dequantized: if half_step == (rounding == 0.25) {
+                                    32_767
+                                } else {
+                                    131_071
+                                },
                             };
                             let mut coefficients: Vec<f64> = (0..count)
                                 .map(|_| (f64::from(rng.next() % 80_000) - 40_000.0) / 3.0)
