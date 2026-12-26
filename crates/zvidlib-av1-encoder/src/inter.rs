@@ -24,10 +24,10 @@ mod tables;
 
 use mvstack::{Grid, MvStack, find_mv_stack};
 
-use crate::av1_intra::{Av1TxType, dq_denom, get_ac_quant, get_dc_quant, inverse_transform};
-use crate::av1_intra_pred::add_residual_row;
-use crate::av1_mc::{InterpFilter, McContext, RefPlane};
+use crate::av1_intra::{Av1TxType, dq_denom};
+use crate::av1_mc::McContext;
 use crate::cdf;
+use crate::pixel::Pixel;
 use crate::symbol::SymbolEncoder;
 use crate::tile::{
     CoeffScratch, CoefficientBlock, dc_sign_ctx_of, estimate_rate, partition_cdf,
@@ -70,13 +70,13 @@ const MIN_CODED_BLOCK_BITS: i64 = 7;
 /// A reconstructed frame as a later inter frame references it: the visible luma plane and, on a
 /// color stream, the two 4:2:0 chroma planes, each tightly packed.
 #[derive(Clone, Debug)]
-pub(crate) struct Picture {
+pub(crate) struct Picture<P = u8> {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) planes: Vec<Vec<u8>>,
+    pub(crate) planes: Vec<Vec<P>>,
 }
 
-impl Picture {
+impl<P: Copy> Picture<P> {
     /// Width and height of `plane`: chroma planes are `ceil(width / 2) x ceil(height / 2)`.
     pub(crate) fn plane_size(&self, plane: usize) -> (usize, usize) {
         plane_size(self.width, self.height, plane)
@@ -84,7 +84,7 @@ impl Picture {
 
     /// The visible `width x height` window of planes stored `stride` samples wide (the coded
     /// frame), cropped per plane.
-    pub(crate) fn crop(width: usize, height: usize, coded: &[Vec<u8>], coded_w: usize) -> Self {
+    pub(crate) fn crop(width: usize, height: usize, coded: &[Vec<P>], coded_w: usize) -> Self {
         let planes = coded
             .iter()
             .enumerate()
@@ -148,20 +148,20 @@ struct TxBlock {
 
 /// One plane of a block's coding decision.
 #[derive(Clone, Debug)]
-struct PlaneCoding {
+struct PlaneCoding<P> {
     /// Plane origin and width of the block, in samples.
     x0: usize,
     y0: usize,
     width: usize,
     tx_size: usize,
-    prediction: Vec<u8>,
+    prediction: Vec<P>,
     blocks: Vec<TxBlock>,
 }
 
 /// A block's prediction and residual, with what it costs skipped and coded.
 #[derive(Clone, Debug)]
-struct BlockCoding {
-    planes: Vec<PlaneCoding>,
+struct BlockCoding<P> {
+    planes: Vec<PlaneCoding<P>>,
     /// The luma transform type, which chroma follows when luma codes any coefficient.
     luma_type: Av1TxType,
     /// `8 * sse` of the prediction alone, or `None` when skipping is not allowed (a lossless
@@ -174,6 +174,10 @@ struct BlockCoding {
     any_coefficient: bool,
 }
 
+/// A mode candidate of [`InterFrameEncoder::encode_block`]: its mode, motion vector, coding,
+/// whether it is coded skipped, and its cost.
+type Candidate<P> = (Mode, [i32; 2], BlockCoding<P>, bool, i64);
+
 /// A partition search decision for one block position and size.
 #[derive(Clone, Copy, Debug)]
 struct Decision {
@@ -183,9 +187,9 @@ struct Decision {
 }
 
 /// Encodes one inter frame's tile against a reference picture.
-pub(crate) struct InterFrameEncoder<'a> {
-    source: Vec<&'a [u8]>,
-    reference: &'a Picture,
+pub(crate) struct InterFrameEncoder<'a, P: Pixel = u8> {
+    source: Vec<&'a [P]>,
+    reference: &'a Picture<P>,
     width: usize,
     height: usize,
     mi_cols: usize,
@@ -206,22 +210,22 @@ pub(crate) struct InterFrameEncoder<'a> {
     left_dc: [Vec<u8>; 3],
     grid: Vec<BlockInfo>,
     /// The reconstruction, the coded (MI-aligned) extent of each plane.
-    recon: Vec<Vec<u8>>,
+    recon: Vec<Vec<P>>,
     mc: McContext,
     scratch: CoeffScratch,
     decisions: Vec<Option<Decision>>,
 }
 
-impl<'a> InterFrameEncoder<'a> {
+impl<'a, P: Pixel> InterFrameEncoder<'a, P> {
     /// An encoder for the frame whose tightly packed source planes are `source` (luma, then U
     /// and V on a color stream), predicting from `reference` at `qindex` (`0` is lossless).
-    pub(crate) fn new(source: Vec<&'a [u8]>, reference: &'a Picture, qindex: u8) -> Self {
+    pub(crate) fn new(source: Vec<&'a [P]>, reference: &'a Picture<P>, qindex: u8) -> Self {
         let (width, height) = (reference.width, reference.height);
         let mi_cols = 2 * width.div_ceil(8);
         let mi_rows = 2 * height.div_ceil(8);
         let coded_w = mi_cols * 4;
         let coded_h = mi_rows * 4;
-        let ac_quant = get_ac_quant(qindex);
+        let ac_quant = P::ac_quant(qindex);
         let lambda = (i64::from(ac_quant) * i64::from(ac_quant) / INTER_LAMBDA_DIVISOR).max(1);
         let planes = source.len();
         let cols4 = |plane: usize| mi_cols >> usize::from(plane > 0);
@@ -238,7 +242,7 @@ impl<'a> InterFrameEncoder<'a> {
             coded_w,
             coded_h,
             qindex,
-            dc_quant: get_dc_quant(qindex),
+            dc_quant: P::dc_quant(qindex),
             ac_quant,
             lambda,
             search_lambda: isqrt(lambda).max(1),
@@ -251,7 +255,7 @@ impl<'a> InterFrameEncoder<'a> {
             recon: (0..planes)
                 .map(|plane| {
                     vec![
-                        0;
+                        P::default();
                         (coded_w >> usize::from(plane > 0)) * (coded_h >> usize::from(plane > 0))
                     ]
                 })
@@ -264,7 +268,7 @@ impl<'a> InterFrameEncoder<'a> {
 
     /// Codes the frame, returning the tile's bytes and the reconstructed picture the next inter
     /// frame predicts from.
-    pub(crate) fn encode(mut self) -> (Vec<u8>, Picture) {
+    pub(crate) fn encode(mut self) -> (Vec<u8>, Picture<P>) {
         let mut r = 0;
         while r < self.mi_rows {
             for plane in 0..self.source.len() {
@@ -423,19 +427,12 @@ impl<'a> InterFrameEncoder<'a> {
     /// Edge-replicated source sample of `plane` at `(x, y)`.
     fn source_sample(&self, plane: usize, x: usize, y: usize) -> i32 {
         let (pw, ph) = plane_size(self.width, self.height, plane);
-        i32::from(self.source[plane][y.min(ph - 1) * pw + x.min(pw - 1)])
+        self.source[plane][y.min(ph - 1) * pw + x.min(pw - 1)].into()
     }
 
     /// The inter prediction (§7.11.3) of the `size x size` block of `plane` at `(x0, y0)` with
     /// motion vector `mv`, through the specification's eight-tap regular filter.
-    fn predict(
-        &mut self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        size: usize,
-        mv: [i32; 2],
-    ) -> Vec<u8> {
+    fn predict(&mut self, plane: usize, x0: usize, y0: usize, size: usize, mv: [i32; 2]) -> Vec<P> {
         let reference = self.reference;
         let (pw, ph) = reference.plane_size(plane);
         // A luma vector is in 1/8 luma samples and positions are in 1/16 samples, so luma doubles
@@ -443,20 +440,17 @@ impl<'a> InterFrameEncoder<'a> {
         let scale = if plane == 0 { 2 } else { 1 };
         let x = x0 as i32 * 16 + mv[1] * scale;
         let y = y0 as i32 * 16 + mv[0] * scale;
-        let mut prediction = vec![0; size * size];
-        self.mc.predict_single(
-            RefPlane::new(&reference.planes[plane], pw, ph),
+        P::predict(
+            &mut self.mc,
+            &reference.planes[plane],
+            pw,
+            ph,
             x >> 4,
             y >> 4,
             size,
-            size,
             (x & 15) as usize,
             (y & 15) as usize,
-            InterpFilter::Regular,
-            &mut prediction,
-            size,
-        );
-        prediction
+        )
     }
 
     /// Sum of absolute luma differences of the `bw x bw` block at sample `(x0, y0)` against the
@@ -471,7 +465,7 @@ impl<'a> InterFrameEncoder<'a> {
             for column in 0..bw {
                 let rx = (x0 as i32 + column as i32 + dx).clamp(0, rw - 1) as usize;
                 let source = self.source_sample(0, x0 + column, y0 + row);
-                sad += i64::from((source - i32::from(reference_row[rx])).abs());
+                sad += i64::from((source - Into::<i32>::into(reference_row[rx])).abs());
             }
             if sad > limit {
                 break;
@@ -501,7 +495,7 @@ impl<'a> InterFrameEncoder<'a> {
             for column in (0..bw).step_by(step) {
                 let rx = (x0 as i32 + column as i32 + dx).clamp(0, rw - 1) as usize;
                 let source = self.source_sample(0, x0 + column, y0 + row);
-                sad += i64::from((source - i32::from(reference_row[rx])).abs());
+                sad += i64::from((source - Into::<i32>::into(reference_row[rx])).abs());
             }
             if sad >= limit {
                 break;
@@ -510,12 +504,12 @@ impl<'a> InterFrameEncoder<'a> {
         sad
     }
 
-    fn sad_prediction(&self, x0: usize, y0: usize, bw: usize, prediction: &[u8]) -> i64 {
+    fn sad_prediction(&self, x0: usize, y0: usize, bw: usize, prediction: &[P]) -> i64 {
         let mut sad = 0i64;
         for row in 0..bw {
             for column in 0..bw {
                 let source = self.source_sample(0, x0 + column, y0 + row);
-                sad += i64::from((source - i32::from(prediction[row * bw + column])).abs());
+                sad += i64::from((source - Into::<i32>::into(prediction[row * bw + column])).abs());
             }
         }
         sad
@@ -680,7 +674,8 @@ impl<'a> InterFrameEncoder<'a> {
         if levels.iter().all(|&level| level == 0) {
             return (levels, vec![0; size * size], zero_cost);
         }
-        let reconstructed = inverse_transform(&levels, size, tx_type, self.dc_quant, self.ac_quant);
+        let reconstructed =
+            P::inverse_transform(&levels, size, tx_type, self.dc_quant, self.ac_quant);
         let distortion: i64 = residual
             .iter()
             .zip(&reconstructed)
@@ -707,7 +702,7 @@ impl<'a> InterFrameEncoder<'a> {
         bw: usize,
         mv: [i32; 2],
         search_types: bool,
-    ) -> BlockCoding {
+    ) -> BlockCoding<P> {
         let lossless = self.lossless();
         let mut planes = Vec::with_capacity(self.source.len());
         let mut skip_cost = Some(0i64);
@@ -721,7 +716,8 @@ impl<'a> InterFrameEncoder<'a> {
             let residual: Vec<i32> = (0..width * width)
                 .map(|index| {
                     let (row, column) = (index / width, index % width);
-                    self.source_sample(plane, x0 + column, y0 + row) - i32::from(prediction[index])
+                    self.source_sample(plane, x0 + column, y0 + row)
+                        - Into::<i32>::into(prediction[index])
                 })
                 .collect();
             let sse: i64 = residual.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
@@ -853,7 +849,7 @@ impl<'a> InterFrameEncoder<'a> {
         if diff.iter().all(|component| component.abs() < MAX_MV_DIFF) {
             candidates.push((Mode::New, searched));
         }
-        let mut best: Option<(Mode, [i32; 2], BlockCoding, bool, i64)> = None;
+        let mut best: Option<Candidate<P>> = None;
         for (mode, mv) in candidates {
             if best.as_ref().is_some_and(|best| best.1 == mv) {
                 continue;
@@ -907,7 +903,7 @@ impl<'a> InterFrameEncoder<'a> {
                 if !self.lossless() {
                     for row in 0..size {
                         let start = (block.y + row) * stride + block.x;
-                        add_residual_row(
+                        P::add_residual_row(
                             &block.residual[row * size..(row + 1) * size],
                             &mut self.recon[plane][start..start + size],
                         );
@@ -916,9 +912,12 @@ impl<'a> InterFrameEncoder<'a> {
                     for row in 0..size {
                         for column in 0..size {
                             let index = (block.y + row) * stride + block.x + column;
-                            self.recon[plane][index] = (i32::from(self.recon[plane][index])
-                                + i32::from(block.residual[row * size + column]))
-                                as u8;
+                            // Lossless reconstruction is the source exactly, so the clip never
+                            // binds.
+                            self.recon[plane][index] = P::clip(
+                                i64::from(Into::<i32>::into(self.recon[plane][index]))
+                                    + i64::from(block.residual[row * size + column]),
+                            );
                         }
                     }
                 }

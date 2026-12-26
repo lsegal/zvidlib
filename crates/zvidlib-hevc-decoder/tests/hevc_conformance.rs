@@ -24,7 +24,7 @@ use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         match Pin::new(&mut future).poll(&mut context) {
             Poll::Ready(value) => return value,

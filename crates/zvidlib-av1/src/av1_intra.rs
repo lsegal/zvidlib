@@ -286,7 +286,7 @@ fn inverse_wht_1d(values: [i64; 4], shift: u32) -> [i64; 4] {
 // clamps, so the residual they produce is bit-exact to any conforming
 // decoder's (issue #738).
 mod qlookup;
-use qlookup::{AC_QLOOKUP, DC_QLOOKUP};
+use qlookup::{AC_QLOOKUP, AC_QLOOKUP_10, DC_QLOOKUP, DC_QLOOKUP_10};
 
 /// AV1 spec §7.12.2 `get_dc_quant`: the DC dequantization step for 8-bit
 /// content at `qindex` (0..=255).
@@ -298,6 +298,34 @@ pub fn get_dc_quant(qindex: u8) -> i32 {
 /// content at `qindex` (0..=255).
 pub fn get_ac_quant(qindex: u8) -> i32 {
     AC_QLOOKUP[qindex as usize]
+}
+
+/// [`get_dc_quant`] for `bit_depth`-bit content: `Dc_Qlookup[0]` at 8 bits and
+/// `Dc_Qlookup[1]` at 10.
+///
+/// # Panics
+///
+/// Panics when `bit_depth` is neither 8 nor 10.
+pub fn get_dc_quant_at(qindex: u8, bit_depth: u32) -> i32 {
+    match bit_depth {
+        8 => DC_QLOOKUP[qindex as usize],
+        10 => DC_QLOOKUP_10[qindex as usize],
+        _ => panic!("AV1 dequantization is only tabulated here for 8 and 10 bits"),
+    }
+}
+
+/// [`get_ac_quant`] for `bit_depth`-bit content: `Ac_Qlookup[0]` at 8 bits and
+/// `Ac_Qlookup[1]` at 10.
+///
+/// # Panics
+///
+/// Panics when `bit_depth` is neither 8 nor 10.
+pub fn get_ac_quant_at(qindex: u8, bit_depth: u32) -> i32 {
+    match bit_depth {
+        8 => AC_QLOOKUP[qindex as usize],
+        10 => AC_QLOOKUP_10[qindex as usize],
+        _ => panic!("AV1 dequantization is only tabulated here for 8 and 10 bits"),
+    }
 }
 
 /// A non-lossless transform type (AV1 spec §5.11.47 `TxType`).
@@ -492,13 +520,30 @@ pub fn inverse_transform(
     dc_quant: i32,
     ac_quant: i32,
 ) -> Vec<i16> {
+    inverse_transform_at(coefficients, size, tx_type, dc_quant, ac_quant, 8)
+}
+
+/// [`inverse_transform`] for `bit_depth`-bit content (8 or 10): the dequantized
+/// coefficients are clamped to `BitDepth + 8` bits and the 2-D transform's
+/// intermediate clamps follow `bit_depth`, as §7.12.3 and §7.13.3 specify, so a
+/// 10-bit encoder's reconstruction matches a conforming decoder's too. 8-bit
+/// blocks take the vector kernels; 10-bit blocks the scalar reference.
+pub fn inverse_transform_at(
+    coefficients: &[i32],
+    size: usize,
+    tx_type: Av1TxType,
+    dc_quant: i32,
+    ac_quant: i32,
+    bit_depth: u32,
+) -> Vec<i16> {
+    debug_assert!(matches!(bit_depth, 8 | 10));
     debug_assert_eq!(coefficients.len(), size * size);
     debug_assert!(matches!(size, 4 | 8 | 16 | 32 | 64));
     // §7.12.3 at 8 bits: the dequantized magnitude keeps its low 24 bits, is divided by
     // `Dq_Denom[txSz]` truncating towards zero, and is clamped to the row transform's
     // `BitDepth + 8`-bit input range.
     let denominator = i64::from(dq_denom(size));
-    let (min, max) = (-(1i64 << 15), (1i64 << 15) - 1);
+    let (min, max) = (-(1i64 << (bit_depth + 7)), (1i64 << (bit_depth + 7)) - 1);
     let dequantized: Vec<i32> = coefficients
         .iter()
         .enumerate()
@@ -506,13 +551,21 @@ pub fn inverse_transform(
             let quant = if index == 0 { dc_quant } else { ac_quant };
             let product = i64::from(level) * i64::from(quant);
             let magnitude = (product.abs() & 0xFF_FFFF) / denominator;
-            // Clamped to 16 bits, so the narrowing is exact.
+            // Clamped to `bit_depth + 8` bits, so the narrowing is exact.
             (product.signum() * magnitude).clamp(min, max) as i32
         })
         .collect();
     let (column, row, lr_flip, ud_flip) = tx_type.kernels();
     let mut residual = vec![0i32; size * size];
-    if !crate::av1_simd::inverse_transform(
+    if bit_depth != 8 {
+        let wide: Vec<i64> = dequantized.iter().map(|&value| i64::from(value)).collect();
+        let mut out = vec![0i64; size * size];
+        crate::av1_itx::inverse_2d_at(&wide, size, column, row, &mut out, bit_depth);
+        for (target, value) in residual.iter_mut().zip(out) {
+            // The column pass reads `bit_depth + 6`-bit inputs, so its output fits 32 bits.
+            *target = value as i32;
+        }
+    } else if !crate::av1_simd::inverse_transform(
         crate::av1_simd::active_isa(),
         &dequantized,
         size,
@@ -535,7 +588,7 @@ pub fn inverse_transform(
         } else {
             column_index
         };
-        // Any residual past `i16` saturates an 8-bit sample just the same.
+        // Any residual past `i16` saturates an 8- or 10-bit sample just the same.
         output[target_row * size + target_column] =
             value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
@@ -695,6 +748,48 @@ mod tests {
         for window in AC_QLOOKUP.windows(2) {
             assert!(window[1] >= window[0]);
         }
+        for window in DC_QLOOKUP_10.windows(2) {
+            assert!(window[1] >= window[0]);
+        }
+        for window in AC_QLOOKUP_10.windows(2) {
+            assert!(window[1] >= window[0]);
+        }
+    }
+
+    #[test]
+    fn ten_bit_quantizers_are_the_spec_tables() {
+        // Spot values of `Dc_Qlookup[1]` and `Ac_Qlookup[1]` (§7.12.2).
+        assert_eq!(get_dc_quant_at(0, 10), 4);
+        assert_eq!(get_dc_quant_at(255, 10), 5347);
+        assert_eq!(get_ac_quant_at(1, 10), 9);
+        assert_eq!(get_ac_quant_at(255, 10), 7312);
+        assert_eq!(get_dc_quant_at(100, 8), get_dc_quant(100));
+        assert_eq!(get_ac_quant_at(100, 8), get_ac_quant(100));
+    }
+
+    /// The 10-bit inverse transform is the 8-bit one wherever no clamp binds, and
+    /// keeps magnitudes the 8-bit clamps cut off.
+    #[test]
+    fn ten_bit_inverse_transform_widens_only_the_clamps() {
+        for size in [4usize, 8, 16, 32, 64] {
+            for tx_type in [Av1TxType::DctDct, Av1TxType::Idtx, Av1TxType::AdstAdst] {
+                if size > 16 && tx_type != Av1TxType::DctDct {
+                    continue;
+                }
+                let levels: Vec<i32> = (0..size * size)
+                    .map(|index| ((index * 7 + 3) % 11) as i32 - 5)
+                    .collect();
+                let narrow = inverse_transform(&levels, size, tx_type, 20, 24);
+                let wide = inverse_transform_at(&levels, size, tx_type, 20, 24, 10);
+                assert_eq!(narrow, wide, "{tx_type:?} {size}x{size}");
+            }
+        }
+        // A DC level the 8-bit clamp limits to 2^15 - 1 passes through at 10 bits.
+        let mut levels = vec![0i32; 16];
+        levels[0] = 400;
+        let narrow = inverse_transform(&levels, 4, Av1TxType::DctDct, 4000, 4000);
+        let wide = inverse_transform_at(&levels, 4, Av1TxType::DctDct, 4000, 4000, 10);
+        assert!(wide[0] > narrow[0], "{} > {}", wide[0], narrow[0]);
     }
 
     /// `IDTX` runs the scaled identity on both axes, so a dequantized

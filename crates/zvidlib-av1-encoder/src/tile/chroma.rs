@@ -21,21 +21,21 @@ use super::{
     FrameEncoder, MIN_CODED_BLOCK_BITS, ZERO_BLOCK_BITS, cdf, dc_prediction_in, dc_sign_ctx_of,
     estimate_rate, forward_transform, fwht4x4, lossless_dc_of,
 };
-use crate::av1_intra::{Av1TxType, inverse_transform};
-use crate::av1_intra_pred::add_residual_row;
+use crate::av1_intra::Av1TxType;
+use crate::pixel::Pixel;
 
 /// The source U and V planes of a 4:2:0 frame, each `ceil(width / 2) x ceil(height / 2)` and
 /// tightly packed.
 #[derive(Clone, Copy)]
-pub(crate) struct ChromaSource<'a> {
-    pub(crate) u: &'a [u8],
-    pub(crate) v: &'a [u8],
+pub(crate) struct ChromaSource<'a, P = u8> {
+    pub(crate) u: &'a [P],
+    pub(crate) v: &'a [P],
 }
 
 /// Chroma source samples, reconstruction and per-plane coefficient contexts. Index 0 is U and
 /// index 1 is V.
-pub(super) struct Chroma<'a> {
-    planes: [&'a [u8]; 2],
+pub(super) struct Chroma<'a, P> {
+    planes: [&'a [P]; 2],
     /// Source chroma dimensions.
     width: usize,
     height: usize,
@@ -51,7 +51,7 @@ pub(super) struct Chroma<'a> {
     left_dc: [Vec<u8>; 2],
     /// Non-lossless reconstruction (`coded_w x coded_h`) each prediction reads; empty on a
     /// lossless frame, whose prediction reads the source.
-    recon: [Vec<u8>; 2],
+    recon: [Vec<P>; 2],
     /// Whether chroma takes part in the rate-distortion decisions: the CfL search, and chroma's
     /// cost in the partition and transform-size trials. Only tests turn it off, to measure what
     /// it buys against the luma-only, `UV_DC_PRED`-only coding it replaced.
@@ -60,11 +60,11 @@ pub(super) struct Chroma<'a> {
 
 /// The chroma state a speculative trial of one coding block mutates: both planes'
 /// reconstruction under the block and their coefficient contexts along its edges.
-pub(super) struct ChromaSnapshot {
+pub(super) struct ChromaSnapshot<P> {
     x0: usize,
     y0: usize,
     width: usize,
-    recon: [Vec<u8>; 2],
+    recon: [Vec<P>; 2],
     above_start: usize,
     above: [(Vec<u8>, Vec<u8>); 2],
     left_start: usize,
@@ -134,12 +134,12 @@ fn round2signed(x: i64, n: u32) -> i64 {
 }
 
 /// The CfL prediction (§7.11.5): `dc` plus `alpha` times the luma AC contribution, in 1/64ths.
-fn cfl_prediction(dc: u8, alpha: i32, luma_ac: &[i32]) -> Vec<u8> {
+fn cfl_prediction<P: Pixel>(dc: P, alpha: i32, luma_ac: &[i32]) -> Vec<P> {
     luma_ac
         .iter()
         .map(|&ac| {
             let scaled = round2signed(i64::from(alpha) * i64::from(ac), 6);
-            (i64::from(dc) + scaled).clamp(0, 255) as u8
+            P::clip(i64::from(Into::<i32>::into(dc)) + scaled)
         })
         .collect()
 }
@@ -147,10 +147,10 @@ fn cfl_prediction(dc: u8, alpha: i32, luma_ac: &[i32]) -> Vec<u8> {
 /// The nonzero alpha whose CfL prediction is closest to `source` in squared error: the
 /// least-squares fit of the source's offset from `dc` onto the luma AC, then the exact error of
 /// the alphas around it. `None` when the luma carries no AC to scale.
-fn best_alpha(source: &[i32], dc: u8, luma_ac: &[i32]) -> Option<i32> {
+fn best_alpha<P: Pixel>(source: &[i32], dc: P, luma_ac: &[i32]) -> Option<i32> {
     let (mut cross, mut energy) = (0i64, 0i64);
     for (&sample, &ac) in source.iter().zip(luma_ac) {
-        cross += (i64::from(sample) - i64::from(dc)) * i64::from(ac);
+        cross += (i64::from(sample) - i64::from(Into::<i32>::into(dc))) * i64::from(ac);
         energy += i64::from(ac) * i64::from(ac);
     }
     if energy == 0 {
@@ -163,7 +163,7 @@ fn best_alpha(source: &[i32], dc: u8, luma_ac: &[i32]) -> Option<i32> {
             .iter()
             .zip(source)
             .map(|(&p, &s)| {
-                let e = i64::from(s) - i64::from(p);
+                let e = i64::from(s) - i64::from(Into::<i32>::into(p));
                 e * e
             })
             .sum()
@@ -175,8 +175,8 @@ fn best_alpha(source: &[i32], dc: u8, luma_ac: &[i32]) -> Option<i32> {
         .map(|(_, _, alpha)| alpha)
 }
 
-impl<'a> Chroma<'a> {
-    fn new(source: ChromaSource<'a>, luma: &FrameEncoder<'_>) -> Self {
+impl<'a, P: Pixel> Chroma<'a, P> {
+    fn new(source: ChromaSource<'a, P>, luma: &FrameEncoder<'_, P>) -> Self {
         let width = luma.width.div_ceil(2);
         let height = luma.height.div_ceil(2);
         assert!(
@@ -190,7 +190,7 @@ impl<'a> Chroma<'a> {
         let recon = if luma.qindex == 0 {
             Vec::new()
         } else {
-            vec![0; coded_w * coded_h]
+            vec![P::default(); coded_w * coded_h]
         };
         Self {
             planes: [source.u, source.v],
@@ -210,7 +210,7 @@ impl<'a> Chroma<'a> {
     }
 
     /// Saves the chroma state a trial of the `bw x bw` coding block at MI `(r, c)` can change.
-    pub(super) fn snapshot(&self, r: usize, c: usize, bw: usize) -> ChromaSnapshot {
+    pub(super) fn snapshot(&self, r: usize, c: usize, bw: usize) -> ChromaSnapshot<P> {
         let (x0, y0) = (c * 2, r * 2);
         let width = (bw / 2).min(self.coded_w.saturating_sub(x0));
         let height = (bw / 2).min(self.coded_h.saturating_sub(y0));
@@ -252,7 +252,7 @@ impl<'a> Chroma<'a> {
     }
 
     /// Rolls the chroma state back to `snapshot`.
-    pub(super) fn restore(&mut self, snapshot: ChromaSnapshot) {
+    pub(super) fn restore(&mut self, snapshot: ChromaSnapshot<P>) {
         for plane in 0..2 {
             for (row, chunk) in snapshot.recon[plane]
                 .chunks(snapshot.width.max(1))
@@ -273,7 +273,7 @@ impl<'a> Chroma<'a> {
     }
 
     /// The source U and V planes, tightly packed.
-    pub(super) fn source_planes(&self) -> [Vec<u8>; 2] {
+    pub(super) fn source_planes(&self) -> [Vec<P>; 2] {
         let len = self.width * self.height;
         [
             self.planes[0][..len].to_vec(),
@@ -282,7 +282,7 @@ impl<'a> Chroma<'a> {
     }
 
     /// The non-lossless U and V reconstruction, `coded_w x coded_h` each.
-    pub(super) fn take_reconstruction(&mut self) -> [Vec<u8>; 2] {
+    pub(super) fn take_reconstruction(&mut self) -> [Vec<P>; 2] {
         std::mem::take(&mut self.recon)
     }
 
@@ -298,7 +298,7 @@ impl<'a> Chroma<'a> {
     fn sample(&self, plane: usize, x: usize, y: usize) -> i32 {
         let xx = x.min(self.width - 1);
         let yy = y.min(self.height - 1);
-        i32::from(self.planes[plane][yy * self.width + xx])
+        self.planes[plane][yy * self.width + xx].into()
     }
 
     /// `getTXBSkipCtx` (§8.3.2) for a chroma plane: whether either neighbor carried any
@@ -357,10 +357,10 @@ impl<'a> Chroma<'a> {
     }
 }
 
-impl<'a> FrameEncoder<'a> {
+impl<'a, P: Pixel> FrameEncoder<'a, P> {
     /// Codes a 4:2:0 color frame: `source` carries the U and V planes that go with the luma plane
     /// [`FrameEncoder::new`] was given.
-    pub(crate) fn with_chroma(mut self, source: ChromaSource<'a>) -> Self {
+    pub(crate) fn with_chroma(mut self, source: ChromaSource<'a, P>) -> Self {
         self.chroma = Some(Box::new(Chroma::new(source, &self)));
         self
     }
@@ -451,7 +451,7 @@ impl<'a> FrameEncoder<'a> {
     fn chroma_lossless_block(&mut self, plane: usize, x: usize, y: usize, block_width: usize) {
         let chroma = self.chroma.as_ref().expect("a color frame");
         let index = plane - 1;
-        let average = lossless_dc_of(|sx, sy| chroma.sample(index, sx, sy), x, y);
+        let average = lossless_dc_of::<P>(|sx, sy| chroma.sample(index, sx, sy), x, y);
         let mut residual = [0i32; 16];
         for row in 0..4 {
             for column in 0..4 {
@@ -484,16 +484,16 @@ impl<'a> FrameEncoder<'a> {
     /// Codes `source` against `prediction` with a `DCT_DCT` transform, or with no coefficient at
     /// all when that is the cheaper of the two under the frame's rate-distortion cost, without
     /// changing any state.
-    fn chroma_plane_trial(&self, size: usize, source: &[i32], prediction: &[u8]) -> PlaneTrial {
+    fn chroma_plane_trial(&self, size: usize, source: &[i32], prediction: &[P]) -> PlaneTrial {
         let residual: Vec<i32> = source
             .iter()
             .zip(prediction)
-            .map(|(&sample, &predicted)| sample - i32::from(predicted))
+            .map(|(&sample, &predicted)| sample - Into::<i32>::into(predicted))
             .collect();
         let scan = cdf::up_right_diagonal_scan(size);
         let coefficients = forward_transform(&residual, size, Av1TxType::DctDct);
         let mut levels = self.quantize(&coefficients, size);
-        let mut reconstructed = inverse_transform(
+        let mut reconstructed = P::inverse_transform(
             &levels,
             size,
             Av1TxType::DctDct,
@@ -545,7 +545,7 @@ impl<'a> FrameEncoder<'a> {
         y: usize,
         block_width: usize,
         size: usize,
-        prediction: &[u8],
+        prediction: &[P],
         trial: &PlaneTrial,
         emit: bool,
     ) {
@@ -555,7 +555,7 @@ impl<'a> FrameEncoder<'a> {
             let start = (y + row) * stride + x;
             let destination = &mut chroma.recon[plane - 1][start..start + size];
             destination.copy_from_slice(&prediction[row * size..(row + 1) * size]);
-            add_residual_row(&trial.residual[row * size..(row + 1) * size], destination);
+            P::add_residual_row(&trial.residual[row * size..(row + 1) * size], destination);
         }
         // An intra chroma block's transform type is derived, never signaled.
         let scan = cdf::up_right_diagonal_scan(size);
@@ -616,10 +616,10 @@ impl<'a> FrameEncoder<'a> {
                 let lx = ((x + j) * 2).min(max_x);
                 let top = &self.recon[ly * stride + lx..ly * stride + lx + 2];
                 let bottom = &self.recon[(ly + 1) * stride + lx..(ly + 1) * stride + lx + 2];
-                let value = (i32::from(top[0])
-                    + i32::from(top[1])
-                    + i32::from(bottom[0])
-                    + i32::from(bottom[1]))
+                let value = (Into::<i32>::into(top[0])
+                    + Into::<i32>::into(top[1])
+                    + Into::<i32>::into(bottom[0])
+                    + Into::<i32>::into(bottom[1]))
                     << 1;
                 sum += i64::from(value);
                 values.push(value);
@@ -659,7 +659,7 @@ impl<'a> FrameEncoder<'a> {
         let dc_trial: [PlaneTrial; 2] = std::array::from_fn(|index| {
             self.chroma_plane_trial(size, &source[index], &dc_prediction[index])
         });
-        let cfl: [Option<(i32, Vec<u8>, PlaneTrial)>; 2] = std::array::from_fn(|index| {
+        let cfl: [Option<(i32, Vec<P>, PlaneTrial)>; 2] = std::array::from_fn(|index| {
             let alpha = best_alpha(&source[index], dc[index], &luma_ac)?;
             let prediction = cfl_prediction(dc[index], alpha, &luma_ac);
             let trial = self.chroma_plane_trial(size, &source[index], &prediction);
