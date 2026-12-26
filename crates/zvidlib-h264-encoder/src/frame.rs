@@ -14,9 +14,10 @@
 //! deblocking filter runs over the reconstruction, which is then exactly the
 //! decoder's output and what later pictures predict from. The slice data is
 //! entropy coded with CAVLC or, for Main and High profile streams, CABAC.
-//! High profile streams also code intra macroblocks as four Intra8x8 blocks,
-//! and the luma residual of any macroblock with 8x8 transforms, wherever
-//! that costs less in rate and distortion than 4x4 ones.
+//! High profile streams may also code intra macroblocks as four Intra8x8
+//! blocks, and the luma residual of inter macroblocks without partitions
+//! smaller than 8x8 with 8x8 transforms, wherever that costs less in rate
+//! and distortion than 4x4 ones.
 
 use crate::bitstream::{BitWriter, NalType, nal_unit};
 use crate::cabac::{Bins, BlockCat, CabacWriter, MbTypeSuffix, cabac_zero_words, ctx};
@@ -579,10 +580,7 @@ fn ssd(source: &[u8], recon: &[u8]) -> u64 {
 /// The CAVLC bits and `TotalCoeff` of a 16-coefficient luma block's levels,
 /// in raster order, at `nC`.
 fn block_bits(levels: &[i32; 16], nc: u32) -> (u32, u8) {
-    let scan: [i32; 16] = std::array::from_fn(|k| levels[ZIGZAG_4X4[k]]);
-    let mut writer = BitWriter::new();
-    let total = write_block(&mut writer, &scan, Some(nc));
-    (writer.bit_len() as u32, total)
+    scan_bits(&std::array::from_fn(|k| levels[ZIGZAG_4X4[k]]), nc)
 }
 
 /// The CAVLC bits and `TotalCoeff` of a 16-coefficient block's levels, in
@@ -898,7 +896,6 @@ struct PictureCoder<'a> {
     intra4x4: bool,
     intra4x4_macroblocks: usize,
     transform_8x8: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     transform_8x8_macroblocks: [usize; 2],
     /// The slice header, and the slice data when it is CAVLC coded.
     writer: BitWriter,

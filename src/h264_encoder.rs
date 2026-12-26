@@ -370,7 +370,9 @@ mod tests {
             let error = factory.create(c, &Limits::default()).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::Unsupported);
         }
-        for configuration in [vec![], vec![30], vec![0, 0, 0, 0], vec![0; 5]] {
+        // No encoder takes a zero bit rate or five bytes. (The empty and
+        // one-byte fixed-QP forms go to the pure-Rust encoder.)
+        for configuration in [vec![0, 0, 0, 0], vec![0; 5]] {
             let c = config(HardwarePreference::Prefer, configuration);
             assert!(matches!(
                 factory.capability(&c),
