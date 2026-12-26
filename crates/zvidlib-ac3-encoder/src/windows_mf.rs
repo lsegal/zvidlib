@@ -13,7 +13,9 @@
 //! and finds the delay by decoding the burst with zvidlib's own decoder.
 //! A delay under [`AC3_CODEC_DELAY`] is padded up to it with leading
 //! silence, so every AC-3 track zvidlib writes has the delay Matroska's
-//! `CodecDelay` declares.
+//! `CodecDelay` declares; a longer delay, or frames whose layout is not the
+//! one the input's channel count names, make the backend refuse, and a
+//! `Prefer` factory falls back to the pure-Rust encoder.
 
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -73,6 +75,12 @@ pub fn create(
     limits: &Limits,
 ) -> Result<Box<dyn AudioEncoder>> {
     let (dac3, delay) = calibrate(configuration, bit_rate, limits)?;
+    if delay > AC3_CODEC_DELAY {
+        return Err(unsupported(format!(
+            "the AC-3 encoder MFT delays its output by {delay} samples, more than the \
+             {AC3_CODEC_DELAY} an AC-3 track declares"
+        )));
+    }
     let mut encoder = Ac3MfEncoder::start(configuration, bit_rate, dac3)?;
     encoder.lead = AC3_CODEC_DELAY.saturating_sub(delay);
     encoder.priming = delay + encoder.lead;
@@ -110,7 +118,9 @@ fn calibrate(
         .first()
         .ok_or_else(|| codec("the AC-3 encoder MFT emitted no frames"))?;
     let stream = Ac3Config::from_sync_frame(&first.data)?;
-    if stream.channels() != configuration.channels
+    let layout = crate::software::Layout::for_channels(configuration.channels)
+        .ok_or_else(|| unsupported("the AC-3 encoder takes one to six channels"))?;
+    if (stream.acmod, stream.lfe) != (layout.acmod, layout.lfe)
         || stream.sample_rate() != configuration.sample_rate
     {
         return Err(unsupported(
