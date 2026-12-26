@@ -2,14 +2,14 @@
 
 /// First transform coefficient bin of each of the 50 critical bands, plus
 /// the end of the last (A/52 Table 7.12).
-pub(crate) const BAND_START: [u16; 51] = [
+pub const BAND_START: [u16; 51] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 31, 34, 37, 40, 43, 46, 49, 55, 61, 67, 73, 79, 85, 97, 109, 121, 133, 157, 181,
     205, 229, 253,
 ];
 
 /// The critical band each transform coefficient bin belongs to (A/52 Table 7.12).
-pub(crate) const BIN_TO_BAND: [u8; 253] = [
+pub const BIN_TO_BAND: [u8; 253] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 28, 28, 29, 29, 29, 30, 30, 30, 31, 31, 31, 32, 32, 32, 33, 33, 33, 34, 34, 34, 35,
     35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 36, 37, 37, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 39,
@@ -92,14 +92,14 @@ pub(crate) const HEARING_THRESHOLD: [[i32; 3]; 50] = [
 ];
 
 /// Bit allocation pointer by masked power spectral density (A/52 Table 7.16).
-pub(crate) const BAP: [u8; 64] = [
+pub const BAP: [u8; 64] = [
     0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9,
     10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14,
     15, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
 
 /// Sync frame size in 16-bit words by `frmsizecod` and `fscod` (A/52 Table 5.18).
-pub(crate) const FRAME_SIZE_WORDS: [[u16; 3]; 38] = [
+pub const FRAME_SIZE_WORDS: [[u16; 3]; 38] = [
     [64, 69, 96],
     [64, 70, 96],
     [80, 87, 120],
@@ -141,40 +141,40 @@ pub(crate) const FRAME_SIZE_WORDS: [[u16; 3]; 38] = [
 ];
 
 /// Sample rate by `fscod` (A/52 Table 5.6); code 3 is reserved.
-pub(crate) const SAMPLE_RATES: [u32; 3] = [48_000, 44_100, 32_000];
+pub const SAMPLE_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 
 /// Full-bandwidth channel count by `acmod` (A/52 Table 5.8).
-pub(crate) const FULL_BANDWIDTH_CHANNELS: [usize; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+pub const FULL_BANDWIDTH_CHANNELS: [usize; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
 /// Nominal bit rate in kbit/s by `frmsizecod >> 1` (A/52 Table 5.18).
-pub(crate) const BIT_RATES: [u32; 19] = [
+pub const BIT_RATES: [u32; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
 ];
 
 /// Slow decay, fast decay, slow gain, dB-per-bit and floor codes
 /// (A/52 Tables 7.6 to 7.10).
-pub(crate) const SLOW_DECAY: [i32; 4] = [0x0f, 0x11, 0x13, 0x15];
-pub(crate) const FAST_DECAY: [i32; 4] = [0x3f, 0x53, 0x67, 0x7b];
-pub(crate) const SLOW_GAIN: [i32; 4] = [0x540, 0x4d8, 0x478, 0x410];
-pub(crate) const DB_PER_BIT: [i32; 4] = [0x000, 0x700, 0x900, 0xb00];
-pub(crate) const FLOOR: [i32; 8] = [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0x0f0, -0x800];
+pub const SLOW_DECAY: [i32; 4] = [0x0f, 0x11, 0x13, 0x15];
+pub const FAST_DECAY: [i32; 4] = [0x3f, 0x53, 0x67, 0x7b];
+pub const SLOW_GAIN: [i32; 4] = [0x540, 0x4d8, 0x478, 0x410];
+pub const DB_PER_BIT: [i32; 4] = [0x000, 0x700, 0x900, 0xb00];
+pub const FLOOR: [i32; 8] = [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0x0f0, -0x800];
 
 /// Fast gain by code (A/52 Table 7.11).
-pub(crate) const FAST_GAIN: [i32; 8] = [0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0x400];
+pub const FAST_GAIN: [i32; 8] = [0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0x400];
 
 /// The first bin of each rematrixing band, plus the end of the last
 /// (A/52 section 7.5.2).
-pub(crate) const REMATRIX_BANDS: [usize; 5] = [13, 25, 37, 61, 253];
+pub const REMATRIX_BANDS: [usize; 5] = [13, 25, 37, 61, 253];
 
 /// Asymmetric quantizer bits by bit allocation pointer 6 to 15
 /// (A/52 Table 7.18).
-pub(crate) const ASYMMETRIC_BITS: [u32; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+pub const ASYMMETRIC_BITS: [u32; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
 
 /// Output channel order: `CHANNEL_MAP[acmod][lfeon][output]` is the decoded
 /// channel (A/52 Table 5.8 order, the LFE channel last) written to each
 /// output channel, so 5.1 comes out as L, R, C, LFE, Ls, Rs: the
 /// WAVE/SMPTE order FLAC and AAC streams decode to.
-pub(crate) const CHANNEL_MAP: [[&[usize]; 2]; 8] = [
+pub const CHANNEL_MAP: [[&[usize]; 2]; 8] = [
     [&[0, 1], &[0, 1, 2]],
     [&[0], &[0, 1]],
     [&[0, 1], &[0, 1, 2]],

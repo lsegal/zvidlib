@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 /// The KBD window with alpha 5 (A/52 Table 7.33): the rising first half of
 /// the 512-sample window.
-fn window() -> &'static [f32; 256] {
+pub fn window() -> &'static [f32; 256] {
     static WINDOW: OnceLock<[f32; 256]> = OnceLock::new();
     WINDOW.get_or_init(|| {
         const N: usize = 256;

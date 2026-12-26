@@ -48,6 +48,24 @@ use crate::{
     Result,
 };
 
+/// The parts of A/52 an encoder shares with this decoder, so that both run
+/// the same parametric bit allocation, tables, CRC and window: the bits a
+/// frame's mantissas take are exactly the bits a decoder reads. Used by
+/// `zvidlib-ac3-encoder`; not part of zvidlib's public API.
+#[doc(hidden)]
+pub mod shared {
+    pub use crate::allocation::{
+        AllocationParameters, BANDS, ChannelAllocation, DeltaAllocation, allocate,
+    };
+    pub use crate::header::crc16;
+    pub use crate::tables::{
+        ASYMMETRIC_BITS, BAND_START, BAP, BIN_TO_BAND, BIT_RATES, CHANNEL_MAP, DB_PER_BIT,
+        FAST_DECAY, FAST_GAIN, FLOOR, FRAME_SIZE_WORDS, FULL_BANDWIDTH_CHANNELS, REMATRIX_BANDS,
+        SAMPLE_RATES, SLOW_DECAY, SLOW_GAIN,
+    };
+    pub use crate::transform::window;
+}
+
 pub use eac3::{EAC3_FRAME_HEADER_BYTES, Eac3FrameHeader, parse_eac3_frame_header};
 pub use header::{
     AC3_FRAME_HEADER_BYTES, AC3_SAMPLES_PER_FRAME, AC3_SYNC_WORD, Ac3FrameHeader,
