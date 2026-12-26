@@ -2119,7 +2119,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         loop {

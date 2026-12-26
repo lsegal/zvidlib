@@ -34,7 +34,7 @@ pub struct Av1StillConfig {
     pub seq_level_idx_0: u8,
     /// `seq_tier[0]` = 0.
     pub seq_tier_0: u8,
-    /// `high_bitdepth` = false (8-bit).
+    /// `high_bitdepth`: false for 8-bit, true for 10-bit.
     pub high_bitdepth: bool,
     /// `twelve_bit` = false.
     pub twelve_bit: bool,
@@ -161,8 +161,10 @@ pub(crate) fn sequence_header_payload(cfg: &Av1StillConfig, width: u32, height: 
     w.put_bit(0); // enable_cdef = 0
     w.put_bit(0); // enable_restoration = 0
 
-    // color_config(): 8-bit Main profile monochrome with an explicit full/video range flag.
-    w.put_bit(0); // high_bitdepth
+    // color_config(): 8- or 10-bit Main profile, monochrome or 4:2:0, with an explicit color
+    // description and full/video range flag. Main has no `twelve_bit` bit (only Professional
+    // reads it), so `high_bitdepth` alone selects BitDepth 10.
+    w.put_bit(u8::from(cfg.high_bitdepth)); // high_bitdepth
     w.put_bit(u8::from(cfg.monochrome)); // mono_chrome
     w.put_bit(1); // color_description_present_flag
     w.put_bits(u32::from(cfg.color_primaries), 8);
