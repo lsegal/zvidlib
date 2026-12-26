@@ -14,6 +14,7 @@ pub(crate) enum BlockCat {
     Luma4x4 = 2,
     ChromaDc = 3,
     ChromaAc = 4,
+    Luma8x8 = 5,
 }
 
 /// The `ctxIdxOffset`s of the syntax elements the encoder writes (table
@@ -37,16 +38,31 @@ pub(crate) mod ctx {
     pub(crate) const CBP_LUMA: usize = 73;
     pub(crate) const CBP_CHROMA: usize = 77;
     pub(crate) const CODED_BLOCK_FLAG: usize = 85;
-    pub(crate) const SIGNIFICANT: usize = 105;
-    pub(crate) const LAST_SIGNIFICANT: usize = 166;
-    pub(crate) const ABS_LEVEL: usize = 227;
+    pub(crate) const TRANSFORM_SIZE_8X8: usize = 399;
 }
 
-/// Per `ctxBlockCat`: `ctxIdxBlockCatOffset` of `coded_block_flag`,
-/// of the significance maps, and of `coeff_abs_level_minus1` (table 9-40).
+/// Per `ctxBlockCat`: `ctxIdxBlockCatOffset` of `coded_block_flag` (table
+/// 9-40; 8x8 blocks of 4:2:0 streams code none), and the first `ctxIdx` of
+/// frame coded `significant_coeff_flag`, `last_significant_coeff_flag` and
+/// `coeff_abs_level_minus1` (tables 9-34 and 9-40): 8x8 blocks have contexts
+/// of their own from ctxIdx 402.
 const CODED_BLOCK_FLAG_CAT: [usize; 5] = [0, 4, 8, 12, 16];
-const SIGNIFICANT_CAT: [usize; 5] = [0, 15, 29, 44, 47];
-const ABS_LEVEL_CAT: [usize; 5] = [0, 10, 20, 30, 39];
+const SIGNIFICANT: [usize; 6] = [105, 120, 134, 149, 152, 402];
+const LAST_SIGNIFICANT: [usize; 6] = [166, 181, 195, 210, 213, 417];
+const ABS_LEVEL: [usize; 6] = [227, 237, 247, 257, 266, 426];
+
+/// `ctxIdxInc` of `significant_coeff_flag` and of
+/// `last_significant_coeff_flag` in a frame coded 8x8 block by scan position
+/// (table 9-43).
+const SIGNIFICANT_8X8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+const LAST_SIGNIFICANT_8X8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
 
 /// The context variables of a slice: `pStateIdx << 1 | valMPS`.
 fn init_contexts(slice_qp: u8, intra: bool) -> [u8; CABAC_CONTEXTS] {
@@ -294,14 +310,19 @@ impl CabacWriter {
     /// One residual block (section 7.3.5.3.3): its `coded_block_flag`
     /// with the increment `inc`, then, for a block with nonzero levels, the
     /// significance map and the levels. `coefficients` are in scan order.
-    /// Returns the number of nonzero coefficients.
+    /// An 8x8 block codes no `coded_block_flag`, so it must have a nonzero
+    /// level. Returns the number of nonzero coefficients.
     pub(crate) fn residual_block(&mut self, cat: BlockCat, inc: usize, coefficients: &[i32]) -> u8 {
         let cat_index = cat as usize;
         let coded = coefficients.iter().filter(|&&v| v != 0).count();
-        self.decision(
-            ctx::CODED_BLOCK_FLAG + CODED_BLOCK_FLAG_CAT[cat_index] + inc,
-            coded != 0,
-        );
+        if cat == BlockCat::Luma8x8 {
+            debug_assert!(coded != 0, "a coded 8x8 block has a nonzero level");
+        } else {
+            self.decision(
+                ctx::CODED_BLOCK_FLAG + CODED_BLOCK_FLAG_CAT[cat_index] + inc,
+                coded != 0,
+            );
+        }
         if coded == 0 {
             return 0;
         }
@@ -310,25 +331,28 @@ impl CabacWriter {
             .iter()
             .rposition(|&v| v != 0)
             .expect("the block has a nonzero level");
-        let significant = ctx::SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
-        let last_significant = ctx::LAST_SIGNIFICANT + SIGNIFICANT_CAT[cat_index];
+        let significant = SIGNIFICANT[cat_index];
+        let last_significant = LAST_SIGNIFICANT[cat_index];
         for (i, &value) in coefficients[..last_index].iter().enumerate() {
             // Chroma DC of 4:2:0 shares one context from the third
-            // coefficient on.
-            let inc = if cat == BlockCat::ChromaDc {
-                i.min(2)
-            } else {
-                i
+            // coefficient on, and 8x8 blocks map positions to contexts.
+            let (inc, last_inc) = match cat {
+                BlockCat::ChromaDc => (i.min(2), i.min(2)),
+                BlockCat::Luma8x8 => (
+                    usize::from(SIGNIFICANT_8X8[i]),
+                    usize::from(LAST_SIGNIFICANT_8X8[i]),
+                ),
+                _ => (i, i),
             };
             self.decision(significant + inc, value != 0);
             if value != 0 {
-                self.decision(last_significant + inc, i == last);
+                self.decision(last_significant + last_inc, i == last);
                 if i == last {
                     break;
                 }
             }
         }
-        let abs_level = ctx::ABS_LEVEL + ABS_LEVEL_CAT[cat_index];
+        let abs_level = ABS_LEVEL[cat_index];
         let greater_cap = if cat == BlockCat::ChromaDc { 3 } else { 4 };
         let (mut equal_one, mut greater_one) = (0usize, 0usize);
         for &value in coefficients[..=last].iter().rev().filter(|&&v| v != 0) {

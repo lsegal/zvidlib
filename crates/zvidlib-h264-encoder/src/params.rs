@@ -13,6 +13,11 @@ const BASELINE_CONSTRAINT_FLAGS: u8 = 0xC0;
 const MAIN_PROFILE_IDC: u8 = 77;
 const MAIN_CONSTRAINT_FLAGS: u8 = 0x40;
 
+/// High: `profile_idc` 100 with no constraint flags, the profile of streams
+/// with 8x8 transforms.
+const HIGH_PROFILE_IDC: u8 = 100;
+const HIGH_CONSTRAINT_FLAGS: u8 = 0;
+
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
 
@@ -50,13 +55,16 @@ pub(crate) const MAX_FRAME_MACROBLOCKS: u64 = 139_264;
 /// The lowest level whose frame size, macroblock rate and (when a target is
 /// known) bit rate cover the stream, or the highest level when none does.
 /// Every level's limit on either picture dimension, `sqrt(8 * MaxFS)`
-/// macroblocks, is checked too.
+/// macroblocks, is checked too. High profile streams may carry 1.25 times
+/// MaxBR (`cpbBrVclFactor`, table A-2).
 pub(crate) fn level_idc(
     mb_width: u64,
     mb_height: u64,
     frames_per_second: f64,
     bits_per_second: Option<u32>,
+    high: bool,
 ) -> u8 {
+    let bits_per_kbit = if high { 1250 } else { 1000 };
     let frame = mb_width * mb_height;
     let rate = frame as f64 * frames_per_second;
     for &(idc, max_mbps, max_fs, max_br) in &LEVELS {
@@ -65,7 +73,7 @@ pub(crate) fn level_idc(
             && (mb_width * mb_width) as f64 <= edge
             && (mb_height * mb_height) as f64 <= edge;
         let fits_rate = rate <= max_mbps as f64
-            && bits_per_second.is_none_or(|bits| u64::from(bits) <= max_br * 1000);
+            && bits_per_second.is_none_or(|bits| u64::from(bits) <= max_br * bits_per_kbit);
         if fits_size && fits_rate {
             return idc;
         }
@@ -84,6 +92,9 @@ pub(crate) struct StreamParameters {
     /// B pictures with output reordering, which make the stream Main
     /// profile too.
     pub(crate) b_pictures: bool,
+    /// 8x8 transforms and Intra8x8 prediction, which make the stream High
+    /// profile.
+    pub(crate) transform_8x8: bool,
 }
 
 impl StreamParameters {
@@ -97,7 +108,9 @@ impl StreamParameters {
 
     /// `profile_idc` and the byte of constraint flags after it.
     fn profile(&self) -> (u8, u8) {
-        if self.cabac || self.b_pictures {
+        if self.transform_8x8 {
+            (HIGH_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
+        } else if self.cabac || self.b_pictures {
             (MAIN_PROFILE_IDC, MAIN_CONSTRAINT_FLAGS)
         } else {
             (BASELINE_PROFILE_IDC, BASELINE_CONSTRAINT_FLAGS)
@@ -112,6 +125,13 @@ impl StreamParameters {
         w.bits(8, u32::from(constraint_flags));
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
+        if profile_idc == HIGH_PROFILE_IDC {
+            w.ue(1); // chroma_format_idc: 4:2:0
+            w.ue(0); // bit_depth_luma_minus8
+            w.ue(0); // bit_depth_chroma_minus8
+            w.flag(false); // qpprime_y_zero_transform_bypass_flag
+            w.flag(false); // seq_scaling_matrix_present_flag: flat scaling
+        }
         w.ue(LOG2_MAX_FRAME_NUM - 4);
         if self.b_pictures {
             w.ue(0); // pic_order_cnt_type: each slice carries its output order
@@ -189,11 +209,17 @@ impl StreamParameters {
         w.flag(true); // deblocking_filter_control_present_flag
         w.flag(false); // constrained_intra_pred_flag
         w.flag(false); // redundant_pic_cnt_present_flag
+        if self.transform_8x8 {
+            w.flag(true); // transform_8x8_mode_flag
+            w.flag(false); // pic_scaling_matrix_present_flag
+            w.se(0); // second_chroma_qp_index_offset
+        }
         nal_unit(NalType::Pps, 3, &w.finish_rbsp())
     }
 
     /// The complete `avcC` box (ISO/IEC 14496-15 section 5.3.3.1) with
-    /// four-byte NAL unit lengths.
+    /// four-byte NAL unit lengths; a High profile record ends with its
+    /// chroma format and bit depths.
     pub(crate) fn avcc_box(&self) -> Vec<u8> {
         let sps = self.sps();
         let pps = self.pps();
@@ -211,6 +237,14 @@ impl StreamParameters {
         record.push(1); // one picture parameter set
         record.extend_from_slice(&(pps.len() as u16).to_be_bytes());
         record.extend_from_slice(&pps);
+        if profile_idc == HIGH_PROFILE_IDC {
+            record.extend_from_slice(&[
+                0xFC | 1, // chroma_format: 4:2:0
+                0xF8,     // bit_depth_luma_minus8
+                0xF8,     // bit_depth_chroma_minus8
+                0,        // numOfSequenceParameterSetExt
+            ]);
+        }
         let mut boxed = Vec::with_capacity(record.len() + 8);
         boxed.extend_from_slice(&((record.len() + 8) as u32).to_be_bytes());
         boxed.extend_from_slice(b"avcC");
@@ -226,13 +260,16 @@ mod tests {
     #[test]
     fn level_follows_frame_size_and_rate() {
         // QCIF at 15 fps fits level 1; 720p30 needs 3.1; 1080p30 needs 4.
-        assert_eq!(level_idc(11, 9, 15.0, None), 10);
-        assert_eq!(level_idc(80, 45, 30.0, None), 31);
-        assert_eq!(level_idc(120, 68, 30.0, None), 40);
+        assert_eq!(level_idc(11, 9, 15.0, None, false), 10);
+        assert_eq!(level_idc(80, 45, 30.0, None, false), 31);
+        assert_eq!(level_idc(120, 68, 30.0, None, false), 40);
         // A bit rate above level 4's limit moves 1080p30 up to 4.1.
-        assert_eq!(level_idc(120, 68, 30.0, Some(30_000_000)), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(30_000_000), false), 41);
+        // High profile allows a quarter more: 24 Mbit/s fits level 4.
+        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), false), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), true), 40);
         // A frame too narrow and tall for level 1's square-root bound.
-        assert_eq!(level_idc(1, 99, 1.0, None), 22);
+        assert_eq!(level_idc(1, 99, 1.0, None, false), 22);
     }
 
     #[test]
@@ -243,6 +280,7 @@ mod tests {
             level_idc: 12,
             cabac: false,
             b_pictures: false,
+            transform_8x8: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -263,6 +301,7 @@ mod tests {
             level_idc: 30,
             cabac: true,
             b_pictures: false,
+            transform_8x8: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -287,6 +326,7 @@ mod tests {
             level_idc: 30,
             cabac: false,
             b_pictures: true,
+            transform_8x8: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -297,5 +337,37 @@ mod tests {
         };
         assert_ne!(params.sps(), without.sps());
         assert_eq!(params.pps(), without.pps(), "the PPS does not change");
+    }
+
+    #[test]
+    fn transform_8x8_streams_declare_high_profile() {
+        let main = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: true,
+            b_pictures: true,
+            transform_8x8: false,
+        };
+        let high = StreamParameters {
+            transform_8x8: true,
+            ..main
+        };
+        let avcc = high.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 100, 0, 30]);
+        assert_eq!(&avcc[17..19], &[100, 0], "the SPS agrees");
+        // The record ends with 4:2:0, 8-bit luma and chroma, and no SPS
+        // extensions.
+        assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xF8, 0xF8, 0]);
+        assert_eq!(
+            u32::from_be_bytes(avcc[..4].try_into().unwrap()) as usize,
+            avcc.len()
+        );
+        // The High SPS carries the chroma format and bit depths and the PPS
+        // three more elements; Main's are untouched.
+        assert!(high.sps().len() > main.sps().len());
+        assert!(high.pps().len() > main.pps().len());
+        let main_avcc = main.avcc_box();
+        assert_eq!(&main_avcc[8..12], &[1, 77, 0x40, 30]);
     }
 }
