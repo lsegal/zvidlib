@@ -50,15 +50,15 @@ use super::dsp::{
     InterScratch, IntraMode, ReferencePlane, TransformScratch, TxType, forward_transform,
     inverse_transform_add, predict_inter, predict_intra,
 };
+use super::sample::Sample;
 use super::simd::{self, Quantizer};
-use super::tables::{
-    AC_QLOOKUP, CAT6_PROBS, DC_QLOOKUP, KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS,
-    PARETO8_FULL,
-};
+use super::tables::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS, PARETO8_FULL};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use zvidlib_vp9_decoder::vp9_dec::loopfilter::{self, FilterPlane, LoopFilterMask, MaskBlock};
+use zvidlib_vp9_decoder::vp9_dec::loopfilter::{
+    self, FilterPlane, FrameLayout, LoopFilterMask, MaskBlock,
+};
 use zvidlib_vp9_decoder::vp9_dec::tables as shared;
 
 pub(super) const INTRA_MODE_TREE: Tree = Tree::new(&[
@@ -221,16 +221,17 @@ impl Geometry {
 
 /// A 4:2:0 picture covering the whole 8-aligned decoded area.
 #[derive(Clone)]
-pub(super) struct Picture {
-    pub(super) planes: [Vec<u8>; 3],
+pub(super) struct Picture<P = u8> {
+    pub(super) planes: [Vec<P>; 3],
     pub(super) strides: [usize; 3],
 }
 
-impl Picture {
+impl<P: Sample> Picture<P> {
     pub(super) fn new(geometry: &Geometry) -> Self {
         let luma = geometry.aligned_width * geometry.aligned_height;
+        let zero = P::default();
         Self {
-            planes: [vec![0; luma], vec![0; luma / 4], vec![0; luma / 4]],
+            planes: [vec![zero; luma], vec![zero; luma / 4], vec![zero; luma / 4]],
             strides: [
                 geometry.aligned_width,
                 geometry.aligned_width / 2,
@@ -276,7 +277,7 @@ struct TxBlock {
 
 /// Everything decided for one block.
 #[derive(Clone)]
-struct BlockChoice {
+struct BlockChoice<P> {
     info: ModeInfo,
     uv_mode: IntraMode,
     /// For `NEWMV`, the reference the motion vector is coded against.
@@ -284,18 +285,18 @@ struct BlockChoice {
     /// Each plane's transform blocks in raster order.
     blocks: [Vec<TxBlock>; 3],
     /// The reconstruction of each plane, row by row.
-    pixels: [Vec<u8>; 3],
+    pixels: [Vec<P>; 3],
     /// Distortion plus `lambda` times the bits of everything but the
     /// partition symbol.
     cost: f64,
 }
 
 /// The partition decided for a square of the frame.
-enum Node {
+enum Node<P> {
     /// The square lies outside the frame.
     Outside,
-    Whole(Box<BlockChoice>),
-    Split(Box<[Node; 4]>),
+    Whole(Box<BlockChoice<P>>),
+    Split(Box<[Node<P>; 4]>),
 }
 
 /// How a plane's transform blocks are predicted.
@@ -406,19 +407,28 @@ struct CachedResidual {
 
 /// Each plane of a reconstruction after the loop filter, with its border:
 /// the samples and the row stride.
-type FilteredCopy = [(Vec<u8>, usize); 3];
+type FilteredCopy<P> = [(Vec<P>, usize); 3];
 
 /// The [`CachedResidual`]s of the superblock being searched. Their arrays
 /// are kept in arenas cleared with it, rather than allocated and freed for
 /// every entry, which cost as much as several of the lookups saved.
-#[derive(Default)]
-struct ResidualCache {
+struct ResidualCache<P> {
     entries: HashMap<ResidualKey, CachedResidual, BuildHasherDefault<KeyHasher>>,
-    samples: Vec<u8>,
+    samples: Vec<P>,
     levels: Vec<i32>,
 }
 
-impl ResidualCache {
+impl<P> Default for ResidualCache<P> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::default(),
+            samples: Vec::new(),
+            levels: Vec::new(),
+        }
+    }
+}
+
+impl<P: Sample> ResidualCache<P> {
     fn clear(&mut self) {
         self.entries.clear();
         self.samples.clear();
@@ -429,15 +439,15 @@ impl ResidualCache {
     /// sample arena, returning its offset.
     fn push_block(
         &mut self,
-        picture: &Picture,
+        picture: &Picture<P>,
         plane: usize,
         x: usize,
         y: usize,
         n: usize,
     ) -> usize {
-        fn rows<const WIDTH: usize>(samples: &mut Vec<u8>, block: &[u8], stride: usize) {
+        fn rows<P: Sample, const WIDTH: usize>(samples: &mut Vec<P>, block: &[P], stride: usize) {
             for row in 0..WIDTH {
-                let row: &[u8; WIDTH] = block[row * stride..][..WIDTH]
+                let row: &[P; WIDTH] = block[row * stride..][..WIDTH]
                     .try_into()
                     .expect("a whole row");
                 samples.extend_from_slice(row);
@@ -448,10 +458,10 @@ impl ResidualCache {
         let block = &picture.planes[plane][y * stride + x..];
         self.samples.reserve(n * n);
         match n {
-            4 => rows::<4>(&mut self.samples, block, stride),
-            8 => rows::<8>(&mut self.samples, block, stride),
-            16 => rows::<16>(&mut self.samples, block, stride),
-            32 => rows::<32>(&mut self.samples, block, stride),
+            4 => rows::<P, 4>(&mut self.samples, block, stride),
+            8 => rows::<P, 8>(&mut self.samples, block, stride),
+            16 => rows::<P, 16>(&mut self.samples, block, stride),
+            32 => rows::<P, 32>(&mut self.samples, block, stride),
             _ => unreachable!("transform blocks are 4 to 32 samples wide"),
         }
         start
@@ -525,47 +535,47 @@ impl Bound {
 }
 
 /// The best luma mode and transform size found so far.
-struct LumaCandidate {
+struct LumaCandidate<P> {
     cost: f64,
     tx_size: u8,
     mode: IntraMode,
-    pixels: Vec<u8>,
+    pixels: Vec<P>,
     coding: PlaneCoding,
 }
 
 /// The best chroma mode found so far: its cost, mode, both planes' coding and
 /// their reconstruction.
-type ChromaCandidate = (f64, IntraMode, [PlaneCoding; 2], [Vec<u8>; 2]);
+type ChromaCandidate<P> = (f64, IntraMode, [PlaneCoding; 2], [Vec<P>; 2]);
 
 /// Working memory for coding one transform block, kept between blocks
 /// because the search codes every transform block of every candidate it
 /// tries.
-struct Scratch {
+struct Scratch<P> {
     residual: [i32; 32 * 32],
     coefficients: [f64; 32 * 32],
     levels: [i32; 32 * 32],
     dequantized: [i32; 32 * 32],
-    prediction: [u8; 32 * 32],
+    prediction: [P; 32 * 32],
     transform: Box<TransformScratch>,
 }
 
-impl Scratch {
+impl<P: Sample> Scratch<P> {
     fn new() -> Box<Self> {
         Box::new(Self {
             residual: [0; 32 * 32],
             coefficients: [0.0; 32 * 32],
             levels: [0; 32 * 32],
             dequantized: [0; 32 * 32],
-            prediction: [0; 32 * 32],
+            prediction: [P::default(); 32 * 32],
             transform: TransformScratch::new(),
         })
     }
 }
 
 /// Working memory for motion-compensating candidate vectors.
-struct InterBuffers {
-    prediction: [u8; 64 * 64],
-    filter: Box<InterScratch>,
+struct InterBuffers<P> {
+    prediction: [P; 64 * 64],
+    filter: Box<InterScratch<P>>,
     /// The slot of each vector the superblock being searched has predicted
     /// luma along.
     slots: HashMap<Mv, usize, BuildHasherDefault<KeyHasher>>,
@@ -574,13 +584,13 @@ struct InterBuffers {
     /// its position and the vector, so the blocks of every partition share
     /// one, and the refinement around the same vector at each level predicts
     /// it once. Kept between superblocks to reuse the buffers.
-    planes: Vec<(Box<[u8; 64 * 64]>, u64)>,
+    planes: Vec<(Box<[P; 64 * 64]>, u64)>,
 }
 
-impl InterBuffers {
+impl<P: Sample> InterBuffers<P> {
     fn new() -> Box<Self> {
         Box::new(Self {
-            prediction: [0; 64 * 64],
+            prediction: [P::default(); 64 * 64],
             filter: InterScratch::new(),
             slots: HashMap::default(),
             planes: Vec::new(),
@@ -596,16 +606,16 @@ impl InterBuffers {
     /// `(mi_row, mi_col)`, with row stride 64.
     fn luma(
         &mut self,
-        reference: &ReferencePlane<'_>,
+        reference: &ReferencePlane<'_, P>,
         mi_row: usize,
         mi_col: usize,
         size: usize,
         mv: Mv,
-    ) -> &[u8] {
+    ) -> &[P] {
         let next = self.slots.len();
         let slot = *self.slots.entry(mv).or_insert(next);
         if slot == self.planes.len() {
-            self.planes.push((Box::new([0; 64 * 64]), 0));
+            self.planes.push((Box::new([P::default(); 64 * 64]), 0));
         } else if slot == next {
             self.planes[slot].1 = 0;
         }
@@ -645,8 +655,8 @@ struct ContextSnapshot {
 
 /// Everything coding a block changes, so that another candidate can replace
 /// it.
-struct BlockSnapshot {
-    pixels: [Vec<u8>; 3],
+struct BlockSnapshot<P> {
+    pixels: [Vec<P>; 3],
     mode_info: Vec<ModeInfo>,
     contexts: ContextSnapshot,
 }
@@ -677,8 +687,11 @@ impl BoolSink for TileWriter {
 /// drop coefficients, skip blocks and merge partitions where they cost more
 /// than they restore, without trading away the quality the quantizer would
 /// otherwise keep.
-pub(super) fn lambda(base_q_idx: u8) -> f64 {
-    let ac = AC_QLOOKUP[usize::from(base_q_idx)];
+///
+/// At 10 bits the step and the squared error are both on the larger scale,
+/// so lambda follows from the 10-bit step the same way.
+pub(super) fn lambda<P: Sample>(base_q_idx: u8) -> f64 {
+    let ac = P::AC_QLOOKUP[usize::from(base_q_idx)];
     f64::from(ac * ac) / 1200.0
 }
 
@@ -697,9 +710,22 @@ pub(super) fn key_frame_weight(base_q_idx: u8) -> f64 {
     1.0 + 2.0 * squared * squared * squared
 }
 
-pub(super) struct EncodedFrame {
+/// The color a key frame header signals: the VP9 `color_space` (section
+/// 7.2.2) and whether samples span the full range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SignaledColor {
+    pub(super) color_space: u8,
+    pub(super) full_range: bool,
+}
+
+impl SignaledColor {
+    /// `CS_BT_601`, which the encoder signals unless told otherwise.
+    pub(super) const BT601: u8 = 1;
+}
+
+pub(super) struct EncodedFrame<P> {
     pub(super) data: Vec<u8>,
-    pub(super) reconstruction: Picture,
+    pub(super) reconstruction: Picture<P>,
     /// The symbols the frame coded, for backward adaptation.
     pub(super) counts: FrameCounts,
     /// Every 8x8 block's mode and motion vector, in raster order.
@@ -709,11 +735,11 @@ pub(super) struct EncodedFrame {
     pub(super) allow_high_precision_mv: bool,
 }
 
-pub(super) struct FrameEncoder<'a> {
+pub(super) struct FrameEncoder<'a, P> {
     geometry: Geometry,
-    source: &'a Picture,
-    reference: Option<&'a Picture>,
-    recon: Picture,
+    source: &'a Picture<P>,
+    reference: Option<&'a Picture<P>>,
+    recon: Picture<P>,
     tools: CodingTools,
     base_q_idx: u8,
     error_resilient: bool,
@@ -747,20 +773,20 @@ pub(super) struct FrameEncoder<'a> {
     left_nonzero: [[bool; 16]; 3],
     above_partition: Vec<u8>,
     left_partition: [u8; 8],
-    scratch: Box<Scratch>,
+    scratch: Box<Scratch<P>>,
     /// Borrowed by the motion search, which only reads the encoder.
-    inter: RefCell<Box<InterBuffers>>,
+    inter: RefCell<Box<InterBuffers<P>>>,
     /// Whether a candidate was ruled out by a [`Bound`]'s ceiling since
     /// [`Self::choose_block`] last cleared it.
     over_ceiling: bool,
     /// The residuals coded in the current superblock, which the search codes
     /// again for every partition and candidate that shares one.
-    residual_cache: ResidualCache,
+    residual_cache: ResidualCache<P>,
     /// Token costs under `context`'s coefficient probabilities.
     token_costs: Box<[TokenCosts; 4]>,
 }
 
-impl<'a> FrameEncoder<'a> {
+impl<'a, P: Sample> FrameEncoder<'a, P> {
     /// Prepares to encode `source`, as a key frame when `reference` is `None`
     /// and as an inter frame predicted from `reference` otherwise, coding with
     /// the probabilities in `context`.
@@ -772,8 +798,8 @@ impl<'a> FrameEncoder<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         geometry: Geometry,
-        source: &'a Picture,
-        reference: Option<&'a Picture>,
+        source: &'a Picture<P>,
+        reference: Option<&'a Picture<P>>,
         base_q_idx: u8,
         tools: CodingTools,
         error_resilient: bool,
@@ -781,7 +807,7 @@ impl<'a> FrameEncoder<'a> {
         previous_mode_info: Option<&'a [ModeInfo]>,
     ) -> Self {
         let q = usize::from(base_q_idx);
-        let ac = AC_QLOOKUP[q];
+        let ac = P::AC_QLOOKUP[q];
         Self {
             geometry,
             source,
@@ -797,9 +823,9 @@ impl<'a> FrameEncoder<'a> {
             loop_filter: true,
             projected_mvs: Vec::new(),
             coded_blocks: Vec::new(),
-            dc_q: DC_QLOOKUP[q],
+            dc_q: P::DC_QLOOKUP[q],
             ac_q: ac,
-            lambda: lambda(base_q_idx),
+            lambda: lambda::<P>(base_q_idx),
             allow_high_precision_mv: reference.is_some()
                 && tools.sub_sample_motion
                 && base_q_idx < HIGH_PRECISION_MV_QTHRESH,
@@ -816,7 +842,7 @@ impl<'a> FrameEncoder<'a> {
             inter: RefCell::new(InterBuffers::new()),
             over_ceiling: false,
             residual_cache: ResidualCache::default(),
-            token_costs: token_costs(&context.coef),
+            token_costs: token_costs(&context.coef, P::CAT6_PROBS),
         }
     }
 
@@ -839,9 +865,8 @@ impl<'a> FrameEncoder<'a> {
         self
     }
 
-    /// Encodes the frame; `full_range` is the color range the key frame
-    /// header signals.
-    pub(super) fn encode(mut self, full_range: bool) -> EncodedFrame {
+    /// Encodes the frame; `color` is what the key frame header signals.
+    pub(super) fn encode(mut self, color: SignaledColor) -> EncodedFrame<P> {
         if let Some(reference) = self.reference {
             self.projected_mvs = self.projected_motion(reference);
         }
@@ -857,10 +882,12 @@ impl<'a> FrameEncoder<'a> {
         // before them, which fit already, and are not coded twice.
         if (self.is_key() || self.error_resilient) && self.tools.coef_updates {
             let tx_sizes = if self.tools.larger_transforms { 4 } else { 1 };
-            let coef = self.base.coef_updates(&writer.counts, tx_sizes);
+            let coef = self
+                .base
+                .coef_updates(&writer.counts, tx_sizes, P::CAT6_PROBS);
             if coef != self.context.coef {
                 self.context.coef = coef;
-                self.token_costs = token_costs(&self.context.coef);
+                self.token_costs = token_costs(&self.context.coef, P::CAT6_PROBS);
                 writer = self.code_tiles();
             }
         }
@@ -884,7 +911,8 @@ impl<'a> FrameEncoder<'a> {
             self.allow_high_precision_mv,
             self.base_q_idx,
             self.filter_level,
-            full_range,
+            color,
+            P::BIT_DEPTH,
             compressed.len(),
         );
         data.extend_from_slice(&compressed);
@@ -943,7 +971,13 @@ impl<'a> FrameEncoder<'a> {
     /// that only just lowers this frame's error over-smooths the reference
     /// later frames predict from and makes them cost more.
     fn apply_loop_filter(&mut self) {
-        let mut guess = (i64::from(self.ac_q) * 20_723 + 1_015_158 + (1 << 17)) >> 18;
+        // libvpx's `vp9_pick_filter_level` guess for the bit depth's own
+        // quantizer step, which at 10 bits is four times the 8-bit one.
+        let mut guess = if P::BIT_DEPTH == 8 {
+            (i64::from(self.ac_q) * 20_723 + 1_015_158 + (1 << 17)) >> 18
+        } else {
+            (i64::from(self.ac_q) * 20_723 + 4_060_632 + (1 << 19)) >> 20
+        };
         if self.is_key() {
             guess -= 4;
         }
@@ -997,7 +1031,7 @@ impl<'a> FrameEncoder<'a> {
     }
 
     /// Replaces the reconstruction with a [`Self::filter_copy`] of it.
-    fn load_filtered(&mut self, copy: &FilteredCopy) {
+    fn load_filtered(&mut self, copy: &FilteredCopy<P>) {
         let picture = &mut self.recon;
         for (plane, (data, padded_stride)) in copy.iter().enumerate() {
             let stride = picture.strides[plane];
@@ -1012,7 +1046,7 @@ impl<'a> FrameEncoder<'a> {
     /// loop filter at `level`, measured on the filter's own copies, and the
     /// filtered copy unless `level` is zero, which leaves the reconstruction
     /// as it is.
-    fn filtered_error(&self, level: u8) -> (u64, Option<FilteredCopy>) {
+    fn filtered_error(&self, level: u8) -> (u64, Option<FilteredCopy<P>>) {
         if level == 0 {
             let error = self.source_error(core::array::from_fn(|plane| {
                 (&self.recon.planes[plane][..], self.recon.strides[plane])
@@ -1033,7 +1067,7 @@ impl<'a> FrameEncoder<'a> {
     /// and may touch samples past the decoded area, so it runs on copies laid
     /// out as the decoder's planes are: whole superblocks with a border of
     /// [`FILTER_BORDER`] samples.
-    fn filter_copy(&self, level: u8) -> FilteredCopy {
+    fn filter_copy(&self, level: u8) -> FilteredCopy<P> {
         let Geometry {
             mi_rows, mi_cols, ..
         } = self.geometry;
@@ -1065,7 +1099,7 @@ impl<'a> FrameEncoder<'a> {
             let rows = recon.planes[plane].len() / stride;
             let padded_stride = stride.div_ceil(superblock) * superblock + 2 * FILTER_BORDER;
             let padded_rows = rows.div_ceil(superblock) * superblock + 2 * FILTER_BORDER;
-            let mut data = vec![0; padded_stride * padded_rows];
+            let mut data = vec![P::default(); padded_stride * padded_rows];
             for row in 0..rows {
                 let start = (row + FILTER_BORDER) * padded_stride + FILTER_BORDER;
                 data[start..start + stride]
@@ -1078,14 +1112,25 @@ impl<'a> FrameEncoder<'a> {
             stride: *stride,
             origin: FILTER_BORDER * *stride + FILTER_BORDER,
         });
-        loopfilter::filter_frame(&mut planes, &mut masks, mi_rows, mi_cols, 0);
+        loopfilter::filter_frame_at_depth(
+            &mut planes,
+            &mut masks,
+            FrameLayout {
+                mi_rows,
+                mi_cols,
+                subsampling: (1, 1),
+                blocks: &[],
+            },
+            0,
+            P::BIT_DEPTH,
+        );
         padded
     }
 
     /// The squared error from the source over the visible area of every
     /// plane of a picture, given as each plane's samples from its top-left
     /// one, with its stride.
-    fn source_error(&self, planes: [(&[u8], usize); 3]) -> u64 {
+    fn source_error(&self, planes: [(&[P], usize); 3]) -> u64 {
         let geometry = &self.geometry;
         let mut error = 0;
         for (plane, width, height) in [
@@ -1094,7 +1139,7 @@ impl<'a> FrameEncoder<'a> {
             (2, geometry.chroma_width(), geometry.chroma_height()),
         ] {
             let (samples, stride) = planes[plane];
-            error += simd::sse(
+            error += P::sse(
                 samples,
                 stride,
                 &self.source.planes[plane],
@@ -1129,7 +1174,7 @@ impl<'a> FrameEncoder<'a> {
         mi_col: usize,
         bsl: usize,
         budget: f64,
-    ) -> (Node, f64) {
+    ) -> (Node<P>, f64) {
         if mi_row >= self.geometry.mi_rows || mi_col >= self.geometry.mi_cols {
             return (Node::Outside, 0.0);
         }
@@ -1215,7 +1260,7 @@ impl<'a> FrameEncoder<'a> {
     fn write_partition(
         &mut self,
         writer: &mut TileWriter,
-        node: &Node,
+        node: &Node<P>,
         mi_row: usize,
         mi_col: usize,
         bsl: usize,
@@ -1262,10 +1307,10 @@ impl<'a> FrameEncoder<'a> {
         (x, y, width, height)
     }
 
-    fn block_pixels(&self, plane: usize, mi_row: usize, mi_col: usize, bsl: usize) -> Vec<u8> {
+    fn block_pixels(&self, plane: usize, mi_row: usize, mi_col: usize, bsl: usize) -> Vec<P> {
         let (x, y, width, height) = self.plane_region(plane, mi_row, mi_col, bsl);
         let stride = self.recon.strides[plane];
-        let mut pixels = vec![0; width * height];
+        let mut pixels = vec![P::default(); width * height];
         copy_block(
             &mut pixels,
             width,
@@ -1283,7 +1328,7 @@ impl<'a> FrameEncoder<'a> {
         mi_row: usize,
         mi_col: usize,
         bsl: usize,
-        pixels: &[u8],
+        pixels: &[P],
     ) {
         let (x, y, width, height) = self.plane_region(plane, mi_row, mi_col, bsl);
         let stride = self.recon.strides[plane];
@@ -1330,7 +1375,7 @@ impl<'a> FrameEncoder<'a> {
         self.left_partition = snapshot.left_partition;
     }
 
-    fn save_block(&self, mi_row: usize, mi_col: usize, bsl: usize) -> BlockSnapshot {
+    fn save_block(&self, mi_row: usize, mi_col: usize, bsl: usize) -> BlockSnapshot<P> {
         let mut mode_info = Vec::new();
         let rows = mi_row..(mi_row + (1 << bsl)).min(self.geometry.mi_rows);
         for row in rows {
@@ -1350,7 +1395,7 @@ impl<'a> FrameEncoder<'a> {
         mi_row: usize,
         mi_col: usize,
         bsl: usize,
-        snapshot: &BlockSnapshot,
+        snapshot: &BlockSnapshot<P>,
     ) {
         for (plane, pixels) in snapshot.pixels[..3].iter().enumerate() {
             self.load_pixels(plane, mi_row, mi_col, bsl, pixels);
@@ -1367,7 +1412,7 @@ impl<'a> FrameEncoder<'a> {
 
     /// Puts a chosen block in place: its reconstruction, mode information
     /// and contexts.
-    fn commit(&mut self, mi_row: usize, mi_col: usize, bsl: usize, choice: &BlockChoice) {
+    fn commit(&mut self, mi_row: usize, mi_col: usize, bsl: usize, choice: &BlockChoice<P>) {
         for (plane, pixels) in choice.pixels[..3].iter().enumerate() {
             self.load_pixels(plane, mi_row, mi_col, bsl, pixels);
         }
@@ -1380,7 +1425,13 @@ impl<'a> FrameEncoder<'a> {
     }
 
     /// Updates the nonzero and partition contexts as decoding the block does.
-    fn update_contexts(&mut self, mi_row: usize, mi_col: usize, bsl: usize, choice: &BlockChoice) {
+    fn update_contexts(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        bsl: usize,
+        choice: &BlockChoice<P>,
+    ) {
         for plane in 0..3 {
             let ss = usize::from(plane > 0);
             let n4 = (2 << bsl) >> ss;
@@ -1430,7 +1481,7 @@ impl<'a> FrameEncoder<'a> {
         mi_col: usize,
         bsl: usize,
         ceiling: f64,
-    ) -> Option<BlockChoice> {
+    ) -> Option<BlockChoice<P>> {
         let neighbors = self.neighbors(mi_row, mi_col);
         let inter = self.choose_inter(mi_row, mi_col, bsl, neighbors, ceiling);
         // Intra prediction is not tried where motion compensation alone
@@ -1598,12 +1649,8 @@ impl<'a> FrameEncoder<'a> {
                 x: x as u16,
                 y: y as u16,
                 prediction: block_rows(&self.recon, plane, x, y, n).fold(0, |hash, row| {
-                    row.chunks_exact(4).fold(hash, |hash, word| {
-                        fx_mix(
-                            hash,
-                            u64::from(u32::from_le_bytes(word.try_into().expect("four samples"))),
-                        )
-                    })
+                    row.chunks_exact(4)
+                        .fold(hash, |hash, word| fx_mix(hash, P::word(word)))
                 }),
             },
         };
@@ -1674,7 +1721,7 @@ impl<'a> FrameEncoder<'a> {
         } = &mut *self.scratch;
         let residual = &mut residual[..n * n];
         let start = y * stride + x;
-        let prediction_error = simd::residual(
+        let prediction_error = P::residual(
             &self.source.planes[plane][start..],
             stride,
             &self.recon.planes[plane][start..],
@@ -1710,7 +1757,7 @@ impl<'a> FrameEncoder<'a> {
         }
 
         let coefficients = &mut coefficients[..n * n];
-        forward_transform(residual, tx_size, tx_type, coefficients, transform);
+        forward_transform::<P>(residual, tx_size, tx_type, coefficients, transform);
         // A smaller rounding offset for inter residuals, as libvpx uses.
         let rounding = if inter.is_some() { 0.25 } else { 0.375 };
         let levels = &mut levels[..n * n];
@@ -1720,6 +1767,7 @@ impl<'a> FrameEncoder<'a> {
             ac_q: self.ac_q,
             half_step: tx_size == 3,
             rounding,
+            max_dequantized: P::max_dequantized(),
         };
         simd::quantize(coefficients, &quantizer, levels, dequantized);
         let (scan, _) = scan_order(tx_size, tx_type);
@@ -1760,7 +1808,7 @@ impl<'a> FrameEncoder<'a> {
             &mut self.recon.planes[plane][start..],
             stride,
         );
-        let error = simd::sse(
+        let error = P::sse(
             &self.source.planes[plane][start..],
             stride,
             &self.recon.planes[plane][start..],
@@ -1814,14 +1862,14 @@ impl<'a> FrameEncoder<'a> {
         bsl: usize,
         neighbors: Neighbors,
         ceiling: f64,
-    ) -> Option<BlockChoice> {
+    ) -> Option<BlockChoice<P>> {
         // The luma mode is chosen with the largest transform, whose prediction
         // reads only the block's own edges, and the smaller transforms are
         // then tried with that mode.
         let max_tx_size = self.max_tx_size(bsl);
-        let mut best_luma: Option<LumaCandidate> = None;
+        let mut best_luma: Option<LumaCandidate<P>> = None;
         let try_luma = |encoder: &mut Self,
-                        best_luma: &mut Option<LumaCandidate>,
+                        best_luma: &mut Option<LumaCandidate<P>>,
                         tx_size: u8,
                         mode: IntraMode| {
             let symbol_bits = cost(|sink| {
@@ -1896,7 +1944,7 @@ impl<'a> FrameEncoder<'a> {
         }
 
         let uv_tx_size = plane_tx_size(tx_size, bsl, 1);
-        let mut best_uv: Option<ChromaCandidate> = None;
+        let mut best_uv: Option<ChromaCandidate<P>> = None;
         let chroma_order =
             self.intra_order(&[1, 2], mi_row, mi_col, bsl, tx_size, |encoder, mode| {
                 cost(|sink| encoder.uv_mode_symbol(sink, y_mode, mode))
@@ -2003,7 +2051,7 @@ impl<'a> FrameEncoder<'a> {
                     mi_col > 0,
                 );
                 let start = y * stride + x;
-                error += simd::sse(
+                error += P::sse(
                     &self.recon.planes[plane][start..],
                     stride,
                     &self.source.planes[plane][start..],
@@ -2088,7 +2136,7 @@ impl<'a> FrameEncoder<'a> {
 
     fn luma_sad(
         &self,
-        reference: &Picture,
+        reference: &Picture<P>,
         mi_row: usize,
         mi_col: usize,
         size: usize,
@@ -2104,7 +2152,7 @@ impl<'a> FrameEncoder<'a> {
         let last = size as isize - 1;
         let inside = x0 >= 0 && y0 >= 0 && x0 + last <= max_x && y0 + last <= max_y;
         if inside {
-            return simd::sad(
+            return P::sad(
                 &self.source.planes[0][mi_row * 8 * stride + mi_col * 8..],
                 stride,
                 &reference.planes[0][y0 as usize * stride + x0 as usize..],
@@ -2120,7 +2168,9 @@ impl<'a> FrameEncoder<'a> {
             let y = (y0 + row as isize).clamp(0, max_y) as usize;
             for (column, &source) in source_row.iter().enumerate() {
                 let x = (x0 + column as isize).clamp(0, max_x) as usize;
-                sad += u32::from(source.abs_diff(reference.planes[0][y * stride + x]));
+                sad += source
+                    .to_i32()
+                    .abs_diff(reference.planes[0][y * stride + x].to_i32());
             }
             if sad >= limit {
                 return sad;
@@ -2143,17 +2193,17 @@ impl<'a> FrameEncoder<'a> {
     /// to start from either, and a panning frame can code nearly all intra:
     /// small changes to the reference, such as the loop filter's, then swing
     /// the size of the whole sequence (issue #583).
-    fn projected_motion(&self, reference: &Picture) -> Vec<Mv> {
+    fn projected_motion(&self, reference: &Picture<P>) -> Vec<Mv> {
         const RANGE: usize = 64;
         let stride = self.source.strides[0];
         let (width, height) = (self.geometry.width, self.geometry.height);
-        let source = |x: usize, y: usize| u32::from(self.source.planes[0][y * stride + x]);
+        let source = |x: usize, y: usize| self.source.planes[0][y * stride + x].to_i32() as u32;
         // The reference sample at an offset, extended past the edges as
         // motion compensation extends it.
         let reference = |x: isize, y: isize| {
             let x = x.clamp(0, width as isize - 1) as usize;
             let y = y.clamp(0, height as isize - 1) as usize;
-            u32::from(reference.planes[0][y * stride + x])
+            reference.planes[0][y * stride + x].to_i32() as u32
         };
         let best_offset = |projection: &[u32], shifted: &[u32]| {
             (0..=2 * RANGE)
@@ -2191,7 +2241,7 @@ impl<'a> FrameEncoder<'a> {
     /// it with its SAD.
     fn search_motion(
         &self,
-        reference: &Picture,
+        reference: &Picture<P>,
         mi_row: usize,
         mi_col: usize,
         size: usize,
@@ -2295,7 +2345,7 @@ impl<'a> FrameEncoder<'a> {
     /// The squared error of the luma prediction `mv` builds for the block.
     fn luma_prediction_error(
         &self,
-        reference: &Picture,
+        reference: &Picture<P>,
         mi_row: usize,
         mi_col: usize,
         size: usize,
@@ -2311,7 +2361,7 @@ impl<'a> FrameEncoder<'a> {
         let prediction = inter.luma(&reference_plane, mi_row, mi_col, size, mv);
         let (x, y) = (mi_col * 8, mi_row * 8);
         let stride = self.source.strides[0];
-        simd::sse(
+        P::sse(
             &self.source.planes[0][y * stride + x..],
             stride,
             prediction,
@@ -2329,7 +2379,7 @@ impl<'a> FrameEncoder<'a> {
     #[allow(clippy::too_many_arguments)]
     fn refine_motion(
         &self,
-        reference: &Picture,
+        reference: &Picture<P>,
         mi_row: usize,
         mi_col: usize,
         size: usize,
@@ -2425,7 +2475,7 @@ impl<'a> FrameEncoder<'a> {
         bsl: usize,
         neighbors: Neighbors,
         ceiling: f64,
-    ) -> Option<BlockChoice> {
+    ) -> Option<BlockChoice<P>> {
         let reference = self.reference?;
         let (candidates, mode_context) = self.mv_references(mi_row, mi_col, bsl);
         let [nearest, near] = candidates;
@@ -2466,7 +2516,7 @@ impl<'a> FrameEncoder<'a> {
         }
 
         let max_tx_size = self.max_tx_size(bsl);
-        let mut best: Option<BlockChoice> = None;
+        let mut best: Option<BlockChoice<P>> = None;
         for mv in vectors {
             let (mode, mode_bits) = self.inter_mode(neighbors, mode_context, candidates, mv);
 
@@ -2493,7 +2543,7 @@ impl<'a> FrameEncoder<'a> {
                 let ss = usize::from(plane > 0);
                 let (x, y) = ((mi_col * 8) >> ss, (mi_row * 8) >> ss);
                 let inter = self.inter.get_mut();
-                let (prediction, prediction_stride): (&[u8], usize) = if plane == 0 {
+                let (prediction, prediction_stride): (&[P], usize) = if plane == 0 {
                     (inter.luma(&reference_plane, mi_row, mi_col, size, mv), 64)
                 } else {
                     let prediction = &mut inter.prediction[..size * size];
@@ -2511,7 +2561,7 @@ impl<'a> FrameEncoder<'a> {
                 };
                 let stride = self.recon.strides[plane];
                 let start = y * stride + x;
-                prediction_error += simd::sse(
+                prediction_error += P::sse(
                     &self.source.planes[plane][start..],
                     stride,
                     prediction,
@@ -2528,7 +2578,7 @@ impl<'a> FrameEncoder<'a> {
                     size,
                 );
             }
-            let predicted: [Vec<u8>; 3] =
+            let predicted: [Vec<P>; 3] =
                 core::array::from_fn(|plane| self.block_pixels(plane, mi_row, mi_col, bsl));
             let info = ModeInfo {
                 is_inter: true,
@@ -2553,7 +2603,7 @@ impl<'a> FrameEncoder<'a> {
 
             // Chroma caps its transform at its own block size, so several luma
             // sizes can share one chroma coding; it is coded once.
-            let mut chroma: Option<(usize, [PlaneCoding; 2], [Vec<u8>; 2])> = None;
+            let mut chroma: Option<(usize, [PlaneCoding; 2], [Vec<P>; 2])> = None;
             for tx_size in 0..=max_tx_size {
                 if tx_size > 0 {
                     self.load_pixels(0, mi_row, mi_col, bsl, &predicted[0]);
@@ -2828,7 +2878,7 @@ impl<'a> FrameEncoder<'a> {
         mi_row: usize,
         mi_col: usize,
         bsl: usize,
-        choice: &BlockChoice,
+        choice: &BlockChoice<P>,
     ) {
         let neighbors = self.neighbors(mi_row, mi_col);
         let info = choice.info;
@@ -2872,7 +2922,7 @@ impl<'a> FrameEncoder<'a> {
         mi_row: usize,
         mi_col: usize,
         bsl: usize,
-        choice: &BlockChoice,
+        choice: &BlockChoice<P>,
     ) {
         if choice.info.skip {
             return;
@@ -2898,6 +2948,7 @@ impl<'a> FrameEncoder<'a> {
                     write_coefficients(
                         writer,
                         &self.context.coef[tx_size],
+                        P::CAT6_PROBS,
                         &block.levels,
                         block.eob,
                         tx_size,
@@ -2915,13 +2966,13 @@ impl<'a> FrameEncoder<'a> {
 
 /// The rows of the `n` x `n` block of `plane` whose top-left sample is at
 /// `(x, y)`.
-fn block_rows(
-    picture: &Picture,
+fn block_rows<P: Sample>(
+    picture: &Picture<P>,
     plane: usize,
     x: usize,
     y: usize,
     n: usize,
-) -> impl Iterator<Item = &[u8]> {
+) -> impl Iterator<Item = &[P]> {
     let stride = picture.strides[plane];
     (0..n).map(move |row| &picture.planes[plane][(y + row) * stride + x..][..n])
 }
@@ -2929,58 +2980,58 @@ fn block_rows(
 /// Copies a `width` x `height` block between buffers with the given row
 /// strides. The search copies many small blocks, and a row copy of a width
 /// the compiler cannot see was a library call each.
-fn copy_block(
-    destination: &mut [u8],
+fn copy_block<P: Copy>(
+    destination: &mut [P],
     destination_stride: usize,
-    source: &[u8],
+    source: &[P],
     source_stride: usize,
     width: usize,
     height: usize,
 ) {
-    fn rows<const WIDTH: usize>(
-        destination: &mut [u8],
+    fn rows<P: Copy, const WIDTH: usize>(
+        destination: &mut [P],
         destination_stride: usize,
-        source: &[u8],
+        source: &[P],
         source_stride: usize,
         height: usize,
     ) {
         for row in 0..height {
-            let samples: &[u8; WIDTH] = source[row * source_stride..][..WIDTH]
+            let samples: &[P; WIDTH] = source[row * source_stride..][..WIDTH]
                 .try_into()
                 .expect("a whole row");
             destination[row * destination_stride..][..WIDTH].copy_from_slice(samples);
         }
     }
     match width {
-        4 => rows::<4>(
+        4 => rows::<P, 4>(
             destination,
             destination_stride,
             source,
             source_stride,
             height,
         ),
-        8 => rows::<8>(
+        8 => rows::<P, 8>(
             destination,
             destination_stride,
             source,
             source_stride,
             height,
         ),
-        16 => rows::<16>(
+        16 => rows::<P, 16>(
             destination,
             destination_stride,
             source,
             source_stride,
             height,
         ),
-        32 => rows::<32>(
+        32 => rows::<P, 32>(
             destination,
             destination_stride,
             source,
             source_stride,
             height,
         ),
-        64 => rows::<64>(
+        64 => rows::<P, 64>(
             destination,
             destination_stride,
             source,
@@ -3094,6 +3145,7 @@ fn energy_class(magnitude: u32) -> u8 {
 fn write_coefficients<S: BoolSink>(
     sink: &mut S,
     coef_probs: &CoefProbs,
+    cat6: &[u8],
     levels: &[i32],
     eob: usize,
     tx_size: usize,
@@ -3137,7 +3189,7 @@ fn write_coefficients<S: BoolSink>(
             previous_zero = true;
         } else {
             sink.write(true, probs[1]);
-            write_magnitude(sink, magnitude, probs[2]);
+            write_magnitude(sink, magnitude, probs[2], cat6);
             sink.write(level < 0, 128);
             previous_zero = false;
         }
@@ -3174,10 +3226,12 @@ struct ContextCosts {
     levels: [f64; COSTED_MAGNITUDES + 1],
     /// The context's probabilities, for magnitudes past `levels`.
     probs: [u8; 3],
+    /// The `CAT6` extra-bit probabilities of the bit depth.
+    cat6: &'static [u8],
 }
 
 impl ContextCosts {
-    fn new(probs: &[u8; 3]) -> Self {
+    fn new(probs: &[u8; 3], cat6: &'static [u8]) -> Self {
         // The first band has only three contexts; the rest of its table is
         // zeros, which no block reads.
         if probs.contains(&0) {
@@ -3186,6 +3240,7 @@ impl ContextCosts {
                 end: f64::INFINITY,
                 levels: [f64::INFINITY; COSTED_MAGNITUDES + 1],
                 probs: *probs,
+                cat6,
             };
         }
         Self {
@@ -3193,18 +3248,19 @@ impl ContextCosts {
             end: bit_cost(false, probs[0]),
             levels: core::array::from_fn(|magnitude| match magnitude {
                 0 => bit_cost(false, probs[1]),
-                _ => nonzero_cost(magnitude as u32, probs),
+                _ => nonzero_cost(magnitude as u32, probs, cat6),
             }),
             probs: *probs,
+            cat6,
         }
     }
 }
 
 /// What a nonzero level of `magnitude` costs with its sign, in bits.
-fn nonzero_cost(magnitude: u32, probs: &[u8; 3]) -> f64 {
+fn nonzero_cost(magnitude: u32, probs: &[u8; 3], cat6: &[u8]) -> f64 {
     cost(|sink| {
         sink.write(true, probs[1]);
-        write_magnitude(sink, magnitude, probs[2]);
+        write_magnitude(sink, magnitude, probs[2], cat6);
         sink.write(false, 128);
     })
 }
@@ -3214,14 +3270,18 @@ fn nonzero_cost(magnitude: u32, probs: &[u8; 3]) -> f64 {
 type TokenCosts = [[[[ContextCosts; 6]; 6]; 2]; 2];
 
 /// The token costs of every transform size under a frame's coefficient
-/// probabilities.
-fn token_costs(coef: &[CoefProbs; 4]) -> Box<[TokenCosts; 4]> {
+/// probabilities, with the `CAT6` extra-bit probabilities `cat6` of the bit
+/// depth.
+fn token_costs(coef: &[CoefProbs; 4], cat6: &'static [u8]) -> Box<[TokenCosts; 4]> {
     Box::new(core::array::from_fn(|tx_size| {
         core::array::from_fn(|plane_type| {
             core::array::from_fn(|reference| {
                 core::array::from_fn(|band| {
                     core::array::from_fn(|context| {
-                        ContextCosts::new(&coef[tx_size][plane_type][reference][band][context])
+                        ContextCosts::new(
+                            &coef[tx_size][plane_type][reference][band][context],
+                            cat6,
+                        )
                     })
                 })
             })
@@ -3292,7 +3352,7 @@ fn token_bits<const SIZE: usize>(
         let magnitude = levels[position].unsigned_abs();
         bits += match token.levels.get(magnitude as usize) {
             Some(&cost) => cost,
-            None => nonzero_cost(magnitude, &token.probs),
+            None => nonzero_cost(magnitude, &token.probs, token.cat6),
         };
         previous_zero = magnitude == 0;
         cache[position] = CLASSES[(magnitude as usize).min(CLASSES.len() - 1)];
@@ -3307,7 +3367,9 @@ fn token_bits<const SIZE: usize>(
     bits
 }
 
-pub(super) fn write_magnitude<S: BoolSink>(sink: &mut S, magnitude: u32, pivot: u8) {
+/// Writes a nonzero level's magnitude, with `cat6` the `CAT6` token's
+/// extra-bit probabilities at the bit depth.
+pub(super) fn write_magnitude<S: BoolSink>(sink: &mut S, magnitude: u32, pivot: u8, cat6: &[u8]) {
     if magnitude == 1 {
         sink.write(false, pivot);
         return;
@@ -3358,7 +3420,7 @@ pub(super) fn write_magnitude<S: BoolSink>(sink: &mut S, magnitude: u32, pivot: 
             extra(sink, magnitude - 35, CAT_PROBS[4]);
         } else {
             sink.write(true, pareto[7]);
-            extra(sink, magnitude - 67, &CAT6_PROBS);
+            extra(sink, magnitude - 67, cat6);
         }
     }
 }
@@ -3513,20 +3575,28 @@ fn uncompressed_header(
     allow_high_precision_mv: bool,
     base_q_idx: u8,
     filter_level: u8,
-    full_range: bool,
+    color: SignaledColor,
+    bit_depth: u8,
     compressed_size: usize,
 ) -> Vec<u8> {
     let mut writer = BitWriter::default();
     writer.literal(2, 2); // frame_marker
-    writer.literal(0, 2); // profile 0
+    // profile_low_bit, then profile_high_bit: profile 0 at 8 bits and
+    // profile 2 above.
+    writer.literal(u32::from(bit_depth > 8), 2);
     writer.bit(false); // show_existing_frame
     writer.bit(!key); // frame_type
     writer.bit(true); // show_frame
     writer.bit(error_resilient); // error_resilient_mode
     if key {
         writer.literal(0x49_83_42, 24); // frame sync code
-        writer.literal(1, 3); // color_space = CS_BT_601
-        writer.bit(full_range);
+        if bit_depth > 8 {
+            writer.bit(bit_depth > 10); // ten_or_twelve_bit
+        }
+        writer.literal(u32::from(color.color_space), 3);
+        // Profiles 0 and 2 are 4:2:0 and signal no subsampling; neither
+        // codes CS_RGB, the one color space without a range bit.
+        writer.bit(color.full_range);
         writer.literal(geometry.width as u32 - 1, 16);
         writer.literal(geometry.height as u32 - 1, 16);
         writer.bit(false); // render_and_frame_size_different
@@ -3577,6 +3647,7 @@ fn uncompressed_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tables::{CAT6_PROBS, CAT6_PROBS_10};
 
     #[test]
     fn mv_classes_follow_the_specification_boundaries() {
@@ -3620,8 +3691,12 @@ mod tests {
             }
         }
         let mut state = 0x2545_f491_u32;
-        for coef in [FrameContext::default().coef, skewed] {
-            let costs = token_costs(&coef);
+        for (coef, cat6) in [
+            (FrameContext::default().coef, &CAT6_PROBS[..]),
+            (skewed, &CAT6_PROBS[..]),
+            (FrameContext::default().coef, &CAT6_PROBS_10[..]),
+        ] {
+            let costs = token_costs(&coef, cat6);
             for tx_size in [0, 1, 2, 3] {
                 let n = 4 << tx_size;
                 for tx_type in [
@@ -3664,6 +3739,7 @@ mod tests {
                             write_coefficients(
                                 &mut counter,
                                 &coef[tx_size],
+                                cat6,
                                 &levels,
                                 eob,
                                 tx_size,
@@ -3729,6 +3805,7 @@ mod tests {
                 write_coefficients(
                     &mut writer,
                     probs,
+                    &CAT6_PROBS,
                     levels,
                     *eob,
                     *tx_size,
@@ -3739,6 +3816,7 @@ mod tests {
                 write_coefficients(
                     &mut counter,
                     probs,
+                    &CAT6_PROBS,
                     levels,
                     *eob,
                     *tx_size,

@@ -260,3 +260,17 @@ pub(super) const SUBPEL_FILTERS_REGULAR: [i32; 128] = [
 pub(super) const CAT6_PROBS: [u8; 14] = [
     254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129,
 ];
+
+/// 10-bit DC quantizer step by quantizer index: the native decoder's
+/// `dc_qlookup_10`, widened like [`DC_QLOOKUP`].
+pub(super) const DC_QLOOKUP_10: [i32; 256] = widen_qlookup(&decoder_tables::DC_QLOOKUP_10);
+
+/// 10-bit AC quantizer step by quantizer index: the native decoder's
+/// `ac_qlookup_10`, widened like [`DC_QLOOKUP`].
+pub(super) const AC_QLOOKUP_10: [i32; 256] = widen_qlookup(&decoder_tables::AC_QLOOKUP_10);
+
+/// Extra-bit probabilities of the `CAT6` token in 10-bit frames: two more
+/// leading bits than [`CAT6_PROBS`], as `vp9_cat6_prob_high12` starts them.
+pub(super) const CAT6_PROBS_10: [u8; 16] = [
+    255, 255, 254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129,
+];
