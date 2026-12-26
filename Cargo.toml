@@ -220,6 +220,11 @@ path = "tests/software_ac3_decoder.rs"
 required-features = ["ac3-decoder"]
 
 [[test]]
+name = "native_ac3_encoder"
+path = "tests/native_ac3_encoder.rs"
+required-features = ["ac3-decoder", "ac3-encoder"]
+
+[[test]]
 name = "software_eac3_decoder"
 path = "tests/software_eac3_decoder.rs"
 required-features = ["ac3-decoder"]

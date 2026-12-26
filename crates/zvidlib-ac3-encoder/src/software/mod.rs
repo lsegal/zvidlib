@@ -202,6 +202,9 @@ impl AudioEncoder for SoftwareAc3Encoder {
                 return Ok(AudioDrain::default());
             }
             self.finished = true;
+            if self.input_frames == 0 {
+                return Ok(AudioDrain::default());
+            }
             // Frame k decodes padded input k * 1536 onward, the priming
             // included, and reads half a block past its end.
             let presented = self.input_frames + u64::from(PRIMING);

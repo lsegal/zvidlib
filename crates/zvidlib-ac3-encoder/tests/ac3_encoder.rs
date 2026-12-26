@@ -7,12 +7,18 @@ use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::task::{Context, Poll, Waker};
 
-use zvidlib_ac3_decoder::{SoftwareAc3Decoder, parse_ac3_frame_header};
+use zvidlib_ac3_decoder::{AC3_PREROLL_PACKETS, SoftwareAc3Decoder, parse_ac3_frame_header};
 use zvidlib_ac3_encoder::{AC3_FRAME_SAMPLES, ac3_audio_encoder_factory};
+use zvidlib_container::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
+use zvidlib_container::{
+    Ac3Config, Mp4Demuxer, Mp4DemuxerOptions, WebmDemuxer, WebmDemuxerOptions, WebmMuxer,
+};
+use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
     AudioBuffer, AudioDecoder, AudioEncoderConfig, AudioEncoderFactory, AudioGapless,
-    CancellationToken, Codec, CodecProfile, EncodedAudioSample, EncodedSample, FrameIndex,
-    HardwarePreference, Limits, SampleRange,
+    AudioSampleReader, AudioTrackTiming, CancellationToken, Codec, CodecProfile,
+    EncodedAudioSample, EncodedSample, EncoderConfig, FrameIndex, HardwarePreference, Limits,
+    SampleRange,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -76,6 +82,7 @@ fn test_signal(frames: usize, channels: u16, sample_rate: u32) -> Vec<f32> {
 }
 
 struct Encoded {
+    config: EncoderConfig,
     frames: Vec<EncodedSample>,
     gapless: AudioGapless,
 }
@@ -108,6 +115,7 @@ fn encode(pcm: &[f32], sample_rate: u32, channels: u16, bit_rate: Option<u32>) -
     let drain = block_on(encoder.finish()).expect("finish");
     frames.extend(drain.samples);
     Encoded {
+        config: encoder.config().clone(),
         frames,
         gapless: drain.gapless,
     }
@@ -153,43 +161,410 @@ fn snr(input: &[f32], decoded: &[f32], channels: u16) -> Vec<f64> {
         .collect()
 }
 
-fn round_trip(sample_rate: u32, channels: u16, bit_rate: Option<u32>, seconds: f64) -> Vec<f64> {
+/// Encodes `seconds` of the test signal and decodes it with zvidlib's
+/// decoder, checking the stream's framing on the way: every frame is a
+/// sync frame of the configured rate, layout and bit rate.
+fn round_trip(sample_rate: u32, channels: u16, bit_rate: u32, seconds: f64) -> (Encoded, Vec<f64>) {
     let frames = (f64::from(sample_rate) * seconds) as usize;
     let input = test_signal(frames, channels, sample_rate);
-    let encoded = encode(&input, sample_rate, channels, bit_rate);
+    let encoded = encode(&input, sample_rate, channels, Some(bit_rate));
+    let config = Ac3Config::from_dac3(&encoded.config.decoder_config).unwrap();
+    assert_eq!(
+        (config.sample_rate(), config.channels(), config.bit_rate()),
+        (sample_rate, channels, bit_rate)
+    );
+    assert_eq!(encoded.gapless.priming, 256);
+    let presented = frames as u64 + 256 + u64::from(encoded.gapless.padding);
+    assert_eq!(presented, encoded.frames.len() as u64 * 1536);
+    assert!(encoded.gapless.padding < 1536);
+    for frame in &encoded.frames {
+        let header = parse_ac3_frame_header(&frame.data).unwrap();
+        assert_eq!(header.frame_bytes, frame.data.len());
+        assert_eq!(
+            (header.sample_rate, header.channels, header.bit_rate),
+            (sample_rate, channels, bit_rate)
+        );
+        assert_eq!(Ac3Config::from_sync_frame(&frame.data).unwrap(), config);
+    }
     let decoded = decode(&encoded, sample_rate, channels);
-    snr(&input, &decoded, channels)
+    let snr = snr(&input, &decoded, channels);
+    (encoded, snr)
 }
 
 #[test]
-fn stereo_48k_round_trips_through_zvidlibs_decoder() {
-    let snr = round_trip(48_000, 2, Some(192_000), 2.0);
-    eprintln!("stereo 192 kb/s SNR {snr:?}");
-    assert!(snr.iter().all(|&db| db > 20.0), "{snr:?}");
+fn stereo_round_trips_through_zvidlibs_decoder() {
+    let (_, snr) = round_trip(48_000, 2, 192_000, 2.0);
+    assert!(snr.iter().all(|&db| db > 30.0), "{snr:?}");
 }
 
 #[test]
 fn surround_5_1_round_trips_through_zvidlibs_decoder() {
-    let snr = round_trip(48_000, 6, Some(448_000), 1.5);
-    eprintln!("5.1 448 kb/s SNR {snr:?}");
-    assert!(snr.iter().all(|&db| db > 18.0), "{snr:?}");
+    let (_, snr) = round_trip(48_000, 6, 448_000, 1.5);
+    // The LFE channel (index 3) gets the coarsest quantization.
+    assert!(snr.iter().all(|&db| db > 24.0), "{snr:?}");
 }
 
 #[test]
-#[ignore]
-fn dump_streams() {
-    for (rate, channels, bit_rate) in [
+fn every_layout_rate_and_bit_rate_decodes() {
+    for channels in 1..=6 {
+        for sample_rate in [32_000, 44_100, 48_000] {
+            for bit_rate in [32_000, 96_000, 640_000] {
+                // `round_trip` checks every frame decodes, CRCs included.
+                let (_, snr) = round_trip(sample_rate, channels, bit_rate, 0.25);
+                // Below 32 kb/s a channel is starved (FFmpeg's encoder
+                // refuses such rates), so only decoding is checked there.
+                if bit_rate / u32::from(channels) >= 32_000 {
+                    assert!(
+                        snr.iter().all(|&db| db > 15.0),
+                        "{channels} channels {sample_rate} Hz {bit_rate} b/s: {snr:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_grows_with_the_bit_rate() {
+    let mut previous = 0.0;
+    for bit_rate in [64_000, 128_000, 192_000, 320_000, 640_000] {
+        let (_, snr) = round_trip(48_000, 2, bit_rate, 0.5);
+        let mean = snr.iter().sum::<f64>() / snr.len() as f64;
+        assert!(
+            mean > previous,
+            "{bit_rate} b/s: {mean} dB after {previous} dB"
+        );
+        previous = mean;
+    }
+}
+
+#[test]
+fn frames_at_44_1_khz_alternate_sizes_to_average_the_bit_rate() {
+    let (encoded, _) = round_trip(44_100, 2, 192_000, 3.0);
+    let sizes: std::collections::BTreeSet<usize> = encoded
+        .frames
+        .iter()
+        .map(|frame| frame.data.len())
+        .collect();
+    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [834, 836]);
+    let bytes: usize = encoded.frames.iter().map(|frame| frame.data.len()).sum();
+    let seconds = encoded.frames.len() as f64 * 1536.0 / 44_100.0;
+    let rate = bytes as f64 * 8.0 / seconds;
+    assert!((rate - 192_000.0).abs() < 192.0, "{rate} b/s");
+}
+
+#[test]
+fn an_impulse_comes_back_where_it_was() {
+    let mut input = vec![0.0_f32; 10_000];
+    input[5_000] = 0.9;
+    let encoded = encode(&input, 48_000, 1, Some(192_000));
+    let decoded = decode(&encoded, 48_000, 1);
+    let peak = decoded
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap();
+    assert_eq!(peak.0, 5_000);
+    assert!(*peak.1 > 0.5, "{}", peak.1);
+}
+
+#[test]
+fn out_of_range_input_is_clamped_and_nan_is_silence() {
+    let input: Vec<f32> = (0..6_000)
+        .map(|i| match i % 3 {
+            0 => 4.0,
+            1 => f32::NAN,
+            _ => -4.0,
+        })
+        .collect();
+    let encoded = encode(&input, 48_000, 2, None);
+    let decoded = decode(&encoded, 48_000, 2);
+    assert!(
+        decoded
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() < 2.0)
+    );
+}
+
+#[test]
+fn encoding_after_finish_fails_and_finish_is_idempotent() {
+    let factory = ac3_audio_encoder_factory(HardwarePreference::Avoid);
+    let mut encoder = factory
+        .create(&config(48_000, 2, None), &Limits::default())
+        .unwrap();
+    let empty = block_on(encoder.finish()).unwrap();
+    assert!(empty.samples.is_empty());
+    assert_eq!(block_on(encoder.finish()).unwrap().samples.len(), 0);
+    let buffer = AudioBuffer::new(
+        SampleRange::new(0, 4).unwrap(),
+        48_000,
+        2,
+        vec![0.0; 8],
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(block_on(encoder.encode(FrameIndex(0), buffer)).is_err());
+
+    let mut encoder = factory
+        .create(&config(48_000, 2, None), &Limits::default())
+        .unwrap();
+    let mono = AudioBuffer::new(
+        SampleRange::new(0, 4).unwrap(),
+        48_000,
+        1,
+        vec![0.0; 4],
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(block_on(encoder.encode(FrameIndex(0), mono)).is_err());
+}
+
+/// Muxes encoded frames into an MP4 and reads them back through
+/// zvidlib's demuxer and decoder, trimmed by the edit list.
+fn mp4_round_trip(encoded: &Encoded, channels: u16) -> (Vec<u8>, Vec<f32>) {
+    let bytes = block_on(async {
+        let mut muxer = Mp4Muxer::new(
+            MemorySink::new(),
+            vec![Mp4TrackConfig {
+                encoder: encoded.config.clone(),
+                format: Mp4TrackFormat::Audio { channels },
+            }],
+            10_000,
+        )
+        .await
+        .unwrap();
+        for frame in &encoded.frames {
+            muxer.write_sample(0, frame.clone()).await.unwrap();
+        }
+        muxer.set_audio_gapless(0, encoded.gapless).unwrap();
+        muxer.finish().await.unwrap().into_inner()
+    });
+    let source = MemorySource::new(bytes.clone());
+    let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.codec, Codec::Ac3);
+    assert_eq!(track.decoder_config, encoded.config.decoder_config);
+    let packets = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+    let timing = track.audio_timing(movie.movie_timescale).unwrap();
+    (
+        bytes,
+        read_all(packets, timing, encoded.config.timescale, channels),
+    )
+}
+
+fn read_all(
+    packets: Vec<EncodedAudioSample>,
+    timing: AudioTrackTiming,
+    sample_rate: u32,
+    channels: u16,
+) -> Vec<f32> {
+    let mut reader = AudioSampleReader::new(
+        SoftwareAc3Decoder::new(channels, sample_rate, Limits::default()).unwrap(),
+        packets,
+        sample_rate,
+        channels,
+        timing,
+        AC3_PREROLL_PACKETS,
+        Limits::default(),
+    )
+    .unwrap();
+    let range = SampleRange::new(0, reader.presentation_length()).unwrap();
+    reader
+        .get_range(range, &CancellationToken::new())
+        .unwrap()
+        .samples
+}
+
+/// Muxes encoded frames into a Matroska file and reads them back, trimmed by
+/// the track's `CodecDelay` and the last block's `DiscardPadding`.
+fn matroska_round_trip(encoded: &Encoded, channels: u16) -> (Vec<u8>, Vec<f32>) {
+    let bytes = block_on(async {
+        let mut muxer = WebmMuxer::new(
+            MemorySink::new(),
+            vec![Mp4TrackConfig {
+                encoder: encoded.config.clone(),
+                format: Mp4TrackFormat::Audio { channels },
+            }],
+            10_000,
+        )
+        .await
+        .unwrap();
+        for frame in &encoded.frames {
+            muxer.write_sample(0, frame.clone()).await.unwrap();
+        }
+        muxer.set_audio_gapless(0, encoded.gapless).unwrap();
+        muxer.finish().await.unwrap().into_inner()
+    });
+    let source = MemorySource::new(bytes.clone());
+    let file = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
+    assert_eq!(file.doc_type, "matroska");
+    let track = &file.tracks[0];
+    assert_eq!(track.codec, Codec::Ac3);
+    assert_eq!(track.decoder_config, encoded.config.decoder_config);
+    let packets = block_on(track.to_encoded_audio_samples(&source, &Limits::default())).unwrap();
+    let timing = file.audio_timing(track.id).unwrap();
+    (
+        bytes,
+        read_all(packets, timing, encoded.config.timescale, channels),
+    )
+}
+
+#[test]
+fn mp4_and_matroska_tracks_trim_to_exactly_the_input() {
+    for (sample_rate, channels) in [(48_000, 2), (44_100, 6)] {
+        let input = test_signal(20_001, channels, sample_rate);
+        let encoded = encode(&input, sample_rate, channels, None);
+        let expected = decode(&encoded, sample_rate, channels);
+        let (_, mp4) = mp4_round_trip(&encoded, channels);
+        assert_eq!(mp4.len(), input.len(), "MP4 {channels} channels");
+        assert_eq!(mp4, expected, "MP4 {channels} channels");
+        let (_, matroska) = matroska_round_trip(&encoded, channels);
+        assert_eq!(matroska.len(), input.len(), "Matroska {channels} channels");
+        assert_eq!(matroska, expected, "Matroska {channels} channels");
+    }
+}
+
+#[test]
+fn muxers_refuse_a_dac3_that_disagrees_with_the_track() {
+    let input = test_signal(3_000, 2, 48_000);
+    let encoded = encode(&input, 48_000, 2, None);
+    let mut wrong_rate = encoded.config.clone();
+    wrong_rate.timescale = 44_100;
+    for (config, channels) in [(encoded.config.clone(), 6), (wrong_rate, 2)] {
+        let tracks = || {
+            vec![Mp4TrackConfig {
+                encoder: config.clone(),
+                format: Mp4TrackFormat::Audio { channels },
+            }]
+        };
+        assert!(block_on(Mp4Muxer::new(MemorySink::new(), tracks(), 10)).is_err());
+        assert!(block_on(WebmMuxer::new(MemorySink::new(), tracks(), 10)).is_err());
+    }
+}
+
+fn ffmpeg_available() -> bool {
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        Command::new(tool)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// FFmpeg's decode of `path` as interleaved `f32`, failing on any CRC or
+/// bitstream error.
+fn ffmpeg_decode(path: &std::path::Path) -> Vec<f32> {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "crccheck+bitstream+explode",
+            "-i",
+        ])
+        .arg(path)
+        .args(["-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "ffmpeg failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+        .stdout
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect()
+}
+
+fn ffprobe(path: &std::path::Path) -> String {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels,bit_rate",
+            "-of",
+            "compact=p=0:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
+    if !ffmpeg_available() {
+        eprintln!("skipping the FFmpeg checks because ffmpeg is unavailable");
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("zvidlib-ac3-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for (sample_rate, channels, bit_rate) in [
         (48_000, 2, 192_000),
         (44_100, 6, 384_000),
         (32_000, 1, 32_000),
         (48_000, 6, 32_000),
-        (48_000, 3, 640_000),
+        (48_000, 5, 640_000),
     ] {
-        let input = test_signal(rate as usize * 2, channels, rate);
-        let encoded = encode(&input, rate, channels, Some(bit_rate));
-        let bytes: Vec<u8> = encoded.frames.iter().flat_map(|f| f.data.clone()).collect();
-        let raw: Vec<u8> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
-        std::fs::write(format!("/tmp/ac3_{rate}_{channels}_{bit_rate}.f32"), raw).unwrap();
-        std::fs::write(format!("/tmp/ac3_{rate}_{channels}_{bit_rate}.ac3"), bytes).unwrap();
+        let input = test_signal(sample_rate as usize, channels, sample_rate);
+        let encoded = encode(&input, sample_rate, channels, Some(bit_rate));
+        let name = format!("{sample_rate}-{channels}-{bit_rate}");
+        let raw = directory.join(format!("{name}.ac3"));
+        let stream: Vec<u8> = encoded
+            .frames
+            .iter()
+            .flat_map(|frame| frame.data.clone())
+            .collect();
+        std::fs::write(&raw, stream).unwrap();
+        assert_eq!(
+            ffprobe(&raw),
+            format!("ac3|{sample_rate}|{channels}|{bit_rate}")
+        );
+        // A raw stream carries no trim, so FFmpeg's output starts with the
+        // encoder delay.
+        let width = usize::from(channels);
+        let decoded = ffmpeg_decode(&raw);
+        assert_eq!(decoded.len(), encoded.frames.len() * 1536 * width);
+        let trimmed = &decoded[256 * width..256 * width + input.len()];
+        let snr = snr(&input, trimmed, channels);
+        let ours = snr_of_ours(&encoded, &input, sample_rate, channels);
+        for (theirs, ours) in snr.iter().zip(&ours) {
+            // FFmpeg's dither differs from ours, which matters only where
+            // the signal is quiet.
+            assert!(
+                (theirs - ours).abs() < 1.0,
+                "{name}: FFmpeg {snr:?}, zvidlib {ours:?}"
+            );
+        }
+
+        let (mp4_bytes, _) = mp4_round_trip(&encoded, channels);
+        let mp4 = directory.join(format!("{name}.mp4"));
+        std::fs::write(&mp4, mp4_bytes).unwrap();
+        assert_eq!(
+            ffprobe(&mp4),
+            format!("ac3|{sample_rate}|{channels}|{bit_rate}")
+        );
+        assert_eq!(ffmpeg_decode(&mp4).len(), input.len(), "{name}.mp4");
+
+        let (mkv_bytes, _) = matroska_round_trip(&encoded, channels);
+        let mkv = directory.join(format!("{name}.mkv"));
+        std::fs::write(&mkv, mkv_bytes).unwrap();
+        assert_eq!(
+            ffprobe(&mkv),
+            format!("ac3|{sample_rate}|{channels}|{bit_rate}")
+        );
+        assert_eq!(ffmpeg_decode(&mkv).len(), input.len(), "{name}.mkv");
     }
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+fn snr_of_ours(encoded: &Encoded, input: &[f32], sample_rate: u32, channels: u16) -> Vec<f64> {
+    snr(input, &decode(encoded, sample_rate, channels), channels)
 }

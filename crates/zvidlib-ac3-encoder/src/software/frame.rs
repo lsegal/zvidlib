@@ -706,3 +706,63 @@ fn write_mantissas(
     close_group(w, group2, 5, 3, 7);
     close_group(w, group4, 11, 2, 7);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_map_wave_order_to_a52_order() {
+        let surround = Layout::for_channels(6).unwrap();
+        assert_eq!((surround.acmod, surround.lfe), (7, true));
+        // Coded L C R Ls Rs LFE read WAVE L R C LFE Ls Rs.
+        assert_eq!(surround.input, [0, 2, 1, 4, 5, 3]);
+        let four = Layout::for_channels(4).unwrap();
+        assert_eq!((four.acmod, four.input.as_slice()), (5, &[0, 2, 1, 3][..]));
+        assert!(Layout::for_channels(0).is_none());
+        assert!(Layout::for_channels(7).is_none());
+    }
+
+    #[test]
+    fn a_click_switches_its_block_to_short_transforms() {
+        let layout = Layout::for_channels(2).unwrap();
+        let mut encoder = FrameEncoder::new(layout, 48_000, bit_rate_code(192_000)).unwrap();
+        let silence = vec![0.0_f32; FRAME_INPUT];
+        let mut click = silence.clone();
+        // Block 3's window reads samples 768..1280; the click lands in the
+        // half it shares with block 4.
+        click[1_200] = 0.9;
+        let analysis = encoder.analyze(&[&click, &silence]);
+        assert_eq!(
+            analysis.channels[0].short,
+            [false, false, false, true, false, false]
+        );
+        assert_eq!(analysis.channels[1].short, [false; BLOCKS]);
+        // A switched block sends new exponents.
+        let exponents = choose_exponents(&analysis.channels[0], false);
+        assert_ne!(exponents.strategy[3], REUSE);
+    }
+
+    #[test]
+    fn bandwidth_grows_with_the_bit_rate_per_channel() {
+        assert_eq!(bandwidth_code(32_000, 5, 48_000), 0);
+        let low = bandwidth_code(96_000, 2, 48_000);
+        let high = bandwidth_code(192_000, 2, 48_000);
+        assert!(low < high, "{low} {high}");
+        // 20 kHz at most: 213 bins at 48 kHz.
+        assert_eq!(bandwidth_code(640_000, 1, 48_000), 47);
+        assert_eq!(bandwidth_code(640_000, 1, 32_000), 60);
+    }
+
+    #[test]
+    fn bit_rates_and_frame_sizes_follow_the_a52_table() {
+        assert_eq!(bit_rate(bit_rate_code(448_000)), 448_000);
+        assert_eq!(fscod(44_100), Some(1));
+        assert_eq!(fscod(22_050), None);
+        let layout = Layout::for_channels(1).unwrap();
+        let mut encoder = FrameEncoder::new(layout, 32_000, bit_rate_code(32_000)).unwrap();
+        let silence = vec![0.0_f32; FRAME_INPUT];
+        // 32 kb/s at 32 kHz is 96 words a frame.
+        assert_eq!(encoder.encode(&[&silence]).len(), 192);
+    }
+}
