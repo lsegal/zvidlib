@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1026 - 2026-12-27
 - The AAC and AC-3 encoders' Media Foundation backends, the FLAC and ALAC encoders, the H.264 decoder and encoder's 8x8 inverse transform, and the AV1 and VP9 encoders' no-hardware fallbacks now share one implementation each instead of duplicated copies. Encoded output and error messages are unchanged (issue #972).
 
 ## 0.5.1025 - 2026-12-26
