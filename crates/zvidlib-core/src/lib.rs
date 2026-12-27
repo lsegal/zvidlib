@@ -10,10 +10,15 @@
 pub mod api;
 pub mod audio;
 pub mod avc_config;
+pub mod avc_transform;
+pub mod bits;
 pub mod codec;
 pub mod codec_config;
 pub mod io;
+pub mod lossless;
 pub mod media;
+#[cfg(all(windows, feature = "media-foundation"))]
+pub mod media_foundation;
 pub mod simd;
 pub mod timeline;
 pub mod transfer;
@@ -31,7 +36,7 @@ pub use codec::{
     EncoderConfig, EncoderFuture, ExactFrameReader, HardwarePreference, SEEK_LATENCY_BUDGET,
     SampleDependency, Seek, SeekPreviewSource, TrackKind, VideoDecoder, VideoDecoderConfig,
     VideoDecoderFactory, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory, VideoEncoderFormat,
-    try_hardware_decoder, uncompressed_video_decoder_factory,
+    software_or_platform_capability, try_hardware_decoder, uncompressed_video_decoder_factory,
 };
 pub use codec_config::Vp9CodecConfig;
 pub use media::{

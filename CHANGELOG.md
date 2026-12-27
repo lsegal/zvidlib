@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The AAC and AC-3 encoders' Media Foundation backends, the FLAC and ALAC encoders, the H.264 decoder and encoder's 8x8 inverse transform, and the AV1 and VP9 encoders' no-hardware fallbacks now share one implementation each instead of duplicated copies. Encoded output and error messages are unchanged (issue #972).
 
 ## 0.5.1025 - 2026-12-26
 - AC-3 (Dolby Digital) encoding: `native_ac3_audio_encoder_factory()` and `ac3_audio_encoder_factory(HardwarePreference)`, behind a new `ac3-encoder` feature that the `ac3` shorthand (and so `all`) now includes. zvidlib's own pure-Rust A/52 encoder runs on every target: mono through 5.1, 32, 44.1 and 48 kHz, and constant bit rates from 32 to 640 kb/s, with block switching, stereo rematrixing and the same bit allocation as zvidlib's AC-3 decoder. On Windows, Media Foundation's Dolby Digital encoder is used for `Prefer` and `Require` where it is installed. `Mp4Muxer` writes AC-3 tracks as `ac-3` sample entries with a `dac3` box, and `WebmMuxer` as Matroska `A_AC3` tracks with the encoder's 256-sample delay as their `CodecDelay` (issue #962).

@@ -1,7 +1,7 @@
 //! Choosing and writing one channel's subframe: constant, verbatim, fixed
 //! polynomial or LPC prediction, with a partitioned Rice-coded residual.
 
-use super::bits::BitWriter;
+use zvidlib_core::bits::BitWriter;
 
 /// The highest LPC order the encoder tries: libFLAC's default compression
 /// level uses the same.

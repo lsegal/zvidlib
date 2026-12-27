@@ -5,7 +5,7 @@
 //! coded as one count. The decoder keeps the same mean, so every step here
 //! mirrors Apple's reference decoder (and FFmpeg's and zvidlib's) exactly.
 
-use super::bits::BitWriter;
+use zvidlib_core::bits::BitWriter;
 
 /// The Rice adaptation parameters of the magic cookie the encoder writes:
 /// Apple's defaults.

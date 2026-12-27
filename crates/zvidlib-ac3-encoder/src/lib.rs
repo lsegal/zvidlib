@@ -135,20 +135,11 @@ impl Ac3EncoderFactory {
 
 impl AudioEncoderFactory for Ac3EncoderFactory {
     fn capability(&self, configuration: &AudioEncoderConfig) -> CodecSupport {
-        if let unsupported @ (CodecSupport::UnsupportedCodec
-        | CodecSupport::UnsupportedProfile
-        | CodecSupport::InvalidConfiguration { .. }) = capability_without_backend(configuration)
-        {
-            return unsupported;
-        }
-        match self.hardware {
-            HardwarePreference::Avoid => SOFTWARE,
-            HardwarePreference::Require => Self::platform_capability(configuration),
-            _ => match Self::platform_capability(configuration) {
-                supported @ CodecSupport::Supported { .. } => supported,
-                _ => SOFTWARE,
-            },
-        }
+        software_or_platform_capability(
+            self.hardware,
+            capability_without_backend(configuration),
+            || Self::platform_capability(configuration),
+        )
     }
 
     fn create(

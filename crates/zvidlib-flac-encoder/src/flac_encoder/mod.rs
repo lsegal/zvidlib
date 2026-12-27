@@ -6,10 +6,11 @@
 //! tries the left/side, side/right and mid/side decorrelations. The output
 //! stays within FLAC's streamable subset.
 
-mod bits;
+mod crc;
 mod subframe;
 
-use bits::{BitWriter, crc8, crc16};
+use crc::{crc8, crc16};
+use zvidlib_core::bits::BitWriter;
 
 /// Samples per channel in every frame but a stream's last: libFLAC's default
 /// for 44.1 and 48 kHz audio, and within the streamable subset at every rate.
@@ -59,6 +60,12 @@ impl FlacFrameEncoder {
             bits_per_sample,
             frame_number: 0,
         })
+    }
+
+    /// The bit depth samples are coded at.
+    #[must_use]
+    pub fn bits_per_sample(&self) -> u8 {
+        self.bits_per_sample
     }
 
     /// The stream's `STREAMINFO` metadata block, header included and flagged

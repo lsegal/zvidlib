@@ -9,4 +9,12 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# The Media Foundation helpers the AAC and AC-3 encoders' Windows backends
+# share.
+media-foundation = ["dep:windows"]
+
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true }

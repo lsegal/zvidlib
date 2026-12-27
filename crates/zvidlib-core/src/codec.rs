@@ -266,6 +266,77 @@ pub fn try_hardware_decoder(
     ))
 }
 
+/// A codec factory's capability for `configuration` given its `hardware`
+/// preference, when it has a software implementation and may have a
+/// platform one. `without_backend` is the configuration's support before
+/// either is asked: an unsupported codec or profile or an invalid
+/// configuration is returned as it is. Otherwise `Avoid` picks the
+/// software implementation, `Require` returns what `platform` reports, and
+/// any other preference takes the platform implementation when it is
+/// supported and the software one when it is not.
+#[doc(hidden)]
+pub fn software_or_platform_capability(
+    hardware: HardwarePreference,
+    without_backend: CodecSupport,
+    platform: impl FnOnce() -> CodecSupport,
+) -> CodecSupport {
+    const SOFTWARE: CodecSupport = CodecSupport::Supported {
+        implementation: CodecImplementation::Software,
+    };
+    if let unsupported @ (CodecSupport::UnsupportedCodec
+    | CodecSupport::UnsupportedProfile
+    | CodecSupport::InvalidConfiguration { .. }) = without_backend
+    {
+        return unsupported;
+    }
+    match hardware {
+        HardwarePreference::Avoid => SOFTWARE,
+        HardwarePreference::Require => platform(),
+        _ => match platform() {
+            supported @ CodecSupport::Supported { .. } => supported,
+            _ => SOFTWARE,
+        },
+    }
+}
+
+/// Defines a `platform` module for a video encoder crate built without a
+/// hardware backend: `capability` is always `false`, `unavailable` reports
+/// [`CodecSupport::HardwareUnavailable`], and `create` refuses, naming
+/// `$codec`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! no_hardware_video_encoder_platform {
+    ($codec:literal) => {
+        mod platform {
+            use $crate::{
+                CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig,
+            };
+
+            pub(super) fn capability(_: &VideoEncoderConfig) -> bool {
+                false
+            }
+
+            pub(super) fn unavailable(_: &VideoEncoderConfig) -> CodecSupport {
+                CodecSupport::HardwareUnavailable
+            }
+
+            pub(super) fn create(
+                _: &VideoEncoderConfig,
+                _: &Limits,
+            ) -> Result<Box<dyn VideoEncoder>> {
+                Err(Error::new(
+                    ErrorKind::Unsupported,
+                    concat!(
+                        "hardware ",
+                        $codec,
+                        " encoding is unavailable (no platform encoder exists for this target)"
+                    ),
+                ))
+            }
+        }
+    };
+}
+
 /// The implementation class selected by a codec factory.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]

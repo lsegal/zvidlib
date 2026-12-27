@@ -9,19 +9,17 @@ pub mod flac_encoder;
 
 use crate::flac_encoder::{BLOCK_SIZE, FlacFrameEncoder};
 use crate::{
-    AudioBuffer, AudioDrain, AudioEncoder, AudioEncoderConfig, AudioEncoderFactory,
-    AudioEncoderFormat, AudioGapless, Codec, CodecImplementation, CodecProfile, CodecSupport,
-    EncodedSample, EncoderConfig, EncoderFuture, Error, ErrorKind, FrameIndex, Limits, Result,
-    SampleDependency,
+    AudioEncoder, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecImplementation,
+    CodecProfile, CodecSupport, Limits, Result,
+};
+use zvidlib_core::lossless::{
+    LosslessAudioEncoder, LosslessFrameEncoder, lossless_bit_depth, lossless_support_error,
 };
 
 #[allow(unused_imports)]
 use zvidlib_core::*;
 #[allow(unused_imports)]
 use zvidlib_flac_syntax::*;
-
-/// The bit depth the encoder writes when its configuration names none.
-const DEFAULT_BITS_PER_SAMPLE: u8 = 16;
 
 /// Returns the native FLAC encoder.
 ///
@@ -52,36 +50,12 @@ pub fn native_flac_audio_encoder_factory() -> impl AudioEncoderFactory {
 struct FlacEncoderFactory;
 
 impl FlacEncoderFactory {
-    /// The bit depth `configuration` asks for, or why it cannot be met.
-    fn bits_per_sample(configuration: &AudioEncoderConfig) -> std::result::Result<u8, String> {
-        match *configuration.configuration {
-            [] => Ok(DEFAULT_BITS_PER_SAMPLE),
-            [bits @ (16 | 24)] => Ok(bits),
-            _ => Err(
-                "native FLAC encoder configuration is either empty or one byte giving \
-                      the bit depth, 16 or 24"
-                    .into(),
-            ),
-        }
-    }
-
-    fn validate(configuration: &AudioEncoderConfig) -> std::result::Result<u8, CodecSupport> {
-        if configuration.codec != Codec::Flac {
-            return Err(CodecSupport::UnsupportedCodec);
-        }
-        if configuration.profile != CodecProfile::Flac {
-            return Err(CodecSupport::UnsupportedProfile);
-        }
-        let invalid = |reason: String| CodecSupport::InvalidConfiguration { reason };
-        if configuration.timescale != configuration.sample_rate {
-            return Err(invalid(
-                "native FLAC encoder timescale must equal the sample rate".into(),
-            ));
-        }
-        let bits = Self::bits_per_sample(configuration).map_err(invalid)?;
+    fn validate(
+        configuration: &AudioEncoderConfig,
+    ) -> std::result::Result<FlacFrameEncoder, CodecSupport> {
+        let bits = lossless_bit_depth(configuration, Codec::Flac, CodecProfile::Flac, "FLAC")?;
         FlacFrameEncoder::new(configuration.sample_rate, configuration.channels, bits)
-            .map_err(invalid)?;
-        Ok(bits)
+            .map_err(|reason| CodecSupport::InvalidConfiguration { reason })
     }
 }
 
@@ -100,152 +74,27 @@ impl AudioEncoderFactory for FlacEncoderFactory {
         configuration: &AudioEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn AudioEncoder>> {
-        let bits = match Self::validate(configuration) {
-            Ok(bits) => bits,
-            Err(CodecSupport::InvalidConfiguration { reason }) => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
-            }
-            Err(_) => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "native FLAC encoder requires the FLAC codec and profile",
-                ));
-            }
-        };
-        let encoder =
-            FlacFrameEncoder::new(configuration.sample_rate, configuration.channels, bits)
-                .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+        let encoder = Self::validate(configuration)
+            .map_err(|support| lossless_support_error(support, "FLAC"))?;
         let stream = FlacConfig::from_metadata_blocks(&encoder.streaminfo())?;
-        Ok(Box::new(NativeFlacEncoder {
-            config: EncoderConfig {
-                codec: Codec::Flac,
-                timescale: configuration.sample_rate,
-                decoder_config: stream.to_dfla(),
-            },
-            format: AudioEncoderFormat {
-                sample_rate: configuration.sample_rate,
-                channels: configuration.channels,
-            },
+        Ok(Box::new(LosslessAudioEncoder::new(
+            "FLAC",
+            configuration,
+            stream.to_dfla(),
             encoder,
-            scale: 2f32.powi(i32::from(bits) - 1),
-            pending: Vec::new(),
-            decoded_frames: 0,
-            limits: *limits,
-            finished: false,
-        }))
+            limits,
+        )))
     }
 }
 
-struct NativeFlacEncoder {
-    config: EncoderConfig,
-    format: AudioEncoderFormat,
-    encoder: FlacFrameEncoder,
-    /// `2^(bits - 1)`: a full-scale sample's magnitude at the bit depth.
-    scale: f32,
-    /// Quantized interleaved samples not yet a whole block.
-    pending: Vec<i32>,
-    /// Samples per channel the frames emitted so far decode to.
-    decoded_frames: u64,
-    limits: Limits,
-    finished: bool,
-}
+impl LosslessFrameEncoder for FlacFrameEncoder {
+    const FRAME_LENGTH: usize = BLOCK_SIZE as usize;
 
-impl NativeFlacEncoder {
-    fn quantize(&self, sample: f32) -> i32 {
-        let largest = self.scale - 1.0;
-        // `as` maps NaN to zero.
-        (sample * self.scale).round().clamp(-self.scale, largest) as i32
+    fn bit_depth(&self) -> u8 {
+        self.bits_per_sample()
     }
 
-    /// Encodes `interleaved`, one block, into a frame.
-    fn frame(&mut self, interleaved: &[i32]) -> Result<EncodedSample> {
-        let length = interleaved.len() / usize::from(self.format.channels);
-        let dts = i64::try_from(self.decoded_frames)
-            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "FLAC timestamp overflow"))?;
-        self.decoded_frames += length as u64;
-        Ok(EncodedSample {
-            data: self.encoder.encode(interleaved),
-            dts,
-            pts: dts,
-            duration: length as u32,
-            is_sync: true,
-            dependency: SampleDependency::INDEPENDENT,
-        })
-    }
-}
-
-impl AudioEncoder for NativeFlacEncoder {
-    fn config(&self) -> &EncoderConfig {
-        &self.config
-    }
-
-    fn format(&self) -> AudioEncoderFormat {
-        self.format
-    }
-
-    fn encode<'a>(
-        &'a mut self,
-        _index: FrameIndex,
-        buffer: AudioBuffer,
-    ) -> EncoderFuture<'a, Vec<EncodedSample>> {
-        Box::pin(async move {
-            if self.finished {
-                return Err(Error::new(
-                    ErrorKind::InvalidState,
-                    "the FLAC encoder has already finished",
-                ));
-            }
-            if buffer.sample_rate != self.format.sample_rate
-                || buffer.channels != self.format.channels
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "audio buffer format does not match the FLAC encoder",
-                ));
-            }
-            let bytes = (self.pending.len() + buffer.samples.len()) as u64
-                * std::mem::size_of::<i32>() as u64;
-            if bytes > self.limits.max_allocation_bytes {
-                return Err(Error::new(
-                    ErrorKind::ResourceLimit,
-                    "audio buffer exceeds the allocation limit",
-                ));
-            }
-            let quantized: Vec<i32> = buffer
-                .samples
-                .iter()
-                .map(|&sample| self.quantize(sample))
-                .collect();
-            self.pending.extend(quantized);
-            let block = usize::from(BLOCK_SIZE) * usize::from(self.format.channels);
-            let whole = self.pending.len() / block * block;
-            let pending: Vec<i32> = self.pending.drain(..whole).collect();
-            pending
-                .chunks(block)
-                .map(|chunk| self.frame(chunk))
-                .collect()
-        })
-    }
-
-    fn finish<'a>(&'a mut self) -> EncoderFuture<'a, AudioDrain> {
-        Box::pin(async move {
-            if self.finished {
-                return Ok(AudioDrain::default());
-            }
-            self.finished = true;
-            let pending = std::mem::take(&mut self.pending);
-            let samples = if pending.is_empty() {
-                Vec::new()
-            } else {
-                vec![self.frame(&pending)?]
-            };
-            Ok(AudioDrain {
-                samples,
-                gapless: AudioGapless {
-                    priming: 0,
-                    padding: 0,
-                },
-            })
-        })
+    fn encode_frame(&mut self, interleaved: &[i32]) -> Vec<u8> {
+        self.encode(interleaved)
     }
 }
