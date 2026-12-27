@@ -7,13 +7,12 @@
 //! (adaptive LPC and Rice coding, with mid/side mixing for a pair) unless
 //! storing its samples verbatim is no larger.
 
-mod bits;
 mod lpc;
 mod rice;
 
-use bits::BitWriter;
 use lpc::Prediction;
 use zvidlib_container::alac::AlacConfig;
+use zvidlib_core::bits::BitWriter;
 
 /// Samples per channel in every frame but the last: Apple's default.
 pub const FRAME_LENGTH: u32 = 4096;
