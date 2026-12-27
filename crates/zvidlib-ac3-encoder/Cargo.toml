@@ -18,6 +18,7 @@ zvidlib-core = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
+zvidlib-core = { workspace = true, features = ["media-foundation"] }
 
 [dev-dependencies]
 zvidlib-container = { path = "../zvidlib-container" }

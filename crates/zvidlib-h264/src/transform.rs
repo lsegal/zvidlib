@@ -166,43 +166,9 @@ pub(crate) fn idct4_add<T: Pixel>(coeffs: &[i32; 16], dst: &mut [T], stride: usi
 
 /// Inverse-transforms a scaled 8x8 block and adds it to `dst` (8.5.13.2).
 pub(crate) fn idct8_add<T: Pixel>(coeffs: &[i32; 64], dst: &mut [T], stride: usize, depth: u32) {
-    fn transform(input: [i32; 8]) -> [i32; 8] {
-        let [d0, d1, d2, d3, d4, d5, d6, d7] = input;
-        let e0 = d0 + d4;
-        let e1 = -d3 + d5 - d7 - (d7 >> 1);
-        let e2 = d0 - d4;
-        let e3 = d1 + d7 - d3 - (d3 >> 1);
-        let e4 = (d2 >> 1) - d6;
-        let e5 = -d1 + d7 + d5 + (d5 >> 1);
-        let e6 = d2 + (d6 >> 1);
-        let e7 = d3 + d5 + d1 + (d1 >> 1);
-        let f0 = e0 + e6;
-        let f1 = e1 + (e7 >> 2);
-        let f2 = e2 + e4;
-        let f3 = e3 + (e5 >> 2);
-        let f4 = e2 - e4;
-        let f5 = (e3 >> 2) - e5;
-        let f6 = e0 - e6;
-        let f7 = e7 - (e1 >> 2);
-        [
-            f0 + f7,
-            f2 + f5,
-            f4 + f3,
-            f6 + f1,
-            f6 - f1,
-            f4 - f3,
-            f2 - f5,
-            f0 - f7,
-        ]
-    }
-    let mut tmp = [0i32; 64];
-    for i in 0..8 {
-        let row: [i32; 8] = std::array::from_fn(|j| coeffs[i * 8 + j]);
-        tmp[i * 8..i * 8 + 8].copy_from_slice(&transform(row));
-    }
-    for j in 0..8 {
-        let column: [i32; 8] = std::array::from_fn(|i| tmp[i * 8 + j]);
-        for (i, value) in transform(column).into_iter().enumerate() {
+    let block = zvidlib_core::avc_transform::inverse_8x8(coeffs);
+    for (i, row) in block.chunks_exact(8).enumerate() {
+        for (j, &value) in row.iter().enumerate() {
             let sample = &mut dst[i * stride + j];
             *sample = clip_pixel(sample.get() + ((value + 32) >> 6), depth);
         }

@@ -222,45 +222,7 @@ pub(crate) fn dequantize_8x8(block: &mut [i32; 64], qp: u8) {
 /// The normative 8x8 inverse transform (section 8.5.13.2), returning the
 /// residual `(h + 32) >> 6`.
 pub(crate) fn inverse_8x8(block: &mut [i32; 64]) {
-    fn transform(d: [i32; 8]) -> [i32; 8] {
-        let [d0, d1, d2, d3, d4, d5, d6, d7] = d;
-        let e0 = d0 + d4;
-        let e1 = -d3 + d5 - d7 - (d7 >> 1);
-        let e2 = d0 - d4;
-        let e3 = d1 + d7 - d3 - (d3 >> 1);
-        let e4 = (d2 >> 1) - d6;
-        let e5 = -d1 + d7 + d5 + (d5 >> 1);
-        let e6 = d2 + (d6 >> 1);
-        let e7 = d3 + d5 + d1 + (d1 >> 1);
-        let f0 = e0 + e6;
-        let f1 = e1 + (e7 >> 2);
-        let f2 = e2 + e4;
-        let f3 = e3 + (e5 >> 2);
-        let f4 = e2 - e4;
-        let f5 = (e3 >> 2) - e5;
-        let f6 = e0 - e6;
-        let f7 = e7 - (e1 >> 2);
-        [
-            f0 + f7,
-            f2 + f5,
-            f4 + f3,
-            f6 + f1,
-            f6 - f1,
-            f4 - f3,
-            f2 - f5,
-            f0 - f7,
-        ]
-    }
-    for y in 0..8 {
-        let row: [i32; 8] = std::array::from_fn(|x| block[y * 8 + x]);
-        block[y * 8..y * 8 + 8].copy_from_slice(&transform(row));
-    }
-    for x in 0..8 {
-        let column: [i32; 8] = std::array::from_fn(|y| block[y * 8 + x]);
-        for (y, value) in transform(column).into_iter().enumerate() {
-            block[y * 8 + x] = (value + 32) >> 6;
-        }
-    }
+    *block = zvidlib_core::avc_transform::inverse_8x8(block).map(|value| (value + 32) >> 6);
 }
 
 #[cfg(test)]

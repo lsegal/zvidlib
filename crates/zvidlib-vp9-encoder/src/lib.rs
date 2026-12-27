@@ -385,24 +385,7 @@ mod platform {
 }
 
 #[cfg(not(all(feature = "hardware", any(windows, target_os = "macos"))))]
-mod platform {
-    use crate::{CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder, VideoEncoderConfig};
-
-    pub(super) fn capability(_: &VideoEncoderConfig) -> bool {
-        false
-    }
-
-    pub(super) fn unavailable(_: &VideoEncoderConfig) -> CodecSupport {
-        CodecSupport::HardwareUnavailable
-    }
-
-    pub(super) fn create(_: &VideoEncoderConfig, _: &Limits) -> Result<Box<dyn VideoEncoder>> {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "hardware VP9 encoding is unavailable (no platform encoder exists for this target)",
-        ))
-    }
-}
+zvidlib_core::no_hardware_video_encoder_platform!("VP9");
 
 const CONFIGURATION_SHAPE: &str = "the native VP9 encoder's configuration is empty, a nonzero \
                                    base_q_idx byte, that byte and a nonzero big-endian u16 key \

@@ -155,16 +155,19 @@ impl Drop for AudioEncoderTransform {
     }
 }
 
-/// What [`AudioEncoderTransform::open`] configures: the encoder MFT that
-/// codes PCM as `subtype`, named `name` in errors, with `output` as its
-/// output type and at least `min_output_size` bytes for each packet.
+/// What [`AudioEncoderTransform::open`] configures.
 pub struct AudioEncoderSpec<'a> {
+    /// The coded format the encoder MFT turns PCM into.
     pub subtype: GUID,
+    /// The codec's name in errors, such as `AAC`.
     pub name: &'static str,
+    /// The PCM input's rate, channel count and WAVE channel mask, if any.
     pub sample_rate: u32,
     pub channels: u16,
     pub channel_mask: Option<u32>,
-    pub output: &'a dyn Fn() -> Result<IMFMediaType>,
+    /// Builds the MFT's output type, once Media Foundation is started.
+    pub output: Box<dyn Fn() -> Result<IMFMediaType> + 'a>,
+    /// The fewest bytes to allocate for each output packet.
     pub min_output_size: u32,
 }
 
