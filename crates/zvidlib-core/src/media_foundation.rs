@@ -137,6 +137,8 @@ pub struct AudioEncoderTransform {
     channels: u16,
     /// PCM frames handed to the transform so far.
     input_frames: u64,
+    /// Whether [`Self::start`] began streaming, which `drop` ends.
+    streaming: bool,
 }
 
 // The MFT is a free-threaded COM object living in the process's
@@ -147,6 +149,9 @@ unsafe impl Send for AudioEncoderTransform {}
 
 impl Drop for AudioEncoderTransform {
     fn drop(&mut self) {
+        if !self.streaming {
+            return;
+        }
         unsafe {
             let _ = self
                 .transform
@@ -198,13 +203,14 @@ impl AudioEncoderTransform {
                 sample_rate: spec.sample_rate,
                 channels: spec.channels,
                 input_frames: 0,
+                streaming: false,
             })
         }
     }
 
     /// Finds, configures and starts the encoder MFT `spec` describes.
     pub fn start(spec: &AudioEncoderSpec) -> Result<Self> {
-        let encoder = Self::open(spec)?;
+        let mut encoder = Self::open(spec)?;
         unsafe {
             encoder
                 .transform
@@ -221,6 +227,7 @@ impl AudioEncoderTransform {
                     )
                 })?;
         }
+        encoder.streaming = true;
         Ok(encoder)
     }
 
