@@ -10,7 +10,8 @@ use crate::{Case, Meter, block_on};
 use std::path::{Path, PathBuf};
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    Limits, Mp4Demuxer, Mp4DemuxerOptions, WebmCuedIndex, WebmDemuxer, WebmDemuxerOptions,
+    DolbyVisionConfig, DolbyVisionDescriptor, Limits, Mp4Demuxer, Mp4DemuxerOptions, WebmCuedIndex,
+    WebmDemuxer, WebmDemuxerOptions,
     container::{open_media, probe_container},
 };
 
@@ -100,8 +101,10 @@ fn name(path: &Path) -> String {
 }
 
 /// Every container entry point on `bytes`, each measured on its own:
-/// format detection, `open_media`, both demuxers directly, and the cued
-/// WebM index with every one of its spans.
+/// format detection, `open_media`, both demuxers directly, the cued WebM
+/// index with every one of its spans, and the Dolby Vision configuration
+/// record and MPEG-TS descriptor parsers, which have no container of their
+/// own yet to reach them through.
 pub fn every_entry_point(meter: &mut Meter, label: &str, bytes: &[u8]) {
     let len = bytes.len();
     let source = MemorySource::new(bytes.to_vec());
@@ -129,6 +132,19 @@ pub fn every_entry_point(meter: &mut Meter, label: &str, bytes: &[u8]) {
             zvidlib::Result::Ok(())
         })
     });
+    meter.measure(&format!("{label}: DolbyVisionConfig::parse"), len, || {
+        DolbyVisionConfig::parse(bytes)
+    });
+    meter.measure(
+        &format!("{label}: DolbyVisionConfig::from_box"),
+        len,
+        || DolbyVisionConfig::from_box(bytes),
+    );
+    meter.measure(
+        &format!("{label}: DolbyVisionDescriptor::parse"),
+        len,
+        || DolbyVisionDescriptor::parse(bytes),
+    );
 }
 
 /// Offsets worth inflating: each MP4 box's size, and the words after its

@@ -11,7 +11,8 @@
 //! nothing in the encoder ever quantizes. This module is the other writer: the
 //! same fixed geometry (`CtbSizeY == MinCbSizeY == 16`, one unsplit
 //! `PART_2Nx2N` intra coding unit per CTB, one 16x16 luma transform block and
-//! two 8x8 chroma ones), but with `pcm_flag == 0` and a §7.3.8.11
+//! the unsplit chroma ones: 8x8 at 4:2:0, two stacked 8x8 at 4:2:2 and 16x16
+//! at 4:4:4), but with `pcm_flag == 0` and a §7.3.8.11
 //! `residual_coding( )` body carrying quantized levels.
 //!
 //! ## Why the reconstruction is produced here
@@ -172,6 +173,8 @@
 mod inter;
 #[cfg(test)]
 mod main10_tests;
+#[cfg(test)]
+mod rext_tests;
 
 use inter::{InterCu, InterPicture, PuSyntax};
 pub(crate) use inter::{InterReference, References};
@@ -217,8 +220,33 @@ const CTB_LOG2: u32 = 4;
 const MAX_QP: i32 = 51;
 /// `CtbSizeY`.
 const CTB: usize = 1 << CTB_LOG2;
-/// `ChromaArrayType` — 4:2:0, the only format this writer emits.
-const CHROMA_ARRAY_TYPE: u8 = 1;
+/// A CTB's chroma coding block, in chroma samples: `CtbSizeY / SubWidthC`
+/// by `CtbSizeY / SubHeightC` — 8x8 at 4:2:0, 8x16 at 4:2:2 and 16x16 at
+/// 4:4:4.
+const fn chroma_block<S: Sample>() -> (usize, usize) {
+    (CTB >> S::CHROMA_SHIFT_X, CTB >> S::CHROMA_SHIFT_Y)
+}
+
+/// `log2TrafoSizeC` of the coding unit's unsplit transform tree: the chroma
+/// block's width, since §7.3.8.10 codes a 4:2:2 chroma block that is twice as
+/// tall as it is wide as two square transform blocks, one above the other.
+const fn chroma_tb_log2<S: Sample>() -> u32 {
+    CTB_LOG2 - S::CHROMA_SHIFT_X
+}
+
+/// How many chroma transform blocks of each component one coding unit codes:
+/// two at 4:2:2 (the §7.3.8.8 `cbf_cb[ x0 ][ y0 + ( 1 << log2TrafoSizeC ) ]`
+/// pair), one otherwise.
+const fn chroma_tbs<S: Sample>() -> usize {
+    1 << (S::CHROMA_SHIFT_X - S::CHROMA_SHIFT_Y)
+}
+
+/// Whether any of one component's chroma transform blocks carries levels —
+/// the chroma blocks' levels concatenated in coding order.
+fn chroma_cbfs<S: Sample>(levels: &[i32]) -> impl Iterator<Item = bool> + '_ {
+    let tb = 1usize << (2 * chroma_tb_log2::<S>());
+    levels.chunks_exact(tb).map(has_coded_levels)
+}
 /// `INTRA_DC` (Table 8-1 mode 1) — the §8.4.2 substitute for an unavailable
 /// neighbor's mode.
 const INTRA_DC: u8 = 1;
@@ -305,12 +333,14 @@ struct Plane<'a, S = u8> {
     height: usize,
 }
 
-/// Encode one 4:2:0 frame as a self-contained IDR access unit whose
+/// Encode one frame as a self-contained IDR access unit whose
 /// coding units carry quantized residual, and return it together with the
 /// picture a conforming decoder reconstructs from it.
 ///
-/// The sample type `S` sets the depth: `u8` codes an 8-bit HEVC Main picture
-/// and `u16` a 10-bit Main 10 one, with the parameter sets to match.
+/// The sample type `S` sets the depth and chroma format: `u8` codes an 8-bit
+/// 4:2:0 HEVC Main picture, `u16` a 10-bit Main 10 one, and a
+/// [`crate::engine::encoder::sample::RextSample`] a Range Extensions one,
+/// with the parameter sets to match.
 ///
 /// `qp` is `SliceQpY`, in `-QpBdOffsetY..=51`: 0..=51 at 8 bits and -12..=51
 /// at 10. At the bottom of that range the quantizer is at its finest
@@ -357,7 +387,7 @@ pub fn encode_idr_residual_au_rate_constrained<S: Sample>(
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::RateDistortion)
 }
 
-/// Encode one 4:2:0 frame as a P picture predicted from `reference`,
+/// Encode one frame as a P picture predicted from `reference`,
 /// and return the access unit (its one `TRAIL_R` slice NAL unit, since the
 /// parameter sets travel with the IDR picture that opened the sequence)
 /// together with the picture a conforming decoder reconstructs from it.
@@ -447,7 +477,7 @@ impl<'a, S: Sample> Prediction<'a, S> {
     }
 }
 
-/// Encode one 4:2:0 frame as an inter picture at `PicOrderCntVal`
+/// Encode one frame as an inter picture at `PicOrderCntVal`
 /// `poc`, predicted as `prediction` says, and return its access unit (one
 /// slice NAL unit: `TRAIL_R` for a P picture, `TRAIL_N` for a B picture)
 /// with the picture a conforming decoder reconstructs from it.
@@ -632,9 +662,10 @@ fn encode_residual_au_at<S: Sample>(
             })
         }
     };
+    let (cw, ch) = S::chroma_dims(width, height);
     check("y", y, width * height)?;
-    check("cb", cb, width * height / 4)?;
-    check("cr", cr, width * height / 4)?;
+    check("cb", cb, cw * ch)?;
+    check("cr", cr, cw * ch)?;
 
     let filter = LoopFilter::DeblockSao;
     let b_pictures = match picture {
@@ -697,13 +728,13 @@ fn encode_residual_au_at<S: Sample>(
             32,
             0,
             0,
-            &write_vps_cfg_at(level_idc, dpb_minus1, reorder, S::BIT_DEPTH),
+            &write_vps_cfg_at::<S>(level_idc, dpb_minus1, reorder),
         ), // VPS_NUT
         nal_unit(
             33,
             0,
             0,
-            &write_sps_with_dpb_at(
+            &write_sps_with_dpb_at::<S>(
                 width,
                 height,
                 level_idc,
@@ -712,7 +743,6 @@ fn encode_residual_au_at<S: Sample>(
                 1,
                 dpb_minus1,
                 reorder,
-                S::BIT_DEPTH,
             ),
         ), // SPS_NUT
         nal_unit(34, 0, 0, &write_pps(false, true, None)), // PPS_NUT
@@ -738,7 +768,8 @@ struct CtbRecord {
     candidates: [u8; 3],
     /// `intra_chroma_pred_mode`, a Table 9-46 value.
     chroma_mode: u8,
-    /// The three transform blocks' quantized levels: luma, then Cb, then Cr.
+    /// The transform blocks' quantized levels: luma, then Cb, then Cr, each
+    /// chroma component's blocks concatenated in coding order.
     levels: [Vec<i32>; 3],
     /// `Some` when the coding unit is inter-predicted, in which case the
     /// intra fields above are unused.
@@ -763,7 +794,8 @@ fn run_decision_pass<S: Sample>(
     search: ModeSearch,
     inter: Option<References<'_, S>>,
 ) -> (Vec<CtbRecord>, ReconstructedPicture<S>, Option<MotionField>) {
-    let (cw, ch) = (width / 2, height / 2);
+    let (cw, ch) = S::chroma_dims(width, height);
+    let (cbw, cbh) = chroma_block::<S>();
     let mut recon = ReconstructedPicture {
         y: vec![S::default(); width * height],
         cb: vec![S::default(); cw * ch],
@@ -775,7 +807,7 @@ fn run_decision_pass<S: Sample>(
     // §8.6.1: the luma and Table 8-10 chroma `qP` derivations, with the PPS
     // and slice chroma QP offsets this writer emits (both 0).
     let qp_luma = luma_qp(qp, S::BIT_DEPTH);
-    let qp_chroma = chroma_qp(qp, 0, S::BIT_DEPTH, CHROMA_ARRAY_TYPE);
+    let qp_chroma = chroma_qp(qp, 0, S::BIT_DEPTH, S::CHROMA_FORMAT_IDC);
 
     let ctbs_x = width / CTB;
     let ctbs_y = height / CTB;
@@ -819,7 +851,7 @@ fn run_decision_pass<S: Sample>(
             luma_plane, &recon.y, x0, y0, qp, qp_luma, candidates, search,
         );
 
-        let (cx, cy) = (x0 / 2, y0 / 2);
+        let (cx, cy) = (x0 >> S::CHROMA_SHIFT_X, y0 >> S::CHROMA_SHIFT_Y);
         let chroma_planes = [
             (
                 Plane {
@@ -861,7 +893,8 @@ fn run_decision_pass<S: Sample>(
             let bins = 3 // cu_skip_flag, pred_mode_flag, part_mode
                 + u64::from(intra_mode_bit_cost(mode, candidates))
                 + u64::from(chroma_mode_bit_cost(chroma_mode))
-                + 3 // cbf_cb, cbf_cr, cbf_luma
+                + 2 * chroma_tbs::<S>() as u64 // cbf_cb, cbf_cr
+                + 1 // cbf_luma
                 + coded_rate(&blocks);
             let intra_cost = blocks_sse(src, x0, y0, &blocks)
                 .saturating_add(bins * u64::from(lambda_q8_at(qp, S::BIT_DEPTH)) / 256);
@@ -878,9 +911,9 @@ fn run_decision_pass<S: Sample>(
         left_mode = if inter_cu.is_some() { INTRA_DC } else { mode };
 
         let [coded_y, coded_cb, coded_cr] = blocks;
-        write_back(&mut recon.y, width, x0, y0, CTB, &coded_y.samples);
-        write_back(&mut recon.cb, cw, cx, cy, CTB / 2, &coded_cb.samples);
-        write_back(&mut recon.cr, cw, cx, cy, CTB / 2, &coded_cr.samples);
+        write_back(&mut recon.y, width, x0, y0, CTB, CTB, &coded_y.samples);
+        write_back(&mut recon.cb, cw, cx, cy, cbw, cbh, &coded_cb.samples);
+        write_back(&mut recon.cr, cw, cx, cy, cbw, cbh, &coded_cr.samples);
         records.push(CtbRecord {
             mode,
             candidates,
@@ -902,9 +935,13 @@ fn coded_rate<S: Sample>(blocks: &[CodedBlock<S>; 3]) -> u64 {
             let (log2, is_chroma) = if i == 0 {
                 (CTB_LOG2, false)
             } else {
-                (CTB_LOG2 - 1, true)
+                (chroma_tb_log2::<S>(), true)
             };
-            residual_rate(ModeSearch::RateDistortion, &block.levels, log2, is_chroma)
+            block
+                .levels
+                .chunks_exact(1 << (2 * log2))
+                .map(|levels| residual_rate(ModeSearch::RateDistortion, levels, log2, is_chroma))
+                .sum::<u64>()
         })
         .sum()
 }
@@ -916,16 +953,18 @@ fn blocks_sse<S: Sample>(
     y0: usize,
     blocks: &[CodedBlock<S>; 3],
 ) -> u64 {
-    let (cw, ch) = (src.width / 2, src.height / 2);
+    let (cw, ch) = S::chroma_dims(src.width, src.height);
+    let (cbw, cbh) = chroma_block::<S>();
+    let (cx, cy) = (x0 >> S::CHROMA_SHIFT_X, y0 >> S::CHROMA_SHIFT_Y);
     let planes = [
-        (src.y, src.width, src.height, x0, y0, CTB),
-        (src.cb, cw, ch, x0 / 2, y0 / 2, CTB / 2),
-        (src.cr, cw, ch, x0 / 2, y0 / 2, CTB / 2),
+        (src.y, src.width, src.height, x0, y0, (CTB, CTB)),
+        (src.cb, cw, ch, cx, cy, (cbw, cbh)),
+        (src.cr, cw, ch, cx, cy, (cbw, cbh)),
     ];
     planes
         .iter()
         .zip(blocks)
-        .map(|(&(source, width, height, x, y, n), block)| {
+        .map(|(&(source, width, height, x, y, (w, h)), block)| {
             sum_squared_error(
                 Plane {
                     source,
@@ -934,7 +973,8 @@ fn blocks_sse<S: Sample>(
                 },
                 x,
                 y,
-                n,
+                w,
+                h,
                 &block.samples,
             )
         })
@@ -975,8 +1015,10 @@ fn decide_inter_cu<S: Sample>(
     let lambda = u64::from(lambda_q8_at(qp, S::BIT_DEPTH));
     let lambda_satd = lambda_satd_q8_at(qp, S::BIT_DEPTH);
     let rd = |sse: u64, bins: u64| sse.saturating_add(bins * lambda / 256);
-    let (cw, ch) = (src.width / 2, src.height / 2);
-    let (cx, cy) = (x0 / 2, y0 / 2);
+    let (cw, ch) = S::chroma_dims(src.width, src.height);
+    let (cx, cy) = (x0 >> S::CHROMA_SHIFT_X, y0 >> S::CHROMA_SHIFT_Y);
+    let (cbw, cbh) = chroma_block::<S>();
+    let chroma_cbf_bins = 2 * chroma_tbs::<S>() as u64;
     let mut best: Option<(u64, InterCu, [CodedBlock<S>; 3])> = None;
     let mut consider = |cost: u64, cu: InterCu, blocks: [CodedBlock<S>; 3]| {
         if best.as_ref().is_none_or(|(c, ..)| cost < *c) {
@@ -1023,21 +1065,19 @@ fn decide_inter_cu<S: Sample>(
                 pred_y,
                 inter_mode,
             ),
-            code_block(
+            code_chroma_block(
                 plane_c(src.cb),
                 cx,
                 cy,
-                CTB / 2,
                 qp_chroma,
                 TfComponent::Cb,
                 pred_cb,
                 inter_mode,
             ),
-            code_block(
+            code_chroma_block(
                 plane_c(src.cr),
                 cx,
                 cy,
-                CTB / 2,
                 qp_chroma,
                 TfComponent::Cr,
                 pred_cr,
@@ -1069,7 +1109,8 @@ fn decide_inter_cu<S: Sample>(
             let cbf = coded.each_ref().map(|b| has_coded_levels(&b.levels));
             let bins = 3 // cu_skip_flag, pred_mode_flag, part_mode
                 + u64::from(inter::pu_bins(PuSyntax::Merge(idx), is_b))
-                + 3 // split_transform_flag, cbf_cb, cbf_cr
+                + 1 // split_transform_flag
+                + chroma_cbf_bins // cbf_cb, cbf_cr
                 + u64::from(cbf[1] || cbf[2])
                 + coded_rate(&coded);
             let cost = rd(blocks_sse(src, x0, y0, &coded), bins);
@@ -1100,8 +1141,8 @@ fn decide_inter_cu<S: Sample>(
         let mut pus = Vec::with_capacity(rects.len());
         let mut motion = Vec::with_capacity(rects.len());
         let mut pred_y = vec![0i32; CTB * CTB];
-        let mut pred_cb = vec![0i32; CTB * CTB / 4];
-        let mut pred_cr = vec![0i32; CTB * CTB / 4];
+        let mut pred_cb = vec![0i32; cbw * cbh];
+        let mut pred_cr = vec![0i32; cbw * cbh];
         for (part_idx, &rect) in rects.iter().enumerate() {
             let (syntax, mv) =
                 inter::search_pu(pic, src.y, addr, part_mode, part_idx, rect, lambda_satd);
@@ -1114,9 +1155,10 @@ fn decide_inter_cu<S: Sample>(
                 let dst = (oy + row) * CTB + ox;
                 pred_y[dst..dst + rect.w].copy_from_slice(&pred.luma[row * rect.w..][..rect.w]);
             }
-            let (cwb, chb) = (rect.w / 2, rect.h / 2);
+            let (cwb, chb) = (rect.w >> S::CHROMA_SHIFT_X, rect.h >> S::CHROMA_SHIFT_Y);
+            let (cox, coy) = (ox >> S::CHROMA_SHIFT_X, oy >> S::CHROMA_SHIFT_Y);
             for row in 0..chb {
-                let dst = (oy / 2 + row) * (CTB / 2) + ox / 2;
+                let dst = (coy + row) * cbw + cox;
                 pred_cb[dst..dst + cwb].copy_from_slice(&pred.cb[row * cwb..][..cwb]);
                 pred_cr[dst..dst + cwb].copy_from_slice(&pred.cr[row * cwb..][..cwb]);
             }
@@ -1138,7 +1180,7 @@ fn decide_inter_cu<S: Sample>(
         if has_residual {
             let tree = u64::from(cu.codes_rqt_root_cbf())
                 + 1 // split_transform_flag
-                + 2 // cbf_cb, cbf_cr
+                + chroma_cbf_bins // cbf_cb, cbf_cr
                 + u64::from(cbf[1] || cbf[2]); // cbf_luma, inferred 1 otherwise
             let cost = rd(
                 blocks_sse(src, x0, y0, &blocks),
@@ -1505,7 +1547,7 @@ fn code_sao_offset_abs(sink: &mut SaoWriter<'_>, value: u32) {
 ///
 /// Shared by the bitstream pass and by [`slice_data_bits`], so the rate a
 /// decision is measured against is the rate the same coder would emit.
-fn code_coding_unit(
+fn code_coding_unit<S: Sample>(
     w: &mut BitWriter,
     cabac: &mut CabacEncoder,
     ctxs: &mut SliceContexts,
@@ -1528,25 +1570,39 @@ fn code_coding_unit(
 
     // ---- transform_tree(): split_transform_flag is absent because
     // max_transform_hierarchy_depth_intra == 0, so MaxTrafoDepth == 0
-    // and the flag is inferred 0 (one 16x16 luma TB, two 8x8 chroma).
-    let [luma, chroma_cb, chroma_cr] = &record.levels;
+    // and the flag is inferred 0 (one 16x16 luma TB, and per chroma
+    // component one 8x8 block at 4:2:0, two at 4:2:2 and one 16x16 at
+    // 4:4:4).
+    let luma = &record.levels[0];
 
-    // §7.3.8.8 order: cbf_cb, cbf_cr (ctxInc = trafoDepth = 0), then
-    // cbf_luma (ctxInc = 1 at trafoDepth 0).
-    let cbf_cb = u8::from(has_coded_levels(chroma_cb));
-    let cbf_cr = u8::from(has_coded_levels(chroma_cr));
+    // §7.3.8.8 order: each chroma block's cbf_cb, then each one's cbf_cr
+    // (ctxInc = trafoDepth = 0), then cbf_luma (ctxInc = 1 at trafoDepth 0).
+    write_chroma_cbfs::<S>(w, cabac, ctxs, &record.levels);
     let cbf_luma = u8::from(has_coded_levels(luma));
-    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], cbf_cb);
-    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], cbf_cr);
     cabac.encode_decision(w, &mut ctxs.cbf_luma[1], cbf_luma);
 
-    write_transform_unit(w, cabac, ctxs, &record.levels);
+    write_transform_unit::<S>(w, cabac, ctxs, &record.levels);
+}
+
+/// §7.3.8.8 — the depth-0 `cbf_cb` flags of the coding unit's chroma blocks,
+/// then its `cbf_cr` flags, all at `ctxInc == trafoDepth == 0`.
+fn write_chroma_cbfs<S: Sample>(
+    w: &mut BitWriter,
+    cabac: &mut CabacEncoder,
+    ctxs: &mut SliceContexts,
+    levels: &[Vec<i32>; 3],
+) {
+    for chroma in &levels[1..] {
+        for cbf in chroma_cbfs::<S>(chroma) {
+            cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], u8::from(cbf));
+        }
+    }
 }
 
 /// §7.3.8.5 — an inter coding unit's syntax after its `cu_skip_flag`: the
 /// `merge_idx` of a skip CU, or `pred_mode_flag`, `part_mode`, the prediction
 /// units and the transform tree.
-fn code_inter_coding_unit(
+fn code_inter_coding_unit<S: Sample>(
     w: &mut BitWriter,
     cabac: &mut CabacEncoder,
     ctxs: &mut SliceContexts,
@@ -1578,33 +1634,36 @@ fn code_inter_coding_unit(
     }
     // ---- transform_tree(): max_transform_hierarchy_depth_inter == 1, so
     // split_transform_flag is coded at depth 0 (ctxInc 5 - log2TrafoSize)
-    // and is 0: one 16x16 luma block and two 8x8 chroma ones.
+    // and is 0: one 16x16 luma block and the unsplit chroma blocks.
     cabac.encode_decision(w, &mut ctxs.split_transform_flag[5 - CTB_LOG2 as usize], 0);
-    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], u8::from(cbf_cb));
-    cabac.encode_decision(w, &mut ctxs.cbf_chroma[0], u8::from(cbf_cr));
+    write_chroma_cbfs::<S>(w, cabac, ctxs, &record.levels);
     // §7.3.8.8: an inter CU's depth-0 cbf_luma is coded only when a chroma
-    // cbf is set, and otherwise inferred 1 — rqt_root_cbf already said so.
+    // cbf is set — either 4:2:2 block's counts — and otherwise inferred 1:
+    // rqt_root_cbf already said so.
     if cbf_cb || cbf_cr {
         cabac.encode_decision(w, &mut ctxs.cbf_luma[1], u8::from(cbf_luma));
     } else {
         debug_assert!(cbf_luma);
     }
-    write_transform_unit(w, cabac, ctxs, &record.levels);
+    write_transform_unit::<S>(w, cabac, ctxs, &record.levels);
 }
 
-/// §7.3.8.11 — one transform unit's coded blocks, luma then Cb then Cr.
-fn write_transform_unit(
+/// §7.3.8.10 — one transform unit's coded blocks: luma, then each Cb block,
+/// then each Cr block (the upper 4:2:2 block before the lower one).
+fn write_transform_unit<S: Sample>(
     w: &mut BitWriter,
     cabac: &mut CabacEncoder,
     ctxs: &mut SliceContexts,
     levels: &[Vec<i32>; 3],
 ) {
     let [luma, chroma_cb, chroma_cr] = levels;
-    for (levels, log2, is_chroma) in [
-        (luma, CTB_LOG2, false),
-        (chroma_cb, CTB_LOG2 - 1, true),
-        (chroma_cr, CTB_LOG2 - 1, true),
-    ] {
+    let log2_c = chroma_tb_log2::<S>();
+    let chroma = chroma_cb
+        .chunks_exact(1 << (2 * log2_c))
+        .chain(chroma_cr.chunks_exact(1 << (2 * log2_c)))
+        .map(|levels| (levels, log2_c, true));
+    let blocks = std::iter::once((luma.as_slice(), CTB_LOG2, false)).chain(chroma);
+    for (levels, log2, is_chroma) in blocks {
         if !has_coded_levels(levels) {
             continue;
         }
@@ -1618,8 +1677,9 @@ fn write_transform_unit(
                 log2_trafo_size: log2,
                 is_chroma,
                 // §7.4.9.11: the mode-dependent scans need
-                // log2TrafoSize == 2 (or 3 for luma / 4:4:4), so both
-                // block sizes here take the up-right diagonal scan.
+                // log2TrafoSize == 2 (or 3 for luma / 4:4:4), so every
+                // block size here (16 luma; 8, or 16 at 4:4:4, chroma)
+                // takes the up-right diagonal scan.
                 scan_idx: ScanIdx::Diagonal,
             },
             levels,
@@ -1679,13 +1739,13 @@ fn code_slice_data<S: Sample>(
             let skip = record.inter.as_ref().is_some_and(|cu| cu.skip);
             cabac.encode_decision(&mut w, &mut ctxs.cu_skip_flag[inc], u8::from(skip));
             if let Some(cu) = &record.inter {
-                code_inter_coding_unit(&mut w, &mut cabac, &mut ctxs, record, cu, is_b);
+                code_inter_coding_unit::<S>(&mut w, &mut cabac, &mut ctxs, record, cu, is_b);
             } else {
                 cabac.encode_decision(&mut w, &mut ctxs.pred_mode_flag[0], 1); // MODE_INTRA
-                code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
+                code_coding_unit::<S>(&mut w, &mut cabac, &mut ctxs, record);
             }
         } else {
-            code_coding_unit(&mut w, &mut cabac, &mut ctxs, record);
+            code_coding_unit::<S>(&mut w, &mut cabac, &mut ctxs, record);
         }
         cabac.encode_terminate(&mut w, u8::from(addr == records.len() - 1));
     }
@@ -2264,7 +2324,16 @@ fn decide_luma_mode<S: Sample>(
     candidates: [u8; 3],
     search: ModeSearch,
 ) -> (u8, CodedBlock<S>) {
-    let refs = reference_samples(recon, plane.width, plane.height, x0, y0, CTB);
+    let refs = reference_samples::<S>(
+        |x, y| recon[y * plane.width + x].to_i32(),
+        plane.width,
+        plane.height,
+        x0,
+        y0,
+        CTB,
+        y0 + CTB,
+        true,
+    );
     let code = |mode: u8| {
         code_block(
             plane,
@@ -2273,7 +2342,7 @@ fn decide_luma_mode<S: Sample>(
             CTB,
             qp_luma,
             TfComponent::Luma,
-            &predict(&refs, mode, TfComponent::Luma, S::BIT_DEPTH),
+            &predict::<S>(&refs, mode, TfComponent::Luma),
             PredMode::Intra,
         )
     };
@@ -2291,7 +2360,7 @@ fn decide_luma_mode<S: Sample>(
         qp,
         DistortionBackend::Dispatched,
         MODE_SHORTLIST,
-        |mode| predict(&refs, mode, TfComponent::Luma, S::BIT_DEPTH),
+        |mode| predict::<S>(&refs, mode, TfComponent::Luma),
     );
     let lambda = u64::from(lambda_q8_at(qp, S::BIT_DEPTH));
     let mut best: Option<(u64, u8, CodedBlock<S>)> = None;
@@ -2299,7 +2368,7 @@ fn decide_luma_mode<S: Sample>(
         let coded = code(candidate.mode);
         let bits = u64::from(intra_mode_bit_cost(candidate.mode, candidates))
             + residual_rate(search, &coded.levels, CTB_LOG2, false);
-        let cost = sum_squared_error(plane, x0, y0, CTB, &coded.samples)
+        let cost = sum_squared_error(plane, x0, y0, CTB, CTB, &coded.samples)
             .saturating_add(bits * lambda / 256);
         if best
             .as_ref()
@@ -2333,27 +2402,14 @@ fn decide_chroma_mode<S: Sample>(
     luma_mode: u8,
     search: ModeSearch,
 ) -> (u8, [CodedBlock<S>; 2]) {
-    let n_tbs = CTB / 2;
-    let refs: Vec<ReferenceSamples> = recon
-        .iter()
-        .map(|plane| reference_samples(plane, planes[0].0.width, planes[0].0.height, cx, cy, n_tbs))
-        .collect();
+    let (cbw, cbh) = chroma_block::<S>();
     let code = |signaled: u8| {
-        let mode = derive_intra_pred_mode_c(signaled, luma_mode, false);
+        let mode = derive_intra_pred_mode_c(signaled, luma_mode, S::CHROMA_FORMAT_IDC == 2);
         let coded: Vec<CodedBlock<S>> = planes
             .iter()
-            .zip(&refs)
-            .map(|(&(plane, component), refs)| {
-                code_block(
-                    plane,
-                    cx,
-                    cy,
-                    n_tbs,
-                    qp_chroma,
-                    component,
-                    &predict(refs, mode, component, S::BIT_DEPTH),
-                    PredMode::Intra,
-                )
+            .zip(recon)
+            .map(|(&(plane, component), recon)| {
+                code_intra_chroma_block(plane, recon, cx, cy, qp_chroma, component, mode)
             })
             .collect();
         let [cb, cr]: [CodedBlock<S>; 2] = coded.try_into().ok().expect("two chroma blocks");
@@ -2369,15 +2425,17 @@ fn decide_chroma_mode<S: Sample>(
     let mut best: Option<(u64, u8, [CodedBlock<S>; 2])> = None;
     for signaled in 0..=CHROMA_MODE_DERIVED {
         let coded = code(signaled);
+        let log2_c = chroma_tb_log2::<S>();
         let bits = u64::from(chroma_mode_bit_cost(signaled))
             + coded
                 .iter()
-                .map(|block| residual_rate(search, &block.levels, CTB_LOG2 - 1, true))
+                .flat_map(|block| block.levels.chunks_exact(1 << (2 * log2_c)))
+                .map(|levels| residual_rate(search, levels, log2_c, true))
                 .sum::<u64>();
         let distortion = coded
             .iter()
             .zip(&planes)
-            .map(|(block, &(plane, _))| sum_squared_error(plane, cx, cy, n_tbs, &block.samples))
+            .map(|(block, &(plane, _))| sum_squared_error(plane, cx, cy, cbw, cbh, &block.samples))
             .sum::<u64>();
         let cost = distortion.saturating_add(bits * lambda / 256);
         if best
@@ -2421,11 +2479,17 @@ fn residual_rate(search: ModeSearch, levels: &[i32], log2_trafo_size: u32, is_ch
     ))
 }
 
-/// One transform block coded against a candidate prediction: the levels the
-/// bitstream would carry and the samples a decoder would reconstruct.
+/// One coding block of a component coded against a candidate prediction:
+/// the levels the bitstream would carry and the samples a decoder would
+/// reconstruct.
+///
+/// A luma block, and a chroma block at 4:2:0 or 4:4:4, is one square
+/// transform block. A 4:2:2 chroma block is two, the upper then the lower,
+/// whose levels are concatenated in that order; being as wide as a transform
+/// block, its samples are the two blocks' samples concatenated as well.
 struct CodedBlock<S = u8> {
     levels: Vec<i32>,
-    /// `n_tbs * n_tbs` reconstructed samples, row-major.
+    /// The coding block's reconstructed samples, row-major.
     samples: Vec<S>,
 }
 
@@ -2499,19 +2563,112 @@ fn code_block<S: Sample>(
     CodedBlock { levels, samples }
 }
 
-/// Commit a coded block's reconstructed samples into the picture the next
-/// block predicts from.
+/// [`code_block`] over a coding unit's whole chroma block of one component,
+/// whose `prediction` (the chroma block, row-major) the caller has derived
+/// in full, as an inter prediction is: each of its transform blocks is coded
+/// from its own rows of it.
+#[allow(clippy::too_many_arguments)]
+fn code_chroma_block<S: Sample>(
+    plane: Plane<'_, S>,
+    cx: usize,
+    cy: usize,
+    q_p: u32,
+    component: TfComponent,
+    prediction: &[i32],
+    pred_mode: PredMode,
+) -> CodedBlock<S> {
+    let n_tbs = chroma_block::<S>().0;
+    let mut block = CodedBlock {
+        levels: Vec::with_capacity(prediction.len()),
+        samples: Vec::with_capacity(prediction.len()),
+    };
+    for (t, prediction) in prediction.chunks_exact(n_tbs * n_tbs).enumerate() {
+        let coded = code_block(
+            plane,
+            cx,
+            cy + t * n_tbs,
+            n_tbs,
+            q_p,
+            component,
+            prediction,
+            pred_mode,
+        );
+        block.levels.extend(coded.levels);
+        block.samples.extend(coded.samples);
+    }
+    block
+}
+
+/// Code one component's chroma block intra-predicted with `IntraPredModeC`
+/// `mode`, reading its neighbors out of the partially reconstructed `recon`.
+///
+/// A 4:2:2 block's two transform blocks are predicted one after the other
+/// (§8.4.4.1), so the lower one's top neighbors are the upper one's
+/// reconstruction, which is not yet in `recon` while candidates are scored.
+fn code_intra_chroma_block<S: Sample>(
+    plane: Plane<'_, S>,
+    recon: &[S],
+    cx: usize,
+    cy: usize,
+    q_p: u32,
+    component: TfComponent,
+    mode: u8,
+) -> CodedBlock<S> {
+    let (n_tbs, cbh) = chroma_block::<S>();
+    let mut block = CodedBlock::<S> {
+        levels: Vec::with_capacity(n_tbs * cbh),
+        samples: Vec::with_capacity(n_tbs * cbh),
+    };
+    for t in 0..chroma_tbs::<S>() {
+        let y0 = cy + t * n_tbs;
+        let coded_rows = &block.samples;
+        let sample = |x: usize, y: usize| {
+            if y >= cy && x >= cx {
+                coded_rows[(y - cy) * n_tbs + (x - cx)].to_i32()
+            } else {
+                recon[y * plane.width + x].to_i32()
+            }
+        };
+        let refs = reference_samples::<S>(
+            sample,
+            plane.width,
+            plane.height,
+            cx,
+            y0,
+            n_tbs,
+            cy + cbh,
+            t == 0,
+        );
+        let coded = code_block(
+            plane,
+            cx,
+            y0,
+            n_tbs,
+            q_p,
+            component,
+            &predict::<S>(&refs, mode, component),
+            PredMode::Intra,
+        );
+        block.levels.extend(coded.levels);
+        block.samples.extend(coded.samples);
+    }
+    block
+}
+
+/// Commit a coded `w` by `h` block's reconstructed samples into the picture
+/// the next block predicts from.
 fn write_back<S: Sample>(
     recon: &mut [S],
     width: usize,
     x0: usize,
     y0: usize,
-    n_tbs: usize,
+    w: usize,
+    h: usize,
     samples: &[S],
 ) {
-    for row in 0..n_tbs {
+    for row in 0..h {
         let start = (y0 + row) * width + x0;
-        recon[start..start + n_tbs].copy_from_slice(&samples[row * n_tbs..(row + 1) * n_tbs]);
+        recon[start..start + w].copy_from_slice(&samples[row * w..(row + 1) * w]);
     }
 }
 
@@ -2521,14 +2678,15 @@ fn sum_squared_error<S: Sample>(
     plane: Plane<'_, S>,
     x0: usize,
     y0: usize,
-    n_tbs: usize,
+    w: usize,
+    h: usize,
     samples: &[S],
 ) -> u64 {
     let mut sse = 0u64;
-    for row in 0..n_tbs {
-        for col in 0..n_tbs {
+    for row in 0..h {
+        for col in 0..w {
             let source = i64::from(plane.source[(y0 + row) * plane.width + x0 + col].to_i32());
-            let d = source - i64::from(samples[row * n_tbs + col].to_i32());
+            let d = source - i64::from(samples[row * w + col].to_i32());
             sse += (d * d) as u64;
         }
     }
@@ -2536,29 +2694,35 @@ fn sum_squared_error<S: Sample>(
 }
 
 /// §8.4.4.2.2 — the substituted reference-sample array for one transform
-/// block, read out of the partially reconstructed plane.
+/// block, read through `sample` out of the partially reconstructed plane.
 ///
 /// The §6.4.1 z-scan availability for this geometry — one unsplit coding unit
 /// per CTB, coded in raster order, one slice, no tiles — is: the left column
-/// exists for its first `nTbS` rows when the block is not at the left picture
-/// edge (the rest belongs to the not-yet-coded block below-left); the top row
-/// exists when the block is not at the top edge, and extends `nTbS` samples to
-/// the right as long as those stay inside the picture, because the
-/// above-right block was coded on the previous CTB row.
+/// exists, when the block is not at the left picture edge, for as many rows
+/// as stay inside the coding unit's own CTB row, which ends at row `cu_end`
+/// (the rest belongs to the not-yet-coded CTB below-left); the top row exists
+/// when the block is not at the top edge, and extends `nTbS` samples to the
+/// right, as long as those stay inside the picture, only for a block at the
+/// top of its coding unit (`cu_top`), whose above-right neighbor was coded on
+/// the previous CTB row. The lower of a 4:2:2 chroma block's two transform
+/// blocks has its above-right neighbor in the next, uncoded CTB, and the
+/// upper one has the left CTB's samples below it.
+#[allow(clippy::too_many_arguments)]
 fn reference_samples<S: Sample>(
-    recon: &[S],
+    sample: impl Fn(usize, usize) -> i32,
     width: usize,
     height: usize,
     x0: usize,
     y0: usize,
     n_tbs: usize,
+    cu_end: usize,
+    cu_top: bool,
 ) -> ReferenceSamples {
-    let sample = |x: usize, y: usize| recon[y * width + x].to_i32();
     let has_left = x0 > 0;
     let has_top = y0 > 0;
     let left: Vec<(i32, bool)> = (0..2 * n_tbs)
         .map(|i| {
-            let available = has_left && i < n_tbs && y0 + i < height;
+            let available = has_left && y0 + i < cu_end.min(height);
             if available {
                 (sample(x0 - 1, y0 + i), true)
             } else {
@@ -2568,7 +2732,7 @@ fn reference_samples<S: Sample>(
         .collect();
     let top: Vec<(i32, bool)> = (0..2 * n_tbs)
         .map(|i| {
-            let available = has_top && x0 + i < width && (i < n_tbs || y0 >= n_tbs);
+            let available = has_top && x0 + i < width && (i < n_tbs || cu_top);
             if available {
                 (sample(x0 + i, y0 - 1), true)
             } else {
@@ -2590,7 +2754,8 @@ fn reference_samples<S: Sample>(
 /// already-substituted reference array. The SPS this writer emits leaves
 /// `intra_smoothing_disabled_flag` and `strong_intra_smoothing_enabled_flag`
 /// both 0, which is what these parameters mirror.
-fn predict(p: &ReferenceSamples, mode: u8, component: TfComponent, bit_depth: u8) -> Vec<i32> {
+fn predict<S: Sample>(p: &ReferenceSamples, mode: u8, component: TfComponent) -> Vec<i32> {
+    let bit_depth = S::BIT_DEPTH;
     intra_predict(
         p,
         &IntraPredParams {
@@ -2604,7 +2769,9 @@ fn predict(p: &ReferenceSamples, mode: u8, component: TfComponent, bit_depth: u8
             bit_depth_luma: bit_depth,
             intra_smoothing_disabled: false,
             strong_intra_smoothing_enabled: false,
-            chroma_array_type_3: false,
+            // §8.4.4.2.3: at 4:4:4 the chroma neighbors are filtered as
+            // luma's are.
+            chroma_array_type_3: S::CHROMA_FORMAT_IDC == 3,
             disable_boundary_filter: false,
         },
     )
