@@ -240,7 +240,7 @@ pub(crate) fn reconstruct_picture(
     });
 
     if cfg.deblocking {
-        let cus = deblock_descriptors(width, height, cfg.qp, BIT_DEPTH);
+        let cus = deblock_descriptors(width, height, cfg.qp, BIT_DEPTH, CHROMA_ARRAY_TYPE);
         crate::engine::deblock::deblock_picture_full(
             &mut pic,
             &field,
@@ -580,7 +580,13 @@ fn transform_block_size(w: usize, h: usize) -> usize {
 /// picture is one slice with no tiles, so only the picture boundaries are
 /// excluded from filtering (§8.7.2.1 `filterLeftCbEdgeFlag` /
 /// `filterTopCbEdgeFlag`).
-fn deblock_descriptors(width: usize, height: usize, qp: i32, bit_depth: u8) -> Vec<DeblockCuDesc> {
+fn deblock_descriptors(
+    width: usize,
+    height: usize,
+    qp: i32,
+    bit_depth: u8,
+    chroma_array_type: u8,
+) -> Vec<DeblockCuDesc> {
     let params = DeblockCuParams {
         qp_y: qp,
         beta_offset_div2: 0,
@@ -589,7 +595,7 @@ fn deblock_descriptors(width: usize, height: usize, qp: i32, bit_depth: u8) -> V
         cr_qp_offset: 0,
         bit_depth_luma: bit_depth,
         bit_depth_chroma: bit_depth,
-        chroma_array_type: CHROMA_ARRAY_TYPE,
+        chroma_array_type,
     };
     let mut cus = Vec::with_capacity((width / CTB) * (height / CTB));
     for y_cb in (0..height).step_by(CTB) {
@@ -633,7 +639,7 @@ pub(crate) fn deblock_reconstruction<S: Sample>(recon: &mut ReconstructedPicture
     let (width, height) = (recon.width, recon.height);
     let mut pic = as_picture(recon);
     let field = MotionField::new(width, height);
-    let cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH);
+    let cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH, S::CHROMA_FORMAT_IDC);
     crate::engine::deblock::deblock_picture(&mut pic, &field, &cus);
     recon.y = plane_to(&pic, Plane::Luma);
     recon.cb = plane_to(&pic, Plane::Cb);
@@ -658,7 +664,7 @@ pub(crate) fn deblock_reconstruction_with_motion<S: Sample>(
 ) {
     let (width, height) = (recon.width, recon.height);
     let mut pic = as_picture(recon);
-    let mut cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH);
+    let mut cus = deblock_descriptors(width, height, qp, S::BIT_DEPTH, S::CHROMA_FORMAT_IDC);
     debug_assert_eq!(cus.len(), part_modes.len());
     for (cu, &part_mode) in cus.iter_mut().zip(part_modes) {
         cu.part_mode = part_mode;
@@ -706,7 +712,7 @@ pub(crate) fn sao_reconstruction<S: Sample>(
         pic,
         &grid,
         CTB_LOG2,
-        CHROMA_ARRAY_TYPE,
+        S::CHROMA_FORMAT_IDC,
         true,
         true,
         None,
@@ -723,7 +729,7 @@ fn as_picture<S: Sample>(recon: &ReconstructedPicture<S>) -> Picture {
     let mut pic = Picture::new(
         recon.width,
         recon.height,
-        CHROMA_ARRAY_TYPE,
+        S::CHROMA_FORMAT_IDC,
         S::BIT_DEPTH,
         S::BIT_DEPTH,
     );
@@ -787,7 +793,7 @@ fn estimate_sao<S: Sample>(
 ) -> Vec<ResolvedSao> {
     let w_ctbs = src.width.div_ceil(CTB);
     let h_ctbs = src.height.div_ceil(CTB);
-    let chroma_stride = src.width / 2;
+    let chroma_stride = S::chroma_dims(src.width, src.height).0;
     let mut grid = vec![ResolvedSao::off(); w_ctbs * h_ctbs];
     for ry in 0..h_ctbs {
         for rx in 0..w_ctbs {
@@ -847,9 +853,19 @@ fn estimate_sao<S: Sample>(
 /// grid, clipped to the plane.
 fn ctb_rect(pic: &Picture, plane: Plane, rx: usize, ry: usize) -> (usize, usize, usize, usize) {
     let (pw, ph) = pic.plane_dims(plane);
-    let step = if plane == Plane::Luma { CTB } else { CTB / 2 };
-    let (x0, y0) = (rx * step, ry * step);
-    (x0, y0, (x0 + step).min(pw), (y0 + step).min(ph))
+    let (step_x, step_y) = if plane == Plane::Luma {
+        (CTB, CTB)
+    } else {
+        // The CTB's chroma block: `CtbSizeY / SubWidthC` by
+        // `CtbSizeY / SubHeightC`.
+        let format = pic.chroma_array_type();
+        (
+            CTB >> usize::from(format < 3),
+            CTB >> usize::from(format == 1),
+        )
+    };
+    let (x0, y0) = (rx * step_x, ry * step_y);
+    (x0, y0, (x0 + step_x).min(pw), (y0 + step_y).min(ph))
 }
 
 /// The §9.3.3 bin count of the four `sao_offset_abs` values of one component —

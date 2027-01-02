@@ -146,7 +146,7 @@ impl<S: Sample> InterReference<S> {
     }
 
     fn planes(&self) -> (RefPlane<'_>, RefPlane<'_>, RefPlane<'_>) {
-        let (cw, ch) = (self.width / 2, self.height / 2);
+        let (cw, ch) = S::chroma_dims(self.width, self.height);
         (
             RefPlane::new(&self.luma, self.width, self.height).expect("reference luma"),
             RefPlane::new(&self.cb, cw, ch).expect("reference Cb"),
@@ -285,7 +285,11 @@ impl<'a, S: Sample> References<'a, S> {
                 cb: Some(cb),
                 cr: Some(cr),
                 mv_l: mv,
-                mv_c: derive_chroma_mv(mv, 2, 2),
+                mv_c: derive_chroma_mv(
+                    mv,
+                    1 << S::CHROMA_SHIFT_X,
+                    1 << S::CHROMA_SHIFT_Y,
+                ),
             }
         };
         let l0 = list(self.l0, motion.pred_flag_l0, motion.mv_l0);
@@ -302,7 +306,7 @@ impl<'a, S: Sample> References<'a, S> {
                 y_pb: y as i32,
                 n_pb_w: w,
                 n_pb_h: h,
-                chroma_array_type: 1,
+                chroma_array_type: S::CHROMA_FORMAT_IDC,
                 bit_depth_luma: S::BIT_DEPTH,
                 bit_depth_chroma: S::BIT_DEPTH,
             },
