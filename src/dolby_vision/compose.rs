@@ -961,24 +961,22 @@ mod tests {
                     .with_color_description(Some(ColorDescription::HDR10))
             );
             assert_eq!(out.color, ColorDescription::HDR10);
-            match out.outcome {
-                CompositionOutcome::BaseLayerOnly(reason) => reason,
-                other => panic!("composed: {other:?}"),
-            }
+            out.outcome
         };
+        let base_only = CompositionOutcome::BaseLayerOnly;
 
         assert_eq!(
             fallback(compose(&mut composer, &base, None, None)),
-            FallbackReason::MissingRpu
+            base_only(FallbackReason::MissingRpu)
         );
         assert_eq!(
             fallback(compose(&mut composer, &base, None, Some(&full))),
-            FallbackReason::MissingEnhancementLayer
+            base_only(FallbackReason::MissingEnhancementLayer)
         );
         let odd = frame(3, 3, |_, _, _| 512);
         assert!(matches!(
             fallback(compose(&mut composer, &base, Some(&odd), Some(&full))),
-            FallbackReason::LayerMismatch(_)
+            CompositionOutcome::BaseLayerOnly(FallbackReason::LayerMismatch(_))
         ));
         let mut partitioned = full.clone();
         partitioned
@@ -988,7 +986,7 @@ mod tests {
             .num_x_partitions_minus1 = 1;
         assert!(matches!(
             fallback(compose(&mut composer, &base, None, Some(&partitioned))),
-            FallbackReason::UnsupportedRpu(_)
+            CompositionOutcome::BaseLayerOnly(FallbackReason::UnsupportedRpu(_))
         ));
         assert!(
             FallbackReason::MissingEnhancementLayer
@@ -1015,5 +1013,291 @@ mod tests {
             .compose(&rgba, None, None, &limits)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    /// The fallback reason of composing `base` (with `el`) under `rpu`.
+    fn fallback_reason(
+        composer: &mut Profile7Composer,
+        base: &VideoFrame,
+        el: Option<&VideoFrame>,
+        rpu: &Rpu,
+    ) -> CompositionOutcome {
+        let out = compose(composer, base, el, Some(rpu));
+        assert_eq!(out.frame.pixel_format, base.pixel_format);
+        out.outcome
+    }
+
+    fn bit_depths(rpu: &mut Rpu) -> &mut BitDepths {
+        rpu.header
+            .sequence_info
+            .as_mut()
+            .and_then(|sequence| sequence.bit_depths.as_mut())
+            .expect("the test RPU has bit depths")
+    }
+
+    fn unsupported(outcome: &CompositionOutcome, detail: &str) -> bool {
+        matches!(
+            outcome,
+            CompositionOutcome::BaseLayerOnly(FallbackReason::UnsupportedRpu(d)) if d.contains(detail)
+        )
+    }
+
+    fn mismatch(outcome: &CompositionOutcome, detail: &str) -> bool {
+        matches!(
+            outcome,
+            CompositionOutcome::BaseLayerOnly(FallbackReason::LayerMismatch(d)) if d.contains(detail)
+        )
+    }
+
+    #[test]
+    fn fallback_reasons_describe_themselves() {
+        assert_eq!(
+            FallbackReason::MissingRpu.to_string(),
+            "the access unit has no RPU"
+        );
+        assert!(
+            FallbackReason::MissingMapping
+                .to_string()
+                .contains("reuses mapping data")
+        );
+        assert_eq!(
+            FallbackReason::LayerMismatch("sizes".into()).to_string(),
+            "layer mismatch: sizes"
+        );
+        assert_eq!(
+            FallbackReason::UnsupportedRpu("syntax".into()).to_string(),
+            "unsupported RPU: syntax"
+        );
+    }
+
+    #[test]
+    fn rpus_without_usable_mapping_or_sequence_data_fall_back() {
+        let base = frame(2, 2, |_, _, _| 512);
+        let identity_mapping = || Some(mapping(0, [identity(), identity(), identity()], None));
+        let mut composer = Profile7Composer::new();
+
+        // No mapping and no earlier RPU to reuse one from.
+        assert_eq!(
+            fallback_reason(&mut composer, &base, None, &rpu(None, None, false)),
+            CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping)
+        );
+
+        // Mapping data, but never any sequence information.
+        let mut no_sequence = rpu(identity_mapping(), None, false);
+        no_sequence.header.sequence_info = None;
+        assert_eq!(
+            fallback_reason(&mut Profile7Composer::new(), &base, None, &no_sequence),
+            CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping)
+        );
+
+        // Sequence information without bit depths.
+        let mut no_depths = rpu(identity_mapping(), None, false);
+        no_depths.header.sequence_info.as_mut().unwrap().bit_depths = None;
+        assert!(unsupported(
+            &fallback_reason(&mut composer, &base, None, &no_depths),
+            "no bit depths"
+        ));
+
+        // Mapping in another color space or chroma format.
+        let mut color_space = rpu(identity_mapping(), None, false);
+        color_space.mapping.as_mut().unwrap().mapping_color_space = 1;
+        assert!(unsupported(
+            &fallback_reason(&mut composer, &base, None, &color_space),
+            "4:2:0 mapping"
+        ));
+        let mut chroma_format = rpu(identity_mapping(), None, false);
+        chroma_format
+            .mapping
+            .as_mut()
+            .unwrap()
+            .mapping_chroma_format_idc = 1;
+        assert!(unsupported(
+            &fallback_reason(&mut composer, &base, None, &chroma_format),
+            "4:2:0 mapping"
+        ));
+
+        // A VDR signal deeper than 12 bits.
+        let mut deep = rpu(identity_mapping(), None, false);
+        bit_depths(&mut deep).vdr_bit_depth_minus8 = 6;
+        assert!(unsupported(
+            &fallback_reason(&mut composer, &base, None, &deep),
+            "14-bit VDR"
+        ));
+    }
+
+    #[test]
+    fn layers_that_do_not_match_the_rpu_bit_depths_fall_back() {
+        let base = frame(2, 2, |_, _, _| 512);
+        let mut composer = Profile7Composer::new();
+
+        // The RPU says the base layer is 12-bit; it is 10-bit.
+        let mut twelve_bit_base = rpu(
+            Some(mapping(0, [identity(), identity(), identity()], None)),
+            None,
+            false,
+        );
+        bit_depths(&mut twelve_bit_base).bl_bit_depth_minus8 = 4;
+        assert!(mismatch(
+            &fallback_reason(&mut composer, &base, None, &twelve_bit_base),
+            "base layer is not 12-bit"
+        ));
+
+        let full = rpu(
+            Some(mapping(
+                0,
+                [identity(), identity(), identity()],
+                Some(nlq(512, 1.0, 0.0, 1.0)),
+            )),
+            None,
+            false,
+        );
+        // A 4:2:2 enhancement layer is not 4:2:0 at any depth.
+        let limits = Limits::default();
+        let el_422 = VideoFrame::new(
+            VideoDimensions::new(2, 2, &limits).unwrap(),
+            PixelFormat::Yuv422p10,
+            ColorRange::Limited,
+            vec![
+                words_plane(&[512; 4], 2),
+                words_plane(&[512; 2], 1),
+                words_plane(&[512; 2], 1),
+            ],
+            &limits,
+        )
+        .unwrap();
+        assert!(mismatch(
+            &fallback_reason(&mut composer, &base, Some(&el_422), &full),
+            "enhancement layer is not 10-bit"
+        ));
+        // A 10-bit enhancement layer where the RPU says 12 bits.
+        let mut twelve_bit_el = full.clone();
+        bit_depths(&mut twelve_bit_el).el_bit_depth_minus8 = 4;
+        assert!(mismatch(
+            &fallback_reason(&mut composer, &base, Some(&base), &twelve_bit_el),
+            "enhancement layer is not 12-bit"
+        ));
+    }
+
+    #[test]
+    fn a_10_bit_vdr_signal_composes_to_10_bit_output() {
+        let base = frame(2, 2, |_, _, _| 600);
+        let mut rpu = rpu(
+            Some(mapping(0, [identity(), identity(), identity()], None)),
+            None,
+            false,
+        );
+        bit_depths(&mut rpu).vdr_bit_depth_minus8 = 2;
+        let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
+
+        assert_eq!(
+            out.outcome,
+            CompositionOutcome::Composed(Enhancement::Minimal)
+        );
+        assert_eq!(out.frame.pixel_format, PixelFormat::Yuv420p10);
+        assert_eq!(sample(&out.frame.planes[0], 0, 0), 600);
+    }
+
+    #[test]
+    fn the_oldest_remembered_mapping_is_evicted() {
+        let base = frame(2, 2, |_, _, _| 400);
+        let doubling = || component(&[], vec![polynomial(&[0.0, 2.0])]);
+        let mut composer = Profile7Composer::new();
+        for id in 0..=MAPPING_CACHE as u32 {
+            let rpu = rpu(
+                Some(mapping(id, [doubling(), identity(), identity()], None)),
+                None,
+                false,
+            );
+            compose(&mut composer, &base, None, Some(&rpu));
+        }
+
+        let reuse = |id| rpu(None, Some(id), false);
+        assert_eq!(
+            compose(&mut composer, &base, None, Some(&reuse(0))).outcome,
+            CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping)
+        );
+        for id in [1, MAPPING_CACHE as u32] {
+            let out = compose(&mut composer, &base, None, Some(&reuse(id)));
+            assert_eq!(
+                out.outcome,
+                CompositionOutcome::Composed(Enhancement::Minimal),
+                "id {id}"
+            );
+            assert_eq!(sample(&out.frame.planes[0], 0, 0), vdr(800.0 / 1023.0));
+        }
+    }
+
+    #[test]
+    fn floating_point_coefficients_are_read_as_f32_bits() {
+        let float = |value: f32| Coefficient {
+            int: 0,
+            frac: value.to_bits(),
+        };
+        let unsigned_float = |value: f32| UnsignedCoefficient {
+            int: 0,
+            frac: value.to_bits(),
+        };
+        let halving = MappingComponent {
+            pivot_deltas: vec![0, 1023],
+            pieces: vec![MappingPiece::Polynomial {
+                coefficients: vec![float(0.0), float(0.5)],
+            }],
+        };
+        let params = NlqParams {
+            nlq_offset: 512,
+            vdr_in_max: unsigned_float(1.0),
+            linear_deadzone_slope: unsigned_float(1.0),
+            linear_deadzone_threshold: unsigned_float(0.0),
+        };
+        let mut rpu = rpu(
+            Some(mapping(0, [halving, identity(), identity()], Some(params))),
+            None,
+            false,
+        );
+        let sequence = rpu.header.sequence_info.as_mut().unwrap();
+        sequence.coefficient_data_type = 1;
+        // The identity chroma curves in float: 0 and 1.0.
+        for component in &mut rpu.mapping.as_mut().unwrap().components[1..] {
+            component.pieces = vec![MappingPiece::Polynomial {
+                coefficients: vec![float(0.0), float(1.0)],
+            }];
+        }
+        let base = frame(2, 2, |_, _, _| 800);
+        let el = frame(2, 2, |plane, _, _| if plane == 0 { 612 } else { 512 });
+        let out = compose(&mut Profile7Composer::new(), &base, Some(&el), Some(&rpu));
+
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Full));
+        let luma = 0.5 * 800.0 / 1023.0 + 100.0 / 1023.0;
+        assert_eq!(sample(&out.frame.planes[0], 1, 1), vdr(luma));
+        assert_eq!(sample(&out.frame.planes[1], 0, 0), vdr(800.0 / 1023.0));
+    }
+
+    #[test]
+    fn mmr_luma_uses_the_chroma_sample_it_shares() {
+        let mut first = [0.0; 7];
+        first[1] = 0.5; // cb
+        first[2] = 0.25; // cr
+        let mmr = MappingPiece::Mmr {
+            order_minus1: 0,
+            constant: fixed(0.0),
+            coefficients: vec![first.map(fixed)],
+        };
+        let luma = component(&[], vec![mmr]);
+        let base = frame(4, 2, |plane, x, _| match plane {
+            0 => 100,
+            1 => [200, 600][x],
+            _ => 400,
+        });
+        let rpu = rpu(
+            Some(mapping(0, [luma, identity(), identity()], None)),
+            None,
+            false,
+        );
+        let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
+
+        for x in 0..4 {
+            let expected = 0.5 * [200.0, 600.0][x / 2] / 1023.0 + 0.25 * 400.0 / 1023.0;
+            assert_eq!(sample(&out.frame.planes[0], x, 1), vdr(expected), "x = {x}");
+        }
     }
 }
