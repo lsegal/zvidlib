@@ -1,0 +1,25 @@
+# cargo-fuzz targets (#977). This package is its own workspace, so the
+# library's workspace neither builds it nor resolves `libfuzzer-sys` for it;
+# run a target with `cargo +nightly fuzz run <target>` from this directory.
+[package]
+name = "zvidlib-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zvidlib = { path = "..", default-features = false }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "dolby_vision_rpu"
+path = "fuzz_targets/dolby_vision_rpu.rs"
+test = false
+doc = false
+bench = false
