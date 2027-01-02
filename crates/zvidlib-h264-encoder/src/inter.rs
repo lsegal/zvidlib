@@ -237,7 +237,7 @@ impl MotionSearch<'_> {
         &self,
         origin: (usize, usize),
         size: (usize, usize),
-        source: &[u8],
+        source: &[u16],
         predictor: Mv,
         seeds: &[Mv],
         steps: &[i32],
@@ -280,7 +280,7 @@ impl MotionSearch<'_> {
                 }
             }
         }
-        let mut prediction = vec![0u8; size.0 * size.1];
+        let mut prediction = vec![0u16; size.0 * size.1];
         let mut subpel_cost = |mv: Mv| {
             reference.predict_block(origin, size, mv, &mut prediction);
             satd(source, &prediction, size.0) + rate(mv)

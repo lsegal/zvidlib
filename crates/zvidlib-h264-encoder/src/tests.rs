@@ -48,7 +48,7 @@ pub(crate) fn zvidlib_decode(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 /// Asserts that zvidlib's own decoder reproduces `expected` from `units`.
-fn assert_zvidlib_decodes(units: &[Vec<u8>], expected: &[Vec<u8>], what: &str) {
+pub(crate) fn assert_zvidlib_decodes(units: &[Vec<u8>], expected: &[Vec<u8>], what: &str) {
     let decoded = zvidlib_decode(units);
     assert_eq!(
         decoded.len(),
@@ -80,15 +80,15 @@ pub(crate) fn moving_picture(width: usize, height: usize, index: usize) -> Pictu
             picture.y.data[y * pw + x] = if square {
                 235
             } else {
-                texture.clamp(16.0, 235.0) as u8
+                texture.clamp(16.0, 235.0) as u16
             };
         }
     }
     for y in 0..ph / 2 {
         for x in 0..pw / 2 {
             let fx = x as f64 + index as f64 * 0.6;
-            picture.cb.data[y * pw / 2 + x] = (128.0 + 40.0 * (fx * 0.3).sin()) as u8;
-            picture.cr.data[y * pw / 2 + x] = (128.0 + 30.0 * (y as f64 * 0.25).cos()) as u8;
+            picture.cb.data[y * pw / 2 + x] = (128.0 + 40.0 * (fx * 0.3).sin()) as u16;
+            picture.cr.data[y * pw / 2 + x] = (128.0 + 30.0 * (y as f64 * 0.25).cos()) as u16;
         }
     }
     picture
@@ -111,14 +111,14 @@ pub(crate) fn detailed_picture(width: usize, height: usize, index: usize) -> Pic
             let phase = (fx * angle.cos() + fy * angle.sin()) * 0.9;
             let edge = if phase.sin() > 0.0 { 50.0 } else { -50.0 };
             let value = 128.0 + edge + 20.0 * (fx * 0.05).sin();
-            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u8;
+            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u16;
         }
     }
     for y in 0..ph / 2 {
         for x in 0..pw / 2 {
             let fx = (x + index / 2) as f64;
-            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.2).sin()) as u8;
-            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (y as f64 * 0.3).cos()) as u8;
+            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.2).sin()) as u16;
+            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (y as f64 * 0.3).cos()) as u16;
         }
     }
     picture
@@ -181,35 +181,52 @@ fn split_motion_with(
         for x in 0..pw {
             let (vx, vy) = cell(x, y);
             let value = texture(x as f64 - vx * t, y as f64 - vy * t);
-            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u8;
+            picture.y.data[y * pw + x] = value.clamp(16.0, 235.0) as u16;
         }
     }
     for y in 0..ph / 2 {
         for x in 0..pw / 2 {
             let (vx, vy) = cell(x * 2, y * 2);
             let (fx, fy) = (x as f64 - vx * t / 2.0, y as f64 - vy * t / 2.0);
-            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.5).sin()) as u8;
-            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (fy * 0.45).cos()) as u8;
+            picture.cb.data[y * pw / 2 + x] = (128.0 + 30.0 * (fx * 0.5).sin()) as u16;
+            picture.cr.data[y * pw / 2 + x] = (128.0 + 25.0 * (fy * 0.45).cos()) as u16;
         }
     }
     picture
 }
 
-/// The cropped 4:2:0 samples of `picture`, as FFmpeg's raw output lays them.
+/// The cropped 4:2:0 samples of an 8-bit `picture`, as FFmpeg's raw output
+/// lays them.
 pub(crate) fn cropped(picture: &Picture, width: usize, height: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(width * height * 3 / 2);
+    cropped_at(picture, width, height, 8)
+}
+
+/// The cropped 4:2:0 samples of a `depth`-bit `picture`, as FFmpeg's raw
+/// output and zvidlib's decoder lay them: a byte a sample at 8 bits, two
+/// little-endian ones above.
+pub(crate) fn cropped_at(picture: &Picture, width: usize, height: usize, depth: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    let mut row = |samples: &[u16]| {
+        for &sample in samples {
+            if depth > 8 {
+                out.extend_from_slice(&sample.to_le_bytes());
+            } else {
+                out.push(sample as u8);
+            }
+        }
+    };
     for y in 0..height {
-        out.extend_from_slice(&picture.y.data[y * picture.y.width..][..width]);
+        row(&picture.y.data[y * picture.y.width..][..width]);
     }
     for plane in [&picture.cb, &picture.cr] {
         for y in 0..height / 2 {
-            out.extend_from_slice(&plane.data[y * plane.width..][..width / 2]);
+            row(&plane.data[y * plane.width..][..width / 2]);
         }
     }
     out
 }
 
-fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     let mut stream = Vec::new();
     for unit in units {
         stream.extend_from_slice(&[0, 0, 0, 1]);
@@ -289,6 +306,7 @@ pub(crate) fn encode_pictures(
         cabac,
         b_pictures: b_pictures > 0,
         transform_8x8,
+        bit_depth: 8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -302,7 +320,7 @@ pub(crate) fn encode_pictures(
     let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
     for (index, kind) in coding_order(frames, keyframe_interval, b_pictures) {
         let source = picture(width, height, index);
-        let (nal, coded) = encoder.encode(&source, kind, index as u64, qp(kind));
+        let (nal, coded) = encoder.encode(&source, kind, index as u64, i32::from(qp(kind)));
         assert_eq!(coded, kind, "frame {index}");
         *match kind {
             PictureType::Idr => &mut counts.i,
@@ -626,7 +644,7 @@ fn rate_and_psnr(
     let (mut bits, mut psnr) = (0usize, 0.0);
     for index in 0..frames {
         let source = moving_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, kind(index == 0), index as u64, qp);
+        let (nal, _) = encoder.encode(&source, kind(index == 0), index as u64, i32::from(qp));
         bits += nal.len() * 8;
         let recon = encoder.reconstruction().expect("reconstruction");
         let error: f64 = source
@@ -697,7 +715,7 @@ fn detailed_rate_and_psnr(qp: u8, intra4x4: bool) -> (f64, f64) {
     let (mut bits, mut squared_error) = (0usize, 0u64);
     for index in 0..frames {
         let source = detailed_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, kind(index % 3 == 0), index as u64, qp);
+        let (nal, _) = encoder.encode(&source, kind(index % 3 == 0), index as u64, i32::from(qp));
         bits += nal.len() * 8;
         let recon = encoder.reconstruction().expect("reconstruction");
         squared_error += source
@@ -787,6 +805,7 @@ fn compare_split_motion_with(
         cabac,
         b_pictures: b_pictures > 0,
         transform_8x8,
+        bit_depth: 8,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -803,7 +822,7 @@ fn compare_split_motion_with(
     let mut expected = vec![Vec::new(); frames];
     for (index, kind) in coding_order(frames, frames, b_pictures) {
         let source = picture(width, height, index);
-        let (nal, coded) = encoder.encode(&source, kind, index as u64, qp);
+        let (nal, coded) = encoder.encode(&source, kind, index as u64, i32::from(qp));
         assert_eq!(coded, kind, "frame {index}");
         units.push(nal);
         expected[index] = cropped(
@@ -918,7 +937,7 @@ fn partition_rate_and_psnr(
     let (mut bits, mut squared) = (0usize, 0f64);
     for index in 0..frames {
         let source = split_motion_picture(width, height, index);
-        let (nal, _) = encoder.encode(&source, kind(index == 0), index as u64, qp);
+        let (nal, _) = encoder.encode(&source, kind(index == 0), index as u64, i32::from(qp));
         bits += nal.len() * 8;
         let recon = encoder.reconstruction().expect("reconstruction");
         squared += source
