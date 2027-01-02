@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the Dolby Vision signaling fixtures tests/dolby_vision.rs reads (#976).
+"""Writes the Dolby Vision signaling fixtures tests/dolby_vision_detection.rs reads (#976).
 
 Each fixture is a two-frame 64x64 video from FFmpeg's `testsrc2` pattern,
 encoded by FFmpeg (libx265 for HEVC, libsvtav1 for AV1), whose MP4 sample

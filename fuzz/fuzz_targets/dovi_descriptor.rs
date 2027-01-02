@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zvidlib_container::DolbyVisionDescriptor;
+use zvidlib::dolby_vision::DolbyVisionDescriptor;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(descriptor) = DolbyVisionDescriptor::parse(data) {

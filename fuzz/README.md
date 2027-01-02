@@ -6,6 +6,7 @@ workspace, so `cargo build` and `cargo test` at the root never build it.
 
 | Target | Parser |
 | --- | --- |
+| `dolby_vision_rpu` | The Dolby Vision RPU parsers and writers (HEVC NAL 62, AV1 T.35, #977) |
 | `dolby_vision_config` | `DolbyVisionConfig::parse` and `DolbyVisionConfig::from_box` (`dvcC`/`dvvC`/`dvwC`, #976) |
 | `dovi_descriptor` | `DolbyVisionDescriptor::parse` (MPEG-TS DOVI descriptor, #976) |
 
@@ -13,6 +14,7 @@ Run one with the nightly toolchain:
 
 ```sh
 cargo install cargo-fuzz
+cd fuzz
 cargo +nightly fuzz run dolby_vision_config -- -max_total_time=60
 ```
 

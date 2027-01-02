@@ -19,8 +19,8 @@ pub use zvidlib_av1::{
 pub use zvidlib_av1_syntax as av1;
 #[doc(inline)]
 pub use zvidlib_container::{
-    codec_config, conformance, container, cover, dolby_vision, mp4, mp4_demux, prefetch, track,
-    webm, webm_cues, webm_demux,
+    codec_config, conformance, container, cover, mp4, mp4_demux, prefetch, track, webm, webm_cues,
+    webm_demux,
 };
 #[doc(inline)]
 pub use zvidlib_core::{api, audio, codec, io, media, timeline, transfer};
@@ -34,6 +34,7 @@ pub use zvidlib_opus as opus;
 pub use zvidlib_opus_syntax as opus;
 pub mod ac3;
 pub mod alac;
+pub mod dolby_vision;
 pub mod flac;
 pub mod mp3;
 pub mod output;
