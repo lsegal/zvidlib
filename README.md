@@ -294,6 +294,8 @@ The HEVC decoder also takes HEVC Main 10 (`CodecProfile::HevcMain10`, 8- to 10-b
 
 **Dolby Vision profile 5.** The pure-Rust HEVC decoder reconstructs Dolby Vision profile 5 by default. A profile 5 base layer is coded in Dolby's IPT-PQ-c2 signal rather than YCbCr, and shows a green and purple cast when displayed as it is. When a track's samples carry profile 5 RPUs (HEVC NAL unit type 62), `native_hevc_video_decoder_factory()` applies each frame's RPU reshaping curves (the polynomial and MMR pieces) and its IPT-to-LMS and LMS-to-RGB matrices, so `Yuv420p10` frames come back as HDR10 Y'CbCr (PQ transfer, BT.2020 primaries, limited range) and `Rgba8` frames as PQ-coded BT.2020 R'G'B'. RPUs that reuse an earlier RPU's mapping are resolved in decode order. `zvidlib::dolby_vision::Profile5Reshaper` and `Profile5Reshaping::apply` do the same for a base-layer frame you decoded yourself. Limits: this is Dolby's reference reconstruction, not tone mapping for a particular display. Chroma is upsampled by repeating samples, not with the RPU's resampling filters. Only 10-bit single-layer HEVC streams are covered, so AV1 profile 10.0, which also uses IPT-PQ-c2, is not. A frame whose RPU zvidlib cannot parse keeps the previous frame's reshaping, or stays the raw base layer when there is none. Profile 5 is recognized from the RPUs themselves, whatever the track's sample entry says. zvidlib's hardware HEVC backends never decode 10-bit streams, so profile 5 always takes the pure-Rust path, and the browser's `WebCodecs` decoder does not reconstruct it.
 
+Decoded frames say what color they are coded in. A reader opened on a container track (the on-demand player, and `ExactFrameReader::with_color_description(track.coded_color_description())` for your own reader) tags every `VideoFrame` with a `color_description`: the track's MP4 `colr` box, or else the primaries, transfer and matrix its `hvcC` VUI, `av1C` sequence header or `vpcC` signals, so HDR10 and HLG video comes back tagged `ColorDescription::HDR10` or `ColorDescription::HLG`. A frame from a stream that signals nothing has `None`.
+
 Decoders return `Rgba8` frames by default. For 10-bit AV1, HEVC Main 10 or H.264 High 10, set `output_format: PixelFormat::Yuv420p10` and `native_av1_video_decoder_factory()`, `native_hevc_video_decoder_factory()` or `native_h264_video_decoder_factory()` returns the decoded Y, U and V samples unchanged, each in a little-endian 16-bit word (FFmpeg's `yuv420p10le` layout), so HDR and other 10-bit video keeps its full precision. Only 10-bit 4:2:0 AV1, HEVC and H.264 High 10 (`CodecProfile::H264High10`) tracks accept that format; HEVC decodes them in software, and H.264 on the backends the table below lists. 10-bit 4:2:2 and 4:4:4 AV1 tracks and 12-bit ones take the matching `Yuv422p10`, `Yuv444p10`, `Yuv420p12`, `Yuv422p12` or `Yuv444p12` format the same way (a monochrome track takes the 4:2:0 one, with neutral chroma). 10-bit 4:2:2 H.264 High 4:2:2 tracks (`CodecProfile::H264High422`) take `Yuv422p10` the same way, decoded in software.
 
 | Decode | Windows | macOS | Linux |
@@ -357,6 +359,21 @@ What each backend accepts, how it is verified, and the full browser API surface 
 | Typed levels | L1 (frame min/max/avg PQ), L2 (trims per target peak), L5 (active area), L6 (MaxCLL, MaxFALL and mastering luminance) and L8 (content mapping version 4.0 trims per target display, with its optional mid-contrast, clip trim, saturation and hue fields) through `DmData::level1` and its siblings, edited with `DmData::set` |
 | Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
 | Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
+
+Profiles 8.1 (HDR10), 8.2 (SDR) and 8.4 (HLG) over HEVC, and 10.1, 10.2 and 10.4 over AV1, are supported through their cross-compatible base layer, on every platform and backend that decodes the codec. `Track::coded_color_description` reports, and readers opened on the track tag every decoded frame's `VideoFrame::color_description` with, the color the compatibility ID names, whatever the bitstream's own VUI or sequence header says (an HLG base layer often signals the plain BT.2020 transfer there for older decoders):
+
+| Profile | Frames are tagged |
+| --- | --- |
+| 8.1, 10.1 | `ColorDescription::HDR10`: BT.2020 primaries and matrix, PQ transfer |
+| 8.4, 10.4 | `ColorDescription::HLG`: BT.2020 primaries and matrix, HLG transfer |
+| 8.2, 10.2 | `ColorDescription::BT709` |
+| 5 | `ColorDescription::HDR10` when the pure-Rust HEVC decoder reconstructs it from its RPUs (see above), which tags the frames itself; otherwise `None` |
+| 10.0 | `None`: the base layer is in Dolby's own IPT-PQ-c2 signal, which no ITU-T H.273 code point names |
+| 7 | Whatever the base layer's bitstream signals, as for a track without Dolby Vision, when the base layer is decoded as a plain HEVC track (for composition with the enhancement layer, see below) |
+
+`Track::coded_color_description` is `None` for profiles 5 and 10.0, so a reader leaves a reconstructed profile 5 frame's own HDR10 tag alone.
+
+`ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded: the HEVC decoder converts `Rgba8` output with its usual BT.601 matrix rather than BT.2020. The browser's `WebCodecs` decoders do not tag frames yet.
 
 Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
 
