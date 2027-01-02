@@ -208,6 +208,20 @@ fn containers_are_detected_by_signature_and_reported() {
         Some(Container::Mp4)
     );
     assert_eq!(block_on(probe_container(&neither)).unwrap(), None);
+    // Issue #1035: a `matroska` DocType is Matroska, not WebM.
+    let mut matroska = remux_to_webm();
+    let doc_type = matroska
+        .windows(4)
+        .position(|window| window == b"webm")
+        .unwrap();
+    matroska.splice(doc_type - 1..doc_type + 4, *b"\x88matroska");
+    let header_size = matroska[4];
+    assert_eq!(header_size & 0x80, 0x80, "a one-byte EBML header size");
+    matroska[4] = header_size + 4;
+    assert_eq!(
+        block_on(probe_container(&MemorySource::new(matroska))).unwrap(),
+        Some(Container::Matroska)
+    );
 
     let names: Vec<_> = container_capabilities()
         .into_iter()
@@ -216,9 +230,11 @@ fn containers_are_detected_by_signature_and_reported() {
             capability.name
         })
         .collect();
-    assert_eq!(names, ["mp4", "webm"]);
+    assert_eq!(names, ["mp4", "webm", "matroska"]);
     assert_eq!(Container::WebM.mime_type(), "video/webm");
     assert_eq!(Container::from_name("WebM"), Some(Container::WebM));
+    assert_eq!(Container::Matroska.mime_type(), "video/x-matroska");
+    assert_eq!(Container::from_name("Matroska"), Some(Container::Matroska));
 }
 
 fn aac_track(profile: AacProfile, timescale: u32, channels: u16) -> Mp4TrackConfig {
