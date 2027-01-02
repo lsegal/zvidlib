@@ -820,6 +820,9 @@ mod tests {
         assert_eq!(parse_error(&data_type), ErrorKind::Unsupported);
         let depth = sequence(|s| s.bit_depths.as_mut().unwrap().vdr_bit_depth_minus8 = 9);
         assert_eq!(parse_error(&depth), ErrorKind::MalformedMedia);
+        let mut corrupted = rpu().to_bytes().unwrap();
+        corrupted[0] ^= 1;
+        assert_eq!(parse_error(&corrupted), ErrorKind::MalformedMedia);
     }
 
     #[test]
@@ -841,7 +844,10 @@ mod tests {
 
     #[test]
     fn bad_mapping_syntax_is_refused_on_parse() {
-        assert_eq!(parse_error(&finish(mapping_prefix(8))), ErrorKind::MalformedMedia);
+        assert_eq!(
+            parse_error(&finish(mapping_prefix(8))),
+            ErrorKind::MalformedMedia
+        );
         let piece = |write: fn(&mut BitWriter)| {
             let mut w = mapping_prefix(0);
             write(&mut w);
@@ -882,7 +888,27 @@ mod tests {
         assert_eq!(write_error(&missing), ErrorKind::InvalidInput);
 
         let mut stray_dm = rpu();
-        stray_dm.dm = Some(DmData::read(&mut BitReader::new(&[0; 64], 512)).unwrap());
+        stray_dm.dm = Some(DmData {
+            affected_dm_metadata_id: 0,
+            current_dm_metadata_id: 0,
+            scene_refresh_flag: 0,
+            ycc_to_rgb_coef: [0; 9],
+            ycc_to_rgb_offset: [0; 3],
+            rgb_to_lms_coef: [0; 9],
+            signal_eotf: 0,
+            signal_eotf_param0: 0,
+            signal_eotf_param1: 0,
+            signal_eotf_param2: 0,
+            signal_bit_depth: 0,
+            signal_color_space: 0,
+            signal_chroma_format: 0,
+            signal_full_range_flag: 0,
+            source_min_pq: 0,
+            source_max_pq: 0,
+            source_diagonal: 0,
+            cmv29_blocks: Vec::new(),
+            cmv40_blocks: None,
+        });
         assert_eq!(write_error(&stray_dm), ErrorKind::InvalidInput);
 
         let mut short = rpu();
@@ -891,6 +917,15 @@ mod tests {
             bit_len: 9,
         };
         assert_eq!(write_error(&short), ErrorKind::InvalidInput);
+
+        let mut depths_mismatch = rpu();
+        depths_mismatch
+            .header
+            .sequence_info
+            .as_mut()
+            .unwrap()
+            .bit_depths = None;
+        assert_eq!(write_error(&depths_mismatch), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -922,8 +957,8 @@ mod tests {
         signed.mapping.as_mut().unwrap().components[0].pieces = vec![integer_part];
         assert_eq!(write_error(&signed), ErrorKind::InvalidInput);
 
-        let depths = s.bit_depths.as_mut().unwrap();
-        depths.disable_residual_flag = false;
+        let s = float.header.sequence_info.as_mut().unwrap();
+        s.bit_depths.as_mut().unwrap().disable_residual_flag = false;
         let mapping = float.mapping.as_mut().unwrap();
         mapping.nlq_method_idc = Some(0);
         mapping.nlq = Some(
