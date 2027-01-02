@@ -142,9 +142,10 @@ impl Profile5Reshaping {
     /// Reconstructs a decoded profile 5 base-layer frame, a 10-bit
     /// `PixelFormat::Yuv420p10` frame of IPTPQc2 samples, as PQ BT.2020.
     ///
-    /// `output` is `PixelFormat::Yuv420p10`, for limited-range BT.2020
-    /// non-constant-luminance Y'CbCr, or `PixelFormat::Rgba8`, for
-    /// full-range PQ-coded BT.2020 R'G'B' with opaque alpha. Chroma is
+    /// `output` is `PixelFormat::Yuv420p10`, for BT.2020
+    /// non-constant-luminance Y'CbCr coded in `range` (HDR10 is
+    /// `ColorRange::Limited`), or `PixelFormat::Rgba8`, for full-range
+    /// PQ-coded BT.2020 R'G'B' with opaque alpha, whatever `range`. Chroma is
     /// upsampled by repeating each sample over its two by two block, and
     /// downsampled again for `Yuv420p10` by averaging that block.
     ///
@@ -157,6 +158,7 @@ impl Profile5Reshaping {
         &self,
         frame: &VideoFrame,
         output: PixelFormat,
+        range: ColorRange,
         limits: &Limits,
     ) -> Result<VideoFrame> {
         if frame.pixel_format != PixelFormat::Yuv420p10 {
@@ -254,6 +256,12 @@ impl Profile5Reshaping {
                 )
             }
             _ => {
+                // Limited range puts Y' on 64 to 940 and chroma on 64 to 960;
+                // full range uses every code value.
+                let (y_offset, y_scale, c_scale) = match range {
+                    ColorRange::Full => (0.0, 1023.0, 1023.0),
+                    _ => (64.0, 876.0, 896.0),
+                };
                 let mut luma = vec![0u8; width * height * 2];
                 let mut sums = vec![[0f32; 2]; chroma_samples];
                 let mut counts = vec![0u8; chroma_samples];
@@ -262,7 +270,7 @@ impl Profile5Reshaping {
                         let [r, g, b] = pixel(x, y);
                         let y_prime = KR * r + KG * g + KB * b;
                         let at = (y * width + x) * 2;
-                        luma[at..at + 2].copy_from_slice(&limited(64.0 + 876.0 * y_prime));
+                        luma[at..at + 2].copy_from_slice(&code(y_offset + y_scale * y_prime));
                         let c = (y / 2) * chroma_width + x / 2;
                         sums[c][0] += (b - y_prime) / CB_SCALE;
                         sums[c][1] += (r - y_prime) / CR_SCALE;
@@ -273,13 +281,13 @@ impl Profile5Reshaping {
                 let mut cr = vec![0u8; chroma_samples * 2];
                 for (c, (sum, count)) in sums.iter().zip(&counts).enumerate() {
                     let count = f32::from(*count);
-                    cb[c * 2..c * 2 + 2].copy_from_slice(&limited(512.0 + 896.0 * sum[0] / count));
-                    cr[c * 2..c * 2 + 2].copy_from_slice(&limited(512.0 + 896.0 * sum[1] / count));
+                    cb[c * 2..c * 2 + 2].copy_from_slice(&code(512.0 + c_scale * sum[0] / count));
+                    cr[c * 2..c * 2 + 2].copy_from_slice(&code(512.0 + c_scale * sum[1] / count));
                 }
                 VideoFrame::new(
                     dimensions,
                     PixelFormat::Yuv420p10,
-                    ColorRange::Limited,
+                    range,
                     vec![
                         Plane {
                             data: luma,
@@ -313,7 +321,7 @@ const CB_SCALE: f32 = 2.0 * (1.0 - KB);
 const CR_SCALE: f32 = 2.0 * (1.0 - KR);
 
 /// A 10-bit code value, rounded and clamped, as little-endian bytes.
-fn limited(value: f32) -> [u8; 2] {
+fn code(value: f32) -> [u8; 2] {
     (value.round().clamp(0.0, 1023.0) as u16).to_le_bytes()
 }
 
@@ -1034,7 +1042,12 @@ mod tests {
         for (width, height) in [(4, 2), (5, 3)] {
             let input = frame(width, height, [gray, gray, gray]);
             let yuv = reshaping
-                .apply(&input, PixelFormat::Yuv420p10, &Limits::default())
+                .apply(
+                    &input,
+                    PixelFormat::Yuv420p10,
+                    ColorRange::Limited,
+                    &Limits::default(),
+                )
                 .unwrap();
             assert_eq!(yuv.color_range, ColorRange::Limited);
             let expected_y = (64.0 + 876.0 * f32::from(gray) / 1023.0).round() as u16;
@@ -1043,8 +1056,25 @@ mod tests {
             assert!(samples(&yuv, 2).iter().all(|c| c.abs_diff(512) <= 1));
             assert_eq!(yuv.planes[1].stride, width.div_ceil(2) as usize * 2);
 
+            let full = reshaping
+                .apply(
+                    &input,
+                    PixelFormat::Yuv420p10,
+                    ColorRange::Full,
+                    &Limits::default(),
+                )
+                .unwrap();
+            assert_eq!(full.color_range, ColorRange::Full);
+            assert!(samples(&full, 0).iter().all(|y| y.abs_diff(gray) <= 1));
+            assert!(samples(&full, 1).iter().all(|c| c.abs_diff(512) <= 1));
+
             let rgba = reshaping
-                .apply(&input, PixelFormat::Rgba8, &Limits::default())
+                .apply(
+                    &input,
+                    PixelFormat::Rgba8,
+                    ColorRange::Limited,
+                    &Limits::default(),
+                )
                 .unwrap();
             assert_eq!(rgba.color_range, ColorRange::Full);
             for pixel in rgba.planes[0].data.chunks_exact(4) {
@@ -1061,14 +1091,29 @@ mod tests {
                 .unwrap();
         let input = frame(4, 4, [512, 512, 512]);
         let error = reshaping
-            .apply(&input, PixelFormat::Bgra8, &Limits::default())
+            .apply(
+                &input,
+                PixelFormat::Bgra8,
+                ColorRange::Limited,
+                &Limits::default(),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         let rgba = reshaping
-            .apply(&input, PixelFormat::Rgba8, &Limits::default())
+            .apply(
+                &input,
+                PixelFormat::Rgba8,
+                ColorRange::Limited,
+                &Limits::default(),
+            )
             .unwrap();
         let error = reshaping
-            .apply(&rgba, PixelFormat::Rgba8, &Limits::default())
+            .apply(
+                &rgba,
+                PixelFormat::Rgba8,
+                ColorRange::Limited,
+                &Limits::default(),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         let limits = Limits {
@@ -1076,7 +1121,7 @@ mod tests {
             ..Limits::default()
         };
         let error = reshaping
-            .apply(&input, PixelFormat::Yuv420p10, &limits)
+            .apply(&input, PixelFormat::Yuv420p10, ColorRange::Limited, &limits)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResourceLimit);
     }

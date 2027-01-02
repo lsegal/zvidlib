@@ -247,3 +247,29 @@ fn reconstruction_survives_suppressed_output_and_reset() {
     let frames: Vec<VideoFrame> = frames.into_iter().map(|frame| frame.frame).collect();
     assert_eq!(frames, expected);
 }
+
+/// Reconstructed frames keep the configured output format and range, which a reader holds
+/// every decoder to.
+#[test]
+fn an_exact_frame_reader_returns_reconstructed_frames() {
+    let (configuration, samples) = track();
+    let expected = decode(&configuration, &samples);
+    for output_format in [PixelFormat::Yuv420p10, PixelFormat::Rgba8] {
+        let mut configuration = configuration.clone();
+        configuration.output_format = output_format;
+        let mut reader = zvidlib::ExactFrameReader::new(
+            &native_hevc_video_decoder_factory(),
+            configuration,
+            samples.clone(),
+            Limits::default(),
+        )
+        .unwrap();
+        let cancellation = CancellationToken::new();
+        let frame = reader.get(zvidlib::FrameIndex(1), &cancellation).unwrap();
+        assert_eq!(frame.pixel_format, output_format);
+        assert_eq!(frame.color_range, ColorRange::Limited);
+        if output_format == PixelFormat::Yuv420p10 {
+            assert_eq!(frame, expected[1]);
+        }
+    }
+}

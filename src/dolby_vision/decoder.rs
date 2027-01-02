@@ -140,11 +140,18 @@ impl DolbyVisionHevcDecoder {
             self.pending = later;
             let reshaping = self.pending.remove(&index).or_else(|| self.last.clone());
             let frame = match reshaping {
-                Some(reshaping) => reshaping.apply(
-                    &decoded.frame,
-                    self.configuration.output_format,
-                    &self.limits,
-                )?,
+                Some(reshaping) => {
+                    let mut frame = reshaping.apply(
+                        &decoded.frame,
+                        self.configuration.output_format,
+                        self.configuration.color_range,
+                        &self.limits,
+                    )?;
+                    // As the native decoder does, every frame carries the configured range,
+                    // `Rgba8` ones included.
+                    frame.color_range = self.configuration.color_range;
+                    frame
+                }
                 None => decoded.frame,
             };
             output.push(DecodedVideoFrame {
