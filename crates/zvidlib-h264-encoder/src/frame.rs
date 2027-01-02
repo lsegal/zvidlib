@@ -29,8 +29,8 @@ use crate::inter::{
 };
 use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
 use crate::predict::{
-    ChromaMode, ChromaNeighbors, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4, Neighbors8, Plane,
-    chroma_mc, intra_chroma, intra4, intra8, intra16,
+    ChromaMode, ChromaNeighbors, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4,
+    Neighbors8, Plane, chroma_mc, intra_chroma, intra4, intra8, intra16,
 };
 mod b_mb;
 
@@ -39,8 +39,8 @@ use crate::tables::{
 };
 use crate::transform::{
     dequantize_4x4, dequantize_8x8, dequantize_chroma_dc, dequantize_chroma_dc422,
-    dequantize_luma_dc, forward_4x4, forward_8x8, hadamard_2x2, hadamard_2x4, hadamard_4x4, inverse_4x4, inverse_8x8, quantize_4x4, quantize_8x8,
-    quantize_dc,
+    dequantize_luma_dc, forward_4x4, forward_8x8, hadamard_2x2, hadamard_2x4, hadamard_4x4,
+    inverse_4x4, inverse_8x8, quantize_4x4, quantize_8x8, quantize_dc,
 };
 use b_mb::BType;
 
@@ -1255,12 +1255,7 @@ impl PictureCoder<'_> {
     /// rounded average of both (default weighted prediction, section
     /// 8.4.2.3.1). Samples are interpolated one at a time, so predicting a
     /// uniform field whole gives the same samples.
-    fn field_prediction(
-        &self,
-        mbx: usize,
-        mby: usize,
-        field: &Field,
-    ) -> ([u8; 256], Chroma) {
+    fn field_prediction(&self, mbx: usize, mby: usize, field: &Field) -> ([u8; 256], Chroma) {
         let uniform = field
             .iter()
             .all(|list| list.iter().all(|&mv| mv == list[0]));
@@ -2068,17 +2063,13 @@ impl PictureCoder<'_> {
         )
     }
 
-    fn store(
-        &mut self,
-        mbx: usize,
-        mby: usize,
-        luma: &[u8; 256],
-        chroma: &Chroma,
-        state: MbState,
-    ) {
+    fn store(&mut self, mbx: usize, mby: usize, luma: &[u8; 256], chroma: &Chroma, state: MbState) {
         write_block_samples::<16>(&mut self.recon.y, mbx * 16, mby * 16, luma);
         let rows = self.chroma_rows;
-        for (plane, block) in [&mut self.recon.cb, &mut self.recon.cr].into_iter().zip(chroma) {
+        for (plane, block) in [&mut self.recon.cb, &mut self.recon.cr]
+            .into_iter()
+            .zip(chroma)
+        {
             for y in 0..rows {
                 let start = (mby * rows + y) * plane.width + mbx * 8;
                 plane.data[start..start + 8].copy_from_slice(&block[y * 8..][..8]);

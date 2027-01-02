@@ -33,12 +33,7 @@ pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -
 ///
 /// # Panics
 /// As [`ffmpeg_decode`].
-pub fn ffmpeg_decode_422(
-    format: &str,
-    stream: &[u8],
-    width: usize,
-    height: usize,
-) -> Vec<Vec<u8>> {
+pub fn ffmpeg_decode_422(format: &str, stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
     let frame = width * height * 2;
     decode_raw(format, stream, "yuv422p", frame)
         .chunks(frame)

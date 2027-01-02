@@ -790,6 +790,70 @@ mod tests {
     }
 
     #[test]
+    fn yuv422_keeps_every_row_of_chroma_that_yuv420_averages() {
+        // 6x3, padded to 8x4: red rows between blue ones, so each row's
+        // chroma differs from its neighbor's.
+        let (width, height) = (6usize, 3usize);
+        let mut data = vec![0u8; width * height * 4];
+        for (index, pixel) in data.chunks_exact_mut(4).enumerate() {
+            let red = (index / width) % 2 == 1;
+            pixel.copy_from_slice(if red {
+                &[220, 30, 30, 255]
+            } else {
+                &[30, 30, 220, 255]
+            });
+        }
+        let frame = zvidlib_core::VideoFrame {
+            dimensions: zvidlib_core::VideoDimensions {
+                width: width as u32,
+                height: height as u32,
+            },
+            pixel_format: zvidlib_core::PixelFormat::Rgba8,
+            color_range: zvidlib_core::ColorRange::Limited,
+            planes: vec![zvidlib_core::Plane {
+                data,
+                stride: width * 4,
+            }],
+        };
+        let orientation = zvidlib_core::Orientation::TopLeft;
+        let (padded_width, padded_height) = (8, 4);
+        let mut luma = vec![0u8; padded_width * padded_height];
+        let (mut cb, mut cr) = (vec![0u8; 16], vec![0u8; 16]);
+        frame_to_yuv422(
+            &frame,
+            orientation,
+            (padded_width, padded_height),
+            [&mut luma, &mut cb, &mut cr],
+        );
+        let mut luma420 = vec![0u8; padded_width * padded_height];
+        let (mut cb420, mut cr420) = (vec![0u8; 8], vec![0u8; 8]);
+        frame_to_yuv420(
+            &frame,
+            orientation,
+            (padded_width, padded_height),
+            [&mut luma420, &mut cb420, &mut cr420],
+        );
+        assert_eq!(luma, luma420, "the luma is the same");
+        let blue = |row: &[u8]| row.iter().all(|&v| v == row[0]) && row[0] > 200;
+        let red = |row: &[u8]| row.iter().all(|&v| v == row[0]) && row[0] < 128;
+        // Rows 0 and 2 are blue, row 1 red, and the padding repeats row 2.
+        for (y, is_blue) in [true, false, true, true].into_iter().enumerate() {
+            let row = &cb[y * 4..y * 4 + 4];
+            assert!(
+                if is_blue { blue(row) } else { red(row) },
+                "Cb row {y}: {row:?}"
+            );
+            let row = &cr[y * 4..y * 4 + 4];
+            assert!(
+                if is_blue { red(row) } else { !red(row) },
+                "Cr row {y}: {row:?}"
+            );
+        }
+        // 4:2:0 averages rows 0 and 1 into its first chroma row.
+        assert!(cb420[0] < cb[0] && cb420[0] > cb[4]);
+    }
+
+    #[test]
     fn luma_matches_the_scalar_reference_at_every_width() {
         for_each_isa(|isa| {
             for &w in WIDTHS {

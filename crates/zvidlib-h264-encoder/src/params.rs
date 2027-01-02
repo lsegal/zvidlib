@@ -256,9 +256,9 @@ impl StreamParameters {
         if profile_idc >= HIGH_PROFILE_IDC {
             record.extend_from_slice(&[
                 0xFC | self.chroma_format_idc() as u8, // chroma_format
-                0xF8,     // bit_depth_luma_minus8
-                0xF8,     // bit_depth_chroma_minus8
-                0,        // numOfSequenceParameterSetExt
+                0xF8,                                  // bit_depth_luma_minus8
+                0xF8,                                  // bit_depth_chroma_minus8
+                0,                                     // numOfSequenceParameterSetExt
             ]);
         }
         let mut boxed = Vec::with_capacity(record.len() + 8);
@@ -389,5 +389,37 @@ mod tests {
         assert_ne!(high.pps(), main.pps());
         let main_avcc = main.avcc_box();
         assert_eq!(&main_avcc[8..12], &[1, 77, 0x40, 30]);
+    }
+
+    #[test]
+    fn chroma_422_streams_declare_high_422_profile() {
+        let high = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: true,
+            b_pictures: true,
+            transform_8x8: true,
+            chroma_422: false,
+        };
+        let high_422 = StreamParameters {
+            chroma_422: true,
+            ..high
+        };
+        let avcc = high_422.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 122, 0, 30]);
+        assert_eq!(&avcc[17..19], &[122, 0], "the SPS agrees");
+        // The record ends with 4:2:2, 8-bit luma and chroma, and no SPS
+        // extensions.
+        assert_eq!(&avcc[avcc.len() - 4..], &[0xFE, 0xF8, 0xF8, 0]);
+        // Only chroma_format_idc changes in the SPS: ue(1) "010" becomes
+        // ue(2) "011", right after seq_parameter_set_id's "1".
+        let (sps, sps_422) = (high.sps(), high_422.sps());
+        assert_eq!(sps[4] >> 4, 0b1010);
+        assert_eq!(sps_422[4] >> 4, 0b1011);
+        assert_eq!(high.pps(), high_422.pps(), "the PPS does not change");
+        // High 4:2:2 allows four times MaxBR: 80 Mbit/s fits level 4.
+        assert_eq!(level_idc(120, 68, 30.0, Some(80_000_000), 4000), 40);
+        assert_eq!(level_idc(120, 68, 30.0, Some(80_000_000), 1250), 50);
     }
 }

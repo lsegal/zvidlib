@@ -33,7 +33,8 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// Returns the native H.264 encoder backend.
 ///
 /// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`],
-/// [`CodecProfile::H264Main`] or [`CodecProfile::H264High`] and
+/// [`CodecProfile::H264Main`], [`CodecProfile::H264High`] or
+/// [`CodecProfile::H264High422`] and
 /// limited-range [`PixelFormat::Rgba8`] or
 /// [`PixelFormat::Bgra8`] CPU frames of even dimensions up to 16880 pixels a
 /// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
@@ -58,7 +59,10 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// configurations get a High stream, coded like a Main one but with 8x8
 /// transforms and Intra8x8 prediction too (flat scaling matrices), which
 /// cost fewer bits again at the same quality; its `avcC` record declares
-/// High 4:2:0 at 8 bits.
+/// High 4:2:0 at 8 bits. High 4:2:2 configurations get a High 4:2:2 stream
+/// (`profile_idc` 122, codec string `avc1.7A00xx`), coded like a High one
+/// from frames converted to 8-bit 4:2:2, whose chroma keeps every row of
+/// the source.
 ///
 /// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
 /// coding, IDR key frames of intra macroblocks, each predicted as one 16x16
@@ -813,7 +817,10 @@ mod tests {
         assert_eq!((record.profile_idc, record.constraint_flags), (122, 0));
         assert_eq!(record.chroma_format_idc, 2);
         assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (8, 8));
-        assert_eq!(record.codec_string(), format!("avc1.7A00{:02X}", record.level_idc));
+        assert_eq!(
+            record.codec_string(),
+            format!("avc1.7A00{:02X}", record.level_idc)
+        );
         let avcc = &encoder.config().decoder_config;
         assert_eq!(
             &avcc[avcc.len() - 4..],
@@ -847,7 +854,10 @@ mod tests {
             }
             sizes.push(samples.iter().map(|s| s.data.len()).sum::<usize>());
         }
-        assert!(sizes[0] > sizes[1], "QP 20 spends more than QP 34: {sizes:?}");
+        assert!(
+            sizes[0] > sizes[1],
+            "QP 20 spends more than QP 34: {sizes:?}"
+        );
     }
 
     #[test]

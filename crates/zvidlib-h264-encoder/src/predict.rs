@@ -538,9 +538,8 @@ impl ChromaNeighbors {
     /// `plane`, with the picture's top and left edges unavailable.
     pub(crate) fn gather(plane: &Plane, x: usize, y: usize, rows: usize) -> Self {
         let top = (y > 0).then(|| std::array::from_fn(|i| plane.at(x + i, y - 1)));
-        let left = (x > 0).then(|| {
-            std::array::from_fn(|i| if i < rows { plane.at(x - 1, y + i) } else { 0 })
-        });
+        let left = (x > 0)
+            .then(|| std::array::from_fn(|i| if i < rows { plane.at(x - 1, y + i) } else { 0 }));
         let top_left = (x > 0 && y > 0).then(|| plane.at(x - 1, y - 1));
         Self {
             top,
@@ -617,7 +616,9 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
             };
             let gradient = |samples: &[u8], half: isize| {
                 (0..half)
-                    .map(|k| (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k)))
+                    .map(|k| {
+                        (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k))
+                    })
                     .sum::<i32>()
             };
             let half = rows as isize / 2;
@@ -628,9 +629,8 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
             let c = (scale * gradient(&left, half) + 32) >> 6;
             for (y, row) in out.chunks_exact_mut(8).enumerate() {
                 for (x, value) in row.iter_mut().enumerate() {
-                    *value = clip(
-                        (a + b * (x as i32 - 3) + c * (y as i32 - half as i32 + 1) + 16) >> 5,
-                    );
+                    *value =
+                        clip((a + b * (x as i32 - 3) + c * (y as i32 - half as i32 + 1) + 16) >> 5);
                 }
             }
         }
