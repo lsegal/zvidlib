@@ -182,11 +182,13 @@ impl DisplayMetadata {
 #[non_exhaustive]
 pub enum ToneMapTarget {
     /// SDR: BT.709 primaries, transfer and matrix, for a 100-nit display.
-    /// Output is 8-bit 4:2:0 limited range ([`PixelFormat::Yuv420p8`]).
+    /// Output is 8-bit 4:2:0 limited range ([`PixelFormat::Yuv420p8`]),
+    /// tagged [`ColorDescription::BT709`].
     Sdr,
     /// HDR10: BT.2020 primaries and matrix with the PQ transfer, for a
     /// display whose peak is `max_luminance` nits. Output is 10-bit 4:2:0
-    /// limited range ([`PixelFormat::Yuv420p10`]).
+    /// limited range ([`PixelFormat::Yuv420p10`]), tagged
+    /// [`ColorDescription::HDR10`].
     Hdr10 { max_luminance: u16 },
 }
 
@@ -851,6 +853,7 @@ impl Curve {
             ],
             limits,
         )
+        .map(|frame| frame.with_color_description(Some(self.target.color_description())))
     }
 }
 
@@ -1031,6 +1034,7 @@ mod tests {
         .unwrap();
         assert_eq!(output.pixel_format, PixelFormat::Yuv420p8);
         assert_eq!(output.color_range, ColorRange::Limited);
+        assert_eq!(output.color_description, Some(ColorDescription::BT709));
         assert_close(&luma_codes(&output, 7), &[16, 79, 175, 204, 224, 234, 235]);
         // Gray stays gray.
         assert!(output.planes[1].data.iter().all(|&c| c.abs_diff(128) <= 1));
@@ -1202,6 +1206,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output.pixel_format, PixelFormat::Yuv420p10);
+        assert_eq!(output.color_description, Some(ColorDescription::HDR10));
         assert_close(&luma_codes(&output, 5), &[509, 657, 703, 720, 723]);
     }
 
