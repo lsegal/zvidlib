@@ -296,6 +296,25 @@ pub fn hvcc_box(vps: &[&[u8]], sps: &[&[u8]], pps: &[&[u8]]) -> Option<Vec<u8>> 
     Some(out)
 }
 
+/// Whether an `hvcC` box (with header) declares a Format Range Extensions stream:
+/// `general_profile_idc` 4 with this `chroma_format_idc` and this bit depth for luma and chroma
+/// both. A platform encoder that took a Range Extensions profile but wrote Main or Main 10
+/// anyway fails this, so the factory never hands out a Main stream for a Range Extensions
+/// request.
+pub fn hvcc_declares_rext(hvcc: &[u8], chroma_format_idc: u8, bit_depth: u8) -> bool {
+    let Some(&[profile, ..]) = hvcc.get(9..) else {
+        return false;
+    };
+    let Some(&[chroma, luma_depth, chroma_depth]) = hvcc.get(24..27) else {
+        return false;
+    };
+    hvcc.get(4..8) == Some(b"hvcC")
+        && profile & 0x1f == 4
+        && chroma & 3 == chroma_format_idc
+        && (luma_depth & 7) + 8 == bit_depth
+        && (chroma_depth & 7) + 8 == bit_depth
+}
+
 /// Fields of an H.264 SPS that `avcC` repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AvcSpsInfo {
@@ -633,6 +652,57 @@ mod tests {
             }
         }
         units
+    }
+
+    /// The `hvcC` zvidlib's own encoder declares for a Range Extensions stream from
+    /// `input_format`, rebuilt from its parameter sets as a platform encoder's would be.
+    fn rebuilt_rext_hvcc(input_format: PixelFormat) -> Vec<u8> {
+        let limits = Limits::default();
+        let config = VideoEncoderConfig {
+            codec: Codec::Hevc,
+            profile: CodecProfile::HevcRext,
+            coded_dimensions: VideoDimensions::new(64, 48, &limits).unwrap(),
+            input_format,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            timescale: 30,
+            frame_duration: 1,
+            configuration: vec![30],
+            color_description: None,
+        };
+        let declared = crate::native_hevc_video_encoder_factory()
+            .create(&config, &limits)
+            .unwrap()
+            .config()
+            .decoder_config
+            .clone();
+        let mut sets = ParameterSets::default();
+        for (_, unit) in hvcc_units(&declared) {
+            sets.collect(&unit);
+        }
+        sets.hvcc().unwrap()
+    }
+
+    #[test]
+    fn a_range_extensions_hvcc_is_told_apart_from_main_and_from_other_formats() {
+        for (format, chroma, depth) in [
+            (PixelFormat::Yuv422p10, 2, 10),
+            (PixelFormat::Yuv444p10, 3, 10),
+            (PixelFormat::Rgba8, 3, 8),
+            (PixelFormat::Yuv420p12, 1, 12),
+        ] {
+            let hvcc = rebuilt_rext_hvcc(format);
+            assert!(hvcc_declares_rext(&hvcc, chroma, depth), "{format:?}");
+            for (other_chroma, other_depth) in [(chroma ^ 1, depth), (chroma, depth + 2)] {
+                assert!(
+                    !hvcc_declares_rext(&hvcc, other_chroma, other_depth),
+                    "{format:?} is not {other_chroma} at {other_depth} bits"
+                );
+            }
+            assert!(!hvcc_declares_rext(&hvcc[..26], chroma, depth), "truncated");
+        }
+        // Main is profile 1, whatever its chroma format and depth.
+        assert!(!hvcc_declares_rext(&zvidlib_hvcc(64, 48), 1, 8));
     }
 
     #[test]
