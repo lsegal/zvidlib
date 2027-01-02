@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - `zvidlib::tone_map` tone maps HDR video to SDR (BT.709, 100 nits) and to HDR10 (PQ at a chosen peak). Dolby Vision frames are mapped using each frame's RPU level 1 range, with the target's level 8 or level 2 trims (slope, offset, power, saturation gain and chroma weight). `DmData::tone_map_metadata()` gets that metadata from an RPU. `Hdr10Metadata::from_dolby_vision` derives the HDR10 mastering display and MaxCLL/MaxFALL from level 6 or from the per-frame levels. Video without a usable RPU (none, no level 1, or an HLG base layer) falls back to a BT.2390 tone map from its static PQ or HLG metadata (issue #982).
+
+## 0.5.1028 - 2027-01-02
 - Dolby Vision profile 5 decodes with the right colors in pure Rust: `native_hevc_video_decoder_factory()` reshapes each frame's IPT-PQ-c2 base layer by its RPU and converts it to PQ BT.2020, so `Yuv420p10` output is HDR10 Y'CbCr and `Rgba8` output is PQ-coded BT.2020 R'G'B', without the base layer's green and purple cast. `dolby_vision::Profile5Reshaper`, `Profile5Reshaping` and `is_profile5_rpu` expose the reconstruction for frames decoded some other way (issue #980).
 
 ## 0.5.1027 - 2027-01-02
