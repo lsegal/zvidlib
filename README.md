@@ -50,7 +50,7 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 | Codec | Decode (native) | Encode (native) | Decode (browser) | Encode (browser) |
 | --- | --- | --- | --- | --- |
 | **AAC-LC** | Media Foundation (Windows), AudioToolbox (macOS), Symphonia in pure Rust (Linux and other targets) | Media Foundation (Windows), AudioToolbox (macOS), zvidlib's own pure-Rust encoder (Linux and other targets, mono through 5.1) | WebCodecs, falling back to Symphonia in pure Rust (mono or stereo) | WebCodecs |
-| **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | None | WebCodecs (`mp4a.40.5`, `mp4a.40.29`), falling back to `rusty_aac` in pure Rust (mono or stereo) | None |
+| **HE-AAC v1 (SBR) and v2 (PS)** | AudioToolbox (macOS), `rusty_aac` in pure Rust (Windows, Linux and other targets) | AudioToolbox (macOS), mono or stereo (v2 stereo only). Windows' Media Foundation AAC encoder is asked too, but the stock one rejects HE-AAC, and zvidlib's pure-Rust encoder has no SBR or PS yet, so Windows, Linux and other targets report `Unsupported` | WebCodecs (`mp4a.40.5`, `mp4a.40.29`), falling back to `rusty_aac` in pure Rust (mono or stereo) | WebCodecs (`mp4a.40.5`, `mp4a.40.29`) where `isConfigSupported()` accepts it |
 | **Opus** | `opus-pure`, a pure-Rust port of libopus | `opus-pure` (mono, stereo, and 3 to 8 channels up to 7.1 as mapping family 1 multistream) | WebCodecs, falling back to pure Rust | WebCodecs, falling back to pure Rust (also when WebCodecs refuses more than two channels) |
 | **Vorbis** | Pure Rust (Symphonia-derived, up to 8 channels) | Pure-Rust port of libvorbis 1.3.7, bit-identical packets | WebCodecs, falling back to pure Rust | Pure Rust |
 | **FLAC** | Pure Rust (Symphonia's FLAC decoder, up to 8 channels, lossless to 24 bits) | zvidlib's own pure-Rust lossless encoder (16- or 24-bit, up to 8 channels) | WebCodecs, falling back to pure Rust | Pure Rust |
@@ -322,6 +322,7 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | VP8 (`native_vp8_video_encoder_factory`) | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | VP9 profiles 0 and 2 (`native_vp9_video_encoder_factory`) | **Hardware**: Media Foundation (for example Quick Sync) for `Prefer`/`Require` where the adapter has a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Hardware**: VideoToolbox for `Prefer`/`Require` on Macs with a VP9 encoder. **Software**: pure Rust for `Avoid`, and for `Prefer` without one | **Software**: pure Rust; `Require` reports `HardwareUnavailable` |
 | AAC-LC (`native_aac_audio_encoder_factory`, `aac_audio_encoder_factory`) | **Platform**: Media Foundation AAC encoder MFT (44.1 or 48 kHz, mono or stereo). **Software**: zvidlib's pure-Rust AAC-LC encoder for `Avoid`, other rates, and three to six channels | **Platform**: AudioToolbox (mono or stereo). **Software**: the pure-Rust encoder for `Avoid` and three to six channels | **Software**: the pure-Rust encoder (every MPEG-4 rate, mono through 5.1); `Require` reports `HardwareUnavailable` |
+| HE-AAC v1 and v2 (the same factories with `CodecProfile::AacHighEfficiency` or `AacHighEfficiencyV2`) | **Platform**: the Media Foundation AAC encoder MFT when it accepts an HE-AAC profile (44.1 or 48 kHz); the stock MFT rejects them, so this is normally `HardwareUnavailable`. No software fallback: `Avoid` reports `UnsupportedProfile` | **Platform**: AudioToolbox (16 to 48 kHz, mono or stereo; v2 stereo only). No software fallback: `Avoid` reports `UnsupportedProfile` | None: `HardwareUnavailable`, or `UnsupportedProfile` for `Avoid` |
 | Opus (`native_opus_audio_encoder_factory`) | **Software**: `opus-pure`, a pure-Rust port of libopus (48 kHz, mono or stereo, or 3 to 8 channels in the Vorbis order as a mapping family 1 multistream) | **Software**: `opus-pure` | **Software**: `opus-pure` |
 | Vorbis (`native_vorbis_audio_encoder_factory`) | **Software**: zvidlib's port of the libvorbis 1.3.7 encoder (mono or stereo, every rate libvorbis supports) | **Software**: the libvorbis port | **Software**: the libvorbis port |
 | FLAC (`native_flac_audio_encoder_factory`) | **Software**: zvidlib's pure-Rust FLAC encoder (16- or 24-bit, one to eight channels, any FLAC rate) | **Software**: the pure-Rust FLAC encoder | **Software**: the pure-Rust FLAC encoder |
@@ -373,7 +374,7 @@ Profiles 8.1 (HDR10), 8.2 (SDR) and 8.4 (HLG) over HEVC, and 10.1, 10.2 and 10.4
 
 `Track::coded_color_description` is `None` for profiles 5 and 10.0, so a reader leaves a reconstructed profile 5 frame's own HDR10 tag alone.
 
-`ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded; `Rgba8` output is converted with the BT.2020 matrix its SPS signals. The browser's `WebCodecs` decoders do not tag frames yet.
+`ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded; `Rgba8` output is converted with the BT.2020 matrix its SPS signals.
 
 Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
 
@@ -482,7 +483,9 @@ zvidlib = { version = "<version>", default-features = false, features = ["av1", 
   Windows and on Symphonia's elsewhere, the browser build included, and
   HE-AAC on AudioToolbox on macOS and `rusty_aac`'s elsewhere. The AAC-LC encoder runs on the operating
   system's encoder on macOS and Windows and on zvidlib's own pure-Rust
-  encoder elsewhere.
+  encoder elsewhere. HE-AAC v1 and v2 encode only on AudioToolbox on macOS
+  (and on Media Foundation where its AAC encoder accepts HE-AAC, which the
+  stock Windows one does not).
 - In a `web` build, a codec whose feature is off has no software fallback
   behind `WebCodecs`.
 - `native` gates no library code. It only keeps the native-only examples out of
