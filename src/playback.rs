@@ -1532,6 +1532,7 @@ mod tests {
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
+            sample_layout: None,
         }
     }
 
@@ -1946,6 +1947,7 @@ mod tests {
                 mp3_info_frame: None,
                 mpeg_audio_layer: None,
                 aac_frame_length: None,
+                sample_layout: None,
             }
         }
 

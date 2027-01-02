@@ -273,10 +273,13 @@ impl<S: ByteSource> TrackSampleLoader<S> {
             ));
         }
         // `new` refuses an empty track.
-        let last = &self.track.samples[self.track.samples.len() - 1];
+        let last_index = self.track.samples.len() - 1;
+        let last = &self.track.samples[last_index];
         let mut head = [0_u8; 2];
         let head = &mut head[..(last.size as usize).min(2)];
-        read_exact(&self.source, last.offset, head).await?;
+        self.track
+            .read_sample_head(&self.source, last_index, head)
+            .await?;
         let decoded_ranges = self
             .track
             .opus_decoded_ranges(crate::opus::opus_packet_samples(head)?)?;
@@ -399,7 +402,9 @@ impl<S: ByteSource> TrackSampleLoader<S> {
             ));
         }
         let mut packet = vec![0_u8; size];
-        read_exact(&self.source, first.offset, &mut packet).await?;
+        self.track
+            .read_sample_into(&self.source, 0, &mut packet)
+            .await?;
         let frame = u64::from(crate::ac3::ac3_packet_samples(&packet)?);
         let decoded_ranges = (0..self.track.samples.len() as u64)
             .map(|index| {
@@ -580,6 +585,19 @@ impl<S: ByteSource> TrackSampleLoader<S> {
         let mut index = range.start;
         while index < range.end {
             if self.cache.lock().touch(self.base + index) {
+                index += 1;
+                continue;
+            }
+            // A sample gathered from pieces, as an MPEG-TS sample is, is read
+            // on its own.
+            if self.track.sample_layout.is_some() {
+                let mut bytes = vec![0_u8; samples[index].size as usize];
+                self.track
+                    .read_sample_into(&self.source, index, &mut bytes)
+                    .await?;
+                self.cache
+                    .lock()
+                    .insert(self.base + index, Arc::from(bytes));
                 index += 1;
                 continue;
             }
@@ -892,6 +910,7 @@ mod tests {
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
+            sample_layout: None,
         };
         let source = SuspendingSource::new(bytes);
         (track, source)
