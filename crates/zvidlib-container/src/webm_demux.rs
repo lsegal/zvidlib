@@ -149,25 +149,33 @@ pub struct WebmAudioTrim {
 /// Bounded format detection: whether `source` starts with an EBML header
 /// whose `DocType` is `webm` or `matroska`. At most the header is read.
 pub async fn probe_webm<S: ByteSource + ?Sized>(source: &S) -> Result<bool> {
+    Ok(probe_webm_doc_type(source).await?.is_some())
+}
+
+/// [`probe_webm`]'s `DocType`: `webm` or `matroska`, or `None` when `source`
+/// does not start with a supported EBML header.
+pub(crate) async fn probe_webm_doc_type<S: ByteSource + ?Sized>(
+    source: &S,
+) -> Result<Option<String>> {
     let Some(source_len) = source.len() else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut prefix = [0_u8; MAX_HEADER];
     let length = read_up_to(source, 0, &mut prefix).await?;
     let prefix = &prefix[..length];
     if !prefix.starts_with(&ebml::EBML.to_be_bytes()) {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok((Some(size), size_length)) = ebml::read_vint(&prefix[4..]) else {
-        return Ok(false);
+        return Ok(None);
     };
     let start = 4 + size_length as u64;
     if size > 4096 || start + size > source_len {
-        return Ok(false);
+        return Ok(None);
     }
     let mut payload = vec![0_u8; size as usize];
     read_exact(source, start, &mut payload).await?;
-    Ok(parse_ebml_header(&payload).is_ok())
+    Ok(parse_ebml_header(&payload).ok())
 }
 
 impl WebmDemuxer {

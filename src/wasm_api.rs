@@ -698,9 +698,11 @@ pub struct WasmCreateOptions {
 
 #[wasm_bindgen(js_class = CreateOptions)]
 impl WasmCreateOptions {
-    /// `container` is `"mp4"` (the default) or `"webm"`, whose `finish()`
-    /// returns a `video/webm` Blob. WebM output carries AV1 or VP8 video and
-    /// Opus or Vorbis audio.
+    /// `container` is `"mp4"` (the default), `"webm"`, whose `finish()`
+    /// returns a `video/webm` Blob, or `"matroska"`, whose `finish()` returns
+    /// a `video/x-matroska` Blob. WebM output carries AV1, VP8 or VP9 video and
+    /// Opus or Vorbis audio; Matroska output carries the same video and AAC
+    /// (AAC-LC, HE-AAC and HE-AAC v2), Opus or Vorbis audio.
     #[wasm_bindgen(constructor)]
     pub fn new(container: Option<String>) -> Result<WasmCreateOptions, JsValue> {
         let name = container.unwrap_or_else(|| "mp4".to_owned());
@@ -718,9 +720,10 @@ impl WasmCreateOptions {
             audio_sample_rate: None,
             video_codec: Codec::Av1,
             video_profile: CodecProfile::Av1Main,
-            // WebM permits no AAC, so a WebM output starts out on Opus.
+            // WebM permits no AAC, so a WebM output starts out on Opus, and a
+            // Matroska output does too: zvidlib encodes Opus in every browser.
             audio_codec: match container {
-                Container::WebM => Codec::Opus,
+                Container::WebM | Container::Matroska => Codec::Opus,
                 _ => Codec::Aac,
             },
             audio_profile: CodecProfile::AacLowComplexity,
@@ -787,7 +790,7 @@ impl WasmCreateOptions {
     /// each encoded through `WebCodecs` `VideoEncoder`. WebM permits no H.264
     /// or HEVC and MP4 has no widely supported mapping for VP8, so an `"mp4"`
     /// output takes `"av1"`, `"h264"`, `"hevc"`, `"hevc-main10"` or `"vp9"`
-    /// and a `"webm"` output `"av1"`, `"vp8"` or `"vp9"`.
+    /// and a `"webm"` or `"matroska"` output `"av1"`, `"vp8"` or `"vp9"`.
     ///
     /// `"hevc-main10"` encodes HEVC Main 10 and is the one codec that also
     /// takes 10-bit 4:2:0 frames (`"yuv420p10"`). A browser that cannot
@@ -813,22 +816,22 @@ impl WasmCreateOptions {
     pub fn set_video_codec(&mut self, value: String) -> Result<(), JsValue> {
         (self.video_codec, self.video_profile) = match value.as_str() {
             "av1" => (Codec::Av1, CodecProfile::Av1Main),
-            "h264" if self.container == Container::WebM => {
+            "h264" if self.container != Container::Mp4 => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
-                    "WebM permits only VP8, VP9 or AV1 video; write H.264 to an mp4 output",
+                    "WebM and Matroska output carry only VP8, VP9 or AV1 video; write H.264 to an mp4 output",
                 ));
             }
             "h264" => (Codec::H264, CodecProfile::H264High),
-            "hevc" | "hevc-main10" if self.container == Container::WebM => {
+            "hevc" | "hevc-main10" if self.container != Container::Mp4 => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
-                    "WebM permits only VP8, VP9 or AV1 video; write HEVC to an mp4 output",
+                    "WebM and Matroska output carry only VP8, VP9 or AV1 video; write HEVC to an mp4 output",
                 ));
             }
             "hevc" => (Codec::Hevc, CodecProfile::HevcMain),
             "hevc-main10" => (Codec::Hevc, CodecProfile::HevcMain10),
-            "vp8" if self.container != Container::WebM => {
+            "vp8" if self.container == Container::Mp4 => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
                     "MP4 has no widely supported VP8 mapping; write VP8 to a webm output",
@@ -854,7 +857,10 @@ impl WasmCreateOptions {
     /// has no HE-AAC encoder of its own to fall back to. An `"mp4"` output defaults to
     /// AAC and takes AAC, Opus, FLAC or PCM; MP4 has no widely supported
     /// mapping for Vorbis. A `"webm"` output defaults to Opus and takes Opus
-    /// or Vorbis; WebM permits no AAC and lists neither FLAC nor PCM. AAC and
+    /// or Vorbis; WebM permits no AAC and lists neither FLAC nor PCM. A
+    /// `"matroska"` output defaults to Opus and takes AAC (all three
+    /// profiles), Opus or Vorbis, writing AAC as `A_AAC` with its
+    /// `AudioSpecificConfig` and gapless trim; it takes neither FLAC nor PCM. AAC and
     /// Opus encode through `WebCodecs`, Opus through zvidlib's own encoder
     /// where the browser has no `AudioEncoder`, and Vorbis, FLAC and PCM,
     /// which browsers do not encode, always through zvidlib's own encoders.
@@ -904,6 +910,12 @@ impl WasmCreateOptions {
                 return Err(js_error(
                     ErrorKind::Unsupported,
                     "WebM does not list PCM; write it to an mp4 output",
+                ));
+            }
+            (Container::Matroska, Codec::Flac | Codec::Pcm) => {
+                return Err(js_error(
+                    ErrorKind::Unsupported,
+                    "Matroska output carries only AAC, Opus or Vorbis audio; write FLAC or PCM to an mp4 output",
                 ));
             }
             (Container::WebM, Codec::Aac) => {
@@ -1268,7 +1280,7 @@ async fn parse_audio_track(
 }
 
 /// The containers `CreateOptions` accepts and `MediaInput.open` detects, by
-/// the name `CreateOptions.container` takes: `["mp4", "webm"]`.
+/// the name `CreateOptions.container` takes: `["mp4", "webm", "matroska"]`.
 #[wasm_bindgen(js_name = supportedContainers)]
 pub fn supported_containers() -> Array {
     crate::container_capabilities()
@@ -1931,7 +1943,7 @@ pub struct WasmMediaInput {
 const SIGNATURE_PREFIX_BYTES: usize = 8 * 1024;
 
 const WEBM_AUDIO_UNSUPPORTED: &str =
-    "WebM permits only Opus or Vorbis audio, so AAC audio needs an mp4 output";
+    "WebM permits only Opus or Vorbis audio, so AAC audio needs an mp4 or matroska output";
 
 impl WasmMediaInput {
     async fn open_inner(
@@ -1989,7 +2001,8 @@ impl WasmMediaInput {
     }
 
     /// The container `open` detected from the source's leading bytes:
-    /// `"mp4"`, `"webm"`, or `null` when neither signature matched.
+    /// `"mp4"`, `"webm"`, `"matroska"` (an EBML header whose `DocType` is
+    /// `matroska`), or `null` when no signature matched.
     #[wasm_bindgen(getter)]
     pub fn container(&self) -> Result<Option<String>, JsValue> {
         ensure_open(&self.state)?;
@@ -2844,7 +2857,7 @@ async fn finalize_browser_output(
         return Ok(raw_bytes);
     }
 
-    if container == Container::WebM {
+    if matches!(container, Container::WebM | Container::Matroska) {
         return mux_browser_webm(track_configs, track_samples, audio_gapless).await;
     }
 
@@ -3066,7 +3079,9 @@ impl WasmMediaOutput {
     /// Sets the cover art embedded in the finished MP4 as its file-browser
     /// thumbnail. `mimeType` is `image/jpeg` or `image/png`; `null` clears it.
     /// May be called any time before `finish()`.
-    /// WebM has no cover-art element, so a `"webm"` output refuses a picture.
+    /// WebM has no cover-art element, so a `"webm"` output refuses a picture,
+    /// and zvidlib writes no Matroska attachments, so a `"matroska"` output
+    /// does too.
     #[wasm_bindgen(js_name = setCoverArt)]
     pub fn set_cover_art(
         &mut self,
@@ -3078,10 +3093,10 @@ impl WasmMediaOutput {
             self.cover_art = None;
             return Ok(());
         };
-        if self.container == Container::WebM {
+        if self.container != Container::Mp4 {
             return Err(js_error(
                 ErrorKind::Unsupported,
-                "WebM output cannot carry cover art; setCoverArt needs an mp4 output",
+                "WebM and Matroska output cannot carry cover art; setCoverArt needs an mp4 output",
             ));
         }
         let format = match mime_type.as_deref() {
@@ -4559,7 +4574,126 @@ mod tests {
             .iter()
             .map(|name| name.as_string().unwrap())
             .collect();
-        assert_eq!(names, ["mp4", "webm"]);
+        assert_eq!(names, ["mp4", "webm", "matroska"]);
+    }
+
+    /// Issue #1035: a Matroska output takes the WebM video codecs, AAC in
+    /// every profile besides Opus and Vorbis, and neither FLAC, PCM nor cover
+    /// art.
+    #[wasm_bindgen_test]
+    fn create_options_select_a_matroska_container() {
+        let mut options = WasmCreateOptions::new(Some("Matroska".to_owned())).unwrap();
+        assert_eq!(options.container(), "matroska");
+        assert_eq!(options.mime_type(), "video/x-matroska");
+        assert_eq!(options.audio_codec(), "opus");
+        for codec in ["vp8", "vp9", "av1"] {
+            options.set_video_codec(codec.to_owned()).unwrap();
+        }
+        for codec in ["h264", "hevc", "hevc-main10"] {
+            assert_error_code(
+                &options.set_video_codec(codec.to_owned()).unwrap_err(),
+                "UNSUPPORTED",
+            );
+        }
+        for codec in ["vorbis", "opus", "he-aac", "he-aac-v2", "aac"] {
+            options.set_audio_codec(codec.into()).unwrap();
+            assert_eq!(options.audio_codec(), codec);
+        }
+        for codec in ["flac", "pcm"] {
+            assert_error_code(
+                &options.set_audio_codec(codec.into()).unwrap_err(),
+                "UNSUPPORTED",
+            );
+        }
+        let mut output = browser_output(&options);
+        assert!(output.audio(0).is_ok());
+        let picture = Uint8Array::from(&[0xFF_u8, 0xD8, 0xFF][..]);
+        assert_error_code(
+            &output
+                .set_cover_art(Some(picture), Some("image/jpeg".to_owned()))
+                .unwrap_err(),
+            "UNSUPPORTED",
+        );
+    }
+
+    /// Issue #1035: AAC-LC, HE-AAC and HE-AAC v2 encoded through `WebCodecs`
+    /// into a Matroska output read back as `A_AAC` with their profile, output
+    /// rate and channels, and detect as Matroska. A profile the browser cannot
+    /// encode is skipped.
+    #[wasm_bindgen_test(async)]
+    async fn a_matroska_output_carries_aac_in_every_profile() {
+        for (name, profile, object_type) in [
+            ("aac", CodecProfile::AacLowComplexity, 2),
+            ("he-aac", CodecProfile::AacHighEfficiency, 5),
+            ("he-aac-v2", CodecProfile::AacHighEfficiencyV2, 29),
+        ] {
+            let probe = WebAudioEncodeSession::open(Codec::Aac, profile, 48_000, 2, None).await;
+            if probe.is_err() {
+                continue;
+            }
+            drop(probe);
+            let mut options = WasmCreateOptions::new(Some("matroska".to_owned())).unwrap();
+            options.set_audio_codec(name.into()).unwrap();
+            let mut output = WasmMediaOutput {
+                browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::with_profile(
+                    Codec::Aac,
+                    profile,
+                ))),
+                ..browser_output(&options)
+            };
+            const FRAMES_PER_BUFFER: u64 = 4_800;
+            let audio = output.audio(0).unwrap();
+            for buffer_index in 0..5_u64 {
+                let start = buffer_index * FRAMES_PER_BUFFER;
+                let range = WasmSampleRange(
+                    CoreSampleRange::new(start, start + FRAMES_PER_BUFFER).unwrap(),
+                );
+                let samples: Vec<f32> = (0..FRAMES_PER_BUFFER * 2)
+                    .map(|i| 0.3 * (i as f32 * 0.05).sin())
+                    .collect();
+                let buffer =
+                    WasmAudioBuffer::new(&range, 48_000, 2, Float32Array::from(&samples[..]))
+                        .unwrap();
+                JsFuture::from(audio.put(BigInt::from(buffer_index).into(), &buffer, None))
+                    .await
+                    .expect("encoding AAC through WebCodecs must succeed");
+            }
+            let blob: Blob = JsFuture::from(output.finish())
+                .await
+                .expect("the Matroska output must finish")
+                .unchecked_into();
+            assert_eq!(blob.type_(), "video/x-matroska");
+            let bytes =
+                Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
+            let source = MemorySource::new(bytes.clone());
+            let demuxer = crate::WebmDemuxer::open(&source, crate::WebmDemuxerOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(demuxer.doc_type, "matroska", "{name}");
+            let config = demuxer.tracks[0].aac_config().unwrap();
+            assert_eq!(config.audio_object_type, object_type, "{name}");
+            assert_eq!(config.sample_rate, 48_000, "{name}");
+            assert_eq!(config.channels, 2, "{name}");
+
+            let media = WasmMediaInput::open_inner(
+                make_blob(&bytes, "video/x-matroska").unwrap().into(),
+                Limits::default().max_allocation_bytes,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(media.container().unwrap().as_deref(), Some("matroska"));
+            let count = JsFuture::from(media.audio(0).unwrap().sample_count(None))
+                .await
+                .unwrap();
+            // `WebCodecs` reports no encoder priming, so a browser AAC track
+            // is untrimmed here as it is in MP4: it holds every frame put.
+            let count = parse_u64(&count, "sampleCount").unwrap();
+            assert!(
+                count >= 5 * FRAMES_PER_BUFFER,
+                "{name}: the Matroska track holds {count} frames, fewer than were put"
+            );
+        }
     }
 
     /// A browser-encoding output with the container, codecs, size limit and

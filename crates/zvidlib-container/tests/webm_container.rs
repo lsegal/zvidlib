@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::task::{Context, Poll, Waker};
 use zvidlib_av1_decoder::native_av1_video_decoder_factory;
+use zvidlib_container::esds::{self, AacProfile};
 use zvidlib_container::mp4::{Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib_container::{
     Mp4Demuxer, Mp4DemuxerOptions, Track, WebmDemuxer, WebmDemuxerOptions, WebmMuxer,
@@ -17,9 +18,9 @@ use zvidlib_container::{
 };
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
-    CancellationToken, Codec, CodecProfile, ColorRange, Container, EncodedSample, EncoderConfig,
-    ErrorKind, ExactFrameReader, FrameIndex, HardwarePreference, Limits, PixelFormat,
-    SampleDependency, TrackKind, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
+    AudioGapless, CancellationToken, Codec, CodecProfile, ColorRange, Container, EncodedSample,
+    EncoderConfig, ErrorKind, ExactFrameReader, FrameIndex, HardwarePreference, Limits,
+    PixelFormat, SampleDependency, TrackKind, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
 };
 
 const AV1_MP4: &[u8] = include_bytes!("../../../examples/media/BigBuckBunny.av1.mp4");
@@ -207,6 +208,20 @@ fn containers_are_detected_by_signature_and_reported() {
         Some(Container::Mp4)
     );
     assert_eq!(block_on(probe_container(&neither)).unwrap(), None);
+    // Issue #1035: a `matroska` DocType is Matroska, not WebM.
+    let mut matroska = remux_to_webm();
+    let doc_type = matroska
+        .windows(4)
+        .position(|window| window == b"webm")
+        .unwrap();
+    matroska.splice(doc_type - 1..doc_type + 4, *b"\x88matroska");
+    let header_size = matroska[4];
+    assert_eq!(header_size & 0x80, 0x80, "a one-byte EBML header size");
+    matroska[4] = header_size + 4;
+    assert_eq!(
+        block_on(probe_container(&MemorySource::new(matroska))).unwrap(),
+        Some(Container::Matroska)
+    );
 
     let names: Vec<_> = container_capabilities()
         .into_iter()
@@ -215,28 +230,103 @@ fn containers_are_detected_by_signature_and_reported() {
             capability.name
         })
         .collect();
-    assert_eq!(names, ["mp4", "webm"]);
+    assert_eq!(names, ["mp4", "webm", "matroska"]);
     assert_eq!(Container::WebM.mime_type(), "video/webm");
     assert_eq!(Container::from_name("WebM"), Some(Container::WebM));
+    assert_eq!(Container::Matroska.mime_type(), "video/x-matroska");
+    assert_eq!(Container::from_name("Matroska"), Some(Container::Matroska));
+}
+
+fn aac_track(profile: AacProfile, timescale: u32, channels: u16) -> Mp4TrackConfig {
+    let asc = esds::audio_specific_config(profile, 48_000, 2).unwrap();
+    Mp4TrackConfig {
+        encoder: EncoderConfig {
+            codec: Codec::Aac,
+            timescale,
+            decoder_config: esds::esds_box(&asc),
+        },
+        format: Mp4TrackFormat::Audio { channels },
+    }
+}
+
+/// Issue #1035: AAC-LC, HE-AAC and HE-AAC v2 are written to Matroska - never
+/// WebM, which does not list AAC - as `A_AAC` with the `AudioSpecificConfig`
+/// as `CodecPrivate`, and read back with their profile, output rate, channels
+/// and the encoder's gapless trim.
+#[test]
+fn aac_tracks_are_written_to_matroska_with_their_audio_specific_config() {
+    for (profile, object_type, frame) in [
+        (AacProfile::LowComplexity, 2, 1_024),
+        (AacProfile::HighEfficiency, 5, 2_048),
+        (AacProfile::HighEfficiencyV2, 29, 2_048),
+    ] {
+        let config = aac_track(profile, 48_000, 2);
+        let esds = config.encoder.decoder_config.clone();
+        let mut muxer = block_on(WebmMuxer::new(MemorySink::new(), vec![config], 16)).unwrap();
+        for index in 0..8_u32 {
+            let sample = EncodedSample {
+                data: vec![0x21, 0x10, index as u8],
+                dts: i64::from(index * frame),
+                pts: i64::from(index * frame),
+                duration: frame,
+                is_sync: true,
+                dependency: SampleDependency::INDEPENDENT,
+            };
+            block_on(muxer.write_sample(0, sample)).unwrap();
+        }
+        muxer
+            .set_audio_gapless(
+                0,
+                AudioGapless {
+                    priming: 5_185,
+                    padding: 700,
+                },
+            )
+            .unwrap();
+        let bytes = block_on(muxer.finish()).unwrap().into_inner();
+
+        let (_source, demuxer) = demux(bytes);
+        assert_eq!(demuxer.doc_type, "matroska", "{profile:?}");
+        let track = &demuxer.tracks[0];
+        assert_eq!(track.codec, Codec::Aac, "{profile:?}");
+        assert_eq!(track.decoder_config, esds, "{profile:?}");
+        let aac = track.aac_config().unwrap();
+        assert_eq!(aac.audio_object_type, object_type, "{profile:?}");
+        assert_eq!(aac.sample_rate, 48_000, "{profile:?}");
+        assert_eq!(aac.channels, 2, "{profile:?}");
+        let timing = demuxer.audio_timing(track.id).unwrap();
+        assert_eq!(timing.priming, 5_185, "{profile:?}");
+        assert_eq!(timing.padding, 700, "{profile:?}");
+    }
 }
 
 #[test]
-fn webm_output_refuses_aac_audio_and_non_webm_video() {
-    let limits = Limits::default();
-    let aac = Mp4TrackConfig {
-        encoder: EncoderConfig {
-            codec: Codec::Aac,
-            timescale: 48_000,
-            decoder_config: vec![0, 0, 0, 8, b'e', b's', b'd', b's'],
-        },
-        format: Mp4TrackFormat::Audio { channels: 2 },
-    };
-    let error = block_on(WebmMuxer::new(MemorySink::new(), vec![aac], 16))
-        .err()
-        .unwrap();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert!(error.message().contains("AAC"), "{}", error.message());
+fn an_aac_track_must_agree_with_its_audio_specific_config() {
+    for (config, message) in [
+        (
+            aac_track(AacProfile::HighEfficiency, 24_000, 2),
+            "output sample rate",
+        ),
+        (aac_track(AacProfile::LowComplexity, 48_000, 1), "channel"),
+        (
+            aac_track(AacProfile::HighEfficiencyV2, 48_000, 1),
+            "channel",
+        ),
+    ] {
+        let error = block_on(WebmMuxer::new(MemorySink::new(), vec![config], 16))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{}", error.message());
+        assert!(error.message().contains(message), "{}", error.message());
+    }
+    let mut truncated = aac_track(AacProfile::LowComplexity, 48_000, 2);
+    truncated.encoder.decoder_config = vec![0, 0, 0, 8, b'e', b's', b'd', b's'];
+    assert!(block_on(WebmMuxer::new(MemorySink::new(), vec![truncated], 16)).is_err());
+}
 
+#[test]
+fn webm_output_refuses_non_webm_video() {
+    let limits = Limits::default();
     let hevc = Mp4TrackConfig {
         encoder: EncoderConfig {
             codec: Codec::Hevc,

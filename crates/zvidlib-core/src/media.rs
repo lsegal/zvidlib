@@ -8,17 +8,23 @@ pub enum Container {
     /// The WebM subset of Matroska, read by `crate::WebmDemuxer` and
     /// written by `crate::webm::WebmMuxer`.
     WebM,
+    /// Matroska, read by `crate::WebmDemuxer` and written by
+    /// `crate::webm::WebmMuxer`, which carries the audio WebM does not list,
+    /// such as AAC.
+    Matroska,
 }
 
 impl Container {
     /// Every container, in the order capability discovery reports them.
-    pub const ALL: [Self; 2] = [Self::Mp4, Self::WebM];
+    pub const ALL: [Self; 3] = [Self::Mp4, Self::WebM, Self::Matroska];
 
-    /// The lowercase name the browser API uses: `"mp4"` or `"webm"`.
+    /// The lowercase name the browser API uses: `"mp4"`, `"webm"` or
+    /// `"matroska"`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
             Self::WebM => "webm",
+            Self::Matroska => "matroska",
         }
     }
 
@@ -27,6 +33,7 @@ impl Container {
         match self {
             Self::Mp4 => "video/mp4",
             Self::WebM => "video/webm",
+            Self::Matroska => "video/x-matroska",
         }
     }
 
