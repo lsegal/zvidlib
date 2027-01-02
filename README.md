@@ -69,6 +69,33 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
+### Dolby Vision
+
+zvidlib detects Dolby Vision and reports its configuration in
+`Track::dolby_vision`; it does not apply Dolby Vision metadata yet. A Dolby
+Vision track decodes as its base layer's codec, the way any other HEVC, AV1
+or H.264 track does.
+
+| Where | Detected from |
+| --- | --- |
+| MP4 / MOV | A `dvcC`, `dvvC` or `dvwC` box in the sample entry: `dvh1` and `dvhe` (HEVC), `dav1` (AV1), `dva1` and `dvav` (H.264), and `hvc1`, `hev1`, `av01`, `avc1` and `avc3` entries that carry one |
+| Matroska / WebM | A track's `BlockAdditionMapping` whose `BlockAddIDType` is `dvcC`, `dvvC` or `dvwC` |
+| MPEG-TS | `DolbyVisionDescriptor::parse` reads a `DOVI_video_stream_descriptor` (tag `0xB0`). zvidlib has no transport stream demuxer yet, so the parser is there for one to call |
+
+`DolbyVisionConfig` holds the record's version, profile, level, RPU,
+enhancement-layer and base-layer flags, and base-layer signal compatibility
+ID. `DolbyVisionConfig::profile_kind` names the profile, with profile 8's and
+10's sub-profile taken from the compatibility ID: 5, 7, 8.1, 8.2, 8.4, 9, 10,
+10.1, 10.2 and 10.4, and any other pair as `DolbyVisionProfile::Other`. Its
+`Display` form is the usual name, such as `8.1`.
+
+Not supported yet: reading or editing the per-frame RPU metadata (HEVC NAL
+unit type 62, AV1 metadata OBUs), applying it to decoded frames, so profile 5
+streams still decode with the wrong colors and profile 7's enhancement layer
+is ignored, Dolby Vision tone mapping, and keeping the configuration and RPUs
+when remuxing: `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a
+plain track of its codec. These are tracked under #975.
+
 ### Platforms
 
 | Target | Status |
