@@ -385,7 +385,8 @@ fn hevc_nal_units_escape_zero_runs() {
     rpu.dm.as_mut().unwrap().ycc_to_rgb_offset = [0; 3];
     let nal = rpu.to_hevc_nal().unwrap();
     assert_eq!(&nal[..3], [0x7C, 0x01, 0x19]);
-    assert!(nal.windows(3).all(|w| w[..2] != [0, 0] || w[2] > 3));
+    assert!(nal.windows(3).all(|w| w[..2] != [0, 0] || w[2] >= 3));
+    assert!(nal.windows(3).any(|w| w == [0, 0, 3]));
     assert_eq!(Rpu::from_hevc_nal(&nal).unwrap(), rpu);
     // Trailing zero bytes after the RBSP trailing bits are allowed.
     let mut padded = nal.clone();
@@ -420,7 +421,10 @@ fn av1_metadata_obus_round_trip() {
     // A temporal delimiter before it, as a temporal unit starts.
     let mut temporal_unit = vec![0x12, 0x00];
     temporal_unit.extend(&obu);
-    assert_eq!(av1_temporal_unit_rpu(&temporal_unit).unwrap(), Some(rpu.clone()));
+    assert_eq!(
+        av1_temporal_unit_rpu(&temporal_unit).unwrap(),
+        Some(rpu.clone())
+    );
     assert_eq!(av1_temporal_unit_rpu(&[0x12, 0x00]).unwrap(), None);
 
     let t35 = rpu.to_av1_t35().unwrap();
