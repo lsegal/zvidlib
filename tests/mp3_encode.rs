@@ -420,11 +420,21 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
                     .chunks_exact(4)
                     .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
                     .collect();
-                assert_eq!(decoded.len(), pcm.len(), "{label}");
-                let aligned = snr(&pcm, &decoded, usize::from(channels), 0, 0);
+                // Some FFmpeg builds (Ubuntu's) trim an MP4 edit list's
+                // priming but not its end padding, so allow less than one
+                // frame of tail and compare only the samples encoded.
+                let count = usize::from(channels);
+                assert!(
+                    decoded.len() >= pcm.len() && decoded.len() - pcm.len() < 1152 * count,
+                    "{label}: {} decoded samples for {}",
+                    decoded.len(),
+                    pcm.len()
+                );
+                let decoded = &decoded[..pcm.len()];
+                let aligned = snr(&pcm, decoded, usize::from(channels), 0, 0);
                 assert!(aligned > 10.0, "{label}: {aligned} dB");
                 assert_eq!(
-                    best_shift(&pcm, &decoded, usize::from(channels), 0),
+                    best_shift(&pcm, decoded, usize::from(channels), 0),
                     0,
                     "{label}"
                 );
