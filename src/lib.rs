@@ -260,6 +260,10 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
+#[doc(no_inline)]
+pub use dolby_vision::{
+    DOVI_VIDEO_STREAM_DESCRIPTOR_TAG, DolbyVisionConfig, DolbyVisionDescriptor, DolbyVisionProfile,
+};
 #[cfg(feature = "flac-decoder")]
 #[doc(no_inline)]
 pub use flac::NativeFlacDecoder;
