@@ -69,6 +69,18 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
+### Dolby Vision
+
+#### Tone mapping
+
+`zvidlib::tone_map` converts decoded HDR frames (10- or 12-bit planar YUV, BT.2020) to SDR (8-bit 4:2:0, BT.709, a 100-nit display) or to HDR10 (10-bit 4:2:0 PQ for a display of a given peak). It runs on every platform, WebAssembly included.
+
+- **Dolby Vision metadata**: `tone_map_dolby_vision` takes a PQ frame (a profile 8.1 base layer, or reshaped profile 5 or composed profile 7 output) and its RPU's `DmData::tone_map_metadata()`. Each frame's level 1 minimum and maximum set the source range of an ITU-R BT.2390 EETF, which maps the maximum of each pixel's R, G and B to the target and scales all three channels alike. The target's level 8 trim, or else its level 2 trim, then applies its slope, offset and power, saturation gain and chroma weight. A level 8 trim is matched by target display index: index 1 is the predefined 100-nit SDR target, and other indexes need the RPU's level 10 block.
+- **HDR10 static metadata**: `Hdr10Metadata::from_dolby_vision` gives the ST 2086 mastering display and CTA-861.3 MaxCLL/MaxFALL for the output, from level 6 or else from the RPU's source range and the largest level 1 values. Its `payload()` methods return the bytes of the SEI messages and `mdcv`/`clli` boxes.
+- **Fallback**: `tone_map` uses the Dolby Vision path when the frame has an RPU with level 1 metadata and a PQ base layer. Otherwise (no RPU, no display-management metadata, or an HLG base layer such as profile 8.4's) it tone maps from the stream's static metadata, as `tone_map_static` does. For PQ the source peak is MaxCLL, or the mastering peak, or 1000 nits. For HLG it is the BT.2100 1000-nit reference display.
+
+Known gaps: the curve is zvidlib's own, built from BT.2390 and the published meaning of each metadata level. It is not Dolby's proprietary display management, so output is close to a certified Dolby Vision display but does not match it. Level 2 and 8 `ms_weight`, level 8's mid-contrast, clip trim and saturation and hue vectors, and levels 3, 9 and 11 are not applied. Trims apply only to a target within 20 PQ codes of their own; zvidlib does not interpolate between trims. MaxFALL estimated from level 1 averages PQ values rather than light.
+
 ### Platforms
 
 | Target | Status |
