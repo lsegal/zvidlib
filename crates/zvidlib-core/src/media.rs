@@ -88,7 +88,9 @@ pub enum Codec {
     /// audio) or `0x69` (MPEG-2 audio), with no decoder-specific information,
     /// or in a `.mp3` sample entry with no configuration box at all; Matroska
     /// and WebM carry Layer III as `A_MPEG/L3` with no `CodecPrivate`. Every
-    /// packet is one MPEG audio frame. See `crate::NativeMp3Decoder`.
+    /// packet is one MPEG audio frame. See `crate::NativeMp3Decoder`, built
+    /// with the `mp3-decoder` feature; tracks encode with
+    /// `native_mp3_audio_encoder_factory`, built with `mp3-encoder`.
     Mp3,
     /// Apple Lossless (ALAC) audio. MP4 carries it in an `alac` sample entry
     /// whose decoder configuration is an `alac` full box holding the stream's

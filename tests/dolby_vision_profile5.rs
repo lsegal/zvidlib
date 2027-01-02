@@ -295,3 +295,51 @@ fn an_exact_frame_reader_returns_reconstructed_frames() {
         }
     }
 }
+
+/// The sample's length-prefixed RPU NAL unit.
+fn rpu_nal(sample: &EncodedVideoSample) -> Vec<u8> {
+    let mut at = 0;
+    while at + 4 <= sample.data.len() {
+        let len = u32::from_be_bytes(sample.data[at..at + 4].try_into().unwrap()) as usize;
+        let nal = &sample.data[at..at + 4 + len];
+        if (nal[4] >> 1) & 0x3F == 62 {
+            return nal.to_vec();
+        }
+        at += 4 + len;
+    }
+    panic!("the sample carries no RPU");
+}
+
+/// A profile 5 stream whose first RPU reuses a mapping no earlier RPU carried cannot be
+/// reshaped, so its frames come out as the base layer, unreshaped, rather than failing.
+#[test]
+fn frames_whose_rpus_cannot_be_resolved_stay_the_base_layer() {
+    let (configuration, samples) = track();
+    let reused = rpu_nal(&samples[1]);
+    let rpu = hevc_sample_rpu(&reused, 4).unwrap().unwrap();
+    assert!(is_profile5_rpu(&rpu));
+    assert!(rpu.mapping.is_none());
+    // Each picture carries the second frame's RPU, which refers back to a mapping the
+    // decoder never saw.
+    let samples: Vec<EncodedVideoSample> = samples
+        .iter()
+        .map(|sample| {
+            let mut sample = without_rpu(sample);
+            sample.data.extend_from_slice(&reused);
+            sample
+        })
+        .collect();
+    let base_layer: Vec<EncodedVideoSample> = samples.iter().map(without_rpu).collect();
+    let frames = decode(&configuration, &samples);
+    assert_eq!(frames, decode(&configuration, &base_layer));
+    assert_eq!(frames[0].color_description, None);
+}
+
+/// A frame of a profile 5 stream that carries no RPU is reshaped by the last RPU resolved.
+#[test]
+fn a_frame_without_an_rpu_reuses_the_last_reshaping() {
+    let (configuration, samples) = track();
+    let expected = decode(&configuration, &samples);
+    let samples = [samples[0].clone(), without_rpu(&samples[1])];
+    assert_eq!(decode(&configuration, &samples), expected);
+}

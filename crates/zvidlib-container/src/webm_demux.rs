@@ -2002,7 +2002,7 @@ pub(crate) fn build_track(
 /// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 8.3.3.1): its 23-byte
 /// header, a NAL unit length size of 1, 2 or 4 bytes, and parameter-set
 /// arrays that fit inside the record.
-fn validate_hevc_record(record: &[u8]) -> Result<()> {
+pub(crate) fn validate_hevc_record(record: &[u8]) -> Result<()> {
     let invalid = |reason: &str| {
         malformed(format!(
             "V_MPEGH/ISO/HEVC CodecPrivate is not an HEVCDecoderConfigurationRecord: {reason}"
