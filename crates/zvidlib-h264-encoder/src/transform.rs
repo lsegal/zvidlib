@@ -7,9 +7,23 @@ use crate::tables::{
     DEQUANT_V, DEQUANT_V8, QUANT_MF, QUANT_MF8, coefficient_class, coefficient_class_8x8,
 };
 
-/// The largest magnitude a coefficient level is clamped to: the largest CAVLC
-/// can code with `level_prefix` at most 15, as Baseline requires.
+/// The largest magnitude a coefficient level of an 8-bit stream is clamped
+/// to: the largest CAVLC can code with `level_prefix` at most 15, as Baseline
+/// requires.
 pub(crate) const MAX_LEVEL: i32 = 2063;
+
+/// The largest magnitude a coefficient level of a `depth`-bit stream is
+/// clamped to: [`MAX_LEVEL`] at 8 bits, and above them, which only High
+/// profiles carry, the largest level the standard allows,
+/// `2^(7 + BitDepth) - 1` (section 7.4.5.3.2), which the finest quantizers
+/// reach.
+pub(crate) fn max_level(depth: u32) -> i32 {
+    if depth > 8 {
+        (1 << (7 + depth)) - 1
+    } else {
+        MAX_LEVEL
+    }
+}
 
 /// Forward core transform `Cf X Cf^T` of a 4x4 residual in raster order.
 pub(crate) fn forward_4x4(block: &mut [i32; 16]) {
@@ -60,24 +74,34 @@ pub(crate) fn hadamard_2x2(block: &mut [i32; 4]) {
     *block = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d];
 }
 
-/// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed.
-fn quantize(value: i32, mf: i32, offset: i32, shift: u32) -> i32 {
-    let magnitude =
-        ((i64::from(value.unsigned_abs()) * i64::from(mf) + i64::from(offset)) >> shift) as i32;
-    let magnitude = magnitude.min(MAX_LEVEL);
+/// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed, with
+/// its magnitude at most `max_level`.
+fn quantize(value: i32, mf: i32, offset: i64, shift: u32, max_level: i32) -> i32 {
+    let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(mf) + offset) >> shift)
+        .min(i64::from(max_level)) as i32;
     if value < 0 { -magnitude } else { magnitude }
 }
 
 /// The rounding offset as a fraction of the quantizer step: a third for intra
-/// blocks, a sixth for inter blocks, as the reference encoder uses.
-pub(crate) fn rounding(qbits: u32, intra: bool) -> i32 {
-    let step = 1i32 << qbits;
+/// blocks, a sixth for inter blocks, as the reference encoder uses. It is
+/// 64-bit because an 8x8 block's `qbits` reaches 32 at High 10's coarsest
+/// `QP'Y` of 63.
+pub(crate) fn rounding(qbits: u32, intra: bool) -> i64 {
+    let step = 1i64 << qbits;
+
     if intra { step / 3 } else { step / 6 }
 }
 
 /// Quantizes the coefficients of a transformed 4x4 block in place, skipping
-/// the DC coefficient when `skip_dc` (it is coded separately).
-pub(crate) fn quantize_4x4(block: &mut [i32; 16], qp: u8, intra: bool, skip_dc: bool) {
+/// the DC coefficient when `skip_dc` (it is coded separately), clamping
+/// levels to `max_level`.
+pub(crate) fn quantize_4x4(
+    block: &mut [i32; 16],
+    qp: u8,
+    intra: bool,
+    skip_dc: bool,
+    max_level: i32,
+) {
     let qbits = 15 + u32::from(qp / 6);
     let offset = rounding(qbits, intra);
     let mf = &QUANT_MF[usize::from(qp % 6)];
@@ -85,18 +109,24 @@ pub(crate) fn quantize_4x4(block: &mut [i32; 16], qp: u8, intra: bool, skip_dc: 
         if skip_dc && raster == 0 {
             continue;
         }
-        *value = quantize(*value, mf[coefficient_class(raster)], offset, qbits);
+        *value = quantize(
+            *value,
+            mf[coefficient_class(raster)],
+            offset,
+            qbits,
+            max_level,
+        );
     }
 }
 
 /// Quantizes a Hadamard-transformed luma or chroma DC array, whose step is
-/// twice the AC one.
-pub(crate) fn quantize_dc(values: &mut [i32], qp: u8, intra: bool) {
+/// twice the AC one, clamping levels to `max_level`.
+pub(crate) fn quantize_dc(values: &mut [i32], qp: u8, intra: bool, max_level: i32) {
     let qbits = 15 + u32::from(qp / 6);
     let offset = rounding(qbits, intra) * 2;
     let mf = QUANT_MF[usize::from(qp % 6)][0];
     for value in values {
-        *value = quantize(*value, mf, offset, qbits + 1);
+        *value = quantize(*value, mf, offset, qbits + 1, max_level);
     }
 }
 
@@ -194,13 +224,14 @@ pub(crate) fn forward_8x8(block: &mut [i32; 64]) {
     }
 }
 
-/// Quantizes the coefficients of a transformed 8x8 block in place.
-pub(crate) fn quantize_8x8(block: &mut [i32; 64], qp: u8, intra: bool) {
+/// Quantizes the coefficients of a transformed 8x8 block in place, clamping
+/// levels to `max_level`.
+pub(crate) fn quantize_8x8(block: &mut [i32; 64], qp: u8, intra: bool, max_level: i32) {
     let qbits = 22 + u32::from(qp / 6);
     let offset = rounding(qbits, intra);
     let mf = &QUANT_MF8[usize::from(qp % 6)];
     for (value, &mf) in block.iter_mut().zip(mf) {
-        *value = quantize(*value, mf, offset, qbits);
+        *value = quantize(*value, mf, offset, qbits, max_level);
     }
 }
 
@@ -238,7 +269,7 @@ mod tests {
         for qp in [0u8, 10, 20, 28] {
             let mut block = residual;
             forward_4x4(&mut block);
-            quantize_4x4(&mut block, qp, true, false);
+            quantize_4x4(&mut block, qp, true, false, MAX_LEVEL);
             dequantize_4x4(&mut block, qp, false);
             inverse_4x4(&mut block);
             let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
@@ -247,6 +278,53 @@ mod tests {
                     f64::from((a - b).abs()) <= step.max(1.0) * 1.5,
                     "qp {qp}: {a} vs {b}"
                 );
+            }
+        }
+    }
+
+    /// High 10's quantizers run from `QP'Y` 0 (`QPY` -12) to 63 (`QPY` 51),
+    /// past the 8-bit range, and its residuals span +-1023.
+    #[test]
+    fn high10_quantizers_round_trip_at_both_ends_of_their_range() {
+        let max = max_level(10);
+        for qp in [0u8, 1, 51, 57, 62, 63] {
+            let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+            for intra in [false, true] {
+                let residual: [i32; 16] = std::array::from_fn(|i| (i as i32 * 389 % 2047) - 1023);
+                let mut block = residual;
+                forward_4x4(&mut block);
+                quantize_4x4(&mut block, qp, intra, false, max);
+                dequantize_4x4(&mut block, qp, false);
+                inverse_4x4(&mut block);
+                for (a, b) in block.iter().zip(&residual) {
+                    assert!(
+                        f64::from((a - b).abs()) <= step.max(1.0) * 1.5,
+                        "4x4 qp {qp}: {a} vs {b}"
+                    );
+                }
+                let residual: [i32; 64] = std::array::from_fn(|i| (i as i32 * 733 % 2047) - 1023);
+                let mut block = residual;
+                forward_8x8(&mut block);
+                quantize_8x8(&mut block, qp, intra, max);
+                dequantize_8x8(&mut block, qp);
+                inverse_8x8(&mut block);
+                let error = block
+                    .iter()
+                    .zip(&residual)
+                    .map(|(a, b)| f64::from((a - b).pow(2)))
+                    .sum::<f64>()
+                    / 64.0;
+                assert!(
+                    error.sqrt() <= step.max(1.0),
+                    "8x8 qp {qp}: RMS error {:.2} against step {step:.2}",
+                    error.sqrt()
+                );
+                // The DC arrays' steps are twice the AC ones; their levels
+                // stay within the 10-bit limit at the finest quantizer.
+                let mut dc = [16 * 1023; 16];
+                hadamard_4x4(&mut dc);
+                quantize_dc(&mut dc, qp, intra, max);
+                assert!(dc.iter().all(|v| v.abs() <= max), "DC qp {qp}: {dc:?}");
             }
         }
     }
@@ -267,9 +345,15 @@ mod tests {
         let mut block = [0i32; 16];
         block[0] = 1 << 24;
         block[1] = -(1 << 24);
-        quantize_4x4(&mut block, 0, true, false);
+        quantize_4x4(&mut block, 0, true, false, max_level(8));
         assert_eq!(block[0], MAX_LEVEL);
         assert_eq!(block[1], -MAX_LEVEL);
+        // A 10-bit stream's levels reach the standard's limit instead.
+        let mut block = [0i32; 16];
+        block[0] = 1 << 24;
+        block[1] = -(1 << 24);
+        quantize_4x4(&mut block, 0, true, false, max_level(10));
+        assert_eq!(block[..2], [131_071, -131_071]);
     }
 
     #[test]
@@ -281,7 +365,7 @@ mod tests {
         for qp in [0u8, 6, 12, 20, 28, 36, 40] {
             let mut block = residual;
             forward_8x8(&mut block);
-            quantize_8x8(&mut block, qp, true);
+            quantize_8x8(&mut block, qp, true, MAX_LEVEL);
             dequantize_8x8(&mut block, qp);
             inverse_8x8(&mut block);
             let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
@@ -305,7 +389,8 @@ mod tests {
             let mut block = [9i32; 64];
             forward_8x8(&mut block);
             assert!(block[1..].iter().all(|&v| v == 0), "only DC survives");
-            quantize_8x8(&mut block, qp, false);
+            quantize_8x8(&mut block, qp, false, MAX_LEVEL);
+
             dequantize_8x8(&mut block, qp);
             inverse_8x8(&mut block);
             let level = block[0];

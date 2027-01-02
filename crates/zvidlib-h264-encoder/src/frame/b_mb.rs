@@ -284,7 +284,7 @@ impl PictureCoder<'_> {
         &self,
         mbx: usize,
         mby: usize,
-        source: &[u8; 256],
+        source: &[u16; 256],
         direct: &Field,
         index: usize,
     ) -> MbChoice {
@@ -326,7 +326,7 @@ impl PictureCoder<'_> {
         &self,
         mbx: usize,
         mby: usize,
-        source: &[u8; 256],
+        source: &[u16; 256],
         direct: &Field,
         forced: Option<Pred>,
     ) -> (Candidate, [Mv; 2]) {
@@ -365,7 +365,7 @@ impl PictureCoder<'_> {
     fn best_pred(
         &self,
         (mbx, mby): (usize, usize),
-        source: &[u8; 256],
+        source: &[u16; 256],
         current: &[[Neighbor; 16]; 2],
         p: Partition,
         seeds: [&[Mv]; 2],
@@ -409,7 +409,7 @@ impl PictureCoder<'_> {
     fn bi_pair(
         &self,
         (mbx, mby): (usize, usize),
-        source: &[u8; 256],
+        source: &[u16; 256],
         p: Partition,
         mut mvs: [Mv; 2],
         predictors: [Mv; 2],
@@ -417,25 +417,27 @@ impl PictureCoder<'_> {
         let lambda = self.lambda;
         let (w, h, x, y) = (p.w * 4, p.h * 4, p.x * 4, p.y * 4);
         let origin = (mbx * 16 + x, mby * 16 + y);
-        let mut block = [0u8; 256];
+        let mut block = [0u16; 256];
         for row in 0..h {
             block[row * w..][..w].copy_from_slice(&source[(y + row) * 16 + x..][..w]);
         }
         let block = &block[..w * h];
         let predict = |list: usize, mv: Mv| {
-            let mut prediction = [0u8; 256];
+            let mut prediction = [0u16; 256];
             self.luma_references[list]
                 .expect("a reference has interpolated luma")
                 .predict_block(origin, (w, h), mv, &mut prediction);
             prediction
         };
+        let max = self.qp.max();
         for list in [1, 0] {
             let fixed = predict(1 - list, mvs[1 - list]);
-            let target: Vec<u8> = block
+            let target: Vec<u16> = block
                 .iter()
                 .zip(&fixed)
-                .map(|(&s, &f)| (2 * i32::from(s) - i32::from(f)).clamp(0, 255) as u8)
+                .map(|(&s, &f)| (2 * i32::from(s) - i32::from(f)).clamp(0, max) as u16)
                 .collect();
+
             // Errors against the target are twice those of the average.
             let search = MotionSearch {
                 reference: self.luma_references[list].expect("motion search needs a reference"),
@@ -469,9 +471,9 @@ impl PictureCoder<'_> {
         &self,
         mbx: usize,
         mby: usize,
-        source: &[u8; 256],
+        source: &[u16; 256],
         direct: &Field,
-        direct_luma: &[u8; 256],
+        direct_luma: &[u16; 256],
         mv16: [Mv; 2],
         forced: Option<[Option<Pred>; 4]>,
     ) -> (Candidate, [[Mv; 4]; 2]) {
@@ -486,8 +488,8 @@ impl PictureCoder<'_> {
             let corner = p.y * 4 + p.x;
             let direct_cost = || {
                 let (x, y) = (p.x * 4, p.y * 4);
-                let mut a = [0u8; 64];
-                let mut b = [0u8; 64];
+                let mut a = [0u16; 64];
+                let mut b = [0u16; 64];
                 for row in 0..8 {
                     a[row * 8..][..8].copy_from_slice(&source[(y + row) * 16 + x..][..8]);
                     b[row * 8..][..8].copy_from_slice(&direct_luma[(y + row) * 16 + x..][..8]);
@@ -560,7 +562,7 @@ impl PictureCoder<'_> {
         &self,
         mbx: usize,
         mby: usize,
-        source: &[u8; 256],
+        source: &[u16; 256],
         across: bool,
         searched: &[[Mv; 4]; 2],
         mv16: [Mv; 2],
