@@ -120,6 +120,45 @@ impl OpusHead {
         })
     }
 
+    /// A header for the stream a libopus-style surround encoder writes for
+    /// `channels` loudspeaker channels: mapping family 0 for mono and
+    /// stereo, and for 3 to 8 channels mapping family 1 with the Vorbis
+    /// channel order and the standard stream layout of RFC 7845 section
+    /// 5.1.1.2.
+    pub fn vorbis_surround(channels: u8, pre_skip: u16, input_sample_rate: u32) -> Result<Self> {
+        // (streams, coupled streams, channel mapping) for 3 to 8 channels,
+        // as libopus's `vorbis_mappings` lays them out: each front or rear
+        // pair is a coupled stream, and the center and LFE are mono streams.
+        const LAYOUTS: [(u8, u8, &[u8]); 6] = [
+            (2, 1, &[0, 2, 1]),
+            (2, 2, &[0, 1, 2, 3]),
+            (3, 2, &[0, 4, 1, 2, 3]),
+            (4, 2, &[0, 4, 1, 2, 3, 5]),
+            (4, 3, &[0, 4, 1, 2, 3, 5, 6]),
+            (5, 3, &[0, 6, 1, 2, 3, 4, 5, 7]),
+        ];
+        let (stream_count, coupled_count, mapping) = match channels {
+            1 | 2 => return Self::new(channels, pre_skip, input_sample_rate),
+            3..=8 => LAYOUTS[usize::from(channels - 3)],
+            _ => {
+                return Err(unsupported(format!(
+                    "Opus mapping family 1 covers 1 to 8 channels, not {channels}"
+                )));
+            }
+        };
+        Ok(Self {
+            channels,
+            pre_skip,
+            input_sample_rate,
+            output_gain: 0,
+            channel_mapping_family: 1,
+            stream_count,
+            coupled_count,
+            channel_mapping: mapping.to_vec(),
+            demixing_matrix: Vec::new(),
+        })
+    }
+
     /// What the output channels are: loudspeakers, ambisonic components, or
     /// channels with no assigned meaning.
     pub fn channel_layout(&self) -> OpusChannelLayout {

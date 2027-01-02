@@ -1,5 +1,6 @@
-//! Coding one sync frame (A/52 sections 5.3 and 5.4): six audio blocks of
-//! 256 samples per channel, sized exactly to the frame the bit rate gives.
+//! Coding one sync frame (A/52 sections 5.3 and 5.4, and for E-AC-3 ETSI
+//! TS 102 366 Annex E): six audio blocks of 256 samples per channel, or one,
+//! two or three for E-AC-3, sized exactly to the frame the bit rate gives.
 
 use zvidlib_ac3_decoder::shared::{
     ASYMMETRIC_BITS, AllocationParameters, BIT_RATES, CHANNEL_MAP, ChannelAllocation, DB_PER_BIT,
@@ -8,20 +9,38 @@ use zvidlib_ac3_decoder::shared::{
 };
 
 use super::analysis::{BLOCK, TransientDetector, WINDOW, forward};
-use super::bits::{BitWriter, write_crcs};
+use super::bits::{BitWriter, write_crc2, write_crcs};
+use super::eac3;
 use super::exponents::{self, REUSE};
 
-/// Audio blocks per sync frame.
+/// The most audio blocks a sync frame holds, and the only count AC-3 has.
 pub(crate) const BLOCKS: usize = 6;
-/// Samples per channel one frame decodes to.
+/// Samples per channel one AC-3 frame, or one packet of E-AC-3 frames,
+/// decodes to.
 pub(crate) const FRAME_SAMPLES: usize = BLOCKS * BLOCK;
-/// Samples per channel one frame's analysis reads: its six blocks and the
+/// Samples per channel one packet's analysis reads: its six blocks and the
 /// half window past the last.
 pub(crate) const FRAME_INPUT: usize = FRAME_SAMPLES + BLOCK;
 /// The bins of the LFE channel.
 const LFE_END: usize = 7;
 /// The `bsid` of A/52 AC-3.
 pub(crate) const BSID: u8 = 8;
+/// The most 16-bit words an E-AC-3 sync frame holds (its 11-bit `frmsiz`).
+pub(crate) const EAC3_MAX_WORDS: u64 = 2048;
+
+/// Which bitstream a [`FrameEncoder`] writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Syntax {
+    /// AC-3 frames at an A/52 bit rate table index.
+    Ac3 { bit_rate_code: u8 },
+    /// E-AC-3 frames of `blocks` audio blocks at `bit_rate` bits a second,
+    /// an independent substream or, with its channel map, a dependent one.
+    Eac3 {
+        blocks: usize,
+        bit_rate: u32,
+        dependent: Option<u16>,
+    },
+}
 
 /// The bit allocation parameter codes every frame sends: FFmpeg's AC-3
 /// encoder defaults (`sdcycod` 2, `fdcycod` 1, `sgaincod` 1, `dbpbcod` 2,
@@ -148,7 +167,12 @@ pub(crate) struct FrameEncoder {
     layout: Layout,
     fscod: u8,
     sample_rate: u32,
-    bit_rate_code: u8,
+    syntax: Syntax,
+    /// Audio blocks per frame.
+    blocks: usize,
+    /// Whether every full-bandwidth channel switches to short transforms
+    /// in a block where any does.
+    uniform_switching: bool,
     /// The full-bandwidth channels' end bin and its `chbwcod`.
     end: usize,
     bandwidth_code: u32,
@@ -158,19 +182,23 @@ pub(crate) struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    pub(crate) fn new(layout: Layout, sample_rate: u32, bit_rate_code: u8) -> Option<Self> {
+    pub(crate) fn new(layout: Layout, sample_rate: u32, syntax: Syntax) -> Option<Self> {
         let fscod = fscod(sample_rate)?;
-        let bandwidth_code = bandwidth_code(
-            bit_rate(bit_rate_code),
-            layout.full_bandwidth(),
-            sample_rate,
-        );
+        let (blocks, rate) = match syntax {
+            Syntax::Ac3 { bit_rate_code } => (BLOCKS, bit_rate(bit_rate_code)),
+            Syntax::Eac3 {
+                blocks, bit_rate, ..
+            } => (blocks, bit_rate),
+        };
+        let bandwidth_code = bandwidth_code(rate, layout.full_bandwidth(), sample_rate);
         let detectors = vec![TransientDetector::new(sample_rate); layout.full_bandwidth()];
         Some(Self {
             layout,
             fscod,
             sample_rate,
-            bit_rate_code,
+            syntax,
+            blocks,
+            uniform_switching: false,
             end: 73 + 3 * bandwidth_code as usize,
             bandwidth_code,
             detectors,
@@ -183,56 +211,97 @@ impl FrameEncoder {
         &self.layout
     }
 
-    /// The frame size code for the next frame: at 44.1 kHz, frames
-    /// alternate between two sizes a word apart so the stream averages the
-    /// nominal bit rate.
-    fn next_frame_size_code(&self) -> usize {
-        let code = usize::from(self.bit_rate_code) * 2;
-        if self.fscod != 1 {
-            return code;
-        }
-        let short_bytes = u64::from(FRAME_SIZE_WORDS[code][1]) * 2;
-        let ideal = (self.frames + 1) * u64::from(bit_rate(self.bit_rate_code)) * 1536
-            / (u64::from(self.sample_rate) * 8);
-        if self.bytes + short_bytes < ideal {
-            code + 1
-        } else {
-            code
+    /// Switches every full-bandwidth channel to short transforms in each
+    /// block where any channel switches. FFmpeg's decoder, reading an E-AC-3
+    /// independent substream that has a dependent one, treats its overlap as
+    /// a downmix in each block whose channels switch differently and
+    /// "upmixes" it, copying the center channel's overlap into the right
+    /// channel's and clearing the center's; switching together never makes
+    /// such a block.
+    pub(crate) fn with_uniform_switching(mut self) -> Self {
+        self.uniform_switching = true;
+        self
+    }
+
+    /// Audio blocks per frame.
+    pub(crate) fn blocks(&self) -> usize {
+        self.blocks
+    }
+
+    /// The size of the next frame: its AC-3 frame size code and its length
+    /// in words. At 44.1 kHz, AC-3 frames alternate between two sizes a word
+    /// apart, and E-AC-3 frames, which can take any length, vary by a word,
+    /// so that the stream averages the nominal bit rate.
+    fn next_frame_size(&self) -> (usize, usize) {
+        let samples = (self.blocks * BLOCK) as u64;
+        match self.syntax {
+            Syntax::Ac3 { bit_rate_code } => {
+                let code = usize::from(bit_rate_code) * 2;
+                let fscod = usize::from(self.fscod);
+                if self.fscod != 1 {
+                    return (code, usize::from(FRAME_SIZE_WORDS[code][fscod]));
+                }
+                let short_bytes = u64::from(FRAME_SIZE_WORDS[code][1]) * 2;
+                let ideal = (self.frames + 1) * u64::from(bit_rate(bit_rate_code)) * samples
+                    / (u64::from(self.sample_rate) * 8);
+                let code = if self.bytes + short_bytes < ideal {
+                    code + 1
+                } else {
+                    code
+                };
+                (code, usize::from(FRAME_SIZE_WORDS[code][fscod]))
+            }
+            Syntax::Eac3 { bit_rate, .. } => {
+                let ideal = (self.frames + 1) * u64::from(bit_rate) * samples
+                    / (u64::from(self.sample_rate) * 16);
+                let words = ideal.saturating_sub(self.bytes / 2);
+                (0, words.clamp(1, EAC3_MAX_WORDS) as usize)
+            }
         }
     }
 
-    /// Encodes one sync frame from [`FRAME_INPUT`] samples per coded
+    /// Encodes one sync frame from `blocks() * 256 + 256` samples per coded
     /// channel, starting at the frame's first block's window.
     pub(crate) fn encode(&mut self, input: &[&[f32]]) -> Vec<u8> {
-        let frame_size_code = self.next_frame_size_code();
-        let words = usize::from(FRAME_SIZE_WORDS[frame_size_code][usize::from(self.fscod)]);
-        let budget = words * 16 - 18; // auxdatae, crcrsv and crc2 end the frame
+        let (frame_size_code, mut words) = self.next_frame_size();
         let analysis = self.analyze(input);
-        let mut exponents = plan_exponents(&analysis, false);
+        let mut exponents = plan_exponents(&analysis, self.blocks, false);
         let mut side = self
-            .write(&analysis, &exponents, frame_size_code, 0)
+            .write(&analysis, &exponents, frame_size_code, words, 0)
             .position();
+        // auxdatae, crcrsv or encinfo, and crc2 end the frame.
+        let mut budget = words * 16 - 18;
         if side > budget {
             // Even with no mantissas the side information overflows: send
             // each channel's exponents once a frame, as coarsely as possible.
-            exponents = plan_exponents(&analysis, true);
+            exponents = plan_exponents(&analysis, self.blocks, true);
             side = self
-                .write(&analysis, &exponents, frame_size_code, 0)
+                .write(&analysis, &exponents, frame_size_code, words, 0)
                 .position();
+            if matches!(self.syntax, Syntax::Eac3 { .. }) && side > budget {
+                // An E-AC-3 frame can grow to hold it; the frames after it
+                // shrink to bring the stream back to its bit rate.
+                words = (side + 18).div_ceil(16).min(EAC3_MAX_WORDS as usize);
+                budget = words * 16 - 18;
+            }
         }
         let snr = best_snr_code(
             &analysis,
             &exponents,
             self.fscod,
+            self.blocks,
             budget.saturating_sub(side),
         );
-        let w = self.write(&analysis, &exponents, frame_size_code, snr);
+        let w = self.write(&analysis, &exponents, frame_size_code, words, snr);
         debug_assert!(w.position() <= budget, "the frame overflows its size");
-        // Zero auxbits fill the frame up to auxdatae and crcrsv, both zero,
-        // and crc2, filled in below.
+        // Zero auxbits fill the frame up to auxdatae and crcrsv (encinfo),
+        // both zero, and crc2, filled in below.
         let mut frame = w.into_bytes();
         frame.resize(words * 2, 0);
-        write_crcs(&mut frame);
+        match self.syntax {
+            Syntax::Ac3 { .. } => write_crcs(&mut frame),
+            Syntax::Eac3 { .. } => write_crc2(&mut frame),
+        }
         self.frames += 1;
         self.bytes += frame.len() as u64;
         frame
@@ -252,7 +321,7 @@ impl FrameEncoder {
                 values: [[0.0; BLOCK]; BLOCKS],
                 short: [false; BLOCKS],
             };
-            for block in 0..BLOCKS {
+            for block in 0..self.blocks {
                 let window = &samples[block * BLOCK..block * BLOCK + WINDOW];
                 // The LFE channel never switches (A/52 section 5.4.3.1).
                 if !lfe {
@@ -268,58 +337,103 @@ impl FrameEncoder {
             }
             channels.push(channel);
         }
+        if self.uniform_switching {
+            for block in 0..self.blocks {
+                if channels[..full_bandwidth]
+                    .iter()
+                    .any(|channel| channel.short[block])
+                {
+                    for channel in &mut channels[..full_bandwidth] {
+                        channel.short[block] = true;
+                    }
+                }
+            }
+        }
         let rematrix = if self.layout.acmod == 2 {
-            rematrix(&mut channels)
+            rematrix(&mut channels, self.blocks)
         } else {
             [[false; 4]; BLOCKS]
         };
         Analysis { channels, rematrix }
     }
 
-    /// Writes the frame with SNR offset code `snr` (`csnroffst * 16 +
-    /// fsnroffst`), everything but the trailing CRC and padding.
+    /// Writes the frame of `words` words with SNR offset code `snr`
+    /// (`csnroffst * 16 + fsnroffst`), everything but the trailing CRC and
+    /// padding.
     fn write(
         &self,
         analysis: &Analysis,
         exponents: &[ChannelExponents],
         frame_size_code: usize,
+        words: usize,
         snr: u32,
     ) -> BitWriter {
-        let words = usize::from(FRAME_SIZE_WORDS[frame_size_code][usize::from(self.fscod)]);
         let mut w = BitWriter::with_capacity(words * 2);
-        self.write_header(&mut w, frame_size_code);
+        let eac3 = match self.syntax {
+            Syntax::Ac3 { .. } => {
+                self.write_header(&mut w, frame_size_code);
+                None
+            }
+            Syntax::Eac3 { dependent, .. } => {
+                let frame = eac3::Frame {
+                    layout: &self.layout,
+                    fscod: self.fscod,
+                    blocks: self.blocks,
+                    words,
+                    dependent,
+                };
+                frame.write_bsi(&mut w);
+                let strategies: Vec<[u8; BLOCKS]> =
+                    exponents.iter().map(|channel| channel.strategy).collect();
+                frame.write_audio_frame(&mut w, &strategies, snr);
+                Some(dependent.is_none())
+            }
+        };
         let parameters = allocation_parameters(self.fscod);
         let full_bandwidth = self.layout.full_bandwidth();
         let mut baps = vec![[0_u8; BLOCK]; analysis.channels.len()];
-        for block in 0..BLOCKS {
+        for block in 0..self.blocks {
             let first = block == 0;
             for channel in &analysis.channels[..full_bandwidth] {
                 w.flag(channel.short[block]); // blksw
             }
-            for _ in 0..full_bandwidth {
-                w.flag(true); // dithflag
+            if eac3.is_none() {
+                for _ in 0..full_bandwidth {
+                    w.flag(true); // dithflag
+                }
             }
             w.flag(false); // dynrnge
-            w.flag(first); // cplstre
-            if first {
-                w.flag(false); // cplinu
+            if eac3.is_some() {
+                // Block 0 always has a spectral extension strategy, the
+                // others a flag for whether they send one.
+                w.flag(false); // spxinu or spxstre
+            } else {
+                w.flag(first); // cplstre
+                if first {
+                    w.flag(false); // cplinu
+                }
             }
             if self.layout.acmod == 2 {
                 let flags = analysis.rematrix[block];
                 let send = first || flags != analysis.rematrix[block - 1];
-                w.flag(send); // rematstr
+                // E-AC-3's block 0 always sends them.
+                if !(first && eac3.is_some()) {
+                    w.flag(send); // rematstr
+                }
                 if send {
                     for flag in flags {
                         w.flag(flag);
                     }
                 }
             }
-            for (channel, exponents) in analysis.channels.iter().zip(exponents) {
-                let strategy = exponents.strategy[block];
-                if channel.lfe {
-                    w.flag(strategy != REUSE); // lfeexpstr: reuse or D15
-                } else {
-                    w.put(2, u32::from(strategy)); // chexpstr
+            if eac3.is_none() {
+                for (channel, exponents) in analysis.channels.iter().zip(exponents) {
+                    let strategy = exponents.strategy[block];
+                    if channel.lfe {
+                        w.flag(strategy != REUSE); // lfeexpstr: reuse or D15
+                    } else {
+                        w.put(2, u32::from(strategy)); // chexpstr
+                    }
                 }
             }
             for exponents in &exponents[..full_bandwidth] {
@@ -338,24 +452,35 @@ impl FrameEncoder {
                     }
                 }
             }
-            w.flag(first); // baie
-            if first {
-                w.put(2, SLOW_DECAY_CODE);
-                w.put(2, FAST_DECAY_CODE);
-                w.put(2, SLOW_GAIN_CODE);
-                w.put(2, DB_PER_BIT_CODE);
-                w.put(3, FLOOR_CODE);
-            }
-            w.flag(first); // snroffste
-            if first {
-                w.put(6, snr >> 4); // csnroffst
-                for _ in &analysis.channels {
-                    w.put(4, snr & 15); // fsnroffst
-                    w.put(3, FAST_GAIN_CODE);
+            match eac3 {
+                None => {
+                    w.flag(first); // baie
+                    if first {
+                        w.put(2, SLOW_DECAY_CODE);
+                        w.put(2, FAST_DECAY_CODE);
+                        w.put(2, SLOW_GAIN_CODE);
+                        w.put(2, DB_PER_BIT_CODE);
+                        w.put(3, FLOOR_CODE);
+                    }
+                    w.flag(first); // snroffste
+                    if first {
+                        w.put(6, snr >> 4); // csnroffst
+                        for _ in &analysis.channels {
+                            w.put(4, snr & 15); // fsnroffst
+                            w.put(3, FAST_GAIN_CODE);
+                        }
+                    }
+                    w.flag(false); // deltbaie
+                    w.flag(false); // skiple
+                }
+                // E-AC-3 takes the default bit allocation parameters and
+                // fast gain, and the frame's SNR offset, from `audfrm`.
+                Some(independent) => {
+                    if independent {
+                        w.flag(false); // convsnroffste
+                    }
                 }
             }
-            w.flag(false); // deltbaie
-            w.flag(false); // skiple
             for ((channel, exponents), bap) in
                 analysis.channels.iter().zip(exponents).zip(&mut baps)
             {
@@ -483,11 +608,12 @@ fn mantissa_bits(
     analysis: &Analysis,
     exponents: &[ChannelExponents],
     parameters: &AllocationParameters,
+    blocks: usize,
     snr: u32,
 ) -> usize {
     let mut baps = vec![[0_u8; BLOCK]; analysis.channels.len()];
     let mut bits = 0;
-    for block in 0..BLOCKS {
+    for block in 0..blocks {
         for ((channel, exponents), bap) in analysis.channels.iter().zip(exponents).zip(&mut baps) {
             if block == 0 || exponents.strategy[block] != REUSE {
                 channel_baps(parameters, channel, &exponents.decoded[block], snr, bap);
@@ -506,10 +632,11 @@ fn best_snr_code(
     analysis: &Analysis,
     exponents: &[ChannelExponents],
     fscod: u8,
+    blocks: usize,
     budget: usize,
 ) -> u32 {
     let parameters = allocation_parameters(fscod);
-    let fits = |snr| mantissa_bits(analysis, exponents, &parameters, snr) <= budget;
+    let fits = |snr| mantissa_bits(analysis, exponents, &parameters, blocks, snr) <= budget;
     let (mut low, mut high) = (0, MAX_SNR_CODE + 1);
     while high - low > 1 {
         let middle = (low + high) / 2;
@@ -525,8 +652,9 @@ fn best_snr_code(
     low
 }
 
-/// Chooses and codes one channel's exponents for a frame.
-fn choose_exponents(channel: &ChannelAnalysis, coarse: bool) -> ChannelExponents {
+/// Chooses and codes one channel's exponents for a frame of `blocks`
+/// blocks.
+fn choose_exponents(channel: &ChannelAnalysis, blocks: usize, coarse: bool) -> ChannelExponents {
     let mut raw = [[0_u8; BLOCK]; BLOCKS];
     for (raw, values) in raw.iter_mut().zip(&channel.values) {
         for (exponent, &value) in raw.iter_mut().zip(values) {
@@ -536,7 +664,7 @@ fn choose_exponents(channel: &ChannelAnalysis, coarse: bool) -> ChannelExponents
     let mut strategy = if coarse {
         [REUSE; BLOCKS]
     } else {
-        exponents::strategies(&raw, channel.end, &channel.short, channel.lfe)
+        exponents::strategies(&raw, blocks, channel.end, &channel.short, channel.lfe)
     };
     if coarse {
         strategy[0] = if channel.lfe {
@@ -551,9 +679,9 @@ fn choose_exponents(channel: &ChannelAnalysis, coarse: bool) -> ChannelExponents
         coded: Default::default(),
     };
     let mut block = 0;
-    while block < BLOCKS {
+    while block < blocks {
         let mut next = block + 1;
-        while next < BLOCKS && strategy[next] == REUSE {
+        while next < blocks && strategy[next] == REUSE {
             next += 1;
         }
         // A run shares the smallest exponent of each bin across its blocks.
@@ -577,11 +705,11 @@ fn choose_exponents(channel: &ChannelAnalysis, coarse: bool) -> ChannelExponents
     result
 }
 
-fn plan_exponents(analysis: &Analysis, coarse: bool) -> Vec<ChannelExponents> {
+fn plan_exponents(analysis: &Analysis, blocks: usize, coarse: bool) -> Vec<ChannelExponents> {
     analysis
         .channels
         .iter()
-        .map(|channel| choose_exponents(channel, coarse))
+        .map(|channel| choose_exponents(channel, blocks, coarse))
         .collect()
 }
 
@@ -589,12 +717,12 @@ fn plan_exponents(analysis: &Analysis, coarse: bool) -> Vec<ChannelExponents> {
 /// them: a band is coded as sum and difference, halved, when the quieter
 /// of those is quieter than the quieter of left and right (A/52 section
 /// 7.5).
-fn rematrix(channels: &mut [ChannelAnalysis]) -> [[bool; 4]; BLOCKS] {
+fn rematrix(channels: &mut [ChannelAnalysis], blocks: usize) -> [[bool; 4]; BLOCKS] {
     let mut flags = [[false; 4]; BLOCKS];
     let end = channels[0].end.min(channels[1].end);
     let (left, right) = channels.split_at_mut(1);
     let (left, right) = (&mut left[0], &mut right[0]);
-    for (block, flags) in flags.iter_mut().enumerate() {
+    for (block, flags) in flags.iter_mut().enumerate().take(blocks) {
         for (band, flag) in flags.iter_mut().enumerate() {
             let range = REMATRIX_BANDS[band]..REMATRIX_BANDS[band + 1].min(end);
             if range.is_empty() {
@@ -711,6 +839,12 @@ fn write_mantissas(
 mod tests {
     use super::*;
 
+    fn ac3(bit_rate: u32) -> Syntax {
+        Syntax::Ac3 {
+            bit_rate_code: bit_rate_code(bit_rate),
+        }
+    }
+
     #[test]
     fn layouts_map_wave_order_to_a52_order() {
         let surround = Layout::for_channels(6).unwrap();
@@ -726,7 +860,7 @@ mod tests {
     #[test]
     fn a_click_switches_its_block_to_short_transforms() {
         let layout = Layout::for_channels(2).unwrap();
-        let mut encoder = FrameEncoder::new(layout, 48_000, bit_rate_code(192_000)).unwrap();
+        let mut encoder = FrameEncoder::new(layout, 48_000, ac3(192_000)).unwrap();
         let silence = vec![0.0_f32; FRAME_INPUT];
         let mut click = silence.clone();
         // Block 3's window reads samples 768..1280; the click lands in the
@@ -739,7 +873,7 @@ mod tests {
         );
         assert_eq!(analysis.channels[1].short, [false; BLOCKS]);
         // A switched block sends new exponents.
-        let exponents = choose_exponents(&analysis.channels[0], false);
+        let exponents = choose_exponents(&analysis.channels[0], BLOCKS, false);
         assert_ne!(exponents.strategy[3], REUSE);
     }
 
@@ -760,7 +894,7 @@ mod tests {
         assert_eq!(fscod(44_100), Some(1));
         assert_eq!(fscod(22_050), None);
         let layout = Layout::for_channels(1).unwrap();
-        let mut encoder = FrameEncoder::new(layout, 32_000, bit_rate_code(32_000)).unwrap();
+        let mut encoder = FrameEncoder::new(layout, 32_000, ac3(32_000)).unwrap();
         let silence = vec![0.0_f32; FRAME_INPUT];
         // 32 kb/s at 32 kHz is 96 words a frame.
         assert_eq!(encoder.encode(&[&silence]).len(), 192);

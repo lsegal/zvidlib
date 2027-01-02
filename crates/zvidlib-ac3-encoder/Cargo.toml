@@ -1,6 +1,6 @@
 [package]
 name = "zvidlib-ac3-encoder"
-description = "AC-3 (Dolby Digital) encoding for zvidlib: a pure-Rust encoder, or Media Foundation's on Windows"
+description = "AC-3 and E-AC-3 (Dolby Digital and Dolby Digital Plus) encoding for zvidlib: a pure-Rust encoder, or Media Foundation's on Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
