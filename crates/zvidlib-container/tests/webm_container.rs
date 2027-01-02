@@ -18,9 +18,9 @@ use zvidlib_container::{
 };
 use zvidlib_core::io::{MemorySink, MemorySource};
 use zvidlib_core::{
-    AudioGapless, CancellationToken, Codec, CodecProfile, ColorRange, Container, EncodedSample, EncoderConfig,
-    ErrorKind, ExactFrameReader, FrameIndex, HardwarePreference, Limits, PixelFormat,
-    SampleDependency, TrackKind, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
+    AudioGapless, CancellationToken, Codec, CodecProfile, ColorRange, Container, EncodedSample,
+    EncoderConfig, ErrorKind, ExactFrameReader, FrameIndex, HardwarePreference, Limits,
+    PixelFormat, SampleDependency, TrackKind, VideoDecoderConfig, VideoDimensions, Vp9CodecConfig,
 };
 
 const AV1_MP4: &[u8] = include_bytes!("../../../examples/media/BigBuckBunny.av1.mp4");
@@ -292,7 +292,10 @@ fn an_aac_track_must_agree_with_its_audio_specific_config() {
             "output sample rate",
         ),
         (aac_track(AacProfile::LowComplexity, 48_000, 1), "channel"),
-        (aac_track(AacProfile::HighEfficiencyV2, 48_000, 1), "channel"),
+        (
+            aac_track(AacProfile::HighEfficiencyV2, 48_000, 1),
+            "channel",
+        ),
     ] {
         let error = block_on(WebmMuxer::new(MemorySink::new(), vec![config], 16))
             .err()

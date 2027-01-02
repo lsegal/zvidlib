@@ -25,8 +25,8 @@
 //! writes it. An AAC encoder's priming is only known then too, so an AAC
 //! track's `CodecDelay` is written at a fixed width and filled in by `finish`.
 
-use crate::codec::{AudioGapless, EncodedSample, TrackKind};
 use crate::aac_config::AudioSpecificConfig;
+use crate::codec::{AudioGapless, EncodedSample, TrackKind};
 use crate::ebml::{
     self, write_element, write_float, write_id, write_int, write_string, write_uint,
     write_uint_fixed,
@@ -698,8 +698,7 @@ fn aac_track_config(config: &Mp4TrackConfig) -> Result<AacTrackConfig> {
 /// A delay of `samples` at `timescale`, in nanoseconds rounded to the nearest,
 /// as `CodecDelay` holds it.
 fn delay_ns(samples: u32, timescale: u32) -> u64 {
-    (u64::from(samples) * NANOSECONDS_PER_SECOND + u64::from(timescale) / 2)
-        / u64::from(timescale)
+    (u64::from(samples) * NANOSECONDS_PER_SECOND + u64::from(timescale) / 2) / u64::from(timescale)
 }
 
 /// The track's `CodecID` and `CodecPrivate`.

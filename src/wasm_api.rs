@@ -4666,10 +4666,9 @@ mod tests {
             let bytes =
                 Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
             let source = MemorySource::new(bytes.clone());
-            let demuxer =
-                crate::WebmDemuxer::open(&source, crate::WebmDemuxerOptions::default())
-                    .await
-                    .unwrap();
+            let demuxer = crate::WebmDemuxer::open(&source, crate::WebmDemuxerOptions::default())
+                .await
+                .unwrap();
             assert_eq!(demuxer.doc_type, "matroska", "{name}");
             let config = demuxer.tracks[0].aac_config().unwrap();
             assert_eq!(config.audio_object_type, object_type, "{name}");

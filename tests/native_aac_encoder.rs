@@ -335,8 +335,7 @@ fn encode_impulse_and_find_it_in(
     );
     let source = MemorySource::new(bytes);
     let (track, timing) = if container == Muxed::Matroska {
-        let demuxer =
-            block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
+        let demuxer = block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
         assert_eq!(demuxer.doc_type, "matroska");
         let track = demuxer
             .tracks
@@ -683,7 +682,15 @@ fn native_aac_matroska_decodes_sample_exact_with_independent_ffmpeg() {
         {
             continue;
         }
-        let bytes = encode_impulse(Muxed::Matroska, profile, 48_000, 2, 96_000, 48_000, Vec::new());
+        let bytes = encode_impulse(
+            Muxed::Matroska,
+            profile,
+            48_000,
+            2,
+            96_000,
+            48_000,
+            Vec::new(),
+        );
         let path = std::env::temp_dir().join(format!(
             "zvidlib-matroska-aac-{profile:?}-{}.mkv",
             std::process::id()
