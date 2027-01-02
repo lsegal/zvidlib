@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- Dolby Vision profile 5 decodes with the right colors in pure Rust: `native_hevc_video_decoder_factory()` reshapes each frame's IPT-PQ-c2 base layer by its RPU and converts it to PQ BT.2020, so `Yuv420p10` output is HDR10 Y'CbCr and `Rgba8` output is PQ-coded BT.2020 R'G'B', without the base layer's green and purple cast. `dolby_vision::Profile5Reshaper`, `Profile5Reshaping` and `is_profile5_rpu` expose the reconstruction for frames decoded some other way (issue #980).
 
 ## 0.5.1027 - 2027-01-02
 - Dolby Vision RPUs: the new `zvidlib::dolby_vision` module parses, edits and writes the per-frame Dolby Vision metadata HEVC streams carry in NAL units of type 62 and AV1 streams in ITU-T T.35 metadata OBUs, in pure Rust on every target. `Rpu` holds the header, the mapping curves and NLQ parameters, and the display-management payload; levels 1, 2, 5, 6 and 8 are typed (`Level1`, `Level2`, `Level5`, `Level6`, `Level8`) and every other level is kept as raw bits. An unedited RPU writes back byte for byte, and edits recompute its CRC. `hevc_sample_rpu`, `hevc_annex_b_rpu` and `av1_temporal_unit_rpu` find a frame's RPU in an MP4 or Matroska sample, an Annex B access unit or an AV1 temporal unit (issue #977).
