@@ -190,11 +190,13 @@ fn decode_all_sized(source: &MemorySource, track: &Track, width: u32, height: u3
         encoded,
         limits,
     )
-    .unwrap();
+    .unwrap()
+    .with_color_description(track.coded_color_description());
     for index in 0..FRAMES {
-        reader
+        let frame = reader
             .get(FrameIndex(index), &CancellationToken::new())
             .unwrap();
+        assert_eq!(frame.color_description, track.coded_color_description());
     }
 }
 
@@ -303,6 +305,11 @@ fn check_signaled(
     let (source, track) = demux(&bytes);
     assert_eq!(track.color_description, Some(color), "{name}");
     assert_eq!(track.color_range, Some(ColorRange::Limited), "{name}");
+    assert_eq!(track.coded_color_description(), Some(color), "{name}");
+    // Without a `colr` box, as a Matroska track has none, the SPS VUI says.
+    let mut bare = track.clone();
+    bare.color_description = None;
+    assert_eq!(bare.coded_color_description(), Some(color), "{name}");
     decode_all_sized(&source, &track, width, height);
 
     if !tool_available("ffprobe") {
@@ -336,6 +343,7 @@ fn an_unset_color_description_leaves_the_output_unsignaled() {
     let (source, track) = demux(&bytes);
     assert_eq!(track.color_description, None);
     assert_eq!(track.color_range, None);
+    assert_eq!(track.coded_color_description(), None);
     decode_all(&source, &track);
 
     // Signaling the BT.601 matrix the encoder converts with anyway changes

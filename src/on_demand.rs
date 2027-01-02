@@ -19,7 +19,9 @@ use crate::codec::{
 };
 use crate::codec_config::derive_codec_string;
 use crate::io::{ByteSource, IoFuture};
-use crate::media::{AudioBuffer, Codec, ColorRange, PixelFormat, VideoDimensions};
+use crate::media::{
+    AudioBuffer, Codec, ColorDescription, ColorRange, PixelFormat, VideoDimensions,
+};
 use crate::playback::{OnDemandVideoSource, PlaybackAudioSource, PrefetchAudioSource};
 use crate::timeline::{FrameIndex, SampleRange};
 use crate::track::Track;
@@ -93,6 +95,9 @@ pub(crate) async fn crate_video_source<S: ByteSource>(
 pub(crate) struct VideoDecoding {
     factory: Box<dyn VideoDecoderFactory>,
     configuration: VideoDecoderConfig,
+    /// The track's [`Track::coded_color_description`], which every frame
+    /// is tagged with.
+    color_description: Option<ColorDescription>,
     limits: Limits,
 }
 
@@ -133,6 +138,7 @@ impl VideoDecoding {
         Ok(Self {
             factory,
             configuration,
+            color_description: video.coded_color_description(),
             limits,
         })
     }
@@ -147,7 +153,8 @@ impl VideoDecoding {
             self.configuration.clone(),
             Box::new(loader.sample_provider()?),
             self.limits,
-        )?;
+        )?
+        .with_color_description(self.color_description);
         Ok(OnDemandVideoSource::new(
             reader,
             loader,
@@ -396,6 +403,42 @@ mod tests {
             value = Some(output);
         }
         value.expect("an in-memory read suspended")
+    }
+
+    /// Issue #979: an on-demand source tags its frames with its track's
+    /// coded color, which for a Dolby Vision 8.4 track is the HLG its
+    /// compatibility ID names.
+    #[cfg(feature = "hevc-decoder")]
+    #[test]
+    fn an_on_demand_source_tags_frames_with_the_tracks_coded_color() {
+        let bytes = include_bytes!("../tests/fixtures/dolby_vision/dv_p8_4_dvh1.mp4");
+        let source = MemorySource::new(bytes.to_vec());
+        let demuxer = ready(crate::Mp4Demuxer::open(
+            &source,
+            crate::Mp4DemuxerOptions::default(),
+        ))
+        .unwrap();
+        let video = demuxer.tracks[0].clone();
+        let decoding = ready(VideoDecoding::open(
+            &video,
+            &source,
+            HardwarePreference::Avoid,
+            Limits::default(),
+        ))
+        .unwrap();
+        assert_eq!(decoding.color_description, Some(ColorDescription::HLG));
+        let on_demand = ready(crate_video_source(
+            &video,
+            source,
+            DEFAULT_VIDEO_BUDGET_BYTES,
+            HardwarePreference::Avoid,
+            Limits::default(),
+        ))
+        .unwrap();
+        assert_eq!(
+            on_demand.reader().color_description(),
+            Some(ColorDescription::HLG)
+        );
     }
 
     /// A one-sample `codec` track configured by `decoder_config`, its sample
