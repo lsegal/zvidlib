@@ -117,7 +117,10 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         if !matches!(
             c.profile,
-            CodecProfile::H264Baseline | CodecProfile::H264Main | CodecProfile::H264High
+            CodecProfile::H264Baseline
+                | CodecProfile::H264Main
+                | CodecProfile::H264High
+                | CodecProfile::H264High422
         ) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -135,7 +138,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             return invalid("H.264 coded dimensions must be nonzero");
         }
         if dimensions.width % 2 != 0 || dimensions.height % 2 != 0 {
-            return invalid("4:2:0 H.264 frames must have even dimensions");
+            return invalid("H.264 frames must have even dimensions");
         }
         if dimensions.width > MAX_DIMENSION || dimensions.height > MAX_DIMENSION {
             return invalid("H.264 frames are at most 16880 pixels wide and high");
@@ -168,7 +171,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native H.264 encoder requires the Baseline, Main or High profile",
+                    "native H.264 encoder requires the Baseline, Main, High or High 4:2:2 profile",
                 ));
             }
             CodecSupport::HardwareUnavailable => {
@@ -197,13 +200,16 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         let mb_width = dimensions.width.div_ceil(16);
         let mb_height = dimensions.height.div_ceil(16);
-        let high = c.profile == CodecProfile::H264High;
+        // High 4:2:2 is High with 4:2:2 chroma.
+        let chroma_422 = c.profile == CodecProfile::H264High422;
+        let high = chroma_422 || c.profile == CodecProfile::H264High;
         // High is Main with 8x8 transforms.
         let main = high || c.profile == CodecProfile::H264Main;
-        // The source, the picture being coded and the reference, each 4:2:0;
-        // Main and High also hold a second reference and the frames waiting
-        // for the anchor after them.
-        let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * 384;
+        // The source, the picture being coded and the reference, each 4:2:0
+        // (384 bytes a macroblock) or 4:2:2 (512); Main and High also hold a
+        // second reference and the frames waiting for the anchor after them.
+        let macroblock_bytes = if chroma_422 { 512 } else { 384 };
+        let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * macroblock_bytes;
         let frames = if main { 4 + B_PICTURES as u64 } else { 3 };
         if frame_bytes.saturating_mul(frames) > limits.max_allocation_bytes {
             return Err(Error::new(
@@ -243,11 +249,16 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 u64::from(mb_height),
                 frames_per_second,
                 target,
-                high,
+                match (chroma_422, high) {
+                    (true, _) => 4000,
+                    (false, true) => 1250,
+                    (false, false) => 1000,
+                },
             ),
             cabac: main,
             b_pictures: main,
             transform_8x8: high,
+            chroma_422,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -260,6 +271,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 pixel_format: c.input_format,
             },
             color_range: c.color_range,
+            chroma_422,
             frame_duration: c.frame_duration,
             limits: *limits,
             next_index: 0,
@@ -342,6 +354,8 @@ struct H264Encoder {
     declared: EncoderConfig,
     format: VideoEncoderFormat,
     color_range: ColorRange,
+    /// Whether frames are coded with 4:2:2 chroma, as High 4:2:2 streams are.
+    chroma_422: bool,
     frame_duration: u32,
     limits: Limits,
     next_index: u64,
@@ -420,7 +434,7 @@ impl H264Encoder {
                 "H.264 input frame does not match the configured dimensions, format, and range",
             ));
         }
-        let picture = source_picture(frame, source.orientation)?;
+        let picture = source_picture(frame, source.orientation, self.chroma_422)?;
         self.next_index += 1;
 
         let mut order = Vec::new();
@@ -509,9 +523,14 @@ impl H264Encoder {
     }
 }
 
-/// Converts an `Rgba8` or `Bgra8` frame to a BT.601 limited-range 4:2:0
-/// picture of whole macroblocks, padded by repeating the last column and row.
-fn source_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Picture> {
+/// Converts an `Rgba8` or `Bgra8` frame to a BT.601 limited-range 4:2:0 or,
+/// when `chroma_422`, 4:2:2 picture of whole macroblocks, padded by
+/// repeating the last column and row.
+fn source_picture(
+    frame: &VideoFrame,
+    orientation: Orientation,
+    chroma_422: bool,
+) -> Result<Picture> {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;
     let plane = frame
@@ -525,10 +544,17 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Pictur
             "H.264 input plane is smaller than its stride and dimensions",
         ));
     }
-    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let chroma_rows = if chroma_422 { 16 } else { 8 };
+    let mut picture =
+        Picture::with_chroma_rows(width.div_ceil(16), height.div_ceil(16), chroma_rows);
     let (padded_width, padded_height) = (picture.y.width, picture.y.height);
     let Picture { y: luma, cb, cr } = &mut picture;
-    colorconv::frame_to_yuv420(
+    let convert = if chroma_422 {
+        colorconv::frame_to_yuv422
+    } else {
+        colorconv::frame_to_yuv420
+    };
+    convert(
         frame,
         orientation,
         (padded_width, padded_height),
@@ -661,6 +687,9 @@ mod tests {
         let mut high = configuration(64, 48, vec![]);
         high.profile = CodecProfile::H264High;
         assert_eq!(factory.capability(&high), supported);
+        let mut high_422 = configuration(64, 48, vec![]);
+        high_422.profile = CodecProfile::H264High422;
+        assert_eq!(factory.capability(&high_422), supported);
         let mut c = configuration(64, 48, vec![]);
         c.profile = CodecProfile::H264High10;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
@@ -773,6 +802,55 @@ mod tests {
     }
 
     #[test]
+    fn the_high_422_profile_declares_high_422_and_codes_422_chroma() {
+        let mut config = configuration(64, 48, vec![26]);
+        config.profile = CodecProfile::H264High422;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let record =
+            zvidlib_core::AvcConfigurationRecord::parse(&encoder.config().decoder_config).unwrap();
+        assert_eq!((record.profile_idc, record.constraint_flags), (122, 0));
+        assert_eq!(record.chroma_format_idc, 2);
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (8, 8));
+        assert_eq!(record.codec_string(), format!("avc1.7A00{:02X}", record.level_idc));
+        let avcc = &encoder.config().decoder_config;
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFE, 0xF8, 0xF8, 0],
+            "4:2:2, 8 bits"
+        );
+        // zvidlib's decoder outputs every frame with 4:2:2 chroma, at both
+        // operating points, and finer quantizers spend more bits.
+        let mut sizes = Vec::new();
+        for configuration_bytes in [vec![20], vec![34], 200_000u32.to_be_bytes().to_vec()] {
+            config.configuration = configuration_bytes;
+            let samples = encode_all(&config, 8, false, false);
+            let mut decoder = zvidlib_h264::H264Decoder::new();
+            for unit in record
+                .sequence_parameter_sets
+                .iter()
+                .chain(&record.picture_parameter_sets)
+            {
+                decoder.decode_nal(unit).unwrap();
+            }
+            for sample in &samples {
+                decoder.decode_nal(&sample.data[4..]).unwrap();
+                decoder.end_access_unit().unwrap();
+            }
+            decoder.flush().unwrap();
+            let pictures = decoder.take_output();
+            assert_eq!(pictures.len(), 8);
+            for picture in &pictures {
+                assert_eq!(picture.chroma_format_idc, 2);
+                assert_eq!(picture.planes[1].len(), 32 * 48);
+            }
+            sizes.push(samples.iter().map(|s| s.data.len()).sum::<usize>());
+        }
+        assert!(sizes[0] > sizes[1], "QP 20 spends more than QP 34: {sizes:?}");
+    }
+
+    #[test]
     fn main_samples_come_in_decoding_order_with_b_pictures_between_anchors() {
         // Key frames every 8 frames, 19 frames: each GOP's last frame and the
         // stream's last two have no anchor after them within their GOP.
@@ -864,16 +942,22 @@ mod tests {
 
     #[test]
     fn target_bitrate_is_met_on_average() {
-        // 160x96 at 30 frames a second for three seconds.
-        for bits_per_second in [100_000u32, 400_000] {
-            let config = configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+        // 160x96 at 30 frames a second for three seconds, 4:2:0 and 4:2:2.
+        for (profile, bits_per_second) in [
+            (CodecProfile::H264Baseline, 100_000u32),
+            (CodecProfile::H264Baseline, 400_000),
+            (CodecProfile::H264High422, 100_000),
+            (CodecProfile::H264High422, 400_000),
+        ] {
+            let mut config = configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+            config.profile = profile;
             let samples = encode_all(&config, 90, false, false);
             let bits: usize = samples.iter().map(|s| s.data.len() * 8).sum();
             let rate = bits as f64 / 3.0;
             let ratio = rate / f64::from(bits_per_second);
             assert!(
                 (0.6..1.5).contains(&ratio),
-                "{bits_per_second} b/s target produced {rate:.0} b/s"
+                "{profile:?}: {bits_per_second} b/s target produced {rate:.0} b/s"
             );
         }
     }

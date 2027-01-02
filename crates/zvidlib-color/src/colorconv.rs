@@ -659,8 +659,31 @@ mod neon {
 pub fn frame_to_yuv420(
     frame: &zvidlib_core::VideoFrame,
     orientation: zvidlib_core::Orientation,
+    padded: (usize, usize),
+    planes: [&mut [u8]; 3],
+) {
+    frame_to_yuv(frame, orientation, padded, planes, true);
+}
+
+/// [`frame_to_yuv420`] with 4:2:2 chroma: Cb and Cr are `padded_width / 2`
+/// wide and `padded_height` high, each sample the average of two
+/// horizontally adjacent pixels.
+pub fn frame_to_yuv422(
+    frame: &zvidlib_core::VideoFrame,
+    orientation: zvidlib_core::Orientation,
+    padded: (usize, usize),
+    planes: [&mut [u8]; 3],
+) {
+    frame_to_yuv(frame, orientation, padded, planes, false);
+}
+
+/// [`frame_to_yuv420`], or [`frame_to_yuv422`] unless `subsample_y`.
+fn frame_to_yuv(
+    frame: &zvidlib_core::VideoFrame,
+    orientation: zvidlib_core::Orientation,
     (padded_width, padded_height): (usize, usize),
     [luma, cb, cr]: [&mut [u8]; 3],
+    subsample_y: bool,
 ) {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;
@@ -696,13 +719,26 @@ pub fn frame_to_yuv420(
         let y = pair * 2 * padded_width;
         luma_row(&top, &mut luma[y..y + padded_width]);
         luma_row(&bottom, &mut luma[y + padded_width..y + 2 * padded_width]);
-        let c = pair * chroma_width;
-        chroma_row_pair(
-            &top,
-            &bottom,
-            &mut cb[c..c + chroma_width],
-            &mut cr[c..c + chroma_width],
-        );
+        if subsample_y {
+            let c = pair * chroma_width;
+            chroma_row_pair(
+                &top,
+                &bottom,
+                &mut cb[c..c + chroma_width],
+                &mut cr[c..c + chroma_width],
+            );
+        } else {
+            // Each row averaged with itself subsamples it horizontally only.
+            for (row, pixels) in [&top, &bottom].into_iter().enumerate() {
+                let c = (pair * 2 + row) * chroma_width;
+                chroma_row_pair(
+                    pixels,
+                    pixels,
+                    &mut cb[c..c + chroma_width],
+                    &mut cr[c..c + chroma_width],
+                );
+            }
+        }
     }
 }
 

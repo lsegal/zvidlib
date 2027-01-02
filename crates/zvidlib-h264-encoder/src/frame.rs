@@ -54,6 +54,7 @@ pub(crate) struct Picture {
 
 impl Picture {
     /// A 4:2:0 picture.
+    #[cfg(test)]
     pub(crate) fn new(mb_width: usize, mb_height: usize) -> Self {
         Self::with_chroma_rows(mb_width, mb_height, 8)
     }
@@ -2143,7 +2144,7 @@ impl PictureCoder<'_> {
                 .map(|s| s.chroma[component][by * 2 + 1])
         };
         let top = if by > 0 {
-            Some(current.chroma[component][bx])
+            Some(current.chroma[component][(by - 1) * 2 + bx])
         } else {
             // The bottom row of the macroblock above: block 2 + bx of
             // 4:2:0, 6 + bx of 4:2:2.
