@@ -1,0 +1,31 @@
+[package]
+name = "zvidlib-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zvidlib-container = { path = "../crates/zvidlib-container" }
+
+# Not a member of the repository's workspace: cargo-fuzz builds it on its own
+# with the nightly toolchain and sanitizer flags.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "dolby_vision_config"
+path = "fuzz_targets/dolby_vision_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dovi_descriptor"
+path = "fuzz_targets/dovi_descriptor.rs"
+test = false
+doc = false
+bench = false
