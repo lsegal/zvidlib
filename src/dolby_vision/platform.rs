@@ -26,6 +26,14 @@ use std::fmt;
 use crate::{Codec, DolbyVisionConfig, Error, ErrorKind, HardwarePreference, Result};
 
 /// The decoder a Dolby Vision track decodes through.
+///
+/// Each platform path takes only the profiles [`Self::takes`] lists: HEVC
+/// profile 8 on VideoToolbox and Media Foundation, and HEVC profile 8, AV1
+/// profile 10 and H.264 profile 9 on `WebCodecs`. A platform decoder returns
+/// the base layer's pictures and leaves the RPU to the display, so profile 5,
+/// whose IPT-PQ-c2 base layer only the pure-Rust reconstruction turns into
+/// viewable pictures, and dual-layer profile 7, which only the pure-Rust
+/// composition decodes, always take [`Self::PureRust`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum DolbyVisionDecodePath {
@@ -80,7 +88,7 @@ impl fmt::Display for DolbyVisionDecodePath {
 /// `dvh1.PP.LL` for HEVC profile 8, `dav1.PP.LL` for AV1 profile 10 and
 /// `dva1.PP.LL` for H.264 profile 9, with the profile and level as two decimal
 /// digits each. `None` for any other profile: 5 and 7 decode in pure Rust,
-/// as the [module documentation](self) explains.
+/// as [`DolbyVisionDecodePath`] explains.
 pub fn webcodecs_codec_string(config: &DolbyVisionConfig, codec: Codec) -> Option<String> {
     let sample_entry = match (codec, config.profile) {
         (Codec::Hevc, 8) => "dvh1",

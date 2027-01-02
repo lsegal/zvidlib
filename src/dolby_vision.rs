@@ -49,6 +49,14 @@
 //! single- or dual-track profile 7 stream with the native HEVC decoder and
 //! composes them.
 //!
+//! With the `hevc-decoder` feature, `dolby_vision_video_decoder_factory`
+//! decodes a Dolby Vision track on the platform's own Dolby Vision decoder
+//! where the platform reports one (VideoToolbox on macOS, a Media Foundation
+//! decoder MFT on Windows) and on the pure-Rust decoder otherwise;
+//! [`DolbyVisionDecodePath`] lists the paths and which profiles each takes,
+//! and [`webcodecs_codec_string`] gives the codec string a browser's
+//! `WebCodecs` Dolby Vision decoder is asked for.
+//!
 //! This is an implementation of the public Dolby Vision bitstream syntax.
 //! Nothing here tone maps pictures.
 //!
