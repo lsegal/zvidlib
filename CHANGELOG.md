@@ -4,6 +4,9 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - `zvidlib::tone_map` tone maps HDR video to SDR (BT.709, 100 nits) and to HDR10 (PQ at a chosen peak). Dolby Vision frames are mapped using each frame's RPU level 1 range, with the target's level 8 or level 2 trims (slope, offset, power, saturation gain and chroma weight). `DmData::tone_map_metadata()` gets that metadata from an RPU. `Hdr10Metadata::from_dolby_vision` derives the HDR10 mastering display and MaxCLL/MaxFALL from level 6 or from the per-frame levels. Video without a usable RPU (none, no level 1, or an HLG base layer) falls back to a BT.2390 tone map from its static PQ or HLG metadata (issue #982).
+- Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).
+
+## 0.5.1029 - 2027-01-02
 
 ## 0.5.1028 - 2027-01-02
 - Dolby Vision profile 5 decodes with the right colors in pure Rust: `native_hevc_video_decoder_factory()` reshapes each frame's IPT-PQ-c2 base layer by its RPU and converts it to PQ BT.2020, so `Yuv420p10` output is HDR10 Y'CbCr and `Rgba8` output is PQ-coded BT.2020 R'G'B', without the base layer's green and purple cast. `dolby_vision::Profile5Reshaper`, `Profile5Reshaping` and `is_profile5_rpu` expose the reconstruction for frames decoded some other way (issue #980).

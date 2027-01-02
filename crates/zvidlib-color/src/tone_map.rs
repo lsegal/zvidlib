@@ -1416,6 +1416,50 @@ mod tests {
     }
 
     #[test]
+    fn full_range_12_bit_input_maps_like_limited_10_bit() {
+        // Profile 7 composition returns full-range 12-bit frames; the same
+        // PQ levels must tone map the same way.
+        let limits = Limits::default();
+        let full: Vec<u16> = GRAYS
+            .iter()
+            .map(|&code| ((f32::from(code) - 64.0) / 876.0 * 4095.0).round() as u16)
+            .collect();
+        let rows = full.len();
+        let mut luma = Vec::new();
+        for &value in &full {
+            for _ in 0..4 {
+                luma.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let chroma = || Plane {
+            data: 2048_u16.to_le_bytes().repeat(rows),
+            stride: 2,
+        };
+        let twelve = VideoFrame::new(
+            VideoDimensions {
+                width: 2,
+                height: rows as u32 * 2,
+            },
+            PixelFormat::Yuv420p12,
+            ColorRange::Full,
+            vec![
+                Plane {
+                    data: luma,
+                    stride: 4,
+                },
+                chroma(),
+                chroma(),
+            ],
+            &limits,
+        )
+        .unwrap();
+        let output =
+            tone_map_dolby_vision(&twelve, &metadata(PQ_1000), ToneMapTarget::Sdr, &limits)
+                .unwrap();
+        assert_close(&luma_codes(&output, 7), &[16, 79, 175, 204, 224, 234, 235]);
+    }
+
+    #[test]
     fn pq_round_trips_and_matches_st2084_points() {
         assert!((nits_from_pq(0.508_078) - 100.0).abs() < 0.05);
         assert!((nits_from_pq(0.751_827) - 1000.0).abs() < 0.5);

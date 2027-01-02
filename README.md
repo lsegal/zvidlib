@@ -341,7 +341,7 @@ What each backend accepts, how it is verified, and the full browser API surface 
 
 ### Dolby Vision
 
-`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. The pure-Rust HEVC decoder reconstructs profile 5 pictures (see **Dolby Vision profile 5** above), and `zvidlib::tone_map` tone maps decoded ones, as [Tone mapping](#tone-mapping) describes.
+`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode or reshape Dolby Vision pictures; `zvidlib::tone_map` tone maps decoded ones, as [Tone mapping](#tone-mapping) describes.
 
 | | Supported |
 | --- | --- |
@@ -351,13 +351,21 @@ What each backend accepts, how it is verified, and the full browser API surface 
 | Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
 | Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
 
-Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records, keeping RPUs on remux, and profile 7 reconstruction are separate work (#976, #978, #981).
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records and keeping RPUs on remux are separate work (#976, #978).
+
+#### Profile 7 composition
+
+With the `hevc-decoder` feature, `zvidlib::dolby_vision` also decodes **profile 7** (dual layer, base layer plus enhancement layer) in pure Rust on every platform: `Profile7Decoder` decodes both layers with the native HEVC decoder and `Profile7Composer` composes them. The base layer is reshaped through the RPU's polynomial and MMR mapping curves, the enhancement layer's residual is dequantized through its linear dead-zone NLQ parameters, and the sum comes out as full-range `Yuv420p12` (the RPU's 12-bit VDR signal), tagged PQ and BT.2020. Both carriages work: single-track, with the enhancement layer in type 63 NAL units of the base layer's samples (`split_profile7_sample` splits them), and dual-track, with the enhancement layer in a second track. The RPU may travel in either.
+
+- **FEL and MEL.** A full enhancement layer (FEL) adds its residual (`Enhancement::Full`). A minimal enhancement layer (MEL), or an RPU with `disable_residual_flag` set, composes to the reshaped base layer alone (`Enhancement::Minimal`) and needs no enhancement-layer picture.
+- **Fallback.** When a picture cannot be composed, the base layer comes back unchanged, tagged HDR10 (PQ and BT.2020, which profile 7's base layer is), with `CompositionOutcome::BaseLayerOnly` and a `FallbackReason`: no RPU, no enhancement layer where the RPU needs one, an RPU that reuses mapping data not seen yet (such as after a seek), mismatched layers, or unsupported RPU syntax.
+- **Limits.** Only YCbCr 4:2:0 mapping with a single partition and a 10- or 12-bit VDR signal is composed. An enhancement layer must be the base layer's size or half of it, and a half-size one is upsampled by sample replication rather than the RPU's explicit resampling filters. Chroma-site MMR uses the mean of four luma samples. Composition is checked against a floating-point reference on synthetic, losslessly coded streams, not against Dolby's reference decoder. Profiles 5, 8 and tone mapping are not part of this path, and hardware decoders never compose.
 
 #### Tone mapping
 
 `zvidlib::tone_map` converts decoded HDR frames (10- or 12-bit planar YUV, BT.2020) to SDR (8-bit 4:2:0, BT.709, a 100-nit display) or to HDR10 (10-bit 4:2:0 PQ for a display of a given peak). It runs on every platform, WebAssembly included.
 
-- **Dolby Vision metadata**: `tone_map_dolby_vision` takes a PQ frame: a profile 8.1 base layer, a profile 5 frame as the HEVC decoder or `Profile5Reshaping::apply` reconstructs it (`Yuv420p10`, PQ BT.2020), or composed profile 7 output and its RPU's `DmData::tone_map_metadata()`. Each frame's level 1 minimum and maximum set the source range of an ITU-R BT.2390 EETF, which maps the maximum of each pixel's R, G and B to the target and scales all three channels alike. The target's level 8 trim, or else its level 2 trim, then applies its slope, offset and power, saturation gain and chroma weight. A level 8 trim is matched by target display index: index 1 is the predefined 100-nit SDR target, and other indexes need the RPU's level 10 block.
+- **Dolby Vision metadata**: `tone_map_dolby_vision` takes a PQ frame: a profile 8.1 base layer, a profile 5 frame as the HEVC decoder or `Profile5Reshaping::apply` reconstructs it (`Yuv420p10`, PQ BT.2020), or a composed profile 7 picture (`Profile7Composer`, `Yuv420p10` or full-range `Yuv420p12`), and its RPU's `DmData::tone_map_metadata()`. Each frame's level 1 minimum and maximum set the source range of an ITU-R BT.2390 EETF, which maps the maximum of each pixel's R, G and B to the target and scales all three channels alike. The target's level 8 trim, or else its level 2 trim, then applies its slope, offset and power, saturation gain and chroma weight. A level 8 trim is matched by target display index: index 1 is the predefined 100-nit SDR target, and other indexes need the RPU's level 10 block.
 - **HDR10 static metadata**: `Hdr10Metadata::from_dolby_vision` gives the ST 2086 mastering display and CTA-861.3 MaxCLL/MaxFALL for the output, from level 6 or else from the RPU's source range and the largest level 1 values. Its `payload()` methods return the bytes of the SEI messages and `mdcv`/`clli` boxes.
 - **Fallback**: `tone_map` uses the Dolby Vision path when the frame has an RPU with level 1 metadata and a PQ base layer. Otherwise (no RPU, no display-management metadata, or an HLG base layer such as profile 8.4's) it tone maps from the stream's static metadata, as `tone_map_static` does. For PQ the source peak is MaxCLL, or the mastering peak, or 1000 nits. For HLG it is the BT.2100 1000-nit reference display.
 
