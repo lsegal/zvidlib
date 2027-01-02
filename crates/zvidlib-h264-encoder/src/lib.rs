@@ -11,6 +11,10 @@ mod cavlc;
 mod deblock;
 mod encoder;
 mod frame;
+#[cfg(test)]
+mod high10_tests;
+#[cfg(test)]
+mod high422_tests;
 mod inter;
 mod params;
 mod predict;

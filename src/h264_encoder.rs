@@ -35,8 +35,9 @@ use crate::{
 /// with CAVLC, [`CodecProfile::H264Main`], which it writes with CABAC and two
 /// B-frames between anchor frames, and [`CodecProfile::H264High`], which it
 /// writes like Main with 8x8 transforms and Intra8x8 prediction too, and
-/// [`CodecProfile::H264High422`], which it writes like High with 8-bit 4:2:2
-/// chroma and which no platform encoder takes, with
+/// [`CodecProfile::H264High422`], which it writes like High with 4:2:2
+/// chroma (8-bit from `Rgba8` or `Bgra8` input, 10-bit from `Yuv422p10`)
+/// and which no platform encoder takes, with
 /// limited-range `Rgba8` or `Bgra8` input at even dimensions, and besides
 /// the target-bitrate forms it takes an empty configuration (QP 26) or one
 /// byte of fixed QP from 0 to 51. Main and High samples come in decoding

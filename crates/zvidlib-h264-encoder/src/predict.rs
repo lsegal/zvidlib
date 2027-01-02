@@ -1,12 +1,12 @@
 //! Intra prediction (H.264 sections 8.3.1 to 8.3.4) and inter prediction
 //! sample interpolation (section 8.4.2.2), exactly as a decoder forms them.
 
-/// One 8-bit sample plane.
+/// One plane of samples of 8 to 10 bits.
 #[derive(Clone, Debug)]
 pub(crate) struct Plane {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Vec<u16>,
 }
 
 impl Plane {
@@ -19,41 +19,56 @@ impl Plane {
     }
 
     #[inline]
-    pub(crate) fn at(&self, x: usize, y: usize) -> u8 {
+    pub(crate) fn at(&self, x: usize, y: usize) -> u16 {
         self.data[y * self.width + x]
     }
 
     /// The sample at `(x, y)`, with coordinates outside the plane clamped to
     /// its edge, as reference sample fetching does (equations 8-228, 8-229).
     #[inline]
-    pub(crate) fn clamped(&self, x: isize, y: isize) -> u8 {
+    pub(crate) fn clamped(&self, x: isize, y: isize) -> u16 {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.data[y * self.width + x]
     }
 }
 
+/// The largest sample value at `depth` bits.
 #[inline]
-fn clip(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
+pub(crate) fn max_sample(depth: u32) -> i32 {
+    (1 << depth) - 1
+}
+
+/// The middle sample value at `depth` bits, which DC prediction falls back
+/// to without neighbors.
+#[inline]
+pub(crate) fn mid_sample(depth: u32) -> u16 {
+    1 << (depth - 1)
+}
+
+#[inline]
+fn clip(value: i32, max: i32) -> u16 {
+    value.clamp(0, max) as u16
 }
 
 /// Intra plane prediction (sections 8.3.3.4 and 8.3.4.4) of an `N`x`N` block
 /// into `out`, row by row, from its top row, left column and top-left corner
 /// sample. `scale` weighs the gradients: 5 for 16x16 luma, 34 for 4:2:0
-/// chroma.
+/// chroma. Samples are clipped to `depth` bits.
 #[inline(always)]
 fn plane_prediction<const N: usize>(
-    top: &[u8; N],
-    left: &[u8; N],
-    corner: u8,
+    top: &[u16; N],
+    left: &[u16; N],
+    corner: u16,
     scale: i32,
-    out: &mut [u8],
+    depth: u32,
+    out: &mut [u16],
 ) {
+    let max = max_sample(depth);
     let half = N as i32 / 2;
     let edge =
-        |samples: &[u8; N], i: i32| i32::from(if i < 0 { corner } else { samples[i as usize] });
-    let gradient = |samples: &[u8; N]| {
+        |samples: &[u16; N], i: i32| i32::from(if i < 0 { corner } else { samples[i as usize] });
+    let gradient = |samples: &[u16; N]| {
         (0..half)
             .map(|k| (k + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k)))
             .sum::<i32>()
@@ -63,16 +78,19 @@ fn plane_prediction<const N: usize>(
     let c = (scale * gradient(left) + 32) >> 6;
     for (y, row) in out.chunks_exact_mut(N).enumerate() {
         for (x, value) in row.iter_mut().enumerate() {
-            *value = clip((a + b * (x as i32 - half + 1) + c * (y as i32 - half + 1) + 16) >> 5);
+            *value = clip(
+                (a + b * (x as i32 - half + 1) + c * (y as i32 - half + 1) + 16) >> 5,
+                max,
+            );
         }
     }
 }
 
 /// The neighboring samples a block is intra predicted from.
 pub(crate) struct Neighbors<const N: usize> {
-    pub(crate) top: Option<[u8; N]>,
-    pub(crate) left: Option<[u8; N]>,
-    pub(crate) top_left: Option<u8>,
+    pub(crate) top: Option<[u16; N]>,
+    pub(crate) left: Option<[u16; N]>,
+    pub(crate) top_left: Option<u16>,
 }
 
 impl<const N: usize> Neighbors<N> {
@@ -112,8 +130,9 @@ impl Intra16Mode {
     }
 }
 
-/// Forms the 16x16 luma prediction for `mode`, which must be available.
-pub(crate) fn intra16(mode: Intra16Mode, n: &Neighbors<16>, out: &mut [u8; 256]) {
+/// Forms the 16x16 luma prediction of `depth`-bit samples for `mode`, which
+/// must be available.
+pub(crate) fn intra16(mode: Intra16Mode, n: &Neighbors<16>, depth: u32, out: &mut [u16; 256]) {
     match mode {
         Intra16Mode::Vertical => {
             let top = n.top.expect("vertical prediction needs the top row");
@@ -128,20 +147,20 @@ pub(crate) fn intra16(mode: Intra16Mode, n: &Neighbors<16>, out: &mut [u8; 256])
             }
         }
         Intra16Mode::Dc => {
-            let sum = |samples: &[u8; 16]| samples.iter().map(|&s| u32::from(s)).sum::<u32>();
+            let sum = |samples: &[u16; 16]| samples.iter().map(|&s| u32::from(s)).sum::<u32>();
             let value = match (&n.top, &n.left) {
                 (Some(top), Some(left)) => (sum(top) + sum(left) + 16) >> 5,
                 (None, Some(left)) => (sum(left) + 8) >> 4,
                 (Some(top), None) => (sum(top) + 8) >> 4,
-                (None, None) => 128,
+                (None, None) => u32::from(mid_sample(depth)),
             };
-            out.fill(value as u8);
+            out.fill(value as u16);
         }
         Intra16Mode::Plane => {
             let top = n.top.expect("plane prediction needs the top row");
             let left = n.left.expect("plane prediction needs the left column");
             let corner = n.top_left.expect("plane prediction needs the corner");
-            plane_prediction(&top, &left, corner, 5, out);
+            plane_prediction(&top, &left, corner, 5, depth, out);
         }
     }
 }
@@ -191,9 +210,9 @@ impl Intra4Mode {
 /// above (the block's own four and the four to its top right), four to its
 /// left and the corner.
 pub(crate) struct Neighbors4 {
-    pub(crate) top: Option<[u8; 8]>,
-    pub(crate) left: Option<[u8; 4]>,
-    pub(crate) top_left: Option<u8>,
+    pub(crate) top: Option<[u16; 8]>,
+    pub(crate) left: Option<[u16; 4]>,
+    pub(crate) top_left: Option<u16>,
 }
 
 impl Neighbors4 {
@@ -201,10 +220,10 @@ impl Neighbors4 {
     /// top sample over the top-right ones when those are unavailable but the
     /// top row is (section 8.3.1.2).
     pub(crate) fn new(
-        top: Option<[u8; 4]>,
-        top_right: Option<[u8; 4]>,
-        left: Option<[u8; 4]>,
-        top_left: Option<u8>,
+        top: Option<[u16; 4]>,
+        top_right: Option<[u16; 4]>,
+        left: Option<[u16; 4]>,
+        top_left: Option<u16>,
     ) -> Self {
         let top = top.map(|top| {
             let right = top_right.unwrap_or([top[3]; 4]);
@@ -218,9 +237,9 @@ impl Neighbors4 {
     }
 }
 
-/// Forms the 4x4 luma prediction for `mode`, which must be available
-/// (equations 8-46 to 8-84).
-pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, out: &mut [u8; 16]) {
+/// Forms the 4x4 luma prediction of `depth`-bit samples for `mode`, which
+/// must be available (equations 8-46 to 8-84).
+pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, depth: u32, out: &mut [u16; 16]) {
     // `p[x, -1]` for x in -1..8 and `p[-1, y]` for y in -1..4, with the
     // corner at index -1 of both; unavailable samples read as zero and are
     // never used by an available mode.
@@ -241,26 +260,26 @@ pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, out: &mut [u8; 16]) {
             i32::from(left[y as usize])
         }
     };
-    let three = |a: i32, b: i32, c: i32| ((a + 2 * b + c + 2) >> 2) as u8;
-    let two = |a: i32, b: i32| ((a + b + 1) >> 1) as u8;
+    let three = |a: i32, b: i32, c: i32| ((a + 2 * b + c + 2) >> 2) as u16;
+    let two = |a: i32, b: i32| ((a + b + 1) >> 1) as u16;
     for y in 0..4i32 {
         for x in 0..4i32 {
             out[(y * 4 + x) as usize] = match mode {
-                Intra4Mode::Vertical => t(x) as u8,
-                Intra4Mode::Horizontal => l(y) as u8,
+                Intra4Mode::Vertical => t(x) as u16,
+                Intra4Mode::Horizontal => l(y) as u16,
                 Intra4Mode::Dc => {
                     let sum_top = (0..4).map(t).sum::<i32>();
                     let sum_left = (0..4).map(l).sum::<i32>();
                     match (n.top.is_some(), n.left.is_some()) {
-                        (true, true) => ((sum_top + sum_left + 4) >> 3) as u8,
-                        (false, true) => ((sum_left + 2) >> 2) as u8,
-                        (true, false) => ((sum_top + 2) >> 2) as u8,
-                        (false, false) => 128,
+                        (true, true) => ((sum_top + sum_left + 4) >> 3) as u16,
+                        (false, true) => ((sum_left + 2) >> 2) as u16,
+                        (true, false) => ((sum_top + 2) >> 2) as u16,
+                        (false, false) => mid_sample(depth),
                     }
                 }
                 Intra4Mode::DiagonalDownLeft => {
                     if x == 3 && y == 3 {
-                        ((t(6) + 3 * t(7) + 2) >> 2) as u8
+                        ((t(6) + 3 * t(7) + 2) >> 2) as u16
                     } else {
                         three(t(x + y), t(x + y + 1), t(x + y + 2))
                     }
@@ -304,8 +323,8 @@ pub(crate) fn intra4(mode: Intra4Mode, n: &Neighbors4, out: &mut [u8; 16]) {
                     match z {
                         0 | 2 | 4 => two(l(y), l(y + 1)),
                         1 | 3 => three(l(y), l(y + 1), l(y + 2)),
-                        5 => ((l(2) + 3 * l(3) + 2) >> 2) as u8,
-                        _ => l(3) as u8,
+                        5 => ((l(2) + 3 * l(3) + 2) >> 2) as u16,
+                        _ => l(3) as u16,
                     }
                 }
             };
@@ -344,10 +363,10 @@ impl Neighbors8 {
     /// the top-right ones when those are unavailable but the top row is
     /// (section 8.3.2.2).
     pub(crate) fn new(
-        top: Option<[u8; 8]>,
-        top_right: Option<[u8; 8]>,
-        left: Option<[u8; 8]>,
-        top_left: Option<u8>,
+        top: Option<[u16; 8]>,
+        top_right: Option<[u16; 8]>,
+        left: Option<[u16; 8]>,
+        top_left: Option<u16>,
     ) -> Self {
         // Unfiltered samples, laid out like the filtered ones.
         let mut p_top = [0i32; 17];
@@ -413,9 +432,11 @@ impl Neighbors8 {
     }
 }
 
-/// Forms the 8x8 luma prediction for `mode`, which must be available
-/// (equations 8-85 to 8-121), from the filtered reference samples.
-pub(crate) fn intra8(mode: Intra4Mode, n: &Neighbors8, out: &mut [u8; 64]) {
+/// Forms the 8x8 luma prediction of `depth`-bit samples for `mode`, which
+/// must be available (equations 8-85 to 8-121), from the filtered reference
+/// samples.
+pub(crate) fn intra8(mode: Intra4Mode, n: &Neighbors8, depth: u32, out: &mut [u16; 64]) {
+    let max = max_sample(depth);
     let t = |k: i32| n.top[(k + 1) as usize];
     let l = |k: i32| n.left[(k + 1) as usize];
     let three = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
@@ -427,7 +448,7 @@ pub(crate) fn intra8(mode: Intra4Mode, n: &Neighbors8, out: &mut [u8; 64]) {
             (true, true) => (sum_top + sum_left + 8) >> 4,
             (false, true) => (sum_left + 4) >> 3,
             (true, false) => (sum_top + 4) >> 3,
-            (false, false) => 128,
+            (false, false) => i32::from(mid_sample(depth)),
         }
     };
     for y in 0..8i32 {
@@ -496,7 +517,7 @@ pub(crate) fn intra8(mode: Intra4Mode, n: &Neighbors8, out: &mut [u8; 64]) {
                     }
                 }
             };
-            out[(y * 8 + x) as usize] = clip(value);
+            out[(y * 8 + x) as usize] = clip(value, max);
         }
     }
 }
@@ -526,10 +547,10 @@ impl ChromaMode {
 /// The neighboring samples a macroblock's chroma is intra predicted from:
 /// it is 8 samples wide and `rows` high, 8 for 4:2:0 and 16 for 4:2:2.
 pub(crate) struct ChromaNeighbors {
-    pub(crate) top: Option<[u8; 8]>,
+    pub(crate) top: Option<[u16; 8]>,
     /// The left column, of which the first `rows` samples are used.
-    pub(crate) left: Option<[u8; 16]>,
-    pub(crate) top_left: Option<u8>,
+    pub(crate) left: Option<[u16; 16]>,
+    pub(crate) top_left: Option<u16>,
     pub(crate) rows: usize,
 }
 
@@ -550,15 +571,20 @@ impl ChromaNeighbors {
     }
 }
 
-/// Forms one macroblock's chroma prediction for `mode`, which must be
-/// available, into the first `8 * n.rows` samples of `out` (sections
-/// 8.3.4.1 to 8.3.4.4).
-pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8; 128]) {
+/// Forms one macroblock's chroma prediction of `depth`-bit samples for
+/// `mode`, which must be available, into the first `8 * n.rows` samples of
+/// `out` (sections 8.3.4.1 to 8.3.4.4).
+pub(crate) fn intra_chroma(
+    mode: ChromaMode,
+    n: &ChromaNeighbors,
+    depth: u32,
+    out: &mut [u16; 128],
+) {
     let rows = n.rows;
     let out = &mut out[..8 * rows];
     match mode {
         ChromaMode::Dc => {
-            let sum = |samples: &[u8], from: usize| {
+            let sum = |samples: &[u16], from: usize| {
                 samples[from..from + 4]
                     .iter()
                     .map(|&s| u32::from(s))
@@ -572,7 +598,7 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
                         (Some(t), Some(l)) => (t + l + 4) >> 3,
                         (None, Some(l)) => (l + 2) >> 2,
                         (Some(t), None) => (t + 2) >> 2,
-                        (None, None) => 128,
+                        (None, None) => u32::from(mid_sample(depth)),
                     };
                     // The blocks on the top row right of the first prefer
                     // their top neighbors, those down the left column below
@@ -586,7 +612,7 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
                     };
                     for y in 0..4 {
                         let start = (by * 4 + y) * 8 + bx * 4;
-                        out[start..start + 4].fill(value as u8);
+                        out[start..start + 4].fill(value as u16);
                     }
                 }
             }
@@ -607,14 +633,14 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
             let top = n.top.expect("plane prediction needs the top row");
             let left = n.left.expect("plane prediction needs the left column");
             let corner = i32::from(n.top_left.expect("plane prediction needs the corner"));
-            let edge = |samples: &[u8], i: isize| {
+            let edge = |samples: &[u16], i: isize| {
                 if i < 0 {
                     corner
                 } else {
                     i32::from(samples[i as usize])
                 }
             };
-            let gradient = |samples: &[u8], half: isize| {
+            let gradient = |samples: &[u16], half: isize| {
                 (0..half)
                     .map(|k| {
                         (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k))
@@ -627,10 +653,13 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8;
             let b = (34 * gradient(&top, 4) + 32) >> 6;
             let scale = if rows == 8 { 34 } else { 5 };
             let c = (scale * gradient(&left, half) + 32) >> 6;
+            let max = max_sample(depth);
             for (y, row) in out.chunks_exact_mut(8).enumerate() {
                 for (x, value) in row.iter_mut().enumerate() {
-                    *value =
-                        clip((a + b * (x as i32 - 3) + c * (y as i32 - half as i32 + 1) + 16) >> 5);
+                    *value = clip(
+                        (a + b * (x as i32 - 3) + c * (y as i32 - half as i32 + 1) + 16) >> 5,
+                        max,
+                    );
                 }
             }
         }
@@ -645,16 +674,18 @@ fn tap(e: i32, f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 {
 
 /// Predicts the 16x16 luma block at `(x0, y0)` from `reference` displaced by
 /// the quarter-sample motion vector `(mvx, mvy)` (section 8.4.2.2.1), sample
-/// by sample as the standard states it: the reference [`LumaReference`] is
-/// checked against.
+/// by sample as the standard states it, clipping to `depth` bits: the
+/// reference [`LumaReference`] is checked against.
 #[cfg(test)]
 pub(crate) fn luma_mc(
     reference: &Plane,
+    depth: u32,
     x0: usize,
     y0: usize,
     (mvx, mvy): (i32, i32),
-    out: &mut [u8; 256],
+    out: &mut [u16; 256],
 ) {
+    let max = max_sample(depth);
     let x_int = x0 as isize + (mvx >> 2) as isize;
     let y_int = y0 as isize + (mvy >> 2) as isize;
     let (x_frac, y_frac) = (mvx & 3, mvy & 3);
@@ -687,7 +718,7 @@ pub(crate) fn luma_mc(
         let at = |dy: usize| window[(y + dy) * SIZE + x + 2];
         tap(at(0), at(1), at(2), at(3), at(4), at(5))
     };
-    let half = |value: i32| i32::from(clip((value + 16) >> 5));
+    let half = |value: i32| i32::from(clip((value + 16) >> 5, max));
     let b = |x: usize, y: usize| half(b1(x, y));
     let h = |x: usize, y: usize| half(h1(x, y));
     let j = |x: usize, y: usize| {
@@ -698,23 +729,23 @@ pub(crate) fn luma_mc(
             tap(row[0], row[1], row[2], row[3], row[4], row[5])
         };
         let j1 = tap(at(0), at(1), at(2), at(3), at(4), at(5));
-        i32::from(clip((j1 + 512) >> 10))
+        i32::from(clip((j1 + 512) >> 10, max))
     };
-    let avg = |p: i32, q: i32| ((p + q + 1) >> 1) as u8;
+    let avg = |p: i32, q: i32| ((p + q + 1) >> 1) as u16;
     for y in 0..16 {
         for x in 0..16 {
             out[y * 16 + x] = match (x_frac, y_frac) {
                 (1, 0) => avg(g(x, y), b(x, y)),
-                (2, 0) => b(x, y) as u8,
+                (2, 0) => b(x, y) as u16,
                 (3, 0) => avg(g(x + 1, y), b(x, y)),
                 (0, 1) => avg(g(x, y), h(x, y)),
-                (0, 2) => h(x, y) as u8,
+                (0, 2) => h(x, y) as u16,
                 (0, 3) => avg(g(x, y + 1), h(x, y)),
                 (1, 1) => avg(b(x, y), h(x, y)),
                 (3, 1) => avg(b(x, y), h(x + 1, y)),
                 (1, 3) => avg(h(x, y), b(x, y + 1)),
                 (3, 3) => avg(h(x + 1, y), b(x, y + 1)),
-                (2, 2) => j(x, y) as u8,
+                (2, 2) => j(x, y) as u16,
                 (2, 1) => avg(b(x, y), j(x, y)),
                 (2, 3) => avg(j(x, y), b(x, y + 1)),
                 (1, 2) => avg(h(x, y), j(x, y)),
@@ -733,7 +764,7 @@ pub(crate) fn chroma_mc(
     (x0, y0): (usize, usize),
     (width, height): (usize, usize),
     (mvx, mvy): (i32, i32),
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
     let x_int = x0 as isize + (mvx >> 3) as isize;
     let y_int = y0 as isize + (mvy >> 3) as isize;
@@ -749,7 +780,7 @@ pub(crate) fn chroma_mc(
             let d = i32::from(reference.clamped(px + 1, py + 1));
             out[y * width + x] =
                 ((weights[0] * a + weights[1] * b + weights[2] * c + weights[3] * d + 32) >> 6)
-                    as u8;
+                    as u16;
         }
     }
 }
@@ -762,7 +793,7 @@ mod tests {
         let mut plane = Plane::new(width, height);
         for y in 0..height {
             for x in 0..width {
-                plane.data[y * width + x] = ((x * 7 + y * 3) % 256) as u8;
+                plane.data[y * width + x] = ((x * 7 + y * 3) % 256) as u16;
             }
         }
         plane
@@ -771,8 +802,8 @@ mod tests {
     #[test]
     fn integer_motion_copies_the_displaced_block() {
         let plane = ramp(64, 64);
-        let mut out = [0u8; 256];
-        luma_mc(&plane, 16, 16, (8, -4), &mut out);
+        let mut out = [0u16; 256];
+        luma_mc(&plane, 8, 16, 16, (8, -4), &mut out);
         assert_eq!(out[0], plane.at(18, 15));
         assert_eq!(out[255], plane.at(33, 30));
     }
@@ -782,8 +813,8 @@ mod tests {
         let mut plane = Plane::new(48, 48);
         plane.data.fill(77);
         for mv in [(1, 0), (2, 2), (3, 3), (2, 1), (1, 2)] {
-            let mut out = [0u8; 256];
-            luma_mc(&plane, 16, 16, mv, &mut out);
+            let mut out = [0u16; 256];
+            luma_mc(&plane, 8, 16, 16, mv, &mut out);
             assert!(out.iter().all(|&s| s == 77), "{mv:?}");
         }
     }
@@ -794,11 +825,11 @@ mod tests {
         let mut plane = Plane::new(48, 48);
         for y in 0..48 {
             for x in 0..48 {
-                plane.data[y * 48 + x] = (x * 2 + 20) as u8;
+                plane.data[y * 48 + x] = (x * 2 + 20) as u16;
             }
         }
-        let mut out = [0u8; 256];
-        luma_mc(&plane, 16, 16, (2, 0), &mut out);
+        let mut out = [0u16; 256];
+        luma_mc(&plane, 8, 16, 16, (2, 0), &mut out);
         // Between 2 * 16 + 20 = 52 and 54.
         assert_eq!(out[0], 53);
     }
@@ -810,8 +841,8 @@ mod tests {
             left: None,
             top_left: None,
         };
-        let mut out = [0u8; 256];
-        intra16(Intra16Mode::Dc, &n, &mut out);
+        let mut out = [0u16; 256];
+        intra16(Intra16Mode::Dc, &n, 8, &mut out);
         assert!(out.iter().all(|&s| s == 128));
     }
 }
@@ -829,19 +860,21 @@ const MARGIN: usize = 96;
 pub(crate) struct LumaReference {
     stride: usize,
     /// Integer samples `G`.
-    full: Vec<u8>,
+    full: Vec<u16>,
     /// Horizontal half samples `b`, between `(x, y)` and `(x + 1, y)`.
-    horizontal: Vec<u8>,
+    horizontal: Vec<u16>,
     /// Vertical half samples `h`, between `(x, y)` and `(x, y + 1)`.
-    vertical: Vec<u8>,
+    vertical: Vec<u16>,
     /// Center half samples `j`.
-    center: Vec<u8>,
+    center: Vec<u16>,
     width: usize,
     height: usize,
 }
 
 impl LumaReference {
-    pub(crate) fn new(plane: &Plane) -> Self {
+    /// Interpolates `plane`, of `depth`-bit samples.
+    pub(crate) fn new(plane: &Plane, depth: u32) -> Self {
+        let max = max_sample(depth);
         let stride = plane.width + 2 * MARGIN;
         let rows = plane.height + 2 * MARGIN;
         // The integer samples, edge-clamped, over the margin plus the three
@@ -856,10 +889,10 @@ impl LumaReference {
                 padded[row * wide + col] = i32::from(plane.clamped(col as isize - pad as isize, y));
             }
         }
-        let mut full = vec![0u8; stride * rows];
-        let mut horizontal = vec![0u8; stride * rows];
-        let mut vertical = vec![0u8; stride * rows];
-        let mut center = vec![0u8; stride * rows];
+        let mut full = vec![0u16; stride * rows];
+        let mut horizontal = vec![0u16; stride * rows];
+        let mut vertical = vec![0u16; stride * rows];
+        let mut center = vec![0u16; stride * rows];
         // Unclipped horizontal intermediates `b1` of every padded row, for
         // the horizontal and center filters.
         let mut b1 = vec![0i32; stride * tall];
@@ -878,12 +911,12 @@ impl LumaReference {
             for col in 0..stride {
                 let pcol = col + 3;
                 let g = |dy: usize| padded[(prow + dy - 2) * wide + pcol];
-                full[at + col] = g(2) as u8;
-                horizontal[at + col] = clip((b1[prow * stride + col] + 16) >> 5);
-                vertical[at + col] = clip((tap(g(0), g(1), g(2), g(3), g(4), g(5)) + 16) >> 5);
+                full[at + col] = g(2) as u16;
+                horizontal[at + col] = clip((b1[prow * stride + col] + 16) >> 5, max);
+                vertical[at + col] = clip((tap(g(0), g(1), g(2), g(3), g(4), g(5)) + 16) >> 5, max);
                 let b = |dy: usize| b1[(prow + dy - 2) * stride + col];
                 let j1 = tap(b(0), b(1), b(2), b(3), b(4), b(5));
-                center[at + col] = clip((j1 + 512) >> 10);
+                center[at + col] = clip((j1 + 512) >> 10, max);
             }
         }
         Self {
@@ -918,7 +951,7 @@ impl LumaReference {
     /// Predicts the 16x16 luma block at `(x0, y0)` displaced by the
     /// quarter-sample vector `mv`, exactly as [`luma_mc`] does.
     #[cfg(test)]
-    pub(crate) fn predict(&self, x0: usize, y0: usize, mv: (i32, i32), out: &mut [u8; 256]) {
+    pub(crate) fn predict(&self, x0: usize, y0: usize, mv: (i32, i32), out: &mut [u16; 256]) {
         self.predict_block((x0, y0), (16, 16), mv, out);
     }
 
@@ -929,7 +962,7 @@ impl LumaReference {
         (x0, y0): (usize, usize),
         (width, height): (usize, usize),
         mv: (i32, i32),
-        out: &mut [u8],
+        out: &mut [u16],
     ) {
         debug_assert!(
             self.covers((x0, y0), (width, height), mv),
@@ -944,7 +977,7 @@ impl LumaReference {
         // The two samples each quarter position averages, as plane and
         // offset from the block's integer position (table 8-12 and
         // equations 8-250 to 8-261); half and integer positions use one.
-        let (p, po, q, qo): (&[u8], usize, Option<&[u8]>, usize) = match (mvx & 3, mvy & 3) {
+        let (p, po, q, qo): (&[u16], usize, Option<&[u16]>, usize) = match (mvx & 3, mvy & 3) {
             (0, 0) => (g, 0, None, 0),
             (1, 0) => (g, 0, Some(b), 0),
             (2, 0) => (b, 0, None, 0),
@@ -971,7 +1004,7 @@ impl LumaReference {
                 Some(q) => {
                     let second = &q[start + qo..start + qo + width];
                     for ((o, &a), &c) in out_row.iter_mut().zip(first).zip(second) {
-                        *o = ((u16::from(a) + u16::from(c) + 1) >> 1) as u8;
+                        *o = (a + c + 1) >> 1;
                     }
                 }
             }
@@ -986,7 +1019,7 @@ impl LumaReference {
         (x0, y0): (usize, usize),
         (width, height): (usize, usize),
         mv: (i32, i32),
-        source: &[u8],
+        source: &[u16],
     ) -> u32 {
         debug_assert!(mv.0 & 3 == 0 && mv.1 & 3 == 0);
         let x = (x0 as isize + (mv.0 >> 2) as isize + MARGIN as isize) as usize;
@@ -1010,21 +1043,29 @@ mod reference_tests {
 
     #[test]
     fn interpolated_planes_predict_exactly_like_the_direct_filter() {
-        let mut plane = Plane::new(48, 32);
-        let mut seed = 7u32;
-        for sample in &mut plane.data {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            *sample = (seed >> 16) as u8;
-        }
-        let reference = LumaReference::new(&plane);
-        for (x0, y0) in [(0, 0), (16, 16), (32, 0)] {
-            for mvy in -70..=70 {
-                for mvx in [-300, -71, -5, -1, 0, 1, 2, 3, 6, 61, 255] {
-                    let mut direct = [0u8; 256];
-                    let mut fast = [0u8; 256];
-                    luma_mc(&plane, x0, y0, (mvx, mvy), &mut direct);
-                    reference.predict(x0, y0, (mvx, mvy), &mut fast);
-                    assert_eq!(direct, fast, "block ({x0}, {y0}) vector ({mvx}, {mvy})");
+        // Random samples over the whole range of each depth, so the filters
+        // clip at both ends.
+        for depth in [8, 10] {
+            let mut plane = Plane::new(48, 32);
+            let mut seed = 7u32;
+            for sample in &mut plane.data {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                *sample = ((seed >> 16) & ((1 << depth) - 1)) as u16;
+            }
+            let reference = LumaReference::new(&plane, depth);
+            for (x0, y0) in [(0, 0), (16, 16), (32, 0)] {
+                for mvy in -70..=70 {
+                    for mvx in [-300, -71, -5, -1, 0, 1, 2, 3, 6, 61, 255] {
+                        let mut direct = [0u16; 256];
+                        let mut fast = [0u16; 256];
+                        luma_mc(&plane, depth, x0, y0, (mvx, mvy), &mut direct);
+                        reference.predict(x0, y0, (mvx, mvy), &mut fast);
+                        assert_eq!(
+                            direct, fast,
+                            "{depth} bits: block ({x0}, {y0}) vector ({mvx}, {mvy})"
+                        );
+                        assert!(direct.iter().all(|&s| s < 1 << depth));
+                    }
                 }
             }
         }
@@ -1036,15 +1077,15 @@ mod reference_tests {
         let mut seed = 11u32;
         for sample in &mut plane.data {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            *sample = (seed >> 16) as u8;
+            *sample = u16::from((seed >> 16) as u8);
         }
-        let reference = LumaReference::new(&plane);
+        let reference = LumaReference::new(&plane, 8);
         for mv in [(0, 0), (5, -3), (-6, 2), (2, 2), (-13, 7), (3, 1)] {
-            let mut whole = [0u8; 256];
-            luma_mc(&plane, 16, 16, mv, &mut whole);
+            let mut whole = [0u16; 256];
+            luma_mc(&plane, 8, 16, 16, mv, &mut whole);
             for (width, height) in [(16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
                 for (bx, by) in [(0, 0), (16 - width, 16 - height)] {
-                    let mut part = vec![0u8; width * height];
+                    let mut part = vec![0u16; width * height];
                     reference.predict_block((16 + bx, 16 + by), (width, height), mv, &mut part);
                     for y in 0..height {
                         let expected = &whole[(by + y) * 16 + bx..][..width];

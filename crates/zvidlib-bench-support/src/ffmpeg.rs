@@ -64,6 +64,26 @@ pub fn ffmpeg_decode_10bit(
         .collect()
 }
 
+/// Decodes an Annex B stream with FFmpeg to cropped 10-bit 4:2:2 frames as
+/// little-endian bytes (FFmpeg's `yuv422p10le` layout, which zvidlib's H.264
+/// decoder outputs too): the counterpart of [`ffmpeg_decode_422`] for 10-bit
+/// streams.
+///
+/// # Panics
+/// As [`ffmpeg_decode`].
+pub fn ffmpeg_decode_422_10bit(
+    format: &str,
+    stream: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<Vec<u8>> {
+    let frame = width * height * 4;
+    decode_raw(format, stream, "yuv422p10le", frame)
+        .chunks(frame)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 /// `stream` decoded by FFmpeg to raw `pix_fmt` frames of `frame` bytes each.
 fn decode_raw(format: &str, stream: &[u8], pix_fmt: &str, frame: usize) -> Vec<u8> {
     let mut child = Command::new("ffmpeg")
