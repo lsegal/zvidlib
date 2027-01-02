@@ -420,7 +420,9 @@ fn yuv420p10_frame(index: u32) -> VideoFrame {
         PixelFormat::Yuv420p10,
         ColorRange::Limited,
         vec![
-            plane(w, h, &|x, y| 64 + (((x + shift) * 700 / w + y * 150 / h) % 876) as u16),
+            plane(w, h, &|x, y| {
+                64 + (((x + shift) * 700 / w + y * 150 / h) % 876) as u16
+            }),
             plane(w / 2, h / 2, &|x, _| 312 + ((x + shift) * 400 / w) as u16),
             plane(w / 2, h / 2, &|_, y| 312 + (y * 800 / h) as u16),
         ],
@@ -446,14 +448,19 @@ fn hardware_round_trip(
     let factory = native_h264_video_encoder_factory();
     let support = factory.capability(&required);
     if !support.is_supported() {
-        eprintln!("skipping: no hardware H.264 {profile:?} encoder from {input_format:?} ({support:?})");
+        eprintln!(
+            "skipping: no hardware H.264 {profile:?} encoder from {input_format:?} ({support:?})"
+        );
         return;
     }
     let encoder = factory.create(&required, &Limits::default()).unwrap();
     assert_ne!(encoder.backend_name(), "zvidlib");
     let record = zvidlib::AvcConfigurationRecord::parse(&encoder.config().decoder_config).unwrap();
     assert_eq!(record.codec_profile().unwrap(), profile);
-    assert_eq!((record.profile_idc, record.chroma_format_idc), (profile_idc, chroma_format_idc));
+    assert_eq!(
+        (record.profile_idc, record.chroma_format_idc),
+        (profile_idc, chroma_format_idc)
+    );
     drop(encoder);
     let frame_count = frames.len() as u64;
     let vector = VideoEncoderConformanceVector {
@@ -503,11 +510,23 @@ fn hardware_h264_high_422_decodes_with_zvidlib() {
             .unwrap()
         })
         .collect();
-    hardware_round_trip(CodecProfile::H264High422, PixelFormat::Rgba8, frames, 122, 2);
+    hardware_round_trip(
+        CodecProfile::H264High422,
+        PixelFormat::Rgba8,
+        frames,
+        122,
+        2,
+    );
 }
 
 #[test]
 fn hardware_h264_high_10_decodes_with_zvidlib() {
     let frames = (0..15).map(yuv420p10_frame).collect();
-    hardware_round_trip(CodecProfile::H264High10, PixelFormat::Yuv420p10, frames, 110, 1);
+    hardware_round_trip(
+        CodecProfile::H264High10,
+        PixelFormat::Yuv420p10,
+        frames,
+        110,
+        1,
+    );
 }
