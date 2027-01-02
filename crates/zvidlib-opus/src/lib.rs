@@ -589,3 +589,67 @@ fn unsupported(message: impl Into<String>) -> Error {
 fn internal(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Internal, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surround_headers_declare_the_layout_the_encoder_codes() {
+        for channels in 1..=8_u8 {
+            let head = OpusHead::vorbis_surround(channels, 312, OPUS_SAMPLE_RATE).unwrap();
+            let layout = opus_pure::ChannelLayout::surround(
+                usize::from(channels),
+                head.channel_mapping_family,
+            )
+            .unwrap();
+            assert_eq!(head.channel_mapping_family, u8::from(channels > 2));
+            assert_eq!(usize::from(head.stream_count), layout.nb_streams);
+            assert_eq!(usize::from(head.coupled_count), layout.nb_coupled_streams);
+            assert_eq!(head.channel_mapping, layout.mapping);
+            assert_eq!(OpusHead::from_dops(&head.to_dops()).unwrap(), head);
+        }
+        assert_eq!(
+            OpusHead::vorbis_surround(9, 312, OPUS_SAMPLE_RATE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn surround_bit_rates_favor_coupled_streams_and_starve_the_lfe() {
+        for (channels, total) in [(6, 168_000), (6, 384_000), (8, 232_000), (3, 96_000)] {
+            let layout = opus_pure::ChannelLayout::surround(channels, 1).unwrap();
+            let lfe = lfe_stream(&layout);
+            let rates = surround_stream_bit_rates(&layout, lfe, total);
+            let sum: i32 = rates.iter().sum();
+            assert!(
+                (sum - total).abs() <= layout.nb_streams as i32,
+                "{channels} channels at {total}: {rates:?} adds up to {sum}"
+            );
+            let coupled = &rates[..layout.nb_coupled_streams];
+            let mono: Vec<_> = (layout.nb_coupled_streams..layout.nb_streams)
+                .filter(|&stream| Some(stream) != lfe)
+                .map(|stream| rates[stream])
+                .collect();
+            assert!(coupled.iter().all(|&rate| mono.iter().all(|&m| rate > m)));
+            if let Some(lfe) = lfe {
+                assert!(mono.iter().all(|&m| m > rates[lfe]), "{rates:?}");
+            }
+        }
+        // A total too small to share still leaves every stream a rate Opus
+        // codes at.
+        let layout = opus_pure::ChannelLayout::surround(8, 1).unwrap();
+        let rates = surround_stream_bit_rates(&layout, lfe_stream(&layout), 6_000);
+        assert!(rates.iter().all(|&rate| rate >= 2_000), "{rates:?}");
+    }
+
+    #[test]
+    fn only_5_1_and_up_have_an_lfe() {
+        for channels in 3..=8 {
+            let layout = opus_pure::ChannelLayout::surround(channels, 1).unwrap();
+            assert_eq!(lfe_stream(&layout).is_some(), channels >= 6);
+        }
+    }
+}
