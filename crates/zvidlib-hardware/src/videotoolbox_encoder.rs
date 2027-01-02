@@ -101,6 +101,12 @@ const AV1: u32 = u32::from_be_bytes(*b"av01");
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 /// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`: P010.
 const X420: u32 = u32::from_be_bytes(*b"x420");
+/// `kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange`: P210.
+const X422: u32 = u32::from_be_bytes(*b"x422");
+/// `kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange`: P410.
+const X444: u32 = u32::from_be_bytes(*b"x444");
+/// `kCFStringEncodingUTF8`.
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 /// `kCFNumberSInt32Type`.
 const CF_NUMBER_SINT32: isize = 3;
 /// `kCFNumberFloat64Type`.
@@ -140,6 +146,13 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
     fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
+    fn CFStringCreateWithBytes(
+        allocator: *const c_void,
+        bytes: *const u8,
+        length: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> CFStringRef;
     fn CFRelease(value: CFTypeRef);
 }
 
@@ -369,8 +382,9 @@ pub fn is_available(codec: Codec, dimensions: VideoDimensions) -> bool {
 /// `profile`.
 ///
 /// HEVC Main 10 is checked against the profile levels the hardware encoder lists as supported,
-/// which older media engines leave it out of; every other profile the encoder takes is
-/// [`is_available`].
+/// which older media engines leave it out of. A Format Range Extensions profile depends on the
+/// input format it is coded from, so HEVC `HevcRext` is never available here; ask
+/// [`is_rext_available`] instead. Every other profile the encoder takes is [`is_available`].
 #[doc(hidden)]
 pub fn is_profile_available(
     codec: Codec,
@@ -384,8 +398,168 @@ pub fn is_profile_available(
             Some(unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel }),
             dimensions,
         ),
+        (Codec::Hevc, CodecProfile::HevcRext) => false,
         _ => is_available(codec, dimensions),
     }
+}
+
+/// A Format Range Extensions profile the hardware HEVC encoder can be asked for, by the input
+/// format it is coded from: Main 4:2:2 10 from `Yuv422p10`, Main 4:4:4 10 from `Yuv444p10`, and
+/// 8-bit Main 4:4:4 from `Rgba8` or `Bgra8`, which the media engine converts to YCbCr at full
+/// chroma resolution. VideoToolbox has no 12-bit profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RextProfile {
+    Main422_10,
+    Main444,
+    Main444_10,
+}
+
+impl RextProfile {
+    fn of(format: PixelFormat) -> Option<Self> {
+        match format {
+            PixelFormat::Yuv422p10 => Some(Self::Main422_10),
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => Some(Self::Main444),
+            PixelFormat::Yuv444p10 => Some(Self::Main444_10),
+            _ => None,
+        }
+    }
+
+    /// The `kVTProfileLevel_HEVC_*_AutoLevel` value. The 4:4:4 constants are exported by the
+    /// framework but not declared by every SDK, and Main 4:2:2 10 only exists from macOS 12.3, so
+    /// each is built from its value rather than linked against.
+    fn profile_level(self) -> Owned {
+        let name: &[u8] = match self {
+            Self::Main422_10 => b"HEVC_Main42210_AutoLevel",
+            Self::Main444 => b"HEVC_Main444_AutoLevel",
+            Self::Main444_10 => b"HEVC_Main44410_AutoLevel",
+        };
+        // SAFETY: the bytes are valid UTF-8 for the length given, and are copied.
+        Owned(unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                name.as_ptr(),
+                name.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        })
+    }
+
+    fn chroma_format_idc(self) -> u8 {
+        match self {
+            Self::Main422_10 => 2,
+            Self::Main444 | Self::Main444_10 => 3,
+        }
+    }
+
+    fn bit_depth(self) -> u8 {
+        match self {
+            Self::Main444 => 8,
+            Self::Main422_10 | Self::Main444_10 => 10,
+        }
+    }
+}
+
+/// The pixel buffer format frames of `input` are handed to the session in.
+fn buffer_format(input: PixelFormat) -> u32 {
+    match input {
+        PixelFormat::Yuv420p10 => X420,
+        PixelFormat::Yuv422p10 => X422,
+        PixelFormat::Yuv444p10 => X444,
+        _ => BGRA,
+    }
+}
+
+/// Whether VideoToolbox has a hardware HEVC encoder for pictures of this size that codes the
+/// Format Range Extensions profile `input_format` is coded as: Main 4:2:2 10 from `Yuv422p10`,
+/// Main 4:4:4 10 from `Yuv444p10`, or 8-bit Main 4:4:4 from `Rgba8` or `Bgra8`.
+///
+/// The profile level has to be one the hardware encoder lists, and a hardware session taking
+/// that input has to accept the profile and prepare to encode, since a listed profile is not
+/// a promise the media engine can code it at this size.
+#[doc(hidden)]
+pub fn is_rext_available(input_format: PixelFormat, dimensions: VideoDimensions) -> bool {
+    let Some(profile) = RextProfile::of(input_format) else {
+        return false;
+    };
+    let level = profile.profile_level();
+    !level.0.is_null()
+        && supports_listed(Codec::Hevc, level.0, dimensions)
+        && rext_session_prepares(input_format, level.0, dimensions)
+}
+
+/// Whether a hardware HEVC session for `input_format` pictures of this size accepts
+/// `profile_level` and prepares to encode on the hardware. The session is torn down at once.
+fn rext_session_prepares(
+    input_format: PixelFormat,
+    profile_level: CFStringRef,
+    dimensions: VideoDimensions,
+) -> bool {
+    let (Ok(width), Ok(height)) = (
+        i32::try_from(dimensions.width),
+        i32::try_from(dimensions.height),
+    ) else {
+        return false;
+    };
+    // SAFETY: every object passed is valid for the call. The session has no refcon and no
+    // frames are submitted, so its callback never runs; it is invalidated and released here.
+    unsafe {
+        let specification = hardware_specification();
+        let format = number_i32(buffer_format(input_format) as i32);
+        let attributes = dictionary(&[(kCVPixelBufferPixelFormatTypeKey, format.0)]);
+        let mut session: VTCompressionSessionRef = ptr::null_mut();
+        let status = VTCompressionSessionCreate(
+            ptr::null(),
+            width,
+            height,
+            HEVC,
+            specification.0,
+            attributes.0,
+            ptr::null(),
+            on_output,
+            ptr::null_mut(),
+            &mut session,
+        );
+        if status != 0 || session.is_null() {
+            return false;
+        }
+        let prepared = VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_ProfileLevel,
+            profile_level,
+        ) == 0
+            && VTCompressionSessionPrepareToEncodeFrames(session) == 0
+            && {
+                let mut using: CFTypeRef = ptr::null();
+                let status = VTSessionCopyProperty(
+                    session,
+                    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                    ptr::null(),
+                    &mut using,
+                );
+                let using = Owned(using);
+                status == 0 && !using.0.is_null() && CFBooleanGetValue(using.0) != 0
+            };
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session.cast_const());
+        prepared
+    }
+}
+
+/// Whether a hardware `codec` encoder exists for this size and lists `profile_level` among its
+/// supported profile levels. Unlike [`supports`], an encoder that lists none is not taken at its
+/// word.
+fn supports_listed(codec: Codec, profile_level: CFStringRef, dimensions: VideoDimensions) -> bool {
+    supported_profile_levels(codec, dimensions, |values| {
+        // SAFETY: `values` is a live CFArray borrowed for the call.
+        unsafe {
+            values.is_some_and(|values| {
+                (0..CFArrayGetCount(values))
+                    .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
+            })
+        }
+    })
+    .unwrap_or(false)
 }
 
 /// Whether a hardware `codec` encoder exists for this size and, when `profile_level` is given,
@@ -393,14 +567,32 @@ pub fn is_profile_available(
 /// An encoder that lists no values is taken at its word that it has the codec; session creation
 /// still checks the profile.
 fn supports(codec: Codec, profile_level: Option<CFStringRef>, dimensions: VideoDimensions) -> bool {
-    let Some(codec) = codec_type(codec) else {
-        return false;
-    };
+    supported_profile_levels(codec, dimensions, |values| {
+        let (Some(profile_level), Some(values)) = (profile_level, values) else {
+            return true;
+        };
+        // SAFETY: `values` is a live CFArray borrowed for the call.
+        unsafe {
+            (0..CFArrayGetCount(values))
+                .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Asks for the supported properties of the hardware `codec` encoder for this size and hands
+/// `check` the profile levels it lists, if it lists any. `None` when there is no such encoder.
+fn supported_profile_levels<R>(
+    codec: Codec,
+    dimensions: VideoDimensions,
+    check: impl FnOnce(Option<CFArrayRef>) -> R,
+) -> Option<R> {
+    let codec = codec_type(codec)?;
     let (Ok(width), Ok(height)) = (
         i32::try_from(dimensions.width),
         i32::try_from(dimensions.height),
     ) else {
-        return false;
+        return None;
     };
     // SAFETY: the specification outlives the call, and both outputs are released when set.
     unsafe {
@@ -418,17 +610,12 @@ fn supports(codec: Codec, profile_level: Option<CFStringRef>, dimensions: VideoD
         drop(Owned(encoder_id));
         let properties = Owned(properties);
         if status != 0 {
-            return false;
+            return None;
         }
-        let Some(profile_level) = profile_level else {
-            return true;
-        };
-        let Some(values) = supported_values(properties.0, kVTCompressionPropertyKey_ProfileLevel)
-        else {
-            return true;
-        };
-        (0..CFArrayGetCount(values))
-            .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
+        Some(check(supported_values(
+            properties.0,
+            kVTCompressionPropertyKey_ProfileLevel,
+        )))
     }
 }
 
@@ -501,6 +688,8 @@ enum Declared {
 
 struct VideoToolboxEncoder {
     configuration: VideoEncoderConfig,
+    /// The Format Range Extensions profile an HEVC `HevcRext` session codes.
+    rext: Option<RextProfile>,
     limits: Limits,
     session: VTCompressionSessionRef,
     /// The callback's queue. The session holds a strong reference through its refcon, released
@@ -527,6 +716,17 @@ impl VideoToolboxEncoder {
         let codec_type = codec_type(configuration.codec)
             .ok_or_else(|| unsupported("VideoToolbox encodes HEVC, H.264, VP9 or AV1 only"))?;
         let name = codec_name(configuration.codec);
+        let rext = match (configuration.codec, configuration.profile) {
+            (Codec::Hevc, CodecProfile::HevcRext) => {
+                Some(RextProfile::of(configuration.input_format).ok_or_else(|| {
+                    unsupported(
+                        "VideoToolbox HEVC Range Extensions encoding takes Yuv422p10, Yuv444p10, \
+                         Rgba8 or Bgra8 input",
+                    )
+                })?)
+            }
+            _ => None,
+        };
         let shared = Arc::new(Shared {
             nal: nal_codec(configuration.codec),
             outputs: Mutex::default(),
@@ -539,10 +739,7 @@ impl VideoToolboxEncoder {
         // `shared` that the encoder releases only after invalidating the session.
         let status = unsafe {
             let specification = hardware_specification();
-            let format = number_i32(match configuration.input_format {
-                PixelFormat::Yuv420p10 => X420,
-                _ => BGRA,
-            } as i32);
+            let format = number_i32(buffer_format(configuration.input_format) as i32);
             let pixel_width = number_i32(width);
             let pixel_height = number_i32(height);
             let surface = dictionary(&[]);
@@ -580,6 +777,7 @@ impl VideoToolboxEncoder {
                 decoder_config: Vec::new(),
             },
             configuration,
+            rext,
             limits,
             session,
             shared,
@@ -682,7 +880,18 @@ impl VideoToolboxEncoder {
                     kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                 )),
             }
+            // Held until the properties are set.
+            let rext_level = self.rext.map(RextProfile::profile_level);
             let profile = match (self.configuration.codec, self.configuration.profile) {
+                (Codec::Hevc, CodecProfile::HevcRext) => match &rext_level {
+                    Some(level) if !level.0.is_null() => Some(level.0),
+                    _ => {
+                        return Err(unsupported(
+                            "VideoToolbox HEVC Range Extensions encoding takes Yuv422p10, \
+                             Yuv444p10, Rgba8 or Bgra8 input",
+                        ));
+                    }
+                },
                 (Codec::Hevc, CodecProfile::HevcMain10) => {
                     Some(kVTProfileLevel_HEVC_Main10_AutoLevel)
                 }
@@ -750,20 +959,21 @@ impl VideoToolboxEncoder {
         let dimensions = self.configuration.coded_dimensions;
         let (width, height) = (dimensions.width as usize, dimensions.height as usize);
         let black = match self.configuration.input_format {
-            PixelFormat::Yuv420p10 => {
+            format @ (PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10) => {
                 // Video-range black: Y 64 and Cb, Cr 512, as little-endian 16-bit words.
                 let plane = |value: u16, width: usize, height: usize| crate::Plane {
                     data: value.to_le_bytes().repeat(width * height),
                     stride: width * 2,
                 };
+                let (chroma_width, chroma_height) = chroma_size(format, width, height);
                 VideoFrame::new(
                     dimensions,
-                    PixelFormat::Yuv420p10,
+                    format,
                     ColorRange::Limited,
                     vec![
                         plane(64, width, height),
-                        plane(512, width / 2, height / 2),
-                        plane(512, width / 2, height / 2),
+                        plane(512, chroma_width, chroma_height),
+                        plane(512, chroma_width, chroma_height),
                     ],
                     &self.limits,
                 )?
@@ -811,14 +1021,29 @@ impl VideoToolboxEncoder {
                 Output::Failed(error) => return Err(codec(error)),
             }
         }
+        let decoder_config = declared.decoder_config().ok_or_else(|| {
+            codec(format!(
+                "VideoToolbox did not produce a complete set of {name} parameter sets"
+            ))
+        })?;
+        // A Range Extensions request never gets a Main or Main 10 stream, whatever the
+        // session accepted.
+        if let Some(rext) = self.rext
+            && !super::annexb::hvcc_declares_rext(
+                &decoder_config,
+                rext.chroma_format_idc(),
+                rext.bit_depth(),
+            )
+        {
+            return Err(unsupported(format!(
+                "VideoToolbox did not code the HEVC Range Extensions profile it was asked for \
+                 ({rext:?})"
+            )));
+        }
         self.config = EncoderConfig {
             codec: self.configuration.codec,
             timescale: self.configuration.timescale,
-            decoder_config: declared.decoder_config().ok_or_else(|| {
-                codec(format!(
-                    "VideoToolbox did not produce a complete set of {name} parameter sets"
-                ))
-            })?,
+            decoder_config,
         };
         self.declared = Declared::Nal(declared);
         Ok(())
@@ -887,11 +1112,14 @@ impl VideoToolboxEncoder {
         Ok(())
     }
 
-    /// A pixel buffer from the session's pool holding `frame` as BGRA, or for `Yuv420p10` input
-    /// as P010, top row first.
+    /// A pixel buffer from the session's pool holding `frame` as BGRA, or for `Yuv420p10`,
+    /// `Yuv422p10` or `Yuv444p10` input as 10-bit biplanar YCbCr, top row first.
     fn pixel_buffer(&self, frame: &VideoFrame, orientation: Orientation) -> Result<Owned> {
-        if frame.pixel_format == PixelFormat::Yuv420p10 {
-            return self.p010_pixel_buffer(frame, orientation);
+        if matches!(
+            frame.pixel_format,
+            PixelFormat::Yuv420p10 | PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10
+        ) {
+            return self.biplanar_10_bit_pixel_buffer(frame, orientation);
         }
         let width = frame.dimensions.width as usize;
         let height = frame.dimensions.height as usize;
@@ -908,7 +1136,7 @@ impl VideoToolboxEncoder {
             PixelFormat::Rgba8 => true,
             _ => {
                 return Err(invalid_input(
-                    "VideoToolbox encoding accepts Rgba8, Bgra8 or Yuv420p10",
+                    "VideoToolbox encoding accepts Rgba8, Bgra8, Yuv420p10, Yuv422p10 or Yuv444p10",
                 ));
             }
         };
@@ -942,15 +1170,20 @@ impl VideoToolboxEncoder {
         }
     }
 
-    /// A pixel buffer from the session's pool holding a `Yuv420p10` frame as P010: each sample
-    /// moved to the high ten bits of its word, and Cb and Cr interleaved into one plane.
-    fn p010_pixel_buffer(&self, frame: &VideoFrame, orientation: Orientation) -> Result<Owned> {
+    /// A pixel buffer from the session's pool holding a `Yuv420p10`, `Yuv422p10` or `Yuv444p10`
+    /// frame as P010, P210 or P410: each sample moved to the high ten bits of its word, and Cb
+    /// and Cr interleaved into one plane at the frame's chroma resolution.
+    fn biplanar_10_bit_pixel_buffer(
+        &self,
+        frame: &VideoFrame,
+        orientation: Orientation,
+    ) -> Result<Owned> {
         let width = frame.dimensions.width as usize;
         let height = frame.dimensions.height as usize;
         let [luma, cb, cr] = frame.planes.as_slice() else {
-            return Err(invalid_input("Yuv420p10 input needs three planes"));
+            return Err(invalid_input("planar YUV input needs three planes"));
         };
-        let (chroma_width, chroma_height) = (width / 2, height / 2);
+        let (chroma_width, chroma_height) = chroma_size(frame.pixel_format, width, height);
         for (plane, row_bytes, rows) in [
             (luma, width * 2, height),
             (cb, chroma_width * 2, chroma_height),
@@ -969,6 +1202,7 @@ impl VideoToolboxEncoder {
             let offset = row * plane.stride + column * 2;
             (u16::from_le_bytes([plane.data[offset], plane.data[offset + 1]]) & 0x3ff) << 6
         };
+        let chroma_row_bytes = chroma_width * 4;
         // SAFETY: the buffer is locked while it is written, each row write stays inside the row
         // its plane reports, and the buffer's size and planes are checked first.
         unsafe {
@@ -979,15 +1213,18 @@ impl VideoToolboxEncoder {
                     CVPixelBufferGetBytesPerRowOfPlane(buffer, plane),
                 )
             });
+            let [(luma_base, luma_stride), (chroma_base, chroma_stride)] = planes;
             if CVPixelBufferGetPlaneCount(buffer) != 2
-                || planes
-                    .iter()
-                    .any(|&(base, stride)| base.is_null() || stride < width * 2)
+                || luma_base.is_null()
+                || chroma_base.is_null()
+                || luma_stride < width * 2
+                || chroma_stride < chroma_row_bytes
             {
                 CVPixelBufferUnlockBaseAddress(buffer, 0);
-                return Err(codec("the VideoToolbox pixel buffer is not P010"));
+                return Err(codec(
+                    "the VideoToolbox pixel buffer is not 10-bit biplanar YCbCr",
+                ));
             }
-            let [(luma_base, luma_stride), (chroma_base, chroma_stride)] = planes;
             for row in 0..height {
                 let from = source_row(row, height);
                 let target =
@@ -998,8 +1235,10 @@ impl VideoToolboxEncoder {
             }
             for row in 0..chroma_height {
                 let from = source_row(row, chroma_height);
-                let target =
-                    std::slice::from_raw_parts_mut(chroma_base.add(row * chroma_stride), width * 2);
+                let target = std::slice::from_raw_parts_mut(
+                    chroma_base.add(row * chroma_stride),
+                    chroma_row_bytes,
+                );
                 for (column, to) in target.chunks_exact_mut(4).enumerate() {
                     to[..2].copy_from_slice(&sample(cb, from, column).to_le_bytes());
                     to[2..].copy_from_slice(&sample(cr, from, column).to_le_bytes());
@@ -1458,6 +1697,13 @@ type ParameterSetGetter = unsafe extern "C" fn(
     *mut usize,
     *mut i32,
 ) -> OSStatus;
+
+/// The chroma plane size of a `width` by `height` frame of the planar YUV `format`: half width
+/// and height for 4:2:0, half width for 4:2:2, and full size for 4:4:4.
+fn chroma_size(format: PixelFormat, width: usize, height: usize) -> (usize, usize) {
+    let (_, sub_x, sub_y) = format.high_bit_depth_yuv().unwrap_or((10, true, true));
+    (width >> usize::from(sub_x), height >> usize::from(sub_y))
+}
 
 /// An owned Core Foundation object, released on drop.
 struct Owned(CFTypeRef);
