@@ -1,4 +1,5 @@
-//! MPEG audio (MP3): frame headers, packet timing and native decoding.
+//! MPEG audio (MP3): frame headers, packet timing, native decoding, and
+//! encoding.
 //!
 //! MPEG audio has no configuration record: every frame's header describes it,
 //! and a track's sample entry or Matroska `Audio` element gives its rate and
@@ -10,10 +11,30 @@
 //! `mp3-decoder` feature, so it works on every target zvidlib builds for,
 //! `wasm32` included. It decodes Layer III and the Layer I and II streams the
 //! same MP4 mappings carry.
+//!
+//! Encoding runs on zvidlib's own pure-Rust Layer III encoder, built with the
+//! `mp3-encoder` feature, on every target too:
+//! [`native_mp3_audio_encoder_factory`] at a constant bit rate, or
+//! [`mp3_audio_encoder_factory`] with a [`Mp3RateControl`] for a variable
+//! one. It writes MPEG-1 at 32, 44.1 and 48 kHz and MPEG-2 at 16, 22.05 and
+//! 24 kHz, mono or joint stereo. MP4 output carries it in an `mp4a` sample
+//! entry whose `esds` names MPEG-1 (`0x6B`) or MPEG-2 (`0x69`) audio,
+//! Matroska output as `A_MPEG/L3`, and [`Mp3Muxer`] writes a plain `.mp3`
+//! stream behind a Xing or Info frame whose LAME tag carries the encoder
+//! delay and padding, so players trim it to exactly the samples encoded.
 
 #[doc(inline)]
 pub use zvidlib_container::mp3::{
-    MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets,
+    MAX_MP3_PREROLL_PACKETS, MP3_CODEC_DELAY, MP3_DECODER_DELAY, Mp3FrameHeader, Mp3InfoFrame,
+    mp3_frame_samples, mp3_preroll_packets,
+};
+#[doc(inline)]
+pub use zvidlib_container::mp3_mux::Mp3Muxer;
+
+#[cfg(feature = "mp3-encoder")]
+#[doc(inline)]
+pub use zvidlib_mp3_encoder::{
+    Mp3RateControl, mp3_audio_encoder_factory, native_mp3_audio_encoder_factory,
 };
 
 #[cfg(feature = "mp3-decoder")]

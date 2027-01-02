@@ -58,6 +58,31 @@ pub struct DolbyVisionConfig {
     pub bl_signal_compatibility_id: u8,
 }
 
+pub(crate) fn track_mappings(
+    configs: &[crate::mp4::Mp4TrackConfig],
+    mappings: &[(usize, DolbyVisionConfig)],
+) -> Result<Vec<Option<DolbyVisionConfig>>> {
+    use crate::Codec;
+    let invalid = |msg: &'static str| Error::new(ErrorKind::InvalidInput, msg);
+    let mut vision = vec![None; configs.len()];
+    for &(index, record) in mappings {
+        let config = configs
+            .get(index)
+            .ok_or_else(|| invalid("unknown Dolby Vision track"))?;
+        if !matches!(
+            (config.encoder.codec, record.profile),
+            (Codec::Hevc, 4 | 5 | 7 | 8) | (Codec::Av1, 10)
+        ) || vision[index].replace(record).is_some()
+        {
+            return Err(invalid(
+                "incompatible or duplicate Dolby Vision configuration",
+            ));
+        }
+        record.validate()?;
+    }
+    Ok(vision)
+}
+
 impl DolbyVisionConfig {
     /// Reads a configuration record: the payload of a `dvcC`, `dvvC` or
     /// `dvwC` box, or a Matroska `BlockAddIDExtraData`. Only its first five
@@ -121,6 +146,16 @@ impl DolbyVisionConfig {
             8..=10 => *b"dvvC",
             _ => *b"dvwC",
         }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Dolby Vision field exceeds record width",
+            ));
+        }
+        Ok(())
     }
 
     /// The 24-byte record [`Self::parse`] reads, with every reserved bit
