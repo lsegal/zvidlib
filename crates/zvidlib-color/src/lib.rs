@@ -17,6 +17,7 @@ pub mod color_convert;
 pub mod colorconv;
 pub mod frame;
 mod kernel_isa;
+pub mod tone_map;
 #[doc(hidden)]
 pub mod yuv_to_rgba;
 

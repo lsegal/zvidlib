@@ -53,7 +53,10 @@ use crate::audio::{AudioDecoder, AudioSampleReader, AudioTrackTiming, EncodedAud
 use crate::codec::{CancellationToken, HardwarePreference};
 use crate::codec_config::derive_codec_string;
 use crate::io::{ByteSource, CachingByteSource, IoFuture};
-use crate::media::{AudioBuffer, Codec, ColorRange, PixelFormat, Plane, VideoFrame};
+use crate::media::{
+    AudioBuffer, Codec, ColorDescription, ColorRange, PixelFormat, Plane, VideoDimensions,
+    VideoFrame,
+};
 use crate::on_demand::{
     AUDIO_READAHEAD_PACKETS, DEFAULT_AUDIO_BUDGET_BYTES, DEFAULT_VIDEO_BUDGET_BYTES,
     INDEX_CACHE_BYTES, INDEX_PAGE_BYTES, SilentAudioSource, VIDEO_ONLY_CLOCK_RATE,
@@ -704,6 +707,9 @@ pub(crate) struct WebCodecsVideoSource {
     /// Decoded pictures by presentation index, never more than
     /// [`DECODED_VIDEO_FRAMES`].
     decoded: BTreeMap<FrameIndex, VideoFrame>,
+    /// The track's [`Track::coded_color_description`], which every frame is
+    /// tagged with, as the software path tags its frames (issue #1022).
+    color_description: Option<ColorDescription>,
     limits: Limits,
 }
 
@@ -719,6 +725,7 @@ impl WebCodecsVideoSource {
         Ok(Self {
             decoder,
             frame_count: loader.track().presentation_order.len() as u64,
+            color_description: loader.track().coded_color_description(),
             loader,
             decoded: BTreeMap::new(),
             limits,
@@ -740,17 +747,29 @@ impl WebCodecsVideoSource {
                     .await
             })
             .await?;
-        VideoFrame::new(
-            dimensions,
-            PixelFormat::Rgba8,
-            ColorRange::Full,
-            vec![Plane {
-                data: rgba,
-                stride: dimensions.width as usize * 4,
-            }],
-            &self.limits,
-        )
+        rgba_picture(dimensions, rgba, self.color_description, &self.limits)
     }
+}
+
+/// A `WebCodecs` RGBA copy as a [`VideoFrame`], tagged with the color its
+/// track is coded in.
+fn rgba_picture(
+    dimensions: VideoDimensions,
+    rgba: Vec<u8>,
+    color_description: Option<ColorDescription>,
+    limits: &Limits,
+) -> Result<VideoFrame> {
+    Ok(VideoFrame::new(
+        dimensions,
+        PixelFormat::Rgba8,
+        ColorRange::Full,
+        vec![Plane {
+            data: rgba,
+            stride: dimensions.width as usize * 4,
+        }],
+        limits,
+    )?
+    .with_color_description(color_description))
 }
 
 impl PlaybackVideoSource for WebCodecsVideoSource {
@@ -2022,6 +2041,61 @@ mod tests {
         let picture = video.get_exact(FrameIndex(2), &cancellation).unwrap();
         assert_eq!(packed_rgba(&picture), expected[&2]);
         assert!(video.decoded.keys().all(|&index| index >= FrameIndex(2)));
+    }
+
+    /// Issue #1022: pictures decoded through `WebCodecs` carry their track's
+    /// coded color, as the software path's do: the color the sample's `av1C`
+    /// signals, or a `colr` box's over it.
+    #[wasm_bindgen_test(async)]
+    async fn webcodecs_pictures_carry_the_tracks_coded_color() {
+        if !browser_decodes_av1_sample().await {
+            return;
+        }
+        let (media, _) = tracks_of(AV1_SAMPLE).await;
+        let signaled = media.first_track(TrackKind::Video).unwrap().clone();
+        let signaled_color = signaled.coded_color_description();
+        assert!(
+            signaled_color.is_some(),
+            "the sample's av1C signals its color"
+        );
+        let mut with_colr = signaled.clone();
+        with_colr.color_description = Some(ColorDescription::HDR10);
+        for (video, expected) in [
+            (signaled, signaled_color),
+            (with_colr, Some(ColorDescription::HDR10)),
+        ] {
+            let derived = derive_codec_string(video.codec, &video.decoder_config).unwrap();
+            let config = webcodecs_config(&video, &derived, video.dimensions.unwrap()).unwrap();
+            let source = RangeSource::open(make_suspending_reader(AV1_SAMPLE))
+                .await
+                .unwrap();
+            let loader = TrackSampleLoader::new(video, source, 512 * 1024).unwrap();
+            let mut video = WebCodecsVideoSource::new(config, loader, Limits::default()).unwrap();
+            video.prefetch(FrameIndex(0)).await.unwrap();
+            let picture = video
+                .get_exact(FrameIndex(0), &CancellationToken::new())
+                .unwrap();
+            assert_eq!(picture.color_description, expected);
+        }
+    }
+
+    /// Issue #1022: a `WebCodecs` RGBA copy becomes a frame tagged with the
+    /// color it is given, or with none.
+    #[wasm_bindgen_test]
+    fn rgba_pictures_are_tagged_with_the_given_color() {
+        let limits = Limits::default();
+        let dimensions = VideoDimensions::new(2, 1, &limits).unwrap();
+        let rgba = vec![1, 2, 3, 255, 4, 5, 6, 255];
+        for color in [
+            None,
+            Some(ColorDescription::HDR10),
+            Some(ColorDescription::HLG),
+        ] {
+            let picture = rgba_picture(dimensions, rgba.clone(), color, &limits).unwrap();
+            assert_eq!(picture.color_description, color);
+            assert_eq!(picture.pixel_format, PixelFormat::Rgba8);
+            assert_eq!(packed_rgba(&picture), rgba);
+        }
     }
 
     /// A URL is read with HTTP range requests, and a `Blob` by slicing it; a
