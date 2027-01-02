@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).
+
+## 0.5.1028 - 2027-01-02
 - Dolby Vision profile 5 decodes with the right colors in pure Rust: `native_hevc_video_decoder_factory()` reshapes each frame's IPT-PQ-c2 base layer by its RPU and converts it to PQ BT.2020, so `Yuv420p10` output is HDR10 Y'CbCr and `Rgba8` output is PQ-coded BT.2020 R'G'B', without the base layer's green and purple cast. `dolby_vision::Profile5Reshaper`, `Profile5Reshaping` and `is_profile5_rpu` expose the reconstruction for frames decoded some other way (issue #980).
 
 ## 0.5.1027 - 2027-01-02
