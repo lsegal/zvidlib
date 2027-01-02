@@ -275,7 +275,13 @@ pub use media::{
 #[doc(no_inline)]
 pub use mp3::NativeMp3Decoder;
 #[doc(no_inline)]
-pub use mp3::{MAX_MP3_PREROLL_PACKETS, Mp3FrameHeader, mp3_frame_samples, mp3_preroll_packets};
+pub use mp3::{
+    MAX_MP3_PREROLL_PACKETS, MP3_CODEC_DELAY, Mp3FrameHeader, Mp3Muxer, mp3_frame_samples,
+    mp3_preroll_packets,
+};
+#[cfg(feature = "mp3-encoder")]
+#[doc(no_inline)]
+pub use mp3::{Mp3RateControl, mp3_audio_encoder_factory, native_mp3_audio_encoder_factory};
 #[doc(no_inline)]
 pub use mp4::{CoverArt, CoverArtFormat};
 #[doc(no_inline)]
