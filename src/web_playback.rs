@@ -2044,19 +2044,26 @@ mod tests {
     }
 
     /// Issue #1022: pictures decoded through `WebCodecs` carry their track's
-    /// coded color, as the software path's do, and a track coded in no
-    /// color it signals gives untagged pictures.
+    /// coded color, as the software path's do: the color the sample's `av1C`
+    /// signals, or a `colr` box's over it.
     #[wasm_bindgen_test(async)]
     async fn webcodecs_pictures_carry_the_tracks_coded_color() {
         if !browser_decodes_av1_sample().await {
             return;
         }
         let (media, _) = tracks_of(AV1_SAMPLE).await;
-        let untagged = media.first_track(TrackKind::Video).unwrap().clone();
-        assert_eq!(untagged.coded_color_description(), None);
-        let mut tagged = untagged.clone();
-        tagged.color_description = Some(ColorDescription::HDR10);
-        for (video, expected) in [(untagged, None), (tagged, Some(ColorDescription::HDR10))] {
+        let signaled = media.first_track(TrackKind::Video).unwrap().clone();
+        let signaled_color = signaled.coded_color_description();
+        assert!(
+            signaled_color.is_some(),
+            "the sample's av1C signals its color"
+        );
+        let mut with_colr = signaled.clone();
+        with_colr.color_description = Some(ColorDescription::HDR10);
+        for (video, expected) in [
+            (signaled, signaled_color),
+            (with_colr, Some(ColorDescription::HDR10)),
+        ] {
             let derived = derive_codec_string(video.codec, &video.decoder_config).unwrap();
             let config = webcodecs_config(&video, &derived, video.dimensions.unwrap()).unwrap();
             let source = RangeSource::open(make_suspending_reader(AV1_SAMPLE))
