@@ -701,12 +701,15 @@ impl WasmCreateOptions {
     #[wasm_bindgen(constructor)]
     pub fn new(container: Option<String>) -> Result<WasmCreateOptions, JsValue> {
         let name = container.unwrap_or_else(|| "mp4".to_owned());
-        let container = Container::from_name(&name).ok_or_else(|| {
-            js_error(
-                ErrorKind::Unsupported,
-                format!("unsupported output container: {name}"),
-            )
-        })?;
+        // MPEG-TS is read only.
+        let container = Container::from_name(&name)
+            .filter(|&container| container != Container::MpegTs)
+            .ok_or_else(|| {
+                js_error(
+                    ErrorKind::Unsupported,
+                    format!("unsupported output container: {name}"),
+                )
+            })?;
         Ok(Self {
             container,
             mime_type: container.mime_type().to_owned(),

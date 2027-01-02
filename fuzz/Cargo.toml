@@ -23,3 +23,10 @@ path = "fuzz_targets/dolby_vision_rpu.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mpeg_ts_demuxer"
+path = "fuzz_targets/mpeg_ts_demuxer.rs"
+test = false
+doc = false
+bench = false

@@ -215,7 +215,7 @@ fn containers_are_detected_by_signature_and_reported() {
             capability.name
         })
         .collect();
-    assert_eq!(names, ["mp4", "webm"]);
+    assert_eq!(names, ["mp4", "webm", "mpegts"]);
     assert_eq!(Container::WebM.mime_type(), "video/webm");
     assert_eq!(Container::from_name("WebM"), Some(Container::WebM));
 }
