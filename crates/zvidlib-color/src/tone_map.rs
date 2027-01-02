@@ -445,7 +445,10 @@ impl HdrSource {
                 .into_iter()
                 .find(|&nits| nits != 0)
                 .unwrap_or(Self::DEFAULT_PQ_PEAK_NITS);
-                (self.mastering_min_luminance as f32 / 10_000.0, f32::from(peak))
+                (
+                    self.mastering_min_luminance as f32 / 10_000.0,
+                    f32::from(peak),
+                )
             }
         }
     }
@@ -610,8 +613,8 @@ const BT709_KB: f32 = 0.0722;
 /// Linear BT.2020 RGB to linear BT.709 RGB (both D65).
 const BT2020_TO_BT709: [[f32; 3]; 3] = [
     [1.660_491, -0.587_641, -0.072_850],
-    [-0.124_550, 1.132_900, -0.008_349],
-    [-0.018_151, -0.100_579, 1.118_730],
+    [-0.124_550, 1.132_9, -0.008_349],
+    [-0.018_151, -0.100_579, 1.118_73],
 ];
 
 // ---------------------------------------------------------------------
@@ -668,7 +671,9 @@ impl Curve {
         };
         let range = self.target_max - self.target_min;
         let x = ((mapped - self.target_min) / range).clamp(0.0, 1.0);
-        let trimmed = (trim.slope * x + trim.offset).clamp(0.0, 1.0).powf(trim.power);
+        let trimmed = (trim.slope * x + trim.offset)
+            .clamp(0.0, 1.0)
+            .powf(trim.power);
         trimmed * range + self.target_min
     }
 
@@ -739,7 +744,8 @@ impl Curve {
     }
 
     fn apply(&self, frame: &VideoFrame, limits: &Limits) -> Result<VideoFrame> {
-        let Some((bit_depth, subsampling_x, subsampling_y)) = frame.pixel_format.high_bit_depth_yuv()
+        let Some((bit_depth, subsampling_x, subsampling_y)) =
+            frame.pixel_format.high_bit_depth_yuv()
         else {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -891,10 +897,9 @@ impl<'a> Sampler<'a> {
         // `VideoFrame`'s fields are public, so a frame built without
         // `VideoFrame::new` can be short; read missing samples as zero.
         let index = y * plane.stride + x * 2;
-        plane
-            .data
-            .get(index..index + 2)
-            .map_or(0.0, |bytes| f32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+        plane.data.get(index..index + 2).map_or(0.0, |bytes| {
+            f32::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+        })
     }
 
     fn rgb(&self, x: usize, y: usize) -> [f32; 3] {
@@ -919,4 +924,516 @@ fn checked_bytes(width: usize, height: usize, sample_bytes: usize) -> Result<usi
 
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 12-bit PQ codes of 100, 1000 and 4000 nits.
+    const PQ_100: u16 = 2081;
+    const PQ_1000: u16 = 3079;
+    const PQ_4000: u16 = 3696;
+
+    /// A limited-range 10-bit 4:2:0 frame, one row per luma code, each row two
+    /// pixels wide, with neutral chroma unless `chroma` says otherwise.
+    fn frame(lumas: &[u16], chroma: (u16, u16)) -> VideoFrame {
+        let height = lumas.len() as u32 * 2;
+        let mut luma = Vec::new();
+        for &value in lumas {
+            for _ in 0..4 {
+                luma.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let rows = lumas.len();
+        let plane = |value: u16| {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            Plane { data, stride: 2 }
+        };
+        VideoFrame::new(
+            VideoDimensions { width: 2, height },
+            PixelFormat::Yuv420p10,
+            ColorRange::Limited,
+            vec![
+                Plane {
+                    data: luma,
+                    stride: 4,
+                },
+                plane(chroma.0),
+                plane(chroma.1),
+            ],
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn gray(lumas: &[u16]) -> VideoFrame {
+        frame(lumas, (512, 512))
+    }
+
+    /// The luma code at the top left of each two-row band of `lumas`.
+    fn luma_codes(frame: &VideoFrame, bands: usize) -> Vec<u16> {
+        let plane = &frame.planes[0];
+        (0..bands)
+            .map(|band| {
+                let row = band * 2 * plane.stride;
+                if frame.pixel_format == PixelFormat::Yuv420p10 {
+                    u16::from_le_bytes([plane.data[row], plane.data[row + 1]])
+                } else {
+                    u16::from(plane.data[row])
+                }
+            })
+            .collect()
+    }
+
+    fn assert_close(actual: &[u16], expected: &[u16]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.abs_diff(*e) <= 1,
+                "sample {index}: got {a}, reference {e} ({actual:?} vs {expected:?})"
+            );
+        }
+    }
+
+    fn metadata(max_pq: u16) -> DisplayMetadata {
+        DisplayMetadata {
+            source_min_pq: 62,
+            source_max_pq: PQ_4000,
+            level1: Some(Level1 {
+                min_pq: 0,
+                max_pq,
+                avg_pq: 1200,
+            }),
+            ..DisplayMetadata::default()
+        }
+    }
+
+    /// Gray levels of 0, 5, 50, 100, 203, 500 and 1000 nits, as 10-bit
+    /// limited-range PQ luma codes.
+    const GRAYS: [u16; 7] = [64, 281, 450, 509, 573, 657, 723];
+
+    // The references below come from a float64 implementation of ITU-R
+    // BT.2390's EETF, ST 2084 and BT.1886, written independently of this
+    // module.
+
+    #[test]
+    fn level1_drives_sdr_tone_map_matching_bt2390_reference() {
+        let output = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_1000),
+            ToneMapTarget::Sdr,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(output.pixel_format, PixelFormat::Yuv420p8);
+        assert_eq!(output.color_range, ColorRange::Limited);
+        assert_close(&luma_codes(&output, 7), &[16, 79, 175, 204, 224, 234, 235]);
+        // Gray stays gray.
+        assert!(output.planes[1].data.iter().all(|&c| c.abs_diff(128) <= 1));
+        assert!(output.planes[2].data.iter().all(|&c| c.abs_diff(128) <= 1));
+    }
+
+    #[test]
+    fn brighter_level1_compresses_the_same_pixels_more() {
+        let dim = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_1000),
+            ToneMapTarget::Sdr,
+            &Limits::default(),
+        )
+        .unwrap();
+        let bright = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_4000),
+            ToneMapTarget::Sdr,
+            &Limits::default(),
+        )
+        .unwrap();
+        let dim = luma_codes(&dim, 7);
+        let bright = luma_codes(&bright, 7);
+        assert!(bright[3] < dim[3], "{bright:?} vs {dim:?}");
+    }
+
+    #[test]
+    fn level2_trim_changes_sdr_output_as_the_reference_does() {
+        let mut trimmed = metadata(PQ_1000);
+        trimmed.level2.push(Trim {
+            slope: 2458,
+            offset: 1848,
+            ..Trim::neutral(PQ_100)
+        });
+        let (output, path) = tone_map(
+            &gray(&GRAYS),
+            Some(&trimmed),
+            &HdrSource::pq(),
+            ToneMapTarget::Sdr,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            ToneMapPath::DolbyVision {
+                trim: Some(TrimLevel::Level2)
+            }
+        );
+        assert_close(&luma_codes(&output, 7), &[16, 79, 188, 223, 235, 235, 235]);
+    }
+
+    #[test]
+    fn neutral_trim_and_trims_for_other_targets_change_nothing() {
+        let limits = Limits::default();
+        let plain = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_1000),
+            ToneMapTarget::Sdr,
+            &limits,
+        )
+        .unwrap();
+        let mut neutral = metadata(PQ_1000);
+        neutral.level2.push(Trim::neutral(PQ_100));
+        let mut elsewhere = metadata(PQ_1000);
+        elsewhere.level2.push(Trim {
+            slope: 3000,
+            ..Trim::neutral(PQ_1000)
+        });
+        assert_eq!(elsewhere.trim_for(PQ_100), None);
+        for other in [neutral, elsewhere] {
+            let output =
+                tone_map_dolby_vision(&gray(&GRAYS), &other, ToneMapTarget::Sdr, &limits).unwrap();
+            assert_eq!(output, plain);
+        }
+    }
+
+    #[test]
+    fn level8_trim_wins_over_level2() {
+        let mut both = metadata(PQ_1000);
+        both.level2.push(Trim {
+            slope: 2458,
+            ..Trim::neutral(PQ_100)
+        });
+        both.level8.push(Trim {
+            slope: 1638,
+            ..Trim::neutral(PQ_100 + 5)
+        });
+        let (trim, level) = both.trim_for(PQ_100).unwrap();
+        assert_eq!(level, TrimLevel::Level8);
+        assert_eq!(trim.slope, 1638);
+
+        let limits = Limits::default();
+        let plain = luma_codes(
+            &tone_map_dolby_vision(
+                &gray(&GRAYS),
+                &metadata(PQ_1000),
+                ToneMapTarget::Sdr,
+                &limits,
+            )
+            .unwrap(),
+            7,
+        );
+        let (output, path) = tone_map(
+            &gray(&GRAYS),
+            Some(&both),
+            &HdrSource::pq(),
+            ToneMapTarget::Sdr,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            ToneMapPath::DolbyVision {
+                trim: Some(TrimLevel::Level8)
+            }
+        );
+        // A slope of 0.9 darkens every lit level.
+        let trimmed = luma_codes(&output, 7);
+        assert!(
+            trimmed[2..].iter().zip(&plain[2..]).all(|(t, p)| t < p),
+            "{trimmed:?} vs {plain:?}"
+        );
+    }
+
+    #[test]
+    fn saturation_gain_changes_chroma_but_not_gray() {
+        let limits = Limits::default();
+        // A saturated orange at about 200 nits.
+        let color = frame(&[560], (430, 620));
+        let mut saturated = metadata(PQ_1000);
+        saturated.level2.push(Trim {
+            saturation_gain: 3072,
+            ..Trim::neutral(PQ_100)
+        });
+        let plain =
+            tone_map_dolby_vision(&color, &metadata(PQ_1000), ToneMapTarget::Sdr, &limits).unwrap();
+        let boosted =
+            tone_map_dolby_vision(&color, &saturated, ToneMapTarget::Sdr, &limits).unwrap();
+        let distance = |frame: &VideoFrame| {
+            frame.planes[1].data[0].abs_diff(128) as u32
+                + frame.planes[2].data[0].abs_diff(128) as u32
+        };
+        assert!(distance(&boosted) > distance(&plain));
+
+        let gray_plain = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_1000),
+            ToneMapTarget::Sdr,
+            &limits,
+        )
+        .unwrap();
+        let gray_boosted =
+            tone_map_dolby_vision(&gray(&GRAYS), &saturated, ToneMapTarget::Sdr, &limits).unwrap();
+        assert_eq!(gray_plain, gray_boosted);
+    }
+
+    #[test]
+    fn hdr10_target_compresses_highlights_to_its_peak() {
+        // 100, 500, 1000, 2000 and 4000 nits.
+        let lumas = [509, 657, 723, 789, 855];
+        let output = tone_map_dolby_vision(
+            &gray(&lumas),
+            &metadata(PQ_4000),
+            ToneMapTarget::Hdr10 {
+                max_luminance: 1000,
+            },
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(output.pixel_format, PixelFormat::Yuv420p10);
+        assert_close(&luma_codes(&output, 5), &[509, 657, 703, 720, 723]);
+    }
+
+    #[test]
+    fn hdr10_target_above_the_content_keeps_it() {
+        let output = tone_map_dolby_vision(
+            &gray(&GRAYS),
+            &metadata(PQ_1000),
+            ToneMapTarget::Hdr10 {
+                max_luminance: 1000,
+            },
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_close(&luma_codes(&output, 7), &GRAYS);
+    }
+
+    #[test]
+    fn hdr10_metadata_comes_from_level6() {
+        let mut frame = metadata(PQ_1000);
+        frame.level6 = Some(Level6 {
+            max_display_mastering_luminance: 4000,
+            min_display_mastering_luminance: 50,
+            max_content_light_level: 1500,
+            max_frame_average_light_level: 400,
+        });
+        let hdr10 = Hdr10Metadata::from_dolby_vision([&frame], DisplayPrimaries::P3_D65, 10_000);
+        assert_eq!(hdr10.color_description, ColorDescription::HDR10);
+        assert_eq!(hdr10.mastering_display.max_luminance, 4000 * 10_000);
+        assert_eq!(hdr10.mastering_display.min_luminance, 50);
+        assert_eq!(hdr10.mastering_display.primaries, DisplayPrimaries::P3_D65);
+        assert_eq!(
+            hdr10.content_light_level,
+            ContentLightLevel {
+                max_content_light_level: 1500,
+                max_frame_average_light_level: 400,
+            }
+        );
+
+        // Tone mapped to a 1000-nit display, nothing is brighter than 1000.
+        let capped = Hdr10Metadata::from_dolby_vision([&frame], DisplayPrimaries::P3_D65, 1000);
+        assert_eq!(capped.mastering_display.max_luminance, 1000 * 10_000);
+        assert_eq!(capped.content_light_level.max_content_light_level, 1000);
+        assert_eq!(
+            capped.content_light_level.max_frame_average_light_level,
+            400
+        );
+    }
+
+    #[test]
+    fn hdr10_metadata_without_level6_uses_source_and_level1() {
+        let frames = [
+            metadata(PQ_1000),
+            metadata(PQ_4000),
+            DisplayMetadata::default(),
+        ];
+        let hdr10 = Hdr10Metadata::from_dolby_vision(&frames, DisplayPrimaries::BT2020, 10_000);
+        // source_max_pq 3696 is 4000 nits; source_min_pq 62 is about 0.005.
+        let peak = hdr10.mastering_display.max_luminance;
+        assert!((3_990 * 10_000..=4_010 * 10_000).contains(&peak), "{peak}");
+        let black = hdr10.mastering_display.min_luminance;
+        assert!((40..=60).contains(&black), "{black}");
+        let cll = hdr10.content_light_level;
+        assert!(
+            (3_990..=4_010).contains(&cll.max_content_light_level),
+            "{cll:?}"
+        );
+        // avg_pq 1200 is about 10 nits.
+        assert!(
+            (9..=12).contains(&cll.max_frame_average_light_level),
+            "{cll:?}"
+        );
+    }
+
+    #[test]
+    fn static_metadata_payloads_use_the_st2086_layout() {
+        let display = MasteringDisplay {
+            primaries: DisplayPrimaries::P3_D65,
+            max_luminance: 1000 * 10_000,
+            min_luminance: 50,
+        };
+        assert_eq!(
+            display.payload(),
+            [
+                0x33, 0xC2, 0x86, 0xC4, // green 13250, 34500
+                0x1D, 0x4C, 0x0B, 0xB8, // blue 7500, 3000
+                0x84, 0xD0, 0x3E, 0x80, // red 34000, 16000
+                0x3D, 0x13, 0x40, 0x42, // white 15635, 16450
+                0x00, 0x98, 0x96, 0x80, // 10 000 000
+                0x00, 0x00, 0x00, 0x32, // 50
+            ]
+        );
+        let level = ContentLightLevel {
+            max_content_light_level: 1000,
+            max_frame_average_light_level: 400,
+        };
+        assert_eq!(level.payload(), [0x03, 0xE8, 0x01, 0x90]);
+    }
+
+    #[test]
+    fn falls_back_without_rpu_or_level1() {
+        let limits = Limits::default();
+        let source = HdrSource {
+            max_content_light_level: 4000,
+            ..HdrSource::pq()
+        };
+        // 100, 500, 1000, 2000 and 4000 nits, from a 4000-nit MaxCLL.
+        let lumas = [509, 657, 723, 789, 855];
+        let reference = [187, 225, 232, 235, 235];
+        let no_level1 = DisplayMetadata::default();
+        for dolby_vision in [None, Some(&no_level1)] {
+            let (output, path) = tone_map(
+                &gray(&lumas),
+                dolby_vision,
+                &source,
+                ToneMapTarget::Sdr,
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(path, ToneMapPath::Fallback);
+            assert_close(&luma_codes(&output, 5), &reference);
+        }
+        assert_eq!(
+            tone_map_dolby_vision(&gray(&lumas), &no_level1, ToneMapTarget::Sdr, &limits)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn hlg_falls_back_even_with_an_rpu() {
+        // HLG signals of 0.25, 0.5, 0.75 and 1.0.
+        let lumas = [283, 502, 721, 940];
+        let (output, path) = tone_map(
+            &gray(&lumas),
+            Some(&metadata(PQ_1000)),
+            &HdrSource::hlg(),
+            ToneMapTarget::Sdr,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(path, ToneMapPath::Fallback);
+        assert_close(&luma_codes(&output, 4), &[99, 175, 224, 235]);
+    }
+
+    #[test]
+    fn static_source_range_prefers_maxcll_then_mastering_peak() {
+        assert_eq!(HdrSource::pq().range_nits(), (0.0, 1000.0));
+        let mastered = HdrSource {
+            mastering_max_luminance: 4000,
+            mastering_min_luminance: 50,
+            ..HdrSource::pq()
+        };
+        assert_eq!(mastered.range_nits(), (0.005, 4000.0));
+        let measured = HdrSource {
+            max_content_light_level: 2000,
+            ..mastered
+        };
+        assert_eq!(measured.range_nits().1, 2000.0);
+    }
+
+    #[test]
+    fn rejects_8_bit_input_and_zero_peak() {
+        let limits = Limits::default();
+        let eight_bit = VideoFrame::new(
+            VideoDimensions {
+                width: 2,
+                height: 2,
+            },
+            PixelFormat::Yuv420p8,
+            ColorRange::Limited,
+            vec![
+                Plane {
+                    data: vec![16; 4],
+                    stride: 2,
+                },
+                Plane {
+                    data: vec![128],
+                    stride: 1,
+                },
+                Plane {
+                    data: vec![128],
+                    stride: 1,
+                },
+            ],
+            &limits,
+        )
+        .unwrap();
+        let error =
+            tone_map_static(&eight_bit, &HdrSource::pq(), ToneMapTarget::Sdr, &limits).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let error = tone_map_static(
+            &gray(&GRAYS),
+            &HdrSource::pq(),
+            ToneMapTarget::Hdr10 { max_luminance: 0 },
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn output_allocation_is_bounded() {
+        let limits = Limits {
+            max_allocation_bytes: 8,
+            ..Limits::default()
+        };
+        let error = tone_map_static(&gray(&GRAYS), &HdrSource::pq(), ToneMapTarget::Sdr, &limits)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn pq_round_trips_and_matches_st2084_points() {
+        assert!((nits_from_pq(0.508_078) - 100.0).abs() < 0.05);
+        assert!((nits_from_pq(0.751_827) - 1000.0).abs() < 0.5);
+        for nits in [0.01_f32, 1.0, 100.0, 1000.0, 4000.0] {
+            let back = nits_from_pq(pq_from_nits(nits));
+            assert!((back - nits).abs() / nits < 1e-3, "{nits} -> {back}");
+        }
+        assert_eq!(ToneMapTarget::Sdr.peak_pq_code(), PQ_100);
+        assert_eq!(
+            ToneMapTarget::Hdr10 {
+                max_luminance: 1000
+            }
+            .peak_pq_code(),
+            PQ_1000
+        );
+        assert_eq!(
+            ToneMapTarget::Sdr.color_description(),
+            ColorDescription::BT709
+        );
+    }
 }
