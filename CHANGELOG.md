@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The HEVC encoder uses hardware for the Range Extensions profiles where the host has it. For target-bitrate Main 4:2:2 10 (`Yuv422p10`), Main 4:4:4 10 (`Yuv444p10`) and 8-bit Main 4:4:4 (`Rgba8` or `Bgra8`), `Prefer` and `Require` pick VideoToolbox on Macs whose media engine encodes the profile, such as an Apple M1, and the hardware Media Foundation encoders that offer it. A hardware stream whose `hvcC` does not declare the requested profile is refused rather than passed off as Main. Without such hardware, and for the 12-bit profiles, `Prefer` still encodes in pure Rust and `Require` still reports `HardwareUnavailable` (issue #1019).
+
+## 0.5.1033 - 2027-01-02
 - Decoded video frames carry the color they are coded in: `VideoFrame` has a new `color_description` field, which readers opened on a container track fill from the new `Track::coded_color_description()` (the MP4 `colr` box, or else the `hvcC`, `av1C` or `vpcC` color signal), and `ExactFrameReader::with_color_description` sets for a reader of your own. Dolby Vision profiles 8.1, 8.4 and 10 decode through their cross-compatible base layer with frames tagged BT.2020 with PQ (8.1, 10.1) or HLG (8.4, 10.4), and 8.2 and 10.2 with BT.709, from the track's compatibility ID; `ColorDescription::dolby_vision_base_layer` gives the mapping. Profile 5 frames the pure-Rust HEVC decoder reconstructs, and `Profile5Reshaping::apply` output, are tagged `ColorDescription::HDR10`, as are `Profile7Composer::compose` frames. **Breaking:** `VideoFrame` has a new public field, so code that builds one with a struct literal must set it (issue #979).
 
 ## 0.5.1032 - 2027-01-02
