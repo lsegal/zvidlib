@@ -49,6 +49,7 @@ zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0
 zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.1030" }
 zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.1030" }
 zvidlib-ac3-encoder = { path = "crates/zvidlib-ac3-encoder", version = "=0.5.1030" }
+zvidlib-mp3-encoder = { path = "crates/zvidlib-mp3-encoder", version = "=0.5.1030" }
 zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.1030" }
 
 criterion = { version = "0.7", features = ["html_reports"] }
