@@ -24,11 +24,11 @@
 //! past the input.
 //!
 //! HE-AAC v1 and v2 (issue #1034) run this same encoder as their core, at
-//! half the output rate and band-limited to the SBR crossover, with [`sbr`]
+//! half the output rate and band-limited to the SBR crossover, with `sbr`
 //! adding each frame's SBR data (and, for v2, parametric stereo) in a fill
 //! element. Their access units are 2048 output frames, and the priming is
 //! the core's frame at the output rate, the decimator's delay, and the SBR
-//! decoder's own [`SBR_DECODER_DELAY`](super::SBR_DECODER_DELAY).
+//! decoder's own 961 frames.
 
 mod bits;
 mod filterbank;
@@ -295,9 +295,7 @@ impl SoftwareAacEncoder {
         } else {
             configuration.sample_rate
         };
-        let core_channels = mode.map_or(configuration.channels, |mode| {
-            mode.core_channels() as u16
-        });
+        let core_channels = mode.map_or(configuration.channels, |mode| mode.core_channels() as u16);
         let channels = usize::from(core_channels);
         let (kinds, input_map) = channel_layout(core_channels);
         let full_channels = kinds

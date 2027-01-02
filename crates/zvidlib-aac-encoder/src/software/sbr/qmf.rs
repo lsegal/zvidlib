@@ -35,9 +35,8 @@ fn modulation() -> &'static Modulation {
             .map(|k| {
                 let mut row = [[0.0; 2]; 2 * BANDS];
                 for (n, entry) in row.iter_mut().enumerate() {
-                    let phase = std::f64::consts::PI / 128.0
-                        * (k as f64 + 0.5)
-                        * (2.0 * n as f64 - 1.0);
+                    let phase =
+                        std::f64::consts::PI / 128.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 1.0);
                     *entry = [phase.cos() as f32, phase.sin() as f32];
                 }
                 row

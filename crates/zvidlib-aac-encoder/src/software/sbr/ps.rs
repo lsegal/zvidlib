@@ -26,8 +26,8 @@ const ICC: [f32; 8] = [1.0, 0.937, 0.841_18, 0.600_92, 0.367_64, 0.0, -0.589, -1
 /// mapping of the hybrid bank's outputs past its low split).
 const SUBBAND_TO_PARAMETER: [u8; BANDS - 3] = [
     8, 9, 10, 11, 12, 13, 14, 14, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18,
-    18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
-    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
 ];
 
 /// The parameter bands QMF subband `k` feeds. The decoder splits subbands 0
@@ -46,17 +46,25 @@ fn parameter_bands(k: usize) -> std::ops::Range<usize> {
     }
 }
 
-/// Writes `ps_data()` for one frame of `slots` QMF slots, where
-/// `left_right(l)` returns slot `l`'s left and right analyses.
+/// One frame's quantized stereo parameters.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Parameters {
+    /// IID indices, -7 (right louder) through 7 (left louder).
+    pub(super) iid: [i32; PARAMETER_BANDS],
+    /// ICC indices, 0 (fully coherent) through 7 (opposite phase).
+    pub(super) icc: [i32; PARAMETER_BANDS],
+}
+
+/// Measures one frame of `slots` QMF slots, where `left_right(l)` returns
+/// slot `l`'s left and right analyses.
 ///
 /// The decoder interpolates a frame's parameters toward the values of its
 /// envelope at the end of the frame, so they are measured over its second
 /// half.
-pub(super) fn write<'a>(
+pub(super) fn estimate<'a>(
     left_right: impl Fn(i64) -> (&'a Slot, &'a Slot),
     slots: i64,
-    writer: &mut BitWriter,
-) {
+) -> Parameters {
     let mut left = [0.0_f64; PARAMETER_BANDS];
     let mut right = [0.0_f64; PARAMETER_BANDS];
     let mut cross = [0.0_f64; PARAMETER_BANDS];
@@ -87,7 +95,11 @@ pub(super) fn write<'a>(
         };
         icc[band] = nearest(&ICC, coherence) as i32;
     }
+    Parameters { iid, icc }
+}
 
+/// Writes `ps_data()` for one frame's parameters.
+pub(super) fn write(parameters: &Parameters, writer: &mut BitWriter) {
     writer.write(1, 1); // enable_ps_header
     writer.write(1, 1); // enable_iid
     writer.write(MODE_20_BANDS, 3);
@@ -98,13 +110,13 @@ pub(super) fn write<'a>(
     writer.write(1, 2); // num_env_idx: one envelope
     writer.write(0, 1); // iid_dt: coded across frequency
     let mut previous = 0;
-    for value in iid {
+    for &value in &parameters.iid {
         write_code(&tables::IID_COARSE_FREQUENCY, value - previous, writer);
         previous = value;
     }
     writer.write(0, 1); // icc_dt
     previous = 0;
-    for value in icc {
+    for &value in &parameters.icc {
         write_code(&tables::ICC_FREQUENCY, value - previous, writer);
         previous = value;
     }
@@ -113,6 +125,10 @@ pub(super) fn write<'a>(
 /// The index of the entry of `table` nearest `value`.
 fn nearest(table: &[f32], value: f32) -> usize {
     (0..table.len())
-        .min_by(|a, b| (table[*a] - value).abs().total_cmp(&(table[*b] - value).abs()))
+        .min_by(|a, b| {
+            (table[*a] - value)
+                .abs()
+                .total_cmp(&(table[*b] - value).abs())
+        })
         .unwrap_or(0)
 }

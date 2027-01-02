@@ -24,8 +24,7 @@ use zvidlib::{
     CpuFrameSource, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits, MediaOutput,
     Orientation, OutputOptions, PixelFormat, Plane, SampleRange, Timeline, VideoDimensions,
     VideoEncoderConfig, VideoEncoderFactory, VideoFrame, aac_audio_encoder_factory,
-    native_aac_audio_encoder_factory,
-    native_av1_video_encoder_factory,
+    native_aac_audio_encoder_factory, native_av1_video_encoder_factory,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -411,11 +410,12 @@ fn native_aac_impulse_survives_mux_and_demux_at_a_requested_bit_rate() {
     assert_impulse_round_trips(48_000, 2, 128_000_u32.to_be_bytes().to_vec());
 }
 
-/// Whether this target has a platform encoder for HE-AAC `profile` at
-/// `sample_rate`/`channels`. macOS must; any other target without one must
-/// report the profile unsupported rather than fall back to the pure-Rust
-/// AAC-LC encoder.
-fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: u16) -> bool {
+/// Asserts the default factory encodes HE-AAC `profile` at
+/// `sample_rate`/`channels`: on AudioToolbox on macOS, and on the pure-Rust
+/// encoder wherever no platform encoder takes it (issue #1034), which is
+/// Linux, the other native targets and, with the stock AAC encoder MFT the
+/// `windows-latest` runners have, Windows.
+fn assert_high_efficiency_supported(profile: CodecProfile, sample_rate: u32, channels: u16) {
     let configuration = AudioEncoderConfig {
         codec: Codec::Aac,
         profile,
@@ -425,67 +425,53 @@ fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: 
         configuration: Vec::new(),
     };
     let support = native_aac_audio_encoder_factory().capability(&configuration);
-    // AudioToolbox always takes HE-AAC at the rates these tests use, so a
-    // skip there would hide a broken backend. Windows is only probed: the
-    // AAC encoder MFT on the `windows-latest` runners rejects the HE-AAC
-    // profile indications and reports `HardwareUnavailable`, which must then
-    // surface as `Unsupported` rather than AAC-LC.
-    if cfg!(target_os = "macos") {
-        assert!(
-            support.is_supported(),
-            "the platform encoder encodes {profile:?}: {support:?}"
+    assert!(support.is_supported(), "{profile:?}: {support:?}");
+    if cfg!(not(any(target_os = "macos", windows))) {
+        assert_eq!(
+            support,
+            zvidlib::CodecSupport::Supported {
+                implementation: zvidlib::CodecImplementation::Software,
+            }
         );
     }
-    if !support.is_supported() {
-        let error = native_aac_audio_encoder_factory()
-            .create(&configuration, &Limits::default())
-            .err()
-            .expect("an unsupported HE-AAC configuration must not create an encoder");
-        assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{error}");
-        eprintln!("skipping {profile:?}: no platform encoder here ({support:?})");
-    }
-    support.is_supported()
 }
 
 /// Issue #1000: HE-AAC v1's reported priming, which includes the SBR
 /// decoder's extra delay, keeps an impulse in place after a round trip.
 #[test]
 fn native_he_aac_impulse_survives_mux_and_demux_at_48k_stereo() {
-    if high_efficiency_available(CodecProfile::AacHighEfficiency, 48_000, 2) {
-        assert_profile_impulse_round_trips(
-            HardwarePreference::Prefer,
-            CodecProfile::AacHighEfficiency,
-            48_000,
-            2,
-            Vec::new(),
-        );
-    }
+    assert_high_efficiency_supported(CodecProfile::AacHighEfficiency, 48_000, 2);
+    assert_profile_impulse_round_trips(
+        HardwarePreference::Prefer,
+        CodecProfile::AacHighEfficiency,
+        48_000,
+        2,
+        Vec::new(),
+    );
 }
 
 #[test]
 fn native_he_aac_impulse_survives_mux_and_demux_at_44_1k_mono() {
-    if high_efficiency_available(CodecProfile::AacHighEfficiency, 44_100, 1) {
-        assert_profile_impulse_round_trips(
-            HardwarePreference::Prefer,
-            CodecProfile::AacHighEfficiency,
-            44_100,
-            1,
-            Vec::new(),
-        );
-    }
+    assert_high_efficiency_supported(CodecProfile::AacHighEfficiency, 44_100, 1);
+    assert_profile_impulse_round_trips(
+        HardwarePreference::Prefer,
+        CodecProfile::AacHighEfficiency,
+        44_100,
+        1,
+        Vec::new(),
+    );
 }
 
 #[test]
 fn native_he_aac_v2_impulse_survives_mux_and_demux_at_48k_stereo() {
-    if high_efficiency_available(CodecProfile::AacHighEfficiencyV2, 48_000, 2) {
-        assert_profile_impulse_round_trips(
-            HardwarePreference::Prefer,
-            CodecProfile::AacHighEfficiencyV2,
-            48_000,
-            2,
-            Vec::new(),
-        );
-    }
+    assert_high_efficiency_supported(CodecProfile::AacHighEfficiencyV2, 48_000, 2);
+    assert_profile_impulse_round_trips(
+        HardwarePreference::Prefer,
+        CodecProfile::AacHighEfficiencyV2,
+        48_000,
+        2,
+        Vec::new(),
+    );
 }
 
 /// Issue #1000: however the input ends against HE-AAC's 2048-frame access
@@ -497,9 +483,7 @@ fn native_he_aac_trims_sample_exact_at_any_length() {
         CodecProfile::AacHighEfficiency,
         CodecProfile::AacHighEfficiencyV2,
     ] {
-        if !high_efficiency_available(profile, 48_000, 2) {
-            continue;
-        }
+        assert_high_efficiency_supported(profile, 48_000, 2);
         for total_frames in [1_000, 2_047, 2_048, 4_095, 5_185, 9_999] {
             assert_impulse_round_trips_over(
                 HardwarePreference::Prefer,
@@ -526,9 +510,8 @@ fn native_he_aac_decodes_sample_exact_with_independent_ffmpeg() {
         CodecProfile::AacHighEfficiency,
         CodecProfile::AacHighEfficiencyV2,
     ] {
-        if high_efficiency_available(profile, 48_000, 2) {
-            assert_ffmpeg_decodes_he_aac(HardwarePreference::Prefer, profile, 48_000, 2);
-        }
+        assert_high_efficiency_supported(profile, 48_000, 2);
+        assert_ffmpeg_decodes_he_aac(HardwarePreference::Prefer, profile, 48_000, 2);
     }
 }
 

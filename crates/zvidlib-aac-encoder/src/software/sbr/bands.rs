@@ -71,8 +71,7 @@ fn start_minimum_hz(sample_rate: u32) -> u32 {
 
 /// The stop band `k2` for `bs_stop_freq` 0 through 13 at an output rate.
 fn stop_band(sample_rate: u32, stop_freq: u8) -> i32 {
-    let min =
-        (((start_minimum_hz(sample_rate) << 8) + (sample_rate >> 1)) / sample_rate) as i32;
+    let min = (((start_minimum_hz(sample_rate) << 8) + (sample_rate >> 1)) / sample_rate) as i32;
     let mut widths = logarithmic_widths(min, 64, 13);
     widths.sort_unstable();
     (min + widths[..usize::from(stop_freq)].iter().sum::<i32>()).min(64)
@@ -112,7 +111,7 @@ fn master(k0: i32, k2: i32) -> Option<Vec<i32>> {
     widths0.sort_unstable();
     let mut table = borders(k0, &widths0)?;
     if two_regions {
-        let warp = 0.769_230_77_f32;
+        let warp = 0.769_230_8_f32;
         let bands1 = round(HALF_BANDS * warp * (k2 as f32 / k1 as f32).log2()) * 2;
         if bands1 <= 0 {
             return None;
@@ -232,7 +231,9 @@ mod tests {
         let bands = FrequencyBands::new(48_000, 5, 9).unwrap();
         assert_eq!(
             bands.high_resolution,
-            [13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26, 28, 31, 34, 37, 41, 45]
+            [
+                13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26, 28, 31, 34, 37, 41, 45
+            ]
         );
         assert_eq!(bands.low_resolution, [13, 15, 17, 19, 22, 26, 31, 37, 45]);
         assert_eq!(bands.noise, [13, 17, 22, 31, 45]);

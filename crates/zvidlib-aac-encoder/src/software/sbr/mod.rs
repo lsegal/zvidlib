@@ -116,7 +116,9 @@ impl Downmixer {
         let [left_energy, right_energy, average_energy] = self.energies;
         // Up to 6 dB, for channels that nearly cancel.
         let gain = if average_energy > 0.0 {
-            ((left_energy + right_energy) / (2.0 * average_energy)).sqrt().clamp(1.0, 2.0)
+            ((left_energy + right_energy) / (2.0 * average_energy))
+                .sqrt()
+                .clamp(1.0, 2.0)
         } else {
             1.0
         };
@@ -304,7 +306,9 @@ impl SbrEncoder {
             .collect();
 
         let tonality = |k: usize| self.tonality(bank, start, k);
-        let width = (self.bands.low - 1).min(self.bands.high - self.bands.low).max(1);
+        let width = (self.bands.low - 1)
+            .min(self.bands.high - self.bands.low)
+            .max(1);
         let source = |k: usize| self.bands.low - width + (k - self.bands.low) % width;
         let mut floors = Vec::new();
         let mut inverse_filtering = Vec::new();
@@ -441,12 +445,11 @@ impl SbrEncoder {
         if self.mode == Mode::ParametricStereo {
             let mut payload = BitWriter::new();
             payload.write(ps::EXTENSION_ID, 2);
-            let slot = |bank: usize, l: i64| self.slot(bank, start + l);
-            ps::write(
-                |l| (slot(1, l), slot(2, l)),
+            let parameters = ps::estimate(
+                |l| (self.slot(1, start + l), self.slot(2, start + l)),
                 FRAME_SLOTS as i64,
-                &mut payload,
             );
+            ps::write(&parameters, &mut payload);
             writer.write(1, 1); // bs_extended_data
             let bytes = payload.bit_len().div_ceil(8);
             if bytes >= 15 {
@@ -507,7 +510,11 @@ fn write_noise(channel: &ChannelData, writer: &mut BitWriter) {
     for values in &channel.noise {
         writer.write(values[0] as u32, 5);
         for pair in values.windows(2) {
-            write_code(&tables::ENVELOPE_3_0_DB_FREQUENCY, pair[1] - pair[0], writer);
+            write_code(
+                &tables::ENVELOPE_3_0_DB_FREQUENCY,
+                pair[1] - pair[0],
+                writer,
+            );
         }
     }
 }
@@ -522,3 +529,140 @@ pub(super) fn write_code<const N: usize>(
     writer.write(code, u32::from(length));
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deterministic white noise at PCM scale.
+    fn noise(seed: &mut u64, level: f32) -> f32 {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((*seed >> 40) as f32 / (1 << 24) as f32 - 0.5) * 2.0 * level
+    }
+
+    fn encoder_fed(mode: Mode, frames: usize, sample: impl FnMut(usize) -> [f32; 2]) -> SbrEncoder {
+        let mut encoder = SbrEncoder::new(mode, 48_000, 6_000.0);
+        let channels = mode.input_channels();
+        let mut sample = sample;
+        let input: Vec<f32> = (0..frames)
+            .flat_map(|n| sample(n).into_iter().take(channels))
+            .collect();
+        let mut core = vec![Vec::new(); mode.core_channels()];
+        encoder.push(&input, &mut core);
+        assert_eq!(core[0].len(), frames / 2);
+        encoder
+    }
+
+    #[test]
+    fn envelopes_quantize_to_64_times_powers_of_two() {
+        let values = [64.0, 128.0, 64.0 * 2_f64.powf(10.5), 1.0];
+        assert_eq!(quantize_envelope(values.into_iter(), true), [0, 2, 21, 0]);
+        assert_eq!(quantize_envelope(values.into_iter(), false), [0, 1, 11, 0]);
+        // A jump too big for one Huffman delta is spread over the bands.
+        let jump = [64.0, 64.0 * 2_f64.powi(50), 64.0 * 2_f64.powi(50)];
+        assert_eq!(quantize_envelope(jump.into_iter(), false), [0, 31, 50]);
+    }
+
+    /// A steady high band codes one envelope; a burst after silence in the
+    /// same frame splits it into four.
+    #[test]
+    fn the_grid_follows_the_high_band_s_energy() {
+        let mut seed = 1;
+        let steady = encoder_fed(Mode::Mono, 48_000, |_| [noise(&mut seed, 3_000.0), 0.0]);
+        assert_eq!(steady.envelope_count(0, 600), 1);
+
+        let burst_start = 20_000;
+        let mut seed = 1;
+        let burst = encoder_fed(Mode::Mono, 48_000, |n| {
+            let level = if n >= burst_start { 10_000.0 } else { 0.0 };
+            [noise(&mut seed, level), 0.0]
+        });
+        // The frame whose analysis window the burst starts halfway through.
+        let delay = i64::from(CORE_DELAY + downsample::DELAY);
+        let slot = (burst_start as i64 + delay) / 64;
+        assert_eq!(burst.envelope_count(0, slot - 16), 4);
+    }
+
+    /// Noise coded as noise needs no inverse filtering, and its envelope is
+    /// the same, to within a noise estimate's spread, whichever frame
+    /// measures it.
+    #[test]
+    fn steady_noise_codes_the_same_envelope_in_every_frame() {
+        let mut seed = 7;
+        let encoder = encoder_fed(Mode::Mono, 48_000, |_| [noise(&mut seed, 3_000.0), 0.0]);
+        let first = encoder.channel_data(0, 320, 1);
+        let second = encoder.channel_data(0, 352, 1);
+        assert_eq!(
+            first.inverse_filtering,
+            vec![0; first.inverse_filtering.len()]
+        );
+        for (a, b) in first.energies[0].iter().zip(&second.energies[0]) {
+            assert!(
+                a.abs_diff(*b) <= 2,
+                "{:?} {:?}",
+                first.energies,
+                second.energies
+            );
+        }
+    }
+
+    /// Left-only input is IID +25 dB; identical channels are IID 0 dB and
+    /// fully coherent; opposite channels are coherence -1.
+    #[test]
+    fn parametric_stereo_measures_intensity_and_coherence() {
+        let parameters = |left: f32, right: f32| {
+            let mut seed = 3;
+            let encoder = encoder_fed(Mode::ParametricStereo, 24_000, |_| {
+                let value = noise(&mut seed, 3_000.0);
+                [value * left, value * right]
+            });
+            ps::estimate(|l| (encoder.slot(1, 320 + l), encoder.slot(2, 320 + l)), 32)
+        };
+        let left_only = parameters(1.0, 0.0);
+        assert_eq!(left_only.iid, [7; 20]);
+        let mono = parameters(1.0, 1.0);
+        assert_eq!(mono.iid, [0; 20]);
+        assert_eq!(mono.icc, [0; 20]);
+        let opposite = parameters(1.0, -1.0);
+        assert_eq!(opposite.icc, [7; 20]);
+    }
+
+    /// The downmix keeps the average of two uncorrelated channels' energy,
+    /// and leaves identical channels as they are.
+    #[test]
+    fn the_downmix_keeps_the_channels_energy() {
+        let mut downmixer = Downmixer::new(48_000);
+        let (mut seed, mut input, mut output) = (5, 0.0_f64, 0.0_f64);
+        for n in 0..48_000 {
+            let (left, right) = (noise(&mut seed, 1.0), noise(&mut seed, 1.0));
+            let mixed = downmixer.downmix(left, right);
+            if n >= 4_800 {
+                input += f64::from(left * left + right * right) / 2.0;
+                output += f64::from(mixed * mixed);
+            }
+        }
+        assert!((10.0 * (output / input).log10()).abs() < 0.2);
+        let mut downmixer = Downmixer::new(48_000);
+        for n in 0..1_000 {
+            let value = (n as f32 * 0.1).sin();
+            assert!((downmixer.downmix(value, value) - value).abs() < 1e-6);
+        }
+    }
+
+    /// Every frame's payload parses back to the header this encoder sends:
+    /// the header flag, amplitude resolution, and start and stop bands.
+    #[test]
+    fn frames_start_with_the_header() {
+        let mut seed = 9;
+        let mut encoder = encoder_fed(Mode::Stereo, 24_000, |_| {
+            [noise(&mut seed, 3_000.0), noise(&mut seed, 3_000.0)]
+        });
+        let mut writer = BitWriter::new();
+        encoder.write_frame(0, &mut writer);
+        let bytes = writer.into_bytes();
+        let bits = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        assert_eq!(bits >> 31, 1);
+        assert_eq!((bits >> 30) & 1, 1);
+        assert_eq!((bits >> 26) & 15, u32::from(encoder.bands.start_freq));
+        assert_eq!((bits >> 22) & 15, u32::from(encoder.bands.stop_freq));
+    }
+}
