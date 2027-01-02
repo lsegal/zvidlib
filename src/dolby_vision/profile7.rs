@@ -333,10 +333,10 @@ fn el_configuration(parameter_sets: &[Vec<u8>], limits: &Limits) -> Result<Video
         .map_err(|error| malformed(&format!("enhancement-layer SPS: {error}")))?;
     let parsed = SeqParameterSet::parse(&unit.rbsp)
         .map_err(|error| malformed(&format!("enhancement-layer SPS: {error}")))?;
+    // The parse read the 8-bit SPS header and the 96-bit general
+    // profile_tier_level before anything else, so the RBSP has the 13
+    // bytes copied below.
     let rbsp = &unit.rbsp;
-    if rbsp.len() < 13 {
-        return Err(malformed("the enhancement-layer SPS is truncated"));
-    }
     let (sub_width, sub_height) = match parsed.chroma_format_idc {
         1 => (2, 2),
         2 => (2, 1),
@@ -429,3 +429,6 @@ fn malformed(message: &str) -> Error {
         format!("Dolby Vision profile 7: {message}"),
     )
 }
+
+#[cfg(test)]
+mod tests;

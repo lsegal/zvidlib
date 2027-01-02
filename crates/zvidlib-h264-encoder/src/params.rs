@@ -18,6 +18,10 @@ const MAIN_CONSTRAINT_FLAGS: u8 = 0x40;
 const HIGH_PROFILE_IDC: u8 = 100;
 const HIGH_CONSTRAINT_FLAGS: u8 = 0;
 
+/// High 10: `profile_idc` 110 with no constraint flags, the profile of High
+/// streams with 10-bit samples.
+const HIGH10_PROFILE_IDC: u8 = 110;
+
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
 
@@ -55,16 +59,17 @@ pub(crate) const MAX_FRAME_MACROBLOCKS: u64 = 139_264;
 /// The lowest level whose frame size, macroblock rate and (when a target is
 /// known) bit rate cover the stream, or the highest level when none does.
 /// Every level's limit on either picture dimension, `sqrt(8 * MaxFS)`
-/// macroblocks, is checked too. High profile streams may carry 1.25 times
-/// MaxBR (`cpbBrVclFactor`, table A-2).
+/// macroblocks, is checked too. Each kbit/s of MaxBR allows the profile's
+/// `cpb_br_vcl_factor` bits a second (`cpbBrVclFactor`, table A-2): 1000 for
+/// Baseline and Main, 1250 for High and 3000 for High 10.
 pub(crate) fn level_idc(
     mb_width: u64,
     mb_height: u64,
     frames_per_second: f64,
     bits_per_second: Option<u32>,
-    high: bool,
+    cpb_br_vcl_factor: u64,
 ) -> u8 {
-    let bits_per_kbit = if high { 1250 } else { 1000 };
+    let bits_per_kbit = cpb_br_vcl_factor;
     let frame = mb_width * mb_height;
     let rate = frame as f64 * frames_per_second;
     for &(idc, max_mbps, max_fs, max_br) in &LEVELS {
@@ -95,6 +100,9 @@ pub(crate) struct StreamParameters {
     /// 8x8 transforms and Intra8x8 prediction, which make the stream High
     /// profile.
     pub(crate) transform_8x8: bool,
+    /// The bit depth of luma and chroma samples: 8, or 10 for a High stream,
+    /// which makes it High 10.
+    pub(crate) bit_depth: u8,
 }
 
 impl StreamParameters {
@@ -108,7 +116,9 @@ impl StreamParameters {
 
     /// `profile_idc` and the byte of constraint flags after it.
     fn profile(&self) -> (u8, u8) {
-        if self.transform_8x8 {
+        if self.bit_depth > 8 {
+            (HIGH10_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
+        } else if self.transform_8x8 {
             (HIGH_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
         } else if self.cabac || self.b_pictures {
             (MAIN_PROFILE_IDC, MAIN_CONSTRAINT_FLAGS)
@@ -125,10 +135,10 @@ impl StreamParameters {
         w.bits(8, u32::from(constraint_flags));
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
-        if profile_idc == HIGH_PROFILE_IDC {
+        if self.high_family() {
             w.ue(1); // chroma_format_idc: 4:2:0
-            w.ue(0); // bit_depth_luma_minus8
-            w.ue(0); // bit_depth_chroma_minus8
+            w.ue(u32::from(self.bit_depth - 8)); // bit_depth_luma_minus8
+            w.ue(u32::from(self.bit_depth - 8)); // bit_depth_chroma_minus8
             w.flag(false); // qpprime_y_zero_transform_bypass_flag
             w.flag(false); // seq_scaling_matrix_present_flag: flat scaling
         }
@@ -217,6 +227,12 @@ impl StreamParameters {
         nal_unit(NalType::Pps, 3, &w.finish_rbsp())
     }
 
+    /// Whether the profile is High or High 10, whose sequence parameter set
+    /// and `avcC` record carry the chroma format and bit depths.
+    fn high_family(&self) -> bool {
+        matches!(self.profile().0, HIGH_PROFILE_IDC | HIGH10_PROFILE_IDC)
+    }
+
     /// The complete `avcC` box (ISO/IEC 14496-15 section 5.3.3.1) with
     /// four-byte NAL unit lengths; a High profile record ends with its
     /// chroma format and bit depths.
@@ -237,12 +253,13 @@ impl StreamParameters {
         record.push(1); // one picture parameter set
         record.extend_from_slice(&(pps.len() as u16).to_be_bytes());
         record.extend_from_slice(&pps);
-        if profile_idc == HIGH_PROFILE_IDC {
+        if self.high_family() {
+            let depth = self.bit_depth - 8;
             record.extend_from_slice(&[
-                0xFC | 1, // chroma_format: 4:2:0
-                0xF8,     // bit_depth_luma_minus8
-                0xF8,     // bit_depth_chroma_minus8
-                0,        // numOfSequenceParameterSetExt
+                0xFC | 1,     // chroma_format: 4:2:0
+                0xF8 | depth, // bit_depth_luma_minus8
+                0xF8 | depth, // bit_depth_chroma_minus8
+                0,            // numOfSequenceParameterSetExt
             ]);
         }
         let mut boxed = Vec::with_capacity(record.len() + 8);
@@ -260,16 +277,20 @@ mod tests {
     #[test]
     fn level_follows_frame_size_and_rate() {
         // QCIF at 15 fps fits level 1; 720p30 needs 3.1; 1080p30 needs 4.
-        assert_eq!(level_idc(11, 9, 15.0, None, false), 10);
-        assert_eq!(level_idc(80, 45, 30.0, None, false), 31);
-        assert_eq!(level_idc(120, 68, 30.0, None, false), 40);
+        assert_eq!(level_idc(11, 9, 15.0, None, 1000), 10);
+        assert_eq!(level_idc(80, 45, 30.0, None, 1000), 31);
+        assert_eq!(level_idc(120, 68, 30.0, None, 1000), 40);
         // A bit rate above level 4's limit moves 1080p30 up to 4.1.
-        assert_eq!(level_idc(120, 68, 30.0, Some(30_000_000), false), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(30_000_000), 1000), 41);
         // High profile allows a quarter more: 24 Mbit/s fits level 4.
-        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), false), 41);
-        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), true), 40);
+        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), 1000), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), 1250), 40);
+        // High 10 allows three times as much: 45 Mbit/s fits level 4 too.
+        assert_eq!(level_idc(120, 68, 30.0, Some(45_000_000), 1250), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(45_000_000), 3000), 40);
+
         // A frame too narrow and tall for level 1's square-root bound.
-        assert_eq!(level_idc(1, 99, 1.0, None, false), 22);
+        assert_eq!(level_idc(1, 99, 1.0, None, 1000), 22);
     }
 
     #[test]
@@ -281,6 +302,7 @@ mod tests {
             cabac: false,
             b_pictures: false,
             transform_8x8: false,
+            bit_depth: 8,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -302,6 +324,7 @@ mod tests {
             cabac: true,
             b_pictures: false,
             transform_8x8: false,
+            bit_depth: 8,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -327,6 +350,7 @@ mod tests {
             cabac: false,
             b_pictures: true,
             transform_8x8: false,
+            bit_depth: 8,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -348,6 +372,7 @@ mod tests {
             cabac: true,
             b_pictures: true,
             transform_8x8: false,
+            bit_depth: 8,
         };
         let high = StreamParameters {
             transform_8x8: true,
@@ -369,5 +394,34 @@ mod tests {
         assert_ne!(high.pps(), main.pps());
         let main_avcc = main.avcc_box();
         assert_eq!(&main_avcc[8..12], &[1, 77, 0x40, 30]);
+    }
+
+    #[test]
+    fn ten_bit_high_streams_declare_high_10() {
+        let high = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: true,
+            b_pictures: true,
+            transform_8x8: true,
+            bit_depth: 8,
+        };
+        let high10 = StreamParameters {
+            bit_depth: 10,
+            ..high
+        };
+        let avcc = high10.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 110, 0, 30]);
+        assert_eq!(&avcc[17..19], &[110, 0], "the SPS agrees");
+        // The record ends with 4:2:0, 10-bit luma and chroma.
+        assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xFA, 0xFA, 0]);
+        let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc[8..]).unwrap();
+        assert_eq!(record.codec_string(), "avc1.6E001E");
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (10, 10));
+        // The bit depths differ from the High SPS; the PPS is the same.
+        assert_ne!(high.sps(), high10.sps());
+
+        assert_eq!(high.pps(), high10.pps());
     }
 }

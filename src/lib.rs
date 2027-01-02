@@ -17,6 +17,10 @@ pub use zvidlib_av1::{
 };
 #[doc(inline)]
 pub use zvidlib_av1_syntax as av1;
+/// HDR tone mapping: Dolby Vision metadata driven conversion to SDR and
+/// HDR10, and the static-metadata PQ/HLG fallback.
+#[doc(inline)]
+pub use zvidlib_color::tone_map;
 #[doc(inline)]
 pub use zvidlib_container::{
     codec_config, conformance, container, cover, mp4, mp4_demux, mpeg_ts, prefetch, track, webm,
