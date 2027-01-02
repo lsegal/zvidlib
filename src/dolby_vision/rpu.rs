@@ -31,8 +31,9 @@ pub struct Rpu {
     /// The display-management payload, present when the header sets
     /// `vdr_dm_metadata_present_flag`.
     pub dm: Option<DmData>,
-    /// The bits between the last payload zvidlib reads and the CRC,
-    /// alignment included, kept as coded.
+    /// The bits between the last payload zvidlib reads and the CRC, kept
+    /// as coded; empty when they are only the zero bits that align the RPU
+    /// to a byte.
     pub trailing_bits: RawBits,
 }
 
@@ -235,9 +236,13 @@ impl Rpu {
             None
         };
         let bit_len = r.remaining();
-        let trailing_bits = RawBits {
-            bytes: r.bits_to_bytes(bit_len)?,
-            bit_len,
+        let bytes = r.bits_to_bytes(bit_len)?;
+        // Zero bits short of a byte are `rpu_alignment_zero_bit`s, which
+        // `to_bytes` writes anyway; anything else is kept as coded.
+        let trailing_bits = if bit_len < 8 && bytes.iter().all(|b| *b == 0) {
+            RawBits::default()
+        } else {
+            RawBits { bytes, bit_len }
         };
         Ok(Self {
             header,
@@ -386,8 +391,16 @@ fn write_header(w: &mut BitWriter, h: &RpuHeader) -> Result<()> {
     w.u(4, u32::from(h.vdr_rpu_level));
     w.flag(h.sequence_info.is_some());
     if let Some(s) = &h.sequence_info {
-        fits(u32::from(s.coefficient_data_type), 2, "coefficient_data_type")?;
-        fits(u32::from(s.vdr_rpu_normalized_idc), 2, "vdr_rpu_normalized_idc")?;
+        fits(
+            u32::from(s.coefficient_data_type),
+            2,
+            "coefficient_data_type",
+        )?;
+        fits(
+            u32::from(s.vdr_rpu_normalized_idc),
+            2,
+            "vdr_rpu_normalized_idc",
+        )?;
         w.flag(s.chroma_resampling_explicit_filter_flag);
         w.u(2, u32::from(s.coefficient_data_type));
         if s.coefficient_data_type == 0 {

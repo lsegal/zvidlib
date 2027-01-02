@@ -122,6 +122,7 @@ jobs:
               - 'crates/**'
               - 'rustfmt.toml'
               - '.github/scripts/**'
+              - 'fuzz/**'
             # `wasm-pack test` builds the library's units and the integration
             # tests for wasm32; the native-only examples are skipped by their
             # `required-features`, but a new example might not be. Only the
@@ -591,6 +592,11 @@ jobs:
       # `--workspace`, because without it cargo only reaches the root package.
       - name: Lint native target
         run: cargo clippy --workspace --all-targets --features native -- -D warnings
+      # The cargo-fuzz targets are a workspace of their own, which the lint
+      # above never reaches; type-check them so an API change cannot break them
+      # unnoticed. Running them needs nightly and is left to `cargo fuzz run`.
+      - name: Check the fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
       # The codec features (#635) are additive, and each has to build on its
       # own: the lint above only sees every feature at once, where a missing
       # `#[cfg(feature = "...")]` never shows. Each codec feature and shorthand
