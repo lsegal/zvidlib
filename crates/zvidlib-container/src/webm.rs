@@ -8,28 +8,33 @@
 //! [`crate::WebmDemuxer`] without a remux.
 //!
 //! WebM permits only VP8, VP9 and AV1 video and Vorbis or Opus audio. zvidlib
-//! encodes VP8, VP9 and AV1 video and Opus and Vorbis audio, so those are what
-//! it writes: an AAC track is refused rather than written into a file no WebM
-//! player would accept. Uncompressed PCM audio is written too, as Matroska's
-//! `A_PCM/INT/LIT`, `A_PCM/INT/BIG` or `A_PCM/FLOAT/IEEE`; a file with a PCM
-//! track declares the `matroska` document type, since WebM does not list
-//! PCM. Apple Lossless is written as Matroska's `A_ALAC` and AC-3 as
-//! `A_AC3`, both under the `matroska` document type too.
+//! encodes VP8, VP9 and AV1 video and Opus and Vorbis audio, so a file of only
+//! those declares the `webm` document type. Uncompressed PCM audio is written
+//! too, as Matroska's `A_PCM/INT/LIT`, `A_PCM/INT/BIG` or `A_PCM/FLOAT/IEEE`;
+//! a file with a PCM track declares the `matroska` document type, since WebM
+//! does not list PCM. Apple Lossless is written as Matroska's `A_ALAC`, AC-3
+//! as `A_AC3`, and AAC (AAC-LC, HE-AAC and HE-AAC v2) as `A_AAC` with its
+//! `AudioSpecificConfig` as `CodecPrivate`, all under the `matroska` document
+//! type too, so no WebM player is handed a track WebM does not list.
 //!
 //! An audio track's encoder delay is written as its `CodecDelay` and its end
 //! padding as its last block's `DiscardPadding`, so a reader trims the decoded
 //! stream to exactly the samples that were encoded. The padding is only known
 //! once the encoder drains, after its last packets are handed over, so each
 //! audio track's newest block is held back until a later block or `finish`
-//! writes it.
+//! writes it. An AAC encoder's priming is only known then too, so an AAC
+//! track's `CodecDelay` is written at a fixed width and filled in by `finish`.
 
 use crate::codec::{AudioGapless, EncodedSample, TrackKind};
+use crate::aac_config::AudioSpecificConfig;
 use crate::ebml::{
     self, write_element, write_float, write_id, write_int, write_string, write_uint,
+    write_uint_fixed,
 };
 use crate::io::ByteSink;
 use crate::media::Codec;
 use crate::mp4::{Mp4TrackConfig, Mp4TrackFormat};
+use crate::mp4_demux::{AacTrackConfig, parse_aac_config};
 use crate::opus::OpusHead;
 use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Result, Vp9CodecConfig};
@@ -62,7 +67,14 @@ struct TrackState {
 struct AudioTrackState {
     /// The decoded samples the track's `CodecDelay` declares.
     codec_delay: u32,
+    /// Where the track's fixed-width `CodecDelay` element starts, for a codec
+    /// whose delay is the encoder's to choose and only known once it drains:
+    /// AAC. `finish` rewrites it with the priming
+    /// [`WebmMuxer::set_audio_gapless`] declares.
+    codec_delay_position: Option<u64>,
     padding: u32,
+    /// End of the track's last written block's samples, in its timescale.
+    end: u64,
     /// The track's newest block, not yet written.
     held: Option<HeldBlock>,
     /// Whether a block of the track has been written.
@@ -150,7 +162,7 @@ impl<S: ByteSink> WebmMuxer<S> {
         let matroska = configs.iter().any(|config| {
             matches!(
                 config.encoder.codec,
-                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Eac3
+                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Eac3 | Codec::Aac
             )
         });
         sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
@@ -168,7 +180,8 @@ impl<S: ByteSink> WebmMuxer<S> {
         sink.write(&placeholder.bytes).await?;
         let info_position = header_position + info_offset as u64;
         let tracks_position = sink.position();
-        sink.write(&tracks_element(&configs)?).await?;
+        let (tracks_bytes, codec_delay_offsets) = tracks_element(&configs)?;
+        sink.write(&tracks_bytes).await?;
 
         let tracks: Vec<TrackState> = configs
             .iter()
@@ -183,7 +196,10 @@ impl<S: ByteSink> WebmMuxer<S> {
                         Mp4TrackFormat::Video(_) => None,
                         Mp4TrackFormat::Audio { .. } => Some(AudioTrackState {
                             codec_delay: codec_delay(config)?,
+                            codec_delay_position: codec_delay_offsets[index]
+                                .map(|offset| tracks_position + offset as u64),
                             padding: 0,
+                            end: 0,
                             held: None,
                             wrote_block: false,
                             complete: false,
@@ -280,7 +296,8 @@ impl<S: ByteSink> WebmMuxer<S> {
 
     /// Declares an audio track's gapless trim and ends the track. The
     /// priming must be the delay its codec configuration already declares - an
-    /// Opus stream's pre-skip, zero for Vorbis - and the padding is written as
+    /// Opus stream's pre-skip, zero for Vorbis - except for AAC, whose priming
+    /// is the encoder's own and becomes its `CodecDelay`. The padding is written as
     /// the track's last block's `DiscardPadding`, so it has to be set after the
     /// track's last sample and before a sample of another track is written past
     /// that sample's time.
@@ -293,7 +310,7 @@ impl<S: ByteSink> WebmMuxer<S> {
             .audio
             .as_mut()
             .ok_or_else(|| invalid("gapless metadata belongs to an audio track"))?;
-        if gapless.priming != audio.codec_delay {
+        if audio.codec_delay_position.is_none() && gapless.priming != audio.codec_delay {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "WebM audio priming must equal the codec's own delay, which its CodecDelay declares",
@@ -304,6 +321,7 @@ impl<S: ByteSink> WebmMuxer<S> {
                 "a WebM audio track's end padding must be set before later samples write its last block",
             ));
         }
+        audio.codec_delay = gapless.priming;
         audio.padding = gapless.padding;
         audio.complete = true;
         Ok(())
@@ -315,6 +333,25 @@ impl<S: ByteSink> WebmMuxer<S> {
         }
         self.flush_held(None).await?;
         self.close_cluster().await?;
+        for track in &self.tracks {
+            let Some(audio) = track.audio.as_ref().filter(|audio| audio.wrote_block) else {
+                continue;
+            };
+            let presented_end = audio
+                .end
+                .saturating_sub(u64::from(audio.codec_delay) + u64::from(audio.padding));
+            let end = presented_end as f64 * TICKS_PER_SECOND as f64 / f64::from(track.timescale);
+            self.end_ticks = self.end_ticks.max(end);
+        }
+        let delays: Vec<(u64, u64)> = self
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let audio = track.audio.as_ref()?;
+                let position = audio.codec_delay_position?;
+                Some((position, delay_ns(audio.codec_delay, track.timescale)))
+            })
+            .collect();
         let cues_position = (!self.cues.is_empty()).then(|| self.sink.position());
         if !self.cues.is_empty() {
             let cues = cues_element(&self.cues);
@@ -339,6 +376,12 @@ impl<S: ByteSink> WebmMuxer<S> {
         self.sink.write(&header.bytes).await?;
         self.patch_size(self.segment_size_position, end - self.segment_data_start)
             .await?;
+        for (position, delay) in delays {
+            let mut element = Vec::with_capacity(11);
+            write_uint_fixed(&mut element, ebml::CODEC_DELAY, delay);
+            self.sink.seek(position).await?;
+            self.sink.write(&element).await?;
+        }
         self.sink.seek(end).await?;
         self.sink.flush().await?;
         self.finished = true;
@@ -380,10 +423,9 @@ impl<S: ByteSink> WebmMuxer<S> {
                         .map_err(|_| Error::new(ErrorKind::ResourceLimit, "WebM padding overflow"))
                 })
                 .transpose()?;
-            let presented_end = held
-                .end
-                .saturating_sub(u64::from(audio.codec_delay) + u64::from(padding));
-            let end = presented_end as f64 * TICKS_PER_SECOND as f64 / f64::from(timescale);
+            // The track's Duration is its last block's end less the trims,
+            // which `finish` knows.
+            audio.end = held.end;
             self.write_block(
                 number,
                 held.timestamp,
@@ -393,7 +435,6 @@ impl<S: ByteSink> WebmMuxer<S> {
                 discard_padding,
             )
             .await?;
-            self.end_ticks = self.end_ticks.max(end);
         }
     }
 
@@ -582,10 +623,13 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 ));
             }
         }
-        (Codec::Aac, _) | (_, Mp4TrackFormat::Audio { .. }) => {
+        (Codec::Aac, Mp4TrackFormat::Audio { .. }) => {
+            aac_track_config(config)?;
+        }
+        (_, Mp4TrackFormat::Audio { .. }) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "WebM permits only Vorbis or Opus audio; write AAC to MP4",
+                "codec is not a WebM or Matroska output audio codec",
             ));
         }
         (Codec::Hevc | Codec::H264, _) => {
@@ -615,6 +659,39 @@ fn codec_delay(config: &Mp4TrackConfig) -> Result<u32> {
         Codec::Ac3 | Codec::Eac3 => Ok(crate::AC3_CODEC_DELAY),
         _ => Ok(0),
     }
+}
+
+/// An AAC track's configuration, from the `esds` box its encoder declares:
+/// its `AudioSpecificConfig` - the hierarchical SBR and PS form for HE-AAC -
+/// must agree with the track's channel count, and its output sample rate with
+/// the track's timescale.
+fn aac_track_config(config: &Mp4TrackConfig) -> Result<AacTrackConfig> {
+    let Mp4TrackFormat::Audio { channels } = config.format else {
+        return Err(invalid("an AAC track must be an audio track"));
+    };
+    let aac = parse_aac_config(
+        &config.encoder.decoder_config,
+        config.encoder.timescale,
+        channels,
+    )?;
+    if aac.channels != channels {
+        return Err(invalid(
+            "the audio codec configuration's channel count disagrees with the track format",
+        ));
+    }
+    if aac.sample_rate != config.encoder.timescale {
+        return Err(invalid(
+            "an AAC track's timescale must equal its output sample rate",
+        ));
+    }
+    Ok(aac)
+}
+
+/// A delay of `samples` at `timescale`, in nanoseconds rounded to the nearest,
+/// as `CodecDelay` holds it.
+fn delay_ns(samples: u32, timescale: u32) -> u64 {
+    (u64::from(samples) * NANOSECONDS_PER_SECOND + u64::from(timescale) / 2)
+        / u64::from(timescale)
 }
 
 /// The track's `CodecID` and `CodecPrivate`.
@@ -678,6 +755,8 @@ fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
         // describes itself.
         Codec::Ac3 => Ok(("A_AC3", Vec::new())),
         Codec::Eac3 => Ok(("A_EAC3", Vec::new())),
+        // The Matroska AAC mapping's CodecPrivate is the AudioSpecificConfig.
+        Codec::Aac => Ok(("A_AAC", aac_track_config(config)?.audio_specific_config)),
         // The Matroska ALAC mapping's CodecPrivate is the magic cookie, its
         // channel layout included.
         Codec::Alac => Ok((
@@ -828,12 +907,16 @@ fn header_region(positions: [u64; 3], duration: f64, with_cues: bool) -> HeaderR
     HeaderRegion { bytes, info_offset }
 }
 
-fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
+/// The `Tracks` element, and for each track the offset in it of the
+/// fixed-width `CodecDelay` element `finish` rewrites, if it has one.
+fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<(Vec<u8>, Vec<Option<usize>>)> {
     let mut tracks = Vec::new();
+    let mut delay_offsets = Vec::with_capacity(configs.len());
     for (index, config) in configs.iter().enumerate() {
         let number = index as u64 + 1;
         let (codec_id, private) = codec_private(config)?;
         let mut entry = Vec::new();
+        let mut delay_offset = None;
         write_uint(&mut entry, ebml::TRACK_NUMBER, number);
         write_uint(&mut entry, ebml::TRACK_UID, number);
         match config.format {
@@ -865,24 +948,45 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                     write_element(&mut entry, ebml::CODEC_PRIVATE, &private);
                 }
                 let delay = codec_delay(config)?;
-                if config.encoder.codec == Codec::Opus {
+                if config.encoder.codec == Codec::Aac {
+                    // Filled in by `finish` with the encoder's priming.
+                    delay_offset = Some(entry.len());
+                    write_uint_fixed(&mut entry, ebml::CODEC_DELAY, 0);
+                } else if config.encoder.codec == Codec::Opus {
                     // Opus's delay and preroll are on its 48 kHz clock.
                     let delay_ns = u64::from(delay) * NANOSECONDS_PER_SECOND
                         / u64::from(crate::OPUS_SAMPLE_RATE);
                     write_uint(&mut entry, ebml::CODEC_DELAY, delay_ns);
                     write_uint(&mut entry, ebml::SEEK_PRE_ROLL, OPUS_SEEK_PRE_ROLL_NS);
                 } else if delay != 0 {
-                    let delay_ns = (u64::from(delay) * NANOSECONDS_PER_SECOND
-                        + u64::from(config.encoder.timescale) / 2)
-                        / u64::from(config.encoder.timescale);
-                    write_uint(&mut entry, ebml::CODEC_DELAY, delay_ns);
+                    write_uint(
+                        &mut entry,
+                        ebml::CODEC_DELAY,
+                        delay_ns(delay, config.encoder.timescale),
+                    );
                 }
                 let mut audio = Vec::new();
+                // An HE-AAC track's SamplingFrequency is its AAC-LC core's
+                // rate, and OutputSamplingFrequency the rate SBR decodes at.
+                let core_rate = if config.encoder.codec == Codec::Aac {
+                    let asc = aac_track_config(config)?.audio_specific_config;
+                    Some(AudioSpecificConfig::parse(&asc)?.core_sample_rate)
+                        .filter(|&core| core != config.encoder.timescale)
+                } else {
+                    None
+                };
                 write_float(
                     &mut audio,
                     ebml::SAMPLING_FREQUENCY,
-                    f64::from(config.encoder.timescale),
+                    f64::from(core_rate.unwrap_or(config.encoder.timescale)),
                 );
+                if core_rate.is_some() {
+                    write_float(
+                        &mut audio,
+                        ebml::OUTPUT_SAMPLING_FREQUENCY,
+                        f64::from(config.encoder.timescale),
+                    );
+                }
                 write_uint(&mut audio, ebml::CHANNELS, u64::from(channels));
                 if config.encoder.codec == Codec::Pcm {
                     let pcm = crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?;
@@ -895,11 +999,19 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                 write_element(&mut entry, ebml::AUDIO, &audio);
             }
         }
+        let entry_start = tracks.len();
         write_element(&mut tracks, ebml::TRACK_ENTRY, &entry);
+        let entry_header = tracks.len() - entry_start - entry.len();
+        delay_offsets.push(delay_offset.map(|offset| entry_start + entry_header + offset));
     }
     let mut output = Vec::new();
     write_element(&mut output, ebml::TRACKS, &tracks);
-    Ok(output)
+    let tracks_header = output.len() - tracks.len();
+    let delay_offsets = delay_offsets
+        .into_iter()
+        .map(|offset| offset.map(|offset| tracks_header + offset))
+        .collect();
+    Ok((output, delay_offsets))
 }
 
 fn cues_element(cues: &[CueRecord]) -> Vec<u8> {
