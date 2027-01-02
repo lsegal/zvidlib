@@ -45,10 +45,16 @@ mod bits;
 mod carriage;
 mod compose;
 mod dm;
+#[cfg(feature = "hevc-decoder")]
+mod profile7;
 mod rpu;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
+#[cfg(feature = "hevc-decoder")]
+pub use profile7::{
+    ComposedVideoFrame, HEVC_EL_NAL_TYPE, Profile7AccessUnit, Profile7Decoder, split_profile7_sample,
+};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 pub use rpu::{
     BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,
