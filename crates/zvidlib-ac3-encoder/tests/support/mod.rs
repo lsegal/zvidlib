@@ -63,16 +63,21 @@ impl Format {
     /// zvidlib's pure-Rust decoder.
     pub fn decoder(self, channels: u16, sample_rate: u32) -> Box<dyn AudioDecoder> {
         match self {
-            Self::Ac3 => Box::new(
-                SoftwareAc3Decoder::new(channels, sample_rate, Limits::default()).unwrap(),
-            ),
+            Self::Ac3 => {
+                Box::new(SoftwareAc3Decoder::new(channels, sample_rate, Limits::default()).unwrap())
+            }
             Self::Eac3 => Box::new(
                 SoftwareEac3Decoder::new(channels, sample_rate, Limits::default()).unwrap(),
             ),
         }
     }
 
-    pub fn config(self, sample_rate: u32, channels: u16, bit_rate: Option<u32>) -> AudioEncoderConfig {
+    pub fn config(
+        self,
+        sample_rate: u32,
+        channels: u16,
+        bit_rate: Option<u32>,
+    ) -> AudioEncoderConfig {
         AudioEncoderConfig {
             codec: self.codec(),
             profile: match self {
@@ -145,7 +150,10 @@ pub fn encode(
 ) -> Encoded {
     let mut encoder = format
         .factory()
-        .create(&format.config(sample_rate, channels, bit_rate), &Limits::default())
+        .create(
+            &format.config(sample_rate, channels, bit_rate),
+            &Limits::default(),
+        )
         .expect("encoder");
     let width = usize::from(channels);
     let total = pcm.len() / width;
@@ -555,7 +563,14 @@ pub fn assert_ffmpeg_decodes(
     std::fs::write(&mp4, mp4_bytes).unwrap();
     assert_probe(&mp4, probe, &format!("{name}.mp4"));
     let label = format!("{name}.mp4");
-    assert_trimmed(&ffmpeg_decode(&mp4), input, encoded, &ours, Trim::Mp4, &label);
+    assert_trimmed(
+        &ffmpeg_decode(&mp4),
+        input,
+        encoded,
+        &ours,
+        Trim::Mp4,
+        &label,
+    );
 
     let (mkv_bytes, _) = matroska_round_trip(encoded, channels);
     let mkv = directory.join(format!("{name}.mkv"));

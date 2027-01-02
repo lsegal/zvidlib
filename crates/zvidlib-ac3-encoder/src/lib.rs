@@ -322,7 +322,9 @@ fn capability_without_backend(format: Format, configuration: &AudioEncoderConfig
         });
     }
     if configuration.timescale != configuration.sample_rate {
-        return invalid(format!("{name} encoder timescale must equal the sample rate"));
+        return invalid(format!(
+            "{name} encoder timescale must equal the sample rate"
+        ));
     }
     SOFTWARE
 }
@@ -407,5 +409,34 @@ mod tests {
         let prefer = native_ac3_audio_encoder_factory();
         assert_eq!(prefer.capability(&configuration()), SOFTWARE);
         assert!(prefer.create(&configuration(), &Limits::default()).is_ok());
+
+        let mut eac3 = configuration();
+        eac3.codec = Codec::Eac3;
+        eac3.profile = CodecProfile::Eac3;
+        eac3.channels = 8;
+        let factory = eac3_audio_encoder_factory(HardwarePreference::Require);
+        assert_eq!(factory.capability(&eac3), CodecSupport::HardwareUnavailable);
+        assert!(factory.create(&eac3, &Limits::default()).is_err());
+        let prefer = native_eac3_audio_encoder_factory();
+        assert_eq!(prefer.capability(&eac3), SOFTWARE);
+        assert!(prefer.create(&eac3, &Limits::default()).is_ok());
+    }
+
+    #[test]
+    fn e_ac_3_bit_rates_clamp_to_the_largest_frames() {
+        let mut candidate = configuration();
+        candidate.codec = Codec::Eac3;
+        candidate.profile = CodecProfile::Eac3;
+        assert_eq!(requested_bit_rate(Format::Eac3, &candidate), 192_000);
+        candidate.channels = 8;
+        assert_eq!(requested_bit_rate(Format::Eac3, &candidate), 768_000);
+        candidate.channels = 2;
+        // Unlike AC-3, any rate in range is kept as asked.
+        candidate.configuration = 100_000_u32.to_be_bytes().to_vec();
+        assert_eq!(requested_bit_rate(Format::Eac3, &candidate), 100_000);
+        candidate.configuration = u32::MAX.to_be_bytes().to_vec();
+        assert_eq!(requested_bit_rate(Format::Eac3, &candidate), 6_144_000);
+        candidate.sample_rate = 32_000;
+        assert_eq!(requested_bit_rate(Format::Eac3, &candidate), 4_096_000);
     }
 }

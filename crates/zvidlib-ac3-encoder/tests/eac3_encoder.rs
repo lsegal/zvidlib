@@ -6,9 +6,9 @@
 mod support;
 
 use support::{
-    Encoded, Format, assert_ffmpeg_decodes, assert_muxers_refuse_mismatched_tracks,
-    decode, decode_packets, ffmpeg_available, ffprobe, matroska_round_trip, mp4_round_trip,
-    snr, test_signal,
+    Encoded, Format, assert_ffmpeg_decodes, assert_muxers_refuse_mismatched_tracks, decode,
+    decode_packets, ffmpeg_available, ffprobe, matroska_round_trip, mp4_round_trip, snr,
+    test_signal,
 };
 use zvidlib_ac3_decoder::parse_eac3_frame_header;
 use zvidlib_container::Eac3Config;
@@ -56,7 +56,10 @@ fn round_trip(sample_rate: u32, channels: u16, bit_rate: u32, seconds: f64) -> (
             assert!(frame.len() <= 4096);
             assert_eq!((header.sample_rate, header.bsid), (sample_rate, 16));
             if header.is_dependent() {
-                assert!(!previous_dependent, "a dependent frame follows its independent one");
+                assert!(
+                    !previous_dependent,
+                    "a dependent frame follows its independent one"
+                );
             } else {
                 samples += header.samples();
             }
@@ -155,7 +158,12 @@ fn every_layout_rate_and_bit_rate_decodes() {
 
 #[test]
 fn high_bit_rates_split_packets_into_shorter_frames() {
-    for (bit_rate, blocks) in [(1_000_000, 6), (2_000_000, 3), (3_000_000, 2), (6_144_000, 1)] {
+    for (bit_rate, blocks) in [
+        (1_000_000, 6),
+        (2_000_000, 3),
+        (3_000_000, 2),
+        (6_144_000, 1),
+    ] {
         let (encoded, snr) = round_trip(48_000, 2, bit_rate, 0.5);
         for packet in &encoded.frames {
             for frame in frames(&packet.data) {
@@ -314,6 +322,3 @@ fn ffmpeg_decodes_raw_mp4_and_matroska_streams() {
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
-
-
-

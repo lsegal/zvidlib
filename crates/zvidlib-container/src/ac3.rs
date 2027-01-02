@@ -709,7 +709,9 @@ mod tests {
     fn packets_of_short_frames_count_each_dependent_substream_once() {
         // 1536 samples of 7.1 in two-block frames: three independent frames,
         // each followed by the same dependent substream's frame.
-        let packet = [two_block_frame(false), two_block_frame(true)].concat().repeat(3);
+        let packet = [two_block_frame(false), two_block_frame(true)]
+            .concat()
+            .repeat(3);
         let config = Eac3Config::from_frames(&packet).unwrap();
         assert_eq!(config.substreams.len(), 1);
         let main = config.substreams[0];

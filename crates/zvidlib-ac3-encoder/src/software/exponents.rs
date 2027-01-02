@@ -205,7 +205,10 @@ mod tests {
     fn runs_of_reused_blocks_pick_coarser_strategies_when_short() {
         let flat = [[10_u8; 256]; 6];
         let short = [false; 6];
-        assert_eq!(strategies(&flat, 6, 253, &short, false), [D15, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            strategies(&flat, 6, 253, &short, false),
+            [D15, 0, 0, 0, 0, 0]
+        );
         let mut switched = short;
         switched[3] = true;
         assert_eq!(

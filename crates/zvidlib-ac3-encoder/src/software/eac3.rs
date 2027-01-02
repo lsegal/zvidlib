@@ -7,9 +7,9 @@
 //! adaptive hybrid transform, transient pre-noise processing, delta bit
 //! allocation or metadata.
 
+use super::bits::BitWriter;
 use super::exponents::REUSE;
 use super::frame::Layout;
-use super::bits::BitWriter;
 
 /// The `bsid` of E-AC-3.
 pub(crate) const BSID: u8 = 16;
@@ -90,8 +90,8 @@ impl Frame<'_> {
             }
         }
         if self.layout.lfe {
-            for block in 0..self.blocks {
-                w.flag(strategies[full_bandwidth][block] != REUSE); // lfeexpstr
+            for &strategy in &strategies[full_bandwidth][..self.blocks] {
+                w.flag(strategy != REUSE); // lfeexpstr
             }
         }
         if self.independent() {

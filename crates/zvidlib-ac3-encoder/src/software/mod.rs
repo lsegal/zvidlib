@@ -304,7 +304,11 @@ impl SoftwareAc3Encoder {
             frames: 0,
             limits: *limits,
             finished: false,
-            name: if codec == Codec::Eac3 { "E-AC-3" } else { "AC-3" },
+            name: if codec == Codec::Eac3 {
+                "E-AC-3"
+            } else {
+                "AC-3"
+            },
         }
     }
 
@@ -378,7 +382,10 @@ impl AudioEncoder for SoftwareAc3Encoder {
             {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    format!("audio buffer format does not match the {} encoder", self.name),
+                    format!(
+                        "audio buffer format does not match the {} encoder",
+                        self.name
+                    ),
                 ));
             }
             let channels = usize::from(self.format.channels);
@@ -438,8 +445,8 @@ impl AudioEncoder for SoftwareAc3Encoder {
                 }
             }
             let samples = self.encode_ready()?;
-            let padding = u32::try_from(self.frames * FRAME_SAMPLES as u64 - presented)
-                .map_err(|_| {
+            let padding =
+                u32::try_from(self.frames * FRAME_SAMPLES as u64 - presented).map_err(|_| {
                     Error::new(
                         ErrorKind::ResourceLimit,
                         format!("{} padding exceeds u32", self.name),
