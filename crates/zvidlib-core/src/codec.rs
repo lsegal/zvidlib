@@ -213,6 +213,13 @@ pub enum CodecProfile {
     /// VP9 profile 3: 10- or 12-bit 4:2:2, 4:4:0 or 4:4:4.
     Vp9Profile3,
     AacLowComplexity,
+    /// HE-AAC v1: an AAC-LC core at half the output sample rate with
+    /// spectral band replication (SBR, audio object type 5) rebuilding the
+    /// high band. Each access unit decodes to 2048 samples.
+    AacHighEfficiency,
+    /// HE-AAC v2: HE-AAC v1 over a mono core, with parametric stereo (PS,
+    /// audio object type 29) rebuilding the stereo image. Stereo only.
+    AacHighEfficiencyV2,
     /// Opus has a single profile.
     Opus,
     /// Vorbis I has a single profile.

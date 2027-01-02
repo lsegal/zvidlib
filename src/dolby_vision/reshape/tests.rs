@@ -484,3 +484,35 @@ fn apply_refuses_other_formats_and_oversized_work() {
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
 }
+
+#[test]
+fn a_mapping_without_sequence_info_or_bit_depths_is_malformed() {
+    let components = identity_components();
+    let mut no_depths = rpu(0, identity_components(), None);
+    no_depths.header.sequence_info.as_mut().unwrap().bit_depths = None;
+    let error = Curves::new(&no_depths, &components).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+
+    let mut no_sequence = no_depths;
+    no_sequence.header.sequence_info = None;
+    let error = Curves::new(&no_sequence, &components).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+}
+
+#[test]
+fn a_curve_needs_one_piece_per_pair_of_pivots() {
+    let rpu = rpu(0, identity_components(), None);
+    let bad = [
+        || component(&[0], Vec::new()),
+        || component(&[0, 512, 1023], vec![polynomial(&[0.0, 1.0])]),
+    ];
+    // Luma and both chroma components are checked.
+    for make in bad {
+        for slot in 0..3 {
+            let mut components = identity_components();
+            components[slot] = make();
+            let error = Curves::new(&rpu, &components).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        }
+    }
+}
