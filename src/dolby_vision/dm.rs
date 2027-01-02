@@ -60,12 +60,10 @@ impl ExtBlock {
 
     /// The block's canonical encoding of `metadata`.
     pub fn from_metadata(metadata: &DmLevel) -> Result<Self> {
-        let level = metadata
-            .level()
-            .ok_or_else(|| invalid("DmLevel::Other has no encoding"))?;
+        let encoded = metadata.encode()?;
         Ok(Self {
-            level,
-            payload: metadata.encode()?,
+            level: encoded.level,
+            payload: encoded.payload,
         })
     }
 
@@ -101,13 +99,22 @@ impl ExtBlock {
     /// [`ErrorKind::InvalidInput`] when `metadata` is of another level or a
     /// field does not fit its coded width.
     pub fn set_metadata(&mut self, metadata: &DmLevel) -> Result<()> {
-        if metadata.level() != Some(self.level) {
+        let encoded = metadata.encode()?;
+        if encoded.level != self.level {
             return Err(invalid("metadata is of another level"));
         }
-        let encoded = metadata.encode()?;
+        self.overwrite(encoded)
+    }
+
+    /// Writes `encoded`, which is of the block's level, over the payload.
+    fn overwrite(&mut self, encoded: Encoded) -> Result<()> {
+        let Encoded {
+            payload: encoded,
+            field_bits: used,
+            ..
+        } = encoded;
         if encoded.len() == self.payload.len() {
             let mut r = BitReader::new(&encoded, encoded.len() * 8);
-            let used = metadata.bit_len();
             let fields = r.bits_to_bytes(used)?;
             let mut w = BitWriter::new();
             w.bytes_bits(&fields, used);
@@ -232,32 +239,6 @@ impl DmLevel {
         }
     }
 
-    fn bit_len(&self) -> usize {
-        match self {
-            Self::Level1(_) => 36,
-            Self::Level2(_) => 85,
-            Self::Level5(_) => 52,
-            Self::Level6(_) => 64,
-            Self::Level8(l) => {
-                let mut bits = 80;
-                if l.target_mid_contrast.is_some() {
-                    bits += 12;
-                    if l.clip_trim.is_some() {
-                        bits += 12;
-                        if l.saturation_vector_field.is_some() {
-                            bits += 48;
-                            if l.hue_vector_field.is_some() {
-                                bits += 48;
-                            }
-                        }
-                    }
-                }
-                bits
-            }
-            Self::Other => 0,
-        }
-    }
-
     fn decode(level: u8, payload: &[u8]) -> Result<Self> {
         let bits = payload.len() * 8;
         let mut r = BitReader::new(payload, bits);
@@ -347,18 +328,25 @@ impl DmLevel {
         })
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    /// The canonical encoding of the metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for [`DmLevel::Other`] or a field that
+    /// does not fit its coded width.
+    fn encode(&self) -> Result<Encoded> {
         let mut w = BitWriter::new();
         let u12 = |w: &mut BitWriter, v: u16, field: &str| -> Result<()> {
             fits(u32::from(v), 12, field)?;
             w.u(12, u32::from(v));
             Ok(())
         };
-        match self {
+        let level = match self {
             Self::Level1(l) => {
                 u12(&mut w, l.min_pq, "L1 min_pq")?;
                 u12(&mut w, l.max_pq, "L1 max_pq")?;
                 u12(&mut w, l.avg_pq, "L1 avg_pq")?;
+                1
             }
             Self::Level2(l) => {
                 u12(&mut w, l.target_max_pq, "L2 target_max_pq")?;
@@ -371,6 +359,7 @@ impl DmLevel {
                     return Err(invalid("L2 ms_weight does not fit in 13 bits"));
                 }
                 w.s(13, i32::from(l.ms_weight));
+                2
             }
             Self::Level5(l) => {
                 for v in [
@@ -382,6 +371,7 @@ impl DmLevel {
                     fits(u32::from(v), 13, "L5 active area offset")?;
                     w.u(13, u32::from(v));
                 }
+                5
             }
             Self::Level6(l) => {
                 for v in [
@@ -392,6 +382,7 @@ impl DmLevel {
                 ] {
                     w.u(16, u32::from(v));
                 }
+                6
             }
             Self::Level8(l) => {
                 w.u(8, u32::from(l.target_display_index));
@@ -426,12 +417,26 @@ impl DmLevel {
                         w.u(8, u32::from(x));
                     }
                 }
+                8
             }
             Self::Other => return Err(invalid("DmLevel::Other has no encoding")),
-        }
+        };
+        let field_bits = w.bit_len();
         w.align();
-        Ok(w.into_bytes())
+        Ok(Encoded {
+            level,
+            payload: w.into_bytes(),
+            field_bits,
+        })
     }
+}
+
+/// A [`DmLevel`]'s encoding: its level, its byte-aligned payload, and the
+/// number of bits its fields take before the alignment.
+struct Encoded {
+    level: u8,
+    payload: Vec<u8>,
+    field_bits: usize,
 }
 
 fn invalid(message: &str) -> Error {
@@ -627,9 +632,8 @@ impl DmData {
     /// [`ErrorKind::InvalidInput`] for [`DmLevel::Other`] or a field that
     /// does not fit its coded width.
     pub fn set(&mut self, metadata: DmLevel) -> Result<()> {
-        let level = metadata
-            .level()
-            .ok_or_else(|| invalid("DmLevel::Other has no encoding"))?;
+        let encoded = metadata.encode()?;
+        let level = encoded.level;
         let same = |block: &ExtBlock| -> bool {
             if block.level != level {
                 return false;
@@ -651,9 +655,12 @@ impl DmData {
             .chain(self.cmv40_blocks.iter_mut().flatten())
             .find(|b| same(b));
         if let Some(block) = existing {
-            return block.set_metadata(&metadata);
+            return block.overwrite(encoded);
         }
-        let block = ExtBlock::from_metadata(&metadata)?;
+        let block = ExtBlock {
+            level,
+            payload: encoded.payload,
+        };
         if level == 8 {
             self.cmv40_blocks.get_or_insert_with(Vec::new).push(block);
         } else {

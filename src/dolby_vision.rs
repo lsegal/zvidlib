@@ -38,10 +38,18 @@
 //! # }
 //! ```
 //!
-//! This is an implementation of the public Dolby Vision bitstream syntax.
 //! [`Profile5Reshaper`] and [`Profile5Reshaping`] reconstruct a profile 5
-//! base layer with it: they reshape the IPT-PQ-c2 picture by its RPU and
-//! convert it to PQ BT.2020, which the native HEVC decoder does by default.
+//! base layer: they reshape the IPT-PQ-c2 picture by its RPU and convert it
+//! to PQ BT.2020, which the native HEVC decoder does by default.
+//! [`Profile7Composer`] composes profile 7 (dual layer) pictures: the base
+//! layer reshaped through the RPU's mapping curves plus the enhancement
+//! layer's residual through its NLQ parameters, or the base layer unchanged
+//! with a [`FallbackReason`] when that is not possible. With the
+//! `hevc-decoder` feature, `Profile7Decoder` decodes both layers of a
+//! single- or dual-track profile 7 stream with the native HEVC decoder and
+//! composes them.
+//!
+//! This is an implementation of the public Dolby Vision bitstream syntax.
 //! Nothing here tone maps pictures.
 //!
 //! The stream-level signaling is here too: [`DolbyVisionConfig`], the
@@ -51,9 +59,12 @@
 
 mod bits;
 mod carriage;
+mod compose;
 #[cfg(feature = "hevc-decoder")]
 pub(crate) mod decoder;
 mod dm;
+#[cfg(feature = "hevc-decoder")]
+mod profile7;
 mod reshape;
 mod rpu;
 #[cfg(test)]
@@ -66,7 +77,13 @@ pub use zvidlib_container::dolby_vision::{
 };
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
+pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
+#[cfg(feature = "hevc-decoder")]
+pub use profile7::{
+    ComposedVideoFrame, HEVC_EL_NAL_TYPE, Profile7AccessUnit, Profile7Decoder,
+    split_profile7_sample,
+};
 pub use reshape::{Profile5Reshaper, Profile5Reshaping, is_profile5_rpu};
 pub use rpu::{
     BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,

@@ -142,7 +142,6 @@ impl BitWriter {
         Self::default()
     }
 
-    #[cfg(test)]
     pub(super) fn bit_len(&self) -> usize {
         self.bits
     }

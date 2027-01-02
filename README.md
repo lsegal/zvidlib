@@ -343,7 +343,7 @@ What each backend accepts, how it is verified, and the full browser API surface 
 
 ### Dolby Vision
 
-`zvidlib::dolby_vision` detects Dolby Vision streams and reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. It does not tone map Dolby Vision pictures: a Dolby Vision track decodes as its base layer's codec, the way any other HEVC, AV1 or H.264 track does, with profile 5 reshaped as [Platform expectations](#platform-expectations) describes.
+`zvidlib::dolby_vision` detects Dolby Vision streams and reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet: any other Dolby Vision track decodes as its base layer's codec, the way any other HEVC, AV1 or H.264 track does.
 
 | | Supported |
 | --- | --- |
@@ -366,13 +366,21 @@ Profiles 8.1 (HDR10), 8.2 (SDR) and 8.4 (HLG) over HEVC, and 10.1, 10.2 and 10.4
 | 8.2, 10.2 | `ColorDescription::BT709` |
 | 5 | `ColorDescription::HDR10` when the pure-Rust HEVC decoder reconstructs it from its RPUs (see above), which tags the frames itself; otherwise `None` |
 | 10.0 | `None`: the base layer is in Dolby's own IPT-PQ-c2 signal, which no ITU-T H.273 code point names |
-| 7 | Whatever the base layer's bitstream signals, as for a track without Dolby Vision |
+| 7 | Whatever the base layer's bitstream signals, as for a track without Dolby Vision, when the base layer is decoded as a plain HEVC track (for composition with the enhancement layer, see below) |
 
 `Track::coded_color_description` is `None` for profiles 5 and 10.0, so a reader leaves a reconstructed profile 5 frame's own HDR10 tag alone.
 
 `ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded: the HEVC decoder converts `Rgba8` output with its usual BT.601 matrix rather than BT.2020. The browser's `WebCodecs` decoders do not tag frames yet.
 
-Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Profile 7's enhancement layer, tone mapping, and keeping the configuration record and RPUs on remux are separate work (#978, #980, #981); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
+
+#### Profile 7 composition
+
+With the `hevc-decoder` feature, `zvidlib::dolby_vision` also decodes **profile 7** (dual layer, base layer plus enhancement layer) in pure Rust on every platform: `Profile7Decoder` decodes both layers with the native HEVC decoder and `Profile7Composer` composes them. The base layer is reshaped through the RPU's polynomial and MMR mapping curves, the enhancement layer's residual is dequantized through its linear dead-zone NLQ parameters, and the sum comes out as full-range `Yuv420p12` (the RPU's 12-bit VDR signal), tagged PQ and BT.2020. Both carriages work: single-track, with the enhancement layer in type 63 NAL units of the base layer's samples (`split_profile7_sample` splits them), and dual-track, with the enhancement layer in a second track. The RPU may travel in either.
+
+- **FEL and MEL.** A full enhancement layer (FEL) adds its residual (`Enhancement::Full`). A minimal enhancement layer (MEL), or an RPU with `disable_residual_flag` set, composes to the reshaped base layer alone (`Enhancement::Minimal`) and needs no enhancement-layer picture.
+- **Fallback.** When a picture cannot be composed, the base layer comes back unchanged, tagged HDR10 (PQ and BT.2020, which profile 7's base layer is), with `CompositionOutcome::BaseLayerOnly` and a `FallbackReason`: no RPU, no enhancement layer where the RPU needs one, an RPU that reuses mapping data not seen yet (such as after a seek), mismatched layers, or unsupported RPU syntax.
+- **Limits.** Only YCbCr 4:2:0 mapping with a single partition and a 10- or 12-bit VDR signal is composed. An enhancement layer must be the base layer's size or half of it, and a half-size one is upsampled by sample replication rather than the RPU's explicit resampling filters. Chroma-site MMR uses the mean of four luma samples. Composition is checked against a floating-point reference on synthetic, losslessly coded streams, not against Dolby's reference decoder. Profiles 5, 8 and tone mapping are not part of this path, and hardware decoders never compose.
 
 ### Using a release
 
