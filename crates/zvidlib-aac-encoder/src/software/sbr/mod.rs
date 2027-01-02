@@ -44,6 +44,10 @@ const MAX_NOISE_FLOOR: i32 = 30;
 /// pure tone for every decision made from it.
 const MAX_TONALITY: f32 = 1_000.0;
 
+/// `bs_limiter_gains`: how far the decoder may raise one subband's gain over
+/// its limiter band's average.
+const LIMITER_GAINS: u32 = 3;
+
 /// The `extension_type` of a fill element carrying SBR data.
 pub(super) const EXT_SBR_DATA: u32 = 13;
 
@@ -81,6 +85,43 @@ pub(super) struct SbrEncoder {
     slots: Vec<VecDeque<Slot>>,
     first_slot: i64,
     downsamplers: Vec<Downsampler>,
+    downmixer: Downmixer,
+}
+
+/// HE-AAC v2's mono downmix, `(L + R) / 2` scaled so it carries the average
+/// of the two channels' energy: the decoder's upmix spreads the mono core's
+/// energy over both channels, so a plain average of uncorrelated channels
+/// would come back 3 dB quieter.
+struct Downmixer {
+    /// Smoothed energies of left, right and the plain average.
+    energies: [f32; 3],
+    /// The smoothing factor per sample.
+    decay: f32,
+}
+
+impl Downmixer {
+    fn new(sample_rate: u32) -> Self {
+        // A 20 ms time constant follows the signal without modulating it.
+        Self {
+            energies: [0.0; 3],
+            decay: (-1.0 / (0.02 * sample_rate as f32)).exp(),
+        }
+    }
+
+    fn downmix(&mut self, left: f32, right: f32) -> f32 {
+        let average = (left + right) / 2.0;
+        for (energy, sample) in self.energies.iter_mut().zip([left, right, average]) {
+            *energy = self.decay * *energy + (1.0 - self.decay) * sample * sample;
+        }
+        let [left_energy, right_energy, average_energy] = self.energies;
+        // Up to 6 dB, for channels that nearly cancel.
+        let gain = if average_energy > 0.0 {
+            ((left_energy + right_energy) / (2.0 * average_energy)).sqrt().clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        average * gain
+    }
 }
 
 /// One channel's parameters for a frame.
@@ -113,6 +154,7 @@ impl SbrEncoder {
             slots: vec![VecDeque::new(); banks],
             first_slot: 0,
             downsamplers: vec![Downsampler::new(); mode.core_channels()],
+            downmixer: Downmixer::new(sample_rate),
         };
         // The analysis sees the input as the decoder's QMF sees the core's
         // output: behind by the core's delay and the decimator's.
@@ -142,9 +184,12 @@ impl SbrEncoder {
                 }
             }
             Mode::ParametricStereo => {
-                let downmix = input.chunks_exact(2).map(|pair| (pair[0] + pair[1]) / 2.0);
-                self.analyze(0, downmix.clone());
-                self.downsamplers[0].push(downmix, &mut core[0]);
+                let downmix: Vec<f32> = input
+                    .chunks_exact(2)
+                    .map(|pair| self.downmixer.downmix(pair[0], pair[1]))
+                    .collect();
+                self.analyze(0, downmix.iter().copied());
+                self.downsamplers[0].push(downmix.into_iter(), &mut core[0]);
                 for channel in 0..2 {
                     let samples = input.iter().skip(channel).step_by(2).copied();
                     self.analyze(1 + channel, samples);
@@ -268,8 +313,12 @@ impl SbrEncoder {
             let original = (band[0]..band[1]).map(tonality).sum::<f32>() / count;
             let transposed = (band[0]..band[1]).map(|k| tonality(source(k))).sum::<f32>() / count;
             // The noise the decoder has to add is the original's noise share
-            // less what the transposed band already brings.
-            let added = (1.0 / (1.0 + original) - 1.0 / (1.0 + transposed)).max(0.0);
+            // less what the transposed band already brings, and at least the
+            // energy the transposed band has nothing in the right subbands
+            // to scale up to (a tone with no tone under it to transpose).
+            let noise_share = 1.0 / (1.0 + original) - 1.0 / (1.0 + transposed);
+            let missing = self.missing_share(bank, start, band[0]..band[1], source);
+            let added = noise_share.max(missing).clamp(0.0, 0.99);
             let ratio = added / (1.0 - added).max(1e-6);
             let value = if ratio <= 0.0 {
                 MAX_NOISE_FLOOR
@@ -292,6 +341,39 @@ impl SbrEncoder {
             noise: vec![floors; noise_envelopes],
             inverse_filtering,
         }
+    }
+
+    /// The share of the original energy in subbands `range` the decoder
+    /// cannot reach by scaling the transposed subbands `source(k)`: their
+    /// gains are limited to the limiter's 3 dB over the band's average gain.
+    fn missing_share(
+        &self,
+        bank: usize,
+        start: i64,
+        range: std::ops::Range<usize>,
+        source: impl Fn(usize) -> usize,
+    ) -> f32 {
+        let energy = |k: usize| {
+            (0..FRAME_SLOTS as i64)
+                .map(|l| f64::from(power(self.slot(bank, start + l)[k])))
+                .sum::<f64>()
+        };
+        let original: Vec<f64> = range.clone().map(energy).collect();
+        let transposed: Vec<f64> = range.map(|k| energy(source(k))).collect();
+        let (total, available) = (original.iter().sum::<f64>(), transposed.iter().sum::<f64>());
+        if total <= 0.0 {
+            return 0.0;
+        }
+        if available <= 0.0 {
+            return 1.0;
+        }
+        let scale = 2.0 * total / available;
+        let reached: f64 = original
+            .iter()
+            .zip(&transposed)
+            .map(|(original, transposed)| original.min(scale * transposed))
+            .sum();
+        (1.0 - reached / total) as f32
     }
 
     /// Subband `k`'s tonality over the frame starting at slot `start`: the
@@ -324,7 +406,11 @@ impl SbrEncoder {
         writer.write(0, 3); // bs_xover_band
         writer.write(0, 2); // bs_reserved
         writer.write(0, 1); // bs_header_extra_1
-        writer.write(0, 1); // bs_header_extra_2
+        writer.write(1, 1); // bs_header_extra_2
+        writer.write(2, 2); // bs_limiter_bands: the default two per octave
+        writer.write(LIMITER_GAINS, 2);
+        writer.write(1, 1); // bs_interpol_freq
+        writer.write(1, 1); // bs_smoothing_mode
 
         writer.write(0, 1); // bs_data_extra
         if data.len() == 2 {
