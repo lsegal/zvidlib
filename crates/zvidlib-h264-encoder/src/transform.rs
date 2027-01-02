@@ -290,8 +290,7 @@ mod tests {
         for qp in [0u8, 1, 51, 57, 62, 63] {
             let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
             for intra in [false, true] {
-                let residual: [i32; 16] =
-                    std::array::from_fn(|i| (i as i32 * 389 % 2047) - 1023);
+                let residual: [i32; 16] = std::array::from_fn(|i| (i as i32 * 389 % 2047) - 1023);
                 let mut block = residual;
                 forward_4x4(&mut block);
                 quantize_4x4(&mut block, qp, intra, false, max);
@@ -303,8 +302,7 @@ mod tests {
                         "4x4 qp {qp}: {a} vs {b}"
                     );
                 }
-                let residual: [i32; 64] =
-                    std::array::from_fn(|i| (i as i32 * 733 % 2047) - 1023);
+                let residual: [i32; 64] = std::array::from_fn(|i| (i as i32 * 733 % 2047) - 1023);
                 let mut block = residual;
                 forward_8x8(&mut block);
                 quantize_8x8(&mut block, qp, intra, max);
@@ -333,7 +331,6 @@ mod tests {
 
     #[test]
     fn hadamard_is_its_own_inverse_up_to_sixteen() {
-
         let original: [i32; 16] = std::array::from_fn(|i| i as i32 * 3 - 20);
         let mut block = original;
         hadamard_4x4(&mut block);
