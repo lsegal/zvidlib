@@ -507,8 +507,13 @@ mod tests {
 
         let frames = |hardware| {
             let source = MemorySource::new(profile8.to_vec());
-            let decoding =
-                ready(VideoDecoding::open(&video, &source, hardware, Limits::default())).unwrap();
+            let decoding = ready(VideoDecoding::open(
+                &video,
+                &source,
+                hardware,
+                Limits::default(),
+            ))
+            .unwrap();
             let samples =
                 ready(video.to_encoded_video_samples(&source, &Limits::default())).unwrap();
             let mut reader = crate::ExactFrameReader::new(

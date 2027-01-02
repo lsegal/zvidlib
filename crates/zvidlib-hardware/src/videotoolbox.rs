@@ -564,8 +564,7 @@ fn create_dolby_vision_format_description(
             raw::kCFAllocatorDefault,
             CODEC_TYPE_DOLBY_VISION_HEVC,
             i32::try_from(dimensions.width).map_err(|_| limit("Dolby Vision width overflows"))?,
-            i32::try_from(dimensions.height)
-                .map_err(|_| limit("Dolby Vision height overflows"))?,
+            i32::try_from(dimensions.height).map_err(|_| limit("Dolby Vision height overflows"))?,
             extensions.as_ptr().cast_const().cast(),
             &mut format,
         )

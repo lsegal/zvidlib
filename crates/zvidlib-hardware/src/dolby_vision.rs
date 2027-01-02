@@ -101,7 +101,11 @@ pub fn convert_picture(
             "Dolby Vision RGBA output exceeds the allocation limit",
         ));
     }
-    let (luma, cb, cr) = (samples(&planes[0]), samples(&planes[1]), samples(&planes[2]));
+    let (luma, cb, cr) = (
+        samples(&planes[0]),
+        samples(&planes[1]),
+        samples(&planes[2]),
+    );
     let mut rgba = vec![0_u8; length];
     color_convert::convert_high_bit_depth_yuv420_to_rgba(
         &luma,

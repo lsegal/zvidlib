@@ -232,7 +232,10 @@ mod tests {
         codec: Codec,
         hardware: HardwarePreference,
         platforms: &[(DolbyVisionDecodePath, bool, bool)],
-    ) -> (Result<Selected<DolbyVisionDecodePath>>, Vec<DolbyVisionDecodePath>) {
+    ) -> (
+        Result<Selected<DolbyVisionDecodePath>>,
+        Vec<DolbyVisionDecodePath>,
+    ) {
         let log = RefCell::new(Vec::new());
         let candidates = platforms
             .iter()
@@ -324,13 +327,14 @@ mod tests {
         assert!(error.message().contains("VideoToolbox"));
         assert!(error.message().contains("Media Foundation"));
 
-        let (selected, _) = run(
-            &config(8, 1),
-            Codec::Hevc,
-            HardwarePreference::Require,
-            &[],
+        let (selected, _) = run(&config(8, 1), Codec::Hevc, HardwarePreference::Require, &[]);
+        assert!(
+            selected
+                .err()
+                .unwrap()
+                .message()
+                .contains("no platform path")
         );
-        assert!(selected.err().unwrap().message().contains("no platform path"));
 
         let (selected, _) = run(
             &config(8, 1),
@@ -389,7 +393,11 @@ mod tests {
         assert!(!WebCodecs.takes(&config(7, 6), Codec::Hevc));
         assert!(PureRust.takes(&config(7, 6), Codec::Hevc));
         assert!(!PureRust.is_platform());
-        assert!(DolbyVisionDecodePath::PLATFORM.iter().all(|path| path.is_platform()));
+        assert!(
+            DolbyVisionDecodePath::PLATFORM
+                .iter()
+                .all(|path| path.is_platform())
+        );
     }
 
     #[test]

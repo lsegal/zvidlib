@@ -162,8 +162,7 @@ impl DolbyVisionDecoder {
             return;
         };
         let bytes = replay.bytes + sample.data.len() as u64;
-        if replay.samples.len() >= MAX_REPLAY_SAMPLES || bytes > self.limits.max_allocation_bytes
-        {
+        if replay.samples.len() >= MAX_REPLAY_SAMPLES || bytes > self.limits.max_allocation_bytes {
             self.replay = None;
             return;
         }
@@ -469,7 +468,11 @@ mod tests {
         for accepted in [0, 2, samples.len()] {
             let mut decoder = platform(&configuration, accepted);
             let frames = decode_all(&mut decoder, &samples).unwrap();
-            assert_eq!(decoder.path(), DolbyVisionDecodePath::PureRust, "{accepted}");
+            assert_eq!(
+                decoder.path(),
+                DolbyVisionDecodePath::PureRust,
+                "{accepted}"
+            );
             assert_eq!(frames, reference, "{accepted}");
         }
     }
@@ -557,7 +560,10 @@ mod tests {
         assert_eq!(count, samples.len());
 
         configuration.codec = Codec::Vp9;
-        assert_eq!(factory.capability(&configuration), CodecSupport::UnsupportedCodec);
+        assert_eq!(
+            factory.capability(&configuration),
+            CodecSupport::UnsupportedCodec
+        );
         assert!(factory.open(&configuration, &Limits::default()).is_err());
     }
 }

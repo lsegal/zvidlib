@@ -91,7 +91,7 @@ fn decode(
 ) -> (DolbyVisionDecodePath, Vec<VideoFrame>) {
     let limits = Limits::default();
     let factory = dolby_vision_video_decoder_factory(track.dolby_vision.unwrap());
-    
+
     let samples = block_on(track.to_encoded_video_samples(source, &limits)).unwrap();
     let count = track.presentation_order.len();
     // Submitted directly, in decode order, so the decoder whose path is read
@@ -201,7 +201,10 @@ fn profiles_5_and_7_always_decode_in_pure_rust() {
         let config = track.dolby_vision.unwrap();
         let factory = dolby_vision_video_decoder_factory(config);
         let prefer = configuration(&track, PixelFormat::Yuv420p10, HardwarePreference::Prefer);
-        assert_eq!(factory.decode_path(&prefer), DolbyVisionDecodePath::PureRust);
+        assert_eq!(
+            factory.decode_path(&prefer),
+            DolbyVisionDecodePath::PureRust
+        );
         let decoder = factory.open(&prefer, &Limits::default()).unwrap();
         assert_eq!(decoder.path(), DolbyVisionDecodePath::PureRust);
         let require = configuration(&track, PixelFormat::Yuv420p10, HardwarePreference::Require);
