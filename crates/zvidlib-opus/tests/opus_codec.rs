@@ -541,7 +541,11 @@ fn encoder_capability_rejects_what_it_cannot_encode() {
             ..base.clone()
         },
         AudioEncoderConfig {
-            channels: 3,
+            channels: 0,
+            ..base.clone()
+        },
+        AudioEncoderConfig {
+            channels: 9,
             ..base.clone()
         },
         AudioEncoderConfig {
@@ -616,6 +620,276 @@ fn ffmpeg_decodes_the_native_encoders_mp4() {
         snr > 15.0,
         "ffmpeg's decode is only {snr:.1} dB from the input"
     );
+}
+
+// --- surround -------------------------------------------------------------------
+
+/// A surround test signal in the Vorbis channel order: a different tone in
+/// every full-range channel, so a channel that lands in the wrong place is
+/// plain, and a 50 Hz tone in the LFE (the last channel of 5.1 and 7.1).
+fn surround_signal(frames: usize, channels: usize) -> Vec<f32> {
+    let has_lfe = channels >= 6;
+    let mut seed = 0x9e37_79b9_u32;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / OPUS_SAMPLE_RATE as f32;
+        for channel in 0..channels {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 9) as f32 / (1 << 23) as f32 - 0.5;
+            let value = if has_lfe && channel == channels - 1 {
+                0.4 * (2.0 * PI * 50.0 * t).sin()
+            } else {
+                let frequency = 220.0 * 1.5_f32.powi(channel as i32);
+                0.25 * (2.0 * PI * frequency * t).sin()
+                    + 0.1 * (2.0 * PI * 3.0 * frequency * t).sin()
+                    + 0.01 * noise
+            };
+            samples.push(value);
+        }
+    }
+    samples
+}
+
+/// One channel of interleaved `samples`.
+fn channel_of(samples: &[f32], channels: usize, channel: usize) -> Vec<f32> {
+    samples
+        .iter()
+        .skip(channel)
+        .step_by(channels)
+        .copied()
+        .collect()
+}
+
+/// For every channel of `decoded`, the input channel it matches best by
+/// normalized correlation, so a swapped channel shows up as a wrong index.
+fn matched_channels(input: &[f32], decoded: &[f32], channels: usize) -> Vec<usize> {
+    (0..channels)
+        .map(|output| {
+            let decoded = channel_of(decoded, channels, output);
+            (0..channels)
+                .max_by(|&a, &b| {
+                    let score = |channel| {
+                        let input = channel_of(input, channels, channel);
+                        let dot: f64 = input
+                            .iter()
+                            .zip(&decoded)
+                            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                            .sum();
+                        let energy: f64 = input.iter().map(|x| f64::from(*x).powi(2)).sum();
+                        dot / energy.sqrt()
+                    };
+                    score(a).total_cmp(&score(b))
+                })
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The RFC 7845 section 5.1.1.2 layout of a mapping family 1 stream:
+/// (streams, coupled streams, channel mapping).
+fn vorbis_layout(channels: u8) -> (u8, u8, Vec<u8>) {
+    match channels {
+        6 => (4, 2, vec![0, 4, 1, 2, 3, 5]),
+        8 => (5, 3, vec![0, 6, 1, 2, 3, 4, 5, 7]),
+        _ => unreachable!("only 5.1 and 7.1 are tested"),
+    }
+}
+
+fn assert_surround_round_trip(
+    head: &OpusHead,
+    reader: &mut AudioSampleReader<NativeOpusDecoder>,
+    input: &[f32],
+    channels: usize,
+) -> Vec<f64> {
+    let frames = input.len() / channels;
+    let (streams, coupled, mapping) = vorbis_layout(channels as u8);
+    assert_eq!(usize::from(head.channels), channels);
+    assert_eq!(head.channel_mapping_family, 1);
+    assert_eq!(head.stream_count, streams);
+    assert_eq!(head.coupled_count, coupled);
+    assert_eq!(head.channel_mapping, mapping);
+    assert_eq!(reader.presentation_length(), frames as u64);
+    let decoded = read_all(reader);
+    assert_eq!(
+        matched_channels(input, &decoded, channels),
+        (0..channels).collect::<Vec<_>>(),
+        "a decoded channel is not the input channel in its place"
+    );
+    (0..channels)
+        .map(|channel| {
+            snr_db(
+                &channel_of(input, channels, channel),
+                &channel_of(&decoded, channels, channel),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn surround_opus_round_trips_through_mp4_in_the_vorbis_channel_order() {
+    let frames = 48_000;
+    for channels in [6_u16, 8] {
+        let input = surround_signal(frames, usize::from(channels));
+        let bytes = encode_to_mp4(&input, channels, 1_001, None);
+        let (mut reader, head) = open_reader(bytes);
+        let snrs = assert_surround_round_trip(&head, &mut reader, &input, usize::from(channels));
+        eprintln!("{channels} channels: {snrs:.1?}");
+        for (channel, snr) in snrs.iter().enumerate() {
+            // The LFE, coded narrowband on the smallest share, is held to
+            // less.
+            let floor = if channel == usize::from(channels) - 1 {
+                8.0
+            } else {
+                12.0
+            };
+            assert!(
+                *snr > floor,
+                "{channels}-channel channel {channel} round-trips at only {snr:.1} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn surround_opus_round_trips_through_webm_in_the_vorbis_channel_order() {
+    let frames = 48_000;
+    for channels in [6_u16, 8] {
+        let input = surround_signal(frames, usize::from(channels));
+        let bytes = encode_to_webm(&input, channels, 960);
+        let (mut reader, head) = open_webm_reader(bytes);
+        assert_surround_round_trip(&head, &mut reader, &input, usize::from(channels));
+    }
+}
+
+/// A 5.1 stream's full-range channels code about as well as a stereo
+/// stream's at the same bit rate a channel: the front pair's coupled stream
+/// is given close to what a stereo stream of its own would get.
+#[test]
+fn surround_channels_code_about_as_well_as_stereo_at_the_same_rate() {
+    let frames = 48_000;
+    let surround = surround_signal(frames, 6);
+    let bytes = encode_to_mp4(&surround, 6, 960, Some(5 * 48_000 + 8_000));
+    let (mut reader, head) = open_reader(bytes);
+    let snrs = assert_surround_round_trip(&head, &mut reader, &surround, 6);
+
+    let stereo: Vec<f32> = (0..frames)
+        .flat_map(|frame| [surround[frame * 6], surround[frame * 6 + 2]])
+        .collect();
+    let (mut reader, _) = open_reader(encode_to_mp4(&stereo, 2, 960, Some(2 * 48_000)));
+    let decoded = read_all(&mut reader);
+    for (surround_channel, stereo_channel) in [(0, 0), (2, 1)] {
+        let stereo_snr = snr_db(
+            &channel_of(&stereo, 2, stereo_channel),
+            &channel_of(&decoded, 2, stereo_channel),
+        );
+        let snr = snrs[surround_channel];
+        assert!(
+            snr > stereo_snr - 3.0,
+            "5.1 channel {surround_channel} codes at {snr:.1} dB, stereo at {stereo_snr:.1} dB"
+        );
+    }
+}
+
+#[test]
+fn more_than_eight_channels_are_unsupported() {
+    let factory = native_opus_audio_encoder_factory();
+    let configuration = AudioEncoderConfig {
+        codec: Codec::Opus,
+        profile: CodecProfile::Opus,
+        sample_rate: OPUS_SAMPLE_RATE,
+        channels: 9,
+        timescale: OPUS_SAMPLE_RATE,
+        configuration: Vec::new(),
+    };
+    assert!(!factory.capability(&configuration).is_supported());
+    let error = factory
+        .create(&configuration, &Limits::default())
+        .err()
+        .expect("nine channels are refused");
+    assert_eq!(error.kind(), zvidlib_core::ErrorKind::Unsupported);
+}
+
+/// Decodes `path` with FFmpeg to interleaved `f32`, in FFmpeg's own channel
+/// order, or `None` when FFmpeg refuses it.
+fn ffmpeg_decode(path: &Path, decoder: Option<&str>) -> Option<Vec<f32>> {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error"]);
+    if let Some(decoder) = decoder {
+        command.args(["-c:a", decoder]);
+    }
+    let output = command
+        .arg("-i")
+        .arg(path)
+        .args(["-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        eprintln!(
+            "ffmpeg refused {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    Some(
+        output
+            .stdout
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect(),
+    )
+}
+
+/// FFmpeg, with its own Opus decoder and with libopus, decodes zvidlib's 5.1
+/// and 7.1 MP4 and WebM with every channel where FFmpeg's layout puts it.
+/// FFmpeg is an optional oracle: without it the test skips.
+#[test]
+fn ffmpeg_decodes_the_native_encoders_surround_in_its_channel_order() {
+    if !tool_available("ffmpeg") {
+        eprintln!("ffmpeg is not installed; skipping");
+        return;
+    }
+    let frames = 48_000;
+    // The Vorbis channel each of FFmpeg's channels (FL FR FC LFE BL BR, then
+    // SL SR for 7.1) comes from.
+    let orders: [(u16, &[usize]); 2] = [(6, &[0, 2, 1, 5, 3, 4]), (8, &[0, 2, 1, 7, 5, 6, 3, 4])];
+    for (channels, order) in orders {
+        let input = surround_signal(frames, usize::from(channels));
+        let reordered: Vec<f32> = input
+            .chunks_exact(usize::from(channels))
+            .flat_map(|frame| order.iter().map(|&channel| frame[channel]))
+            .collect();
+        let files = [
+            ("mp4", encode_to_mp4(&input, channels, 960, None)),
+            ("webm", encode_to_webm(&input, channels, 960)),
+        ];
+        for (extension, bytes) in files {
+            let path = std::env::temp_dir().join(format!(
+                "zvidlib-opus-{channels}ch-{}.{extension}",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            for decoder in [None, Some("libopus")] {
+                let Some(decoded) = ffmpeg_decode(&path, decoder) else {
+                    // Only a build without libopus may refuse, and only
+                    // when libopus was asked for.
+                    assert!(decoder.is_some(), "ffmpeg rejected the {extension}");
+                    continue;
+                };
+                assert!(
+                    decoded.len() >= reordered.len(),
+                    "ffmpeg decoded too few samples of the {channels}-channel {extension}"
+                );
+                let decoded = &decoded[..reordered.len()];
+                assert_eq!(
+                    matched_channels(&reordered, decoded, usize::from(channels)),
+                    (0..usize::from(channels)).collect::<Vec<_>>(),
+                    "ffmpeg ({decoder:?}) put a {channels}-channel {extension} channel elsewhere"
+                );
+            }
+            std::fs::remove_file(&path).ok();
+        }
+    }
 }
 
 // --- WebM ------------------------------------------------------------------------

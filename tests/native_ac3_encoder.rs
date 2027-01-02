@@ -1,10 +1,12 @@
-//! The default AC-3 encoder (#962) through an MP4 and back through
-//! `NativeAc3Decoder`: AudioToolbox decodes zvidlib's AC-3 on macOS and Media
-//! Foundation's Dolby decoder on Windows where it decodes, so this is what
-//! holds the encoder's output to the platform players. Elsewhere the
-//! pure-Rust decoder reads it, as it does in `zvidlib-ac3-encoder`'s own
-//! tests. On Windows, where Media Foundation's Dolby Digital encoder is
-//! installed, its delay and `dac3` are held to the same mux and demux.
+//! The default AC-3 (#962) and E-AC-3 (#1002) encoders through an MP4 and
+//! back through `NativeAc3Decoder`: AudioToolbox decodes zvidlib's AC-3 and
+//! E-AC-3 on macOS and Media Foundation's Dolby decoder on Windows where it
+//! decodes, so this is what holds the encoders' output to the platform
+//! players, 7.1's channel layout included. Elsewhere the pure-Rust decoders
+//! read it, as they do in `zvidlib-ac3-encoder`'s own tests. On Windows,
+//! where Media Foundation's Dolby Digital and Dolby Digital Plus encoders
+//! are installed, their delay and `dac3` or `dec3` are held to the same mux
+//! and demux.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -18,7 +20,8 @@ use zvidlib::{
     AC3_PREROLL_PACKETS, AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioSampleReader,
     CancellationToken, Codec, CodecProfile, CodecSupport, FrameIndex, HardwarePreference, Limits,
     Mp4Demuxer, Mp4DemuxerOptions, NativeAc3Decoder, SampleRange, ac3_audio_encoder_factory,
-    native_ac3_audio_encoder_factory,
+    eac3_audio_encoder_factory, native_ac3_audio_encoder_factory,
+    native_eac3_audio_encoder_factory,
 };
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -33,10 +36,14 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn config(sample_rate: u32, channels: u16) -> AudioEncoderConfig {
+fn config(codec: Codec, sample_rate: u32, channels: u16) -> AudioEncoderConfig {
     AudioEncoderConfig {
-        codec: Codec::Ac3,
-        profile: CodecProfile::Ac3,
+        codec,
+        profile: if codec == Codec::Eac3 {
+            CodecProfile::Eac3
+        } else {
+            CodecProfile::Ac3
+        },
         sample_rate,
         channels,
         timescale: sample_rate,
@@ -45,14 +52,15 @@ fn config(sample_rate: u32, channels: u16) -> AudioEncoderConfig {
 }
 
 /// A chord per channel, with an impulse on channel 0 at `impulse`. The
-/// LFE channel of 5.1, which carries only its lowest 7 bins, gets 50 Hz.
+/// LFE channel of 5.1 and 7.1, which carries only its lowest 7 bins, gets
+/// 50 Hz.
 fn signal(frames: usize, channels: u16, sample_rate: u32, impulse: usize) -> Vec<f32> {
     let mut samples = Vec::with_capacity(frames * usize::from(channels));
     for frame in 0..frames {
         let time = frame as f32 / sample_rate as f32;
         for channel in 0..channels {
             let base = 110.0 * f32::from(channel + 2);
-            let value = if channels == 6 && channel == 3 {
+            let value = if matches!(channels, 6 | 8) && channel == 3 {
                 0.4 * (std::f32::consts::TAU * 50.0 * time).sin()
             } else {
                 0.3 * (std::f32::consts::TAU * base * time).sin()
@@ -72,12 +80,13 @@ fn signal(frames: usize, channels: u16, sample_rate: u32, impulse: usize) -> Vec
 /// through `NativeAc3Decoder`, trimmed by the edit list.
 fn round_trip(
     factory: &impl AudioEncoderFactory,
+    codec: Codec,
     input: &[f32],
     sample_rate: u32,
     channels: u16,
 ) -> Vec<f32> {
     let mut encoder = factory
-        .create(&config(sample_rate, channels), &Limits::default())
+        .create(&config(codec, sample_rate, channels), &Limits::default())
         .expect("encoder");
     let bytes = block_on(async {
         let mut muxer = Mp4Muxer::new(
@@ -117,10 +126,10 @@ fn round_trip(
     let source = MemorySource::new(bytes);
     let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
     let track = &movie.tracks[0];
-    assert_eq!(track.codec, Codec::Ac3);
+    assert_eq!(track.codec, codec);
     let decoder = NativeAc3Decoder::for_track(track, Limits::default()).unwrap();
     eprintln!(
-        "{channels} channels at {sample_rate} Hz decode through the {} decoder",
+        "{codec:?} {channels} channels at {sample_rate} Hz decode through the {} decoder",
         if decoder.is_software() {
             "pure-Rust"
         } else {
@@ -184,25 +193,60 @@ fn native_ac3_output_decodes_through_the_platform_decoder() {
     for (sample_rate, channels) in [(48_000, 2), (44_100, 6), (32_000, 1)] {
         let impulse = 7_777;
         let input = signal(30_000, channels, sample_rate, impulse);
-        let decoded = round_trip(&factory, &input, sample_rate, channels);
+        let decoded = round_trip(&factory, Codec::Ac3, &input, sample_rate, channels);
         assert_matches(&input, &decoded, channels, impulse, 20.0);
     }
 }
 
 #[test]
-fn the_platform_encoder_is_held_to_the_same_round_trip_where_installed() {
-    let factory = ac3_audio_encoder_factory(HardwarePreference::Require);
-    for (sample_rate, channels) in [(48_000, 2), (48_000, 6)] {
-        match factory.capability(&config(sample_rate, channels)) {
-            CodecSupport::Supported { .. } => {}
-            support => {
-                eprintln!("skipping the platform AC-3 encoder at {channels} channels: {support:?}");
-                continue;
-            }
-        }
-        let impulse = 9_001;
+fn native_eac3_output_decodes_through_the_platform_decoder() {
+    let factory = native_eac3_audio_encoder_factory();
+    // Every channel carries its own chord, so 7.1 decoded with a channel
+    // out of place fails its SNR.
+    for (sample_rate, channels) in [(48_000, 2), (44_100, 6), (48_000, 8), (32_000, 1)] {
+        let impulse = 7_777;
         let input = signal(30_000, channels, sample_rate, impulse);
-        let decoded = round_trip(&factory, &input, sample_rate, channels);
+        let decoded = round_trip(&factory, Codec::Eac3, &input, sample_rate, channels);
         assert_matches(&input, &decoded, channels, impulse, 20.0);
     }
+}
+
+#[test]
+fn the_platform_encoders_are_held_to_the_same_round_trip_where_installed() {
+    let cases = [
+        (
+            Codec::Ac3,
+            2,
+            ac3_audio_encoder_factory(HardwarePreference::Require),
+        ),
+        (
+            Codec::Ac3,
+            6,
+            ac3_audio_encoder_factory(HardwarePreference::Require),
+        ),
+    ];
+    for (codec, channels, factory) in cases {
+        platform_round_trip(&factory, codec, channels);
+    }
+    let factory = eac3_audio_encoder_factory(HardwarePreference::Require);
+    for channels in [2, 6, 8] {
+        platform_round_trip(&factory, Codec::Eac3, channels);
+    }
+}
+
+fn platform_round_trip(factory: &impl AudioEncoderFactory, codec: Codec, channels: u16) {
+    let sample_rate = 48_000;
+    match factory.capability(&config(codec, sample_rate, channels)) {
+        CodecSupport::Supported { .. } => {}
+        support => {
+            eprintln!(
+                "skipping the platform {codec:?} encoder at {channels} channels: {support:?}"
+            );
+            return;
+        }
+    }
+    let impulse = 9_001;
+    let input = signal(30_000, channels, sample_rate, impulse);
+    let decoded = round_trip(factory, codec, &input, sample_rate, channels);
+    assert_matches(&input, &decoded, channels, impulse, 20.0);
 }

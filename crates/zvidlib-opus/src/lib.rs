@@ -44,6 +44,17 @@ const ENCODER_FRAME_SAMPLES: usize = 960;
 /// The bit rates an Opus encoder accepts, in bits a second.
 const ENCODER_BIT_RATES: std::ops::RangeInclusive<u32> = 6_000..=510_000;
 
+/// The most channels the native encoder codes, a 7.1 layout: mapping family
+/// 1 ends at eight.
+const ENCODER_MAX_CHANNELS: u16 = 8;
+
+/// The default bit rate of each full-range channel of a surround stream,
+/// half the 64 kb/s the encoder gives a stereo stream.
+const SURROUND_CHANNEL_BIT_RATE: u32 = 32_000;
+
+/// The default bit rate of a surround stream's LFE channel.
+const SURROUND_LFE_BIT_RATE: u32 = 8_000;
+
 enum DecoderBackend {
     /// Mapping family 0: one mono or stereo stream.
     Single(Box<opus_pure::OpusDecoder>),
@@ -181,14 +192,25 @@ impl NativeOpusDecoder {
 ///
 /// It is pure Rust ([`opus_pure`], a port of libopus) and so available on
 /// every target, reporting [`CodecImplementation::Software`]. It encodes 48
-/// kHz mono or stereo PCM, the rate Opus decodes at, so a track written with it
-/// reads back on the same sample clock; resample other rates first. It codes
-/// 20 ms frames in libopus's general-audio mode, and its delay becomes the
-/// stream's pre-skip and the drained [`AudioGapless::priming`].
+/// kHz PCM, the rate Opus decodes at, so a track written with it reads back on
+/// the same sample clock; resample other rates first. It codes 20 ms frames
+/// in libopus's general-audio mode, and its delay becomes the stream's
+/// pre-skip and the drained [`AudioGapless::priming`].
+///
+/// Mono and stereo are one Opus stream (channel mapping family 0). Three to
+/// eight channels, up to 7.1, are a multistream in mapping family 1: the
+/// input is in the Vorbis channel order (for 5.1: front left, center, front
+/// right, rear left, rear right, LFE), and each front, side or rear pair is a
+/// coupled stereo stream while the center and LFE are mono streams, as RFC
+/// 7845 section 5.1.1.2 lays them out. The bit rate is shared the way
+/// libopus shares it: a coupled stream gets about twice a mono stream's, and
+/// the LFE, which is coded narrowband, far less.
 ///
 /// [`AudioEncoderConfig::configuration`] is either empty, leaving the bit rate
-/// to the encoder (64 kb/s), or four big-endian bytes naming a target bit
-/// rate from 6 to 510 kb/s, the same form the native AAC encoder takes.
+/// to the encoder (64 kb/s for mono or stereo, 32 kb/s a full-range channel
+/// and 8 kb/s for the LFE for surround), or four big-endian bytes naming a
+/// target bit rate for the whole stream from 6 to 510 kb/s, the same form the
+/// native AAC encoder takes.
 pub fn native_opus_audio_encoder_factory() -> impl AudioEncoderFactory {
     OpusEncoderFactory
 }
@@ -224,9 +246,12 @@ impl AudioEncoderFactory for OpusEncoderFactory {
                 ),
             };
         }
-        if configuration.channels != 1 && configuration.channels != 2 {
+        if configuration.channels == 0 || configuration.channels > ENCODER_MAX_CHANNELS {
             return CodecSupport::InvalidConfiguration {
-                reason: "native Opus encoder supports mono or stereo input".into(),
+                reason: format!(
+                    "the native Opus encoder codes 1 to {ENCODER_MAX_CHANNELS} channels, not {}",
+                    configuration.channels
+                ),
             };
         }
         if configuration.timescale != OPUS_SAMPLE_RATE {
@@ -247,7 +272,12 @@ impl AudioEncoderFactory for OpusEncoderFactory {
         match self.capability(configuration) {
             CodecSupport::Supported { .. } => {}
             CodecSupport::InvalidConfiguration { reason } => {
-                return Err(Error::new(ErrorKind::InvalidInput, reason));
+                let kind = if configuration.channels > ENCODER_MAX_CHANNELS {
+                    ErrorKind::Unsupported
+                } else {
+                    ErrorKind::InvalidInput
+                };
+                return Err(Error::new(kind, reason));
             }
             _ => {
                 return Err(unsupported(
@@ -256,18 +286,26 @@ impl AudioEncoderFactory for OpusEncoderFactory {
             }
         }
         let channels = configuration.channels;
-        let mut encoder = opus_pure::OpusEncoder::new(
-            OPUS_SAMPLE_RATE as i32,
-            usize::from(channels),
-            opus_pure::Application::Audio,
-        )
-        .map_err(opus_error)?;
-        if let Some(bit_rate) = parse_audio_bit_rate(&configuration.configuration).flatten() {
-            encoder.bitrate_bps = i32::try_from(bit_rate).expect("checked by capability");
-        }
+        let bit_rate = parse_audio_bit_rate(&configuration.configuration)
+            .flatten()
+            .map(|rate| i32::try_from(rate).expect("checked by capability"));
+        let encoder = if channels <= 2 {
+            let mut encoder = opus_pure::OpusEncoder::new(
+                OPUS_SAMPLE_RATE as i32,
+                usize::from(channels),
+                opus_pure::Application::Audio,
+            )
+            .map_err(opus_error)?;
+            if let Some(bit_rate) = bit_rate {
+                encoder.bitrate_bps = bit_rate;
+            }
+            EncoderBackend::Single(Box::new(encoder))
+        } else {
+            EncoderBackend::Multistream(Box::new(surround_encoder(channels, bit_rate)?))
+        };
         let pre_skip = u16::try_from(encoder.lookahead())
             .map_err(|_| internal("the Opus encoder delay exceeds a pre-skip"))?;
-        let head = OpusHead::new(
+        let head = OpusHead::vorbis_surround(
             u8::try_from(channels).expect("checked by capability"),
             pre_skip,
             OPUS_SAMPLE_RATE,
@@ -284,7 +322,7 @@ impl AudioEncoderFactory for OpusEncoderFactory {
                 channels,
             },
             pending: Vec::new(),
-            packet: vec![0; opus_pure::MAX_PACKET_BYTES],
+            packet: vec![0; opus_pure::MAX_PACKET_BYTES * usize::from(channels)],
             pre_skip: u32::from(pre_skip),
             input_frames: 0,
             encoded_frames: 0,
@@ -294,8 +332,121 @@ impl AudioEncoderFactory for OpusEncoderFactory {
     }
 }
 
+/// Builds a mapping family 1 encoder for 3 to 8 channels and shares
+/// `bit_rate` (or the default for the layout) across its streams.
+fn surround_encoder(channels: u16, bit_rate: Option<i32>) -> Result<opus_pure::OpusMSEncoder> {
+    let mut encoder = opus_pure::OpusMSEncoder::new(
+        OPUS_SAMPLE_RATE as i32,
+        usize::from(channels),
+        1,
+        opus_pure::Application::Audio,
+    )
+    .map_err(opus_error)?;
+    let layout = encoder.layout().clone();
+    let lfe = lfe_stream(&layout);
+    let bit_rate = bit_rate.unwrap_or_else(|| {
+        let full_range = i32::from(channels) - i32::from(lfe.is_some());
+        full_range * SURROUND_CHANNEL_BIT_RATE as i32
+            + i32::from(lfe.is_some()) * SURROUND_LFE_BIT_RATE as i32
+    });
+    // The total is kept for reporting; the per-stream rates set below are
+    // what the streams code to.
+    encoder.set_bitrate(bit_rate);
+    let rates = surround_stream_bit_rates(&layout, lfe, bit_rate);
+    for (index, (stream, rate)) in encoder.streams_mut().iter_mut().zip(rates).enumerate() {
+        stream.bitrate_bps = rate;
+        if Some(index) == lfe {
+            // An LFE channel carries nothing above 120 Hz.
+            stream.max_bandwidth = opus_pure::Bandwidth::Narrowband;
+        }
+    }
+    Ok(encoder)
+}
+
+/// The stream carrying the LFE channel: in the Vorbis orders of 5.1 and up,
+/// the last channel is the LFE and the last stream is its mono stream.
+fn lfe_stream(layout: &opus_pure::ChannelLayout) -> Option<usize> {
+    (layout.nb_channels >= 6).then(|| layout.nb_streams - 1)
+}
+
+/// Each stream's bit rate out of `total`, as libopus's
+/// `surround_rate_allocation` shares it for 20 ms frames: every channel gets
+/// a fixed offset, every stream a share that shrinks with the bit rate, and
+/// what is left is split 2 : 1 : 1/8 between coupled, mono and LFE streams.
+fn surround_stream_bit_rates(
+    layout: &opus_pure::ChannelLayout,
+    lfe: Option<usize>,
+    total: i32,
+) -> Vec<i32> {
+    const FRAMES_PER_SECOND: i32 = (OPUS_SAMPLE_RATE as usize / ENCODER_FRAME_SAMPLES) as i32;
+    const COUPLED_RATIO: i64 = 512;
+    const LFE_RATIO: i64 = 32;
+    let lfe_count = i32::from(lfe.is_some());
+    let coupled = layout.nb_coupled_streams as i32;
+    let uncoupled = layout.nb_streams as i32 - coupled - lfe_count;
+    let normal = 2 * coupled + uncoupled;
+    let channel_offset = 40 * FRAMES_PER_SECOND.max(50);
+    let lfe_offset = (total / 20).min(3_000) + 15 * FRAMES_PER_SECOND.max(50);
+    let stream_offset =
+        ((total - channel_offset * normal - lfe_offset * lfe_count) / normal / 2).clamp(0, 20_000);
+    let units = (i64::from(uncoupled) << 8)
+        + COUPLED_RATIO * i64::from(coupled)
+        + LFE_RATIO * i64::from(lfe_count);
+    let channel_rate =
+        (256 * i64::from(
+            total
+                - lfe_offset * lfe_count
+                - stream_offset * (coupled + uncoupled)
+                - channel_offset * normal,
+        ) / units) as i32;
+    (0..layout.nb_streams)
+        .map(|stream| {
+            let rate = if stream < layout.nb_coupled_streams {
+                2 * channel_offset
+                    + (stream_offset + ((i64::from(channel_rate) * COUPLED_RATIO) >> 8) as i32)
+                        .max(0)
+            } else if Some(stream) == lfe {
+                (lfe_offset + ((i64::from(channel_rate) * LFE_RATIO) >> 8) as i32).max(0)
+            } else {
+                channel_offset + (stream_offset + channel_rate).max(0)
+            };
+            // Every stream codes at least the lowest rate Opus takes.
+            rate.max(*ENCODER_BIT_RATES.start() as i32 / 3)
+        })
+        .collect()
+}
+
+enum EncoderBackend {
+    /// Mapping family 0: one mono or stereo stream.
+    Single(Box<opus_pure::OpusEncoder>),
+    /// Mapping family 1: a surround multistream.
+    Multistream(Box<opus_pure::OpusMSEncoder>),
+}
+
+impl EncoderBackend {
+    fn lookahead(&self) -> usize {
+        match self {
+            Self::Single(encoder) => encoder.lookahead(),
+            // Every stream runs the same mode and frame size, so each delays
+            // its input by the same amount.
+            Self::Multistream(encoder) => encoder.streams()[0].lookahead(),
+        }
+    }
+
+    fn encode(&mut self, input: &[f32], frame: usize, out: &mut [u8]) -> opus_pure::Result<usize> {
+        match self {
+            // A single stream reads the buffer's length as its byte budget,
+            // so it gets exactly one packet's worth.
+            Self::Single(encoder) => {
+                encoder.encode(input, frame, &mut out[..opus_pure::MAX_PACKET_BYTES])
+            }
+            Self::Multistream(encoder) => encoder.encode(input, frame, out),
+        }
+    }
+}
+
 struct NativeOpusEncoder {
-    encoder: opus_pure::OpusEncoder,
+    encoder: EncoderBackend,
     config: EncoderConfig,
     format: AudioEncoderFormat,
     /// Interleaved input not yet coded because it does not fill a frame.
@@ -437,4 +588,68 @@ fn unsupported(message: impl Into<String>) -> Error {
 
 fn internal(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Internal, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surround_headers_declare_the_layout_the_encoder_codes() {
+        for channels in 1..=8_u8 {
+            let head = OpusHead::vorbis_surround(channels, 312, OPUS_SAMPLE_RATE).unwrap();
+            let layout = opus_pure::ChannelLayout::surround(
+                usize::from(channels),
+                head.channel_mapping_family,
+            )
+            .unwrap();
+            assert_eq!(head.channel_mapping_family, u8::from(channels > 2));
+            assert_eq!(usize::from(head.stream_count), layout.nb_streams);
+            assert_eq!(usize::from(head.coupled_count), layout.nb_coupled_streams);
+            assert_eq!(head.channel_mapping, layout.mapping);
+            assert_eq!(OpusHead::from_dops(&head.to_dops()).unwrap(), head);
+        }
+        assert_eq!(
+            OpusHead::vorbis_surround(9, 312, OPUS_SAMPLE_RATE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn surround_bit_rates_favor_coupled_streams_and_starve_the_lfe() {
+        for (channels, total) in [(6, 168_000), (6, 384_000), (8, 232_000), (3, 96_000)] {
+            let layout = opus_pure::ChannelLayout::surround(channels, 1).unwrap();
+            let lfe = lfe_stream(&layout);
+            let rates = surround_stream_bit_rates(&layout, lfe, total);
+            let sum: i32 = rates.iter().sum();
+            assert!(
+                (sum - total).abs() <= layout.nb_streams as i32,
+                "{channels} channels at {total}: {rates:?} adds up to {sum}"
+            );
+            let coupled = &rates[..layout.nb_coupled_streams];
+            let mono: Vec<_> = (layout.nb_coupled_streams..layout.nb_streams)
+                .filter(|&stream| Some(stream) != lfe)
+                .map(|stream| rates[stream])
+                .collect();
+            assert!(coupled.iter().all(|&rate| mono.iter().all(|&m| rate > m)));
+            if let Some(lfe) = lfe {
+                assert!(mono.iter().all(|&m| m > rates[lfe]), "{rates:?}");
+            }
+        }
+        // A total too small to share still leaves every stream a rate Opus
+        // codes at.
+        let layout = opus_pure::ChannelLayout::surround(8, 1).unwrap();
+        let rates = surround_stream_bit_rates(&layout, lfe_stream(&layout), 6_000);
+        assert!(rates.iter().all(|&rate| rate >= 2_000), "{rates:?}");
+    }
+
+    #[test]
+    fn only_5_1_and_up_have_an_lfe() {
+        for channels in 3..=8 {
+            let layout = opus_pure::ChannelLayout::surround(channels, 1).unwrap();
+            assert_eq!(lfe_stream(&layout).is_some(), channels >= 6);
+        }
+    }
 }

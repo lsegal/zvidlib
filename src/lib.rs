@@ -170,7 +170,10 @@ pub use ac3::{
 pub use ac3::{NativeAc3Decoder, SoftwareAc3Decoder, SoftwareEac3Decoder};
 #[cfg(feature = "ac3-encoder")]
 #[doc(no_inline)]
-pub use ac3::{ac3_audio_encoder_factory, native_ac3_audio_encoder_factory};
+pub use ac3::{
+    ac3_audio_encoder_factory, eac3_audio_encoder_factory, native_ac3_audio_encoder_factory,
+    native_eac3_audio_encoder_factory,
+};
 #[cfg(feature = "alac-decoder")]
 #[doc(no_inline)]
 pub use alac::NativeAlacDecoder;
