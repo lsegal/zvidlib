@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 
+## 0.5.1038 - 2027-01-02
+
 ## 0.5.1037 - 2027-01-02
 - HE-AAC v1 (SBR) and v2 (parametric stereo) encoding. The AAC encoder factories take the new `CodecProfile::AacHighEfficiency` and `CodecProfile::AacHighEfficiencyV2` and encode them through AudioToolbox on macOS, from mono or stereo input (v2 stereo only) at the output sample rate. In the browser, `CreateOptions.audioCodec` takes `"he-aac"` and `"he-aac-v2"`, encoded through `WebCodecs` (`mp4a.40.5`, `mp4a.40.29`) where `isConfigSupported()` accepts them, and `audioEncodeSupport()` accepts the same names. MP4 tracks carry an explicit, hierarchical `AudioSpecificConfig` naming SBR (and PS) and the doubled output rate, so zvidlib, FFmpeg and browsers read the right sample rate and channel count. The edit list also trims the SBR decoder's 961-frame delay, so the audio round-trips sample-exact. Windows' stock Media Foundation AAC encoder rejects HE-AAC, and zvidlib's pure-Rust AAC encoder has no SBR or PS yet, so `HardwarePreference::Avoid`, Windows, Linux and other targets report HE-AAC as unsupported, and HE-AAC v2 with anything but two channels is `Unsupported` (issue #1000).
 - In the browser, `WasmOnDemandPlayback` frames decoded by `WebCodecs` now carry `VideoFrame::color_description` from `Track::coded_color_description()`, just as frames from the software decoder and from native readers do (issue #1022).
