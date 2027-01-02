@@ -72,7 +72,13 @@ fn eight_bit_stream() -> (Vec<u8>, EncodedVideoSample) {
         .unwrap();
     let stride = SIZE as usize * 4;
     let data = (0..stride * SIZE as usize)
-        .map(|at| if at % 4 == 3 { 255 } else { (at / 4 % 256) as u8 })
+        .map(|at| {
+            if at % 4 == 3 {
+                255
+            } else {
+                (at / 4 % 256) as u8
+            }
+        })
         .collect();
     let picture = VideoFrame {
         dimensions,
