@@ -51,6 +51,36 @@ pub fn ffmpeg_decode_10bit(
         .collect()
 }
 
+/// Decodes an Annex B stream with FFmpeg to raw planar frames in FFmpeg's
+/// `pix_fmt` (such as `yuv422p10le` or `yuv444p`), each `samples` samples
+/// long, every sample widened to a `u16`: 8-bit formats take a byte a
+/// sample and the deeper `le` ones two.
+///
+/// # Panics
+/// As [`ffmpeg_decode`].
+pub fn ffmpeg_decode_planar(
+    format: &str,
+    stream: &[u8],
+    pix_fmt: &str,
+    samples: usize,
+) -> Vec<Vec<u16>> {
+    let wide = pix_fmt.ends_with("le");
+    let frame = if wide { samples * 2 } else { samples };
+    decode_raw(format, stream, pix_fmt, frame)
+        .chunks(frame)
+        .map(|bytes| {
+            if wide {
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect()
+            } else {
+                bytes.iter().map(|&b| u16::from(b)).collect()
+            }
+        })
+        .collect()
+}
+
 /// `stream` decoded by FFmpeg to raw `pix_fmt` frames of `frame` bytes each.
 fn decode_raw(format: &str, stream: &[u8], pix_fmt: &str, frame: usize) -> Vec<u8> {
     let mut child = Command::new("ffmpeg")
