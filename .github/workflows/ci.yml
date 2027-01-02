@@ -93,6 +93,7 @@ jobs:
       native_tests: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.native_tests == 'true' }}
       macos_swift_rpath: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.macos_swift_rpath == 'true' }}
       resource_bounds: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.resource_bounds == 'true' }}
+      fuzz: ${{ github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true' || steps.filter.outputs.fuzz == 'true' }}
       packages: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.everything == 'true') && 'all' || steps.filter.outputs.changes }}
       crates: ${{ steps.crates.outputs.crates }}
     steps:
@@ -205,6 +206,12 @@ jobs:
               - '!src/web_decoder.rs'
               - '!src/web_encoder.rs'
               - '!src/web_previews.rs'
+            # The fuzz targets and the crates they build.
+            fuzz:
+              - 'fuzz/**'
+              - 'crates/zvidlib-container/**'
+              - 'crates/zvidlib-core/**'
+              - 'crates/*-syntax/**'
             # One filter per workspace package, named after it.
             zvidlib:
               - 'src/**'
@@ -596,7 +603,7 @@ jobs:
       # above never reaches; type-check them so an API change cannot break them
       # unnoticed. Running them needs nightly and is left to `cargo fuzz run`.
       - name: Check the fuzz targets
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins --all-features
       # The codec features (#635) are additive, and each has to build on its
       # own: the lint above only sees every feature at once, where a missing
       # `#[cfg(feature = "...")]` never shows. Each codec feature and shorthand
@@ -1434,6 +1441,38 @@ jobs:
       - name: Run the resource-bound matrix
         run: cargo test --release --test resource_bounds
 
+  # The container parsers' cargo-fuzz targets in `fuzz/` (#976), each run for
+  # a short, fixed time so the scaffolding keeps building and a shallow crash
+  # shows up on the pull request that introduces it. Longer campaigns are run
+  # by hand.
+  fuzz:
+    name: Fuzz smoke
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          cache-on-failure: true
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      # Only the targets built from `zvidlib-container` alone run here: the
+      # `rpu` feature's targets link the root crate and so its platform audio
+      # output (ALSA), and the Rust checks job type-checks them instead.
+      - name: Run each container fuzz target
+        run: |
+          for target in dolby_vision_config dovi_descriptor; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60
+          done
+
   # Dependabot pull requests merge themselves once everything else on them has
   # passed (#924), so nobody has to press the button on a routine bump. Every
   # update type qualifies, majors included, and so do pull requests that touch
@@ -1470,6 +1509,7 @@ jobs:
       - native-tests
       - macos-swift-rpath
       - resource-bounds
+      - fuzz
     if: >-
       always()
       && github.event_name == 'pull_request'

@@ -51,6 +51,11 @@
 //!
 //! This is an implementation of the public Dolby Vision bitstream syntax.
 //! Nothing here tone maps pictures.
+//!
+//! The stream-level signaling is here too: [`DolbyVisionConfig`], the
+//! decoder configuration record the MP4 and Matroska demuxers report in
+//! [`crate::Track::dolby_vision`], the [`DolbyVisionProfile`] it declares,
+//! and [`DolbyVisionDescriptor`], the MPEG-TS `DOVI_video_stream_descriptor`.
 
 mod bits;
 mod carriage;
@@ -64,6 +69,12 @@ mod reshape;
 mod rpu;
 #[cfg(test)]
 mod tests;
+
+pub use zvidlib_container::dolby_vision::{
+    DOVI_VIDEO_STREAM_DESCRIPTOR_TAG, DolbyVisionConfig, DolbyVisionDescriptor, DolbyVisionProfile,
+    MATROSKA_BLOCK_ADD_ID_TYPE_DVCC, MATROSKA_BLOCK_ADD_ID_TYPE_DVVC,
+    MATROSKA_BLOCK_ADD_ID_TYPE_DVWC,
+};
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};

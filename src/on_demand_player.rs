@@ -867,6 +867,7 @@ mod tests {
             decoder_config: Vec::new(),
             color_description: None,
             color_range: None,
+            dolby_vision: None,
             edits: Vec::new(),
             samples: Vec::new(),
             presentation_order: Vec::new(),
