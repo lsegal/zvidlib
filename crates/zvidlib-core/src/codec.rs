@@ -722,6 +722,8 @@ pub struct ExactFrameReader {
     session_start: Option<usize>,
     /// The fast tier [`ExactFrameReader::seek`] answers from, when the caller has attached one.
     seek_previews: Option<Arc<dyn SeekPreviewSource>>,
+    /// What [`Self::with_color_description`] tags every decoded frame with.
+    color_description: Option<ColorDescription>,
     limits: Limits,
     statistics: DecodeStatistics,
 }
@@ -870,9 +872,26 @@ impl ExactFrameReader {
             next_decode_position: None,
             session_start: None,
             seek_previews: None,
+            color_description: None,
             limits,
             statistics: DecodeStatistics::default(),
         })
+    }
+
+    /// This reader, tagging every frame it decodes with `color_description`:
+    /// the color the stream is coded in, which the container or the codec
+    /// configuration says and the decoder is not told, such as a Dolby
+    /// Vision base layer's (see [`ColorDescription::dolby_vision_base_layer`]).
+    /// `None`, the default, leaves each frame's as its decoder made it.
+    #[must_use]
+    pub fn with_color_description(mut self, color_description: Option<ColorDescription>) -> Self {
+        self.color_description = color_description;
+        self
+    }
+
+    /// The color description [`Self::with_color_description`] gave this reader.
+    pub fn color_description(&self) -> Option<ColorDescription> {
+        self.color_description
     }
 
     /// Builds the owned, transient [`EncodedVideoSample`] the decoder is
@@ -1266,7 +1285,11 @@ impl ExactFrameReader {
                     "decoder output does not match its normalized configuration",
                 ));
             }
-            self.insert_cache(output.presentation_index, output.frame);
+            let frame = match self.color_description {
+                Some(color) => output.frame.with_color_description(Some(color)),
+                None => output.frame,
+            };
+            self.insert_cache(output.presentation_index, frame);
         }
         Ok(())
     }
@@ -1616,6 +1639,25 @@ mod tests {
         assert_eq!(reader.seek(FrameIndex(511)), Seek::Pending);
         assert_eq!(reader.statistics().samples_submitted, 0);
         assert_eq!(reader.statistics().resets, 0);
+    }
+
+    /// A reader given a color description tags every frame it decodes with it, and one given
+    /// none leaves frames as the decoder made them.
+    #[test]
+    fn a_reader_tags_its_frames_with_its_color_description() {
+        let cancellation = CancellationToken::new();
+        let mut untagged = single_group_reader(4);
+        assert_eq!(untagged.color_description(), None);
+        let frame = untagged.get(FrameIndex(2), &cancellation).unwrap();
+        assert_eq!(frame.color_description, None);
+
+        let mut tagged = single_group_reader(4).with_color_description(Some(ColorDescription::HLG));
+        assert_eq!(tagged.color_description(), Some(ColorDescription::HLG));
+        for index in 0..4 {
+            let frame = tagged.get(FrameIndex(index), &cancellation).unwrap();
+            assert_eq!(frame.color_description, Some(ColorDescription::HLG));
+            assert_eq!(value(&frame), index as u8);
+        }
     }
 
     /// A seek back to somewhere the reader has just been is the frame itself, from the cache.
