@@ -374,7 +374,7 @@ Profiles 8.1 (HDR10), 8.2 (SDR) and 8.4 (HLG) over HEVC, and 10.1, 10.2 and 10.4
 
 `Track::coded_color_description` is `None` for profiles 5 and 10.0, so a reader leaves a reconstructed profile 5 frame's own HDR10 tag alone.
 
-`ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded: the HEVC decoder converts `Rgba8` output with its usual BT.601 matrix rather than BT.2020. The browser's `WebCodecs` decoders do not tag frames yet.
+`ColorDescription::dolby_vision_base_layer` gives the same mapping from a profile and compatibility ID. Decode to `PixelFormat::Yuv420p10` to keep the base layer's samples as coded; `Rgba8` output is converted with the BT.2020 matrix its SPS signals. The browser's `WebCodecs` decoders do not tag frames yet.
 
 Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
 

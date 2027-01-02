@@ -4,6 +4,11 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust H.264 encoder writes High 4:2:2 streams: configure `native_h264_video_encoder_factory()` with `CodecProfile::H264High422` and it codes 4:2:2 chroma, keeping every row that 4:2:0 halves, with High's tools, at a fixed QP or a target bit rate: 8-bit from `Rgba8` or `Bgra8` frames, which it converts to 4:2:2, or 10-bit from `Yuv422p10` frames. The `avcC` record declares High 4:2:2 (`profile_idc` 122, codec string `avc1.7A00xx`), and FFmpeg and zvidlib's own decoder reproduce the encoder's pictures exactly (issue #1013).
+
+## 0.5.1036 - 2027-01-02
+- The pure-Rust HEVC decoder converts `Rgba8` output with the matrix the stream's SPS signals: BT.709 and BT.2020 non-constant luminance video, including HDR10, HLG and Dolby Vision 8.1 and 8.4 base layers, no longer comes back with BT.601 colors. Streams that signal BT.601, another matrix or none decode as before. **Breaking:** `zvidlib_color::color_convert`'s conversion functions take the new `StudioMatrix` as their first argument (issue #1021).
+
+## 0.5.1035 - 2027-01-02
 - The pure-Rust H.264 encoder writes High 10: `native_h264_video_encoder_factory()` takes `CodecProfile::H264High10` with limited-range `Yuv420p10` input and codes it like High (CABAC, B-frames, 8x8 transforms) with 10-bit samples, fixed QP or target bitrate, on every target. Its `avcC` record declares High 10 4:2:0 at 10 bits, so the WebCodecs codec string is `avc1.6E00xx`, and zvidlib's and FFmpeg's decoders reproduce its reconstruction bit for bit. A target bitrate can steer it to quantizers below QP 0, down to -12. No platform encoder takes High 10 yet, so `Require` reports `HardwareUnavailable`. Baseline, Main and High output is unchanged (issue #1012).
 
 ## 0.5.1034 - 2027-01-02
