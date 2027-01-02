@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use apple_cf::cf::{AsCFType, CFDictionary, CFNumber, CFType};
+use apple_cf::cf::{AsCFType, CFData, CFDictionary, CFNumber, CFString, CFType};
 use apple_cf::cm::{CMBlockBuffer, CMFormatDescription, CMSampleBuffer};
 use apple_cf::raw;
 use videotoolbox::{Codec as VtCodec, DecompressionSession};
@@ -56,6 +56,60 @@ pub fn create(
         format,
         "HEVC",
         Readback::Nv12Rgba,
+    )
+    .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+}
+
+/// VideoToolbox's codec type for Dolby Vision over HEVC (`kCMVideoCodecType_DolbyVisionHEVC`).
+const CODEC_TYPE_DOLBY_VISION_HEVC: videotoolbox::ffi::CMVideoCodecType =
+    u32::from_be_bytes(*b"dvh1");
+
+/// Whether this Mac advertises a hardware Dolby Vision HEVC decoder.
+#[doc(hidden)]
+pub fn is_dolby_vision_available(_dimensions: VideoDimensions) -> bool {
+    unsafe { videotoolbox::ffi::VTIsHardwareDecodeSupported(CODEC_TYPE_DOLBY_VISION_HEVC) != 0 }
+}
+
+/// Creates a VideoToolbox Dolby Vision HEVC decoder: a `dvh1` format description carrying the
+/// track's `hvcC` record and its Dolby Vision configuration record (`dolby_vision_record`, the
+/// payload of a box of type `dolby_vision_box`) as sample description extensions, so that
+/// VideoToolbox decodes the stream through its Dolby Vision path. Pictures are read back as
+/// 10-bit 4:2:0 and converted as [`crate::dolby_vision::convert_picture`] describes; a Mac
+/// without a hardware session for the stream refuses it.
+#[doc(hidden)]
+pub fn create_dolby_vision(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    record: &HvccRecord,
+    dolby_vision_box: [u8; 4],
+    dolby_vision_record: &[u8],
+) -> Result<Box<dyn VideoDecoder>> {
+    crate::dolby_vision::takes(configuration, record)?;
+    if !is_dolby_vision_available(configuration.coded_dimensions) {
+        return Err(unsupported(
+            "VideoToolbox does not advertise hardware Dolby Vision HEVC decoding",
+        ));
+    }
+    let hvcc = zvidlib_core::avc_config::configuration_record_payload(
+        &configuration.configuration,
+        "hvcC",
+        "HEVC",
+    )?;
+    let format = create_dolby_vision_format_description(
+        configuration.coded_dimensions,
+        hvcc,
+        dolby_vision_box,
+        dolby_vision_record,
+    )?;
+    VideoToolboxDecoder::new(
+        configuration.clone(),
+        *limits,
+        format,
+        "Dolby Vision HEVC",
+        Readback::H264 {
+            format: crate::dolby_vision::FORMAT,
+            convert: crate::dolby_vision::convert_picture,
+        },
     )
     .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
 }
@@ -469,6 +523,59 @@ fn create_format_description(record: &HvccRecord) -> Result<CMFormatDescription>
     }
     CMFormatDescription::from_raw(format.cast_mut().cast())
         .ok_or_else(|| codec("VideoToolbox did not return an HEVC format description"))
+}
+
+/// The `dvh1` format description of a Dolby Vision HEVC stream: its `hvcC` record and its
+/// Dolby Vision configuration record, each without its box header, as the sample description
+/// extension atoms an MP4 `dvh1` sample entry would carry.
+fn create_dolby_vision_format_description(
+    dimensions: VideoDimensions,
+    hvcc: &[u8],
+    dolby_vision_box: [u8; 4],
+    dolby_vision_record: &[u8],
+) -> Result<CMFormatDescription> {
+    let hvcc_name = CFString::new("hvcC");
+    let hvcc_atom = CFData::from_bytes(hvcc);
+    let dolby_vision_name = CFString::new(
+        std::str::from_utf8(&dolby_vision_box)
+            .map_err(|_| codec("Dolby Vision configuration box type is not ASCII"))?,
+    );
+    let dolby_vision_atom = CFData::from_bytes(dolby_vision_record);
+    let atoms = CFDictionary::from_pairs(&[
+        (&hvcc_name as &dyn AsCFType, &hvcc_atom as &dyn AsCFType),
+        (
+            &dolby_vision_name as &dyn AsCFType,
+            &dolby_vision_atom as &dyn AsCFType,
+        ),
+    ]);
+    let atoms_key = unsafe {
+        CFType::from_raw_retained(
+            raw::kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+                .cast_mut()
+                .cast(),
+        )
+    }
+    .ok_or_else(|| codec("CoreMedia sample description extension key is unavailable"))?;
+    let extensions =
+        CFDictionary::from_pairs(&[(&atoms_key as &dyn AsCFType, &atoms as &dyn AsCFType)]);
+    let mut format: raw::CMVideoFormatDescriptionRef = ptr::null_mut();
+    let status = unsafe {
+        raw::CMVideoFormatDescriptionCreate(
+            raw::kCFAllocatorDefault,
+            CODEC_TYPE_DOLBY_VISION_HEVC,
+            i32::try_from(dimensions.width).map_err(|_| limit("Dolby Vision width overflows"))?,
+            i32::try_from(dimensions.height).map_err(|_| limit("Dolby Vision height overflows"))?,
+            extensions.as_ptr().cast_const().cast(),
+            &mut format,
+        )
+    };
+    if status != 0 || format.is_null() {
+        return Err(unsupported(format!(
+            "VideoToolbox rejected the Dolby Vision HEVC format description (OSStatus {status})"
+        )));
+    }
+    CMFormatDescription::from_raw(format.cast_mut().cast())
+        .ok_or_else(|| codec("VideoToolbox did not return a Dolby Vision HEVC format description"))
 }
 
 /// The format description for an H.264 stream: its sequence and picture parameter sets, and the
