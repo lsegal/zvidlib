@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- Verified that `ExactFrameReader` preserves the HDR10 tag on reconstructed Dolby Vision profile 5 frames in both `Yuv420p10` and `Rgba8` when the track supplies no color description (issue #992).
 
 ## 0.5.1039 - 2027-01-02
 - The HEVC encoder uses hardware for the Range Extensions profiles where the host has it. For target-bitrate Main 4:2:2 10 (`Yuv422p10`), Main 4:4:4 10 (`Yuv444p10`) and 8-bit Main 4:4:4 (`Rgba8` or `Bgra8`), `Prefer` and `Require` pick VideoToolbox on Macs whose media engine encodes the profile, such as an Apple M1, and the hardware Media Foundation encoders that offer it. A hardware stream whose `hvcC` does not declare the requested profile is refused rather than passed off as Main. Without such hardware, and for the 12-bit profiles, `Prefer` still encodes in pure Rust and `Require` still reports `HardwareUnavailable` (issue #1019).
