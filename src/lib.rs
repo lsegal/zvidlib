@@ -412,8 +412,7 @@ pub use zvidlib_h264_decoder::native_h264_video_decoder_factory;
 #[doc(inline)]
 pub use zvidlib_h264_encoder::native_h264_video_encoder_factory;
 #[cfg(feature = "hevc-decoder")]
-#[doc(inline)]
-pub use zvidlib_hevc_decoder::native_hevc_video_decoder_factory;
+pub use dolby_vision::decoder::native_hevc_video_decoder_factory;
 // The browser build has no platform encoders either, so there this is the
 // pure-Rust encoder alone: the fallback for HEVC Main 10 where `WebCodecs`
 // cannot encode it (issue #897).
