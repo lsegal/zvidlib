@@ -51,6 +51,8 @@ pub(crate) mod decoder;
 mod dm;
 mod reshape;
 mod rpu;
+#[cfg(test)]
+mod tests;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
