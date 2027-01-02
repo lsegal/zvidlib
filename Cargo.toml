@@ -405,6 +405,7 @@ alac-encoder = ["dep:zvidlib-alac-encoder"]
 # Rust: `HardwarePreference::Require` reports `HardwareUnavailable`, and
 # `Prefer` falls back to software as it does on a host with no backend.
 hardware = [
+    "dep:zvidlib-hardware",
     "zvidlib-av1-decoder?/hardware",
     "zvidlib-h264-decoder?/hardware",
     "zvidlib-vp8?/hardware",
