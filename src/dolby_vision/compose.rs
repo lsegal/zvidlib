@@ -569,3 +569,343 @@ fn words_plane(samples: &[u16], width: usize) -> Plane {
         stride: width * 2,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dolby_vision::{BitDepths, RawBits, RpuHeader};
+
+    const DENOM: u32 = 23;
+
+    fn fixed(value: f64) -> Coefficient {
+        let int = value.floor();
+        Coefficient {
+            int: int as i32,
+            frac: ((value - int) * f64::from(1u32 << DENOM)).round() as u32,
+        }
+    }
+
+    fn unsigned(value: f64) -> UnsignedCoefficient {
+        let int = value.floor();
+        UnsignedCoefficient {
+            int: int as u32,
+            frac: ((value - int) * f64::from(1u32 << DENOM)).round() as u32,
+        }
+    }
+
+    /// A curve over the whole 10-bit range made of `pieces`, split at
+    /// `inner_pivots`.
+    fn component(inner_pivots: &[u32], pieces: Vec<MappingPiece>) -> MappingComponent {
+        let mut pivots = vec![0];
+        pivots.extend_from_slice(inner_pivots);
+        pivots.push(1023);
+        let mut previous = 0;
+        MappingComponent {
+            pivot_deltas: pivots
+                .iter()
+                .map(|p| {
+                    let delta = p - previous;
+                    previous = *p;
+                    delta
+                })
+                .collect(),
+            pieces,
+        }
+    }
+
+    fn polynomial(coefficients: &[f64]) -> MappingPiece {
+        MappingPiece::Polynomial {
+            coefficients: coefficients.iter().map(|c| fixed(*c)).collect(),
+        }
+    }
+
+    fn identity() -> MappingComponent {
+        component(&[], vec![polynomial(&[0.0, 1.0])])
+    }
+
+    fn nlq(offset: u32, slope: f64, threshold: f64, max: f64) -> NlqParams {
+        NlqParams {
+            nlq_offset: offset,
+            vdr_in_max: unsigned(max),
+            linear_deadzone_slope: unsigned(slope),
+            linear_deadzone_threshold: unsigned(threshold),
+        }
+    }
+
+    fn mapping(id: u32, components: [MappingComponent; 3], residual: Option<NlqParams>) -> RpuMapping {
+        RpuMapping {
+            vdr_rpu_id: id,
+            mapping_color_space: 0,
+            mapping_chroma_format_idc: 0,
+            components,
+            nlq_method_idc: residual.map(|_| 0),
+            num_x_partitions_minus1: 0,
+            num_y_partitions_minus1: 0,
+            nlq: residual.map(|p| [p; 3]),
+        }
+    }
+
+    fn rpu(mapping: Option<RpuMapping>, prev: Option<u32>, disable_residual: bool) -> Rpu {
+        Rpu {
+            header: RpuHeader {
+                rpu_type: 2,
+                rpu_format: 18,
+                vdr_rpu_profile: 1,
+                vdr_rpu_level: 0,
+                sequence_info: Some(SequenceInfo {
+                    chroma_resampling_explicit_filter_flag: false,
+                    coefficient_data_type: 0,
+                    coefficient_log2_denom: DENOM,
+                    vdr_rpu_normalized_idc: 1,
+                    bl_video_full_range_flag: false,
+                    bit_depths: Some(BitDepths {
+                        bl_bit_depth_minus8: 2,
+                        el_bit_depth_minus8: 2,
+                        vdr_bit_depth_minus8: 4,
+                        spatial_resampling_filter_flag: false,
+                        reserved_zero_3bits: 0,
+                        el_spatial_resampling_filter_flag: false,
+                        disable_residual_flag: disable_residual,
+                    }),
+                }),
+                vdr_dm_metadata_present: false,
+                prev_vdr_rpu_id: prev,
+            },
+            mapping,
+            dm: None,
+            trailing_bits: RawBits {
+                bytes: Vec::new(),
+                bit_len: 0,
+            },
+        }
+    }
+
+    /// A 10-bit 4:2:0 frame whose planes are `sample(plane, x, y)`.
+    fn frame(width: u32, height: u32, sample: impl Fn(usize, usize, usize) -> u16) -> VideoFrame {
+        let limits = Limits::default();
+        let planes = (0..3)
+            .map(|plane| {
+                let (w, h) = if plane == 0 {
+                    (width as usize, height as usize)
+                } else {
+                    ((width as usize).div_ceil(2), (height as usize).div_ceil(2))
+                };
+                let samples: Vec<u16> = (0..h)
+                    .flat_map(|y| (0..w).map(move |x| (x, y)))
+                    .map(|(x, y)| sample(plane, x, y))
+                    .collect();
+                words_plane(&samples, w)
+            })
+            .collect();
+        VideoFrame::new(
+            VideoDimensions::new(width, height, &limits).unwrap(),
+            PixelFormat::Yuv420p10,
+            ColorRange::Limited,
+            planes,
+            &limits,
+        )
+        .unwrap()
+    }
+
+    fn vdr(normalized: f64) -> u16 {
+        (normalized.clamp(0.0, 1.0) * 4095.0).round() as u16
+    }
+
+    fn compose(
+        composer: &mut Profile7Composer,
+        base: &VideoFrame,
+        el: Option<&VideoFrame>,
+        rpu: Option<&Rpu>,
+    ) -> Composition {
+        composer.compose(base, el, rpu, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn a_full_enhancement_layer_adds_its_dequantized_residual() {
+        let base = frame(4, 4, |plane, x, y| [400, 300, 700][plane] + (x + 4 * y) as u16);
+        let el = frame(4, 4, |plane, x, _| [612, 500, 512][plane] + x as u16);
+        let params = nlq(512, 0.5, 1.0 / 64.0, 0.25);
+        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, false);
+        let out = compose(&mut Profile7Composer::new(), &base, Some(&el), Some(&rpu));
+
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Full));
+        assert_eq!(out.frame.pixel_format, PixelFormat::Yuv420p12);
+        assert_eq!(out.frame.color_range, ColorRange::Full);
+        assert_eq!(out.color, ColorDescription::HDR10);
+        let residual = |e: u16| {
+            let d = f64::from(e) - 512.0;
+            if d == 0.0 {
+                0.0
+            } else {
+                (1.0 / 64.0 + 0.5 * d.abs() / 1023.0).min(0.25).copysign(d)
+            }
+        };
+        for plane in 0..3 {
+            let w = if plane == 0 { 4 } else { 2 };
+            for y in 0..w {
+                for x in 0..w {
+                    let bl = f64::from(sample(&base.planes[plane], x, y)) / 1023.0;
+                    let expected = vdr(bl + residual(sample(&el.planes[plane], x, y)));
+                    assert_eq!(sample(&out.frame.planes[plane], x, y), expected, "plane {plane} ({x}, {y})");
+                }
+            }
+        }
+        // Cr sits on the offset at x = 0: no residual there.
+        assert_eq!(sample(&out.frame.planes[2], 0, 0), vdr(700.0 / 1023.0));
+    }
+
+    #[test]
+    fn a_half_size_enhancement_layer_is_upsampled_by_replication() {
+        let base = frame(4, 4, |_, _, _| 512);
+        let el = frame(2, 2, |plane, x, y| if plane == 0 { 512 + 100 * (x + 2 * y) as u16 } else { 512 });
+        let params = nlq(512, 1.0, 0.0, 1.0);
+        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, false);
+        let out = compose(&mut Profile7Composer::new(), &base, Some(&el), Some(&rpu));
+
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Full));
+        for y in 0..4 {
+            for x in 0..4 {
+                let d = 100.0 * (x / 2 + 2 * (y / 2)) as f64;
+                assert_eq!(sample(&out.frame.planes[0], x, y), vdr((512.0 + d) / 1023.0));
+            }
+        }
+    }
+
+    #[test]
+    fn polynomial_pieces_are_chosen_by_pivot() {
+        // Below 512 the curve doubles the value; from 512 on it is a
+        // quadratic.
+        let luma = component(&[512], vec![polynomial(&[0.0, 2.0]), polynomial(&[0.25, 0.0, 0.5])]);
+        let base = frame(4, 2, |plane, x, _| if plane == 0 { [100, 511, 512, 900][x] } else { 512 });
+        let rpu = rpu(Some(mapping(0, [luma, identity(), identity()], None)), None, false);
+        let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
+
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        let quadratic = |v: f64| 0.25 + 0.5 * (v / 1023.0).powi(2);
+        let expected = [
+            vdr(2.0 * 100.0 / 1023.0),
+            vdr(2.0 * 511.0 / 1023.0),
+            vdr(quadratic(512.0)),
+            vdr(quadratic(900.0)),
+        ];
+        for (x, expected) in expected.into_iter().enumerate() {
+            assert_eq!(sample(&out.frame.planes[0], x, 0), expected, "x = {x}");
+        }
+    }
+
+    #[test]
+    fn mmr_chroma_uses_all_three_components_at_the_chroma_site() {
+        let mut first = [0.0; 7];
+        first[0] = 0.5; // y
+        first[3] = 1.0; // y * cb
+        let mut second = [0.0; 7];
+        second[2] = 0.25; // cr^2
+        let mmr = MappingPiece::Mmr {
+            order_minus1: 1,
+            constant: fixed(0.125),
+            coefficients: vec![first.map(fixed), second.map(fixed)],
+        };
+        let cb = component(&[], vec![mmr]);
+        // Each chroma site's four luma samples average to 400.
+        let base = frame(2, 2, |plane, x, y| match plane {
+            0 => [[300, 500], [350, 450]][y][x],
+            1 => 200,
+            _ => 800,
+        });
+        let rpu = rpu(Some(mapping(0, [identity(), cb, identity()], None)), None, false);
+        let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
+
+        let (y, u, v) = (400.0 / 1023.0, 200.0 / 1023.0, 800.0 / 1023.0);
+        let expected = 0.125 + 0.5 * y + y * u + 0.25 * v * v;
+        assert_eq!(sample(&out.frame.planes[1], 0, 0), vdr(expected));
+        assert_eq!(sample(&out.frame.planes[2], 0, 0), vdr(v));
+    }
+
+    #[test]
+    fn a_disabled_residual_composes_without_an_enhancement_layer() {
+        let base = frame(2, 2, |_, _, _| 600);
+        let params = nlq(512, 1.0, 0.0, 1.0);
+        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, true);
+        let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
+
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        assert_eq!(sample(&out.frame.planes[0], 1, 1), vdr(600.0 / 1023.0));
+    }
+
+    #[test]
+    fn an_rpu_reusing_earlier_mapping_composes_with_it() {
+        let base = frame(2, 2, |_, _, _| 400);
+        let doubling = component(&[], vec![polynomial(&[0.0, 2.0])]);
+        let mut composer = Profile7Composer::new();
+        let first = rpu(Some(mapping(3, [doubling, identity(), identity()], None)), None, false);
+        compose(&mut composer, &base, None, Some(&first));
+
+        let mut reuse = rpu(None, Some(3), false);
+        reuse.header.sequence_info = None;
+        let out = compose(&mut composer, &base, None, Some(&reuse));
+        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        assert_eq!(sample(&out.frame.planes[0], 0, 0), vdr(800.0 / 1023.0));
+
+        composer.reset();
+        let out = compose(&mut composer, &base, None, Some(&reuse));
+        assert_eq!(out.outcome, CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping));
+    }
+
+    #[test]
+    fn uncomposable_pictures_fall_back_to_the_base_layer() {
+        let base = frame(4, 4, |plane, x, y| 100 + (plane * 50 + x + y) as u16);
+        let residual = Some(nlq(512, 1.0, 0.0, 1.0));
+        let full = rpu(Some(mapping(0, [identity(), identity(), identity()], residual)), None, false);
+        let mut composer = Profile7Composer::new();
+        let fallback = |out: Composition| {
+            assert_eq!(out.frame, base);
+            assert_eq!(out.color, ColorDescription::HDR10);
+            match out.outcome {
+                CompositionOutcome::BaseLayerOnly(reason) => reason,
+                other => panic!("composed: {other:?}"),
+            }
+        };
+
+        assert_eq!(fallback(compose(&mut composer, &base, None, None)), FallbackReason::MissingRpu);
+        assert_eq!(
+            fallback(compose(&mut composer, &base, None, Some(&full))),
+            FallbackReason::MissingEnhancementLayer
+        );
+        let odd = frame(3, 3, |_, _, _| 512);
+        assert!(matches!(
+            fallback(compose(&mut composer, &base, Some(&odd), Some(&full))),
+            FallbackReason::LayerMismatch(_)
+        ));
+        let mut partitioned = full.clone();
+        partitioned.mapping.as_mut().unwrap().num_x_partitions_minus1 = 1;
+        assert!(matches!(
+            fallback(compose(&mut composer, &base, None, Some(&partitioned))),
+            FallbackReason::UnsupportedRpu(_)
+        ));
+        assert!(
+            FallbackReason::MissingEnhancementLayer
+                .to_string()
+                .contains("enhancement layer")
+        );
+    }
+
+    #[test]
+    fn a_base_layer_that_is_not_16_bit_yuv_is_an_error() {
+        let limits = Limits::default();
+        let rgba = VideoFrame::new(
+            VideoDimensions::new(2, 2, &limits).unwrap(),
+            PixelFormat::Rgba8,
+            ColorRange::Full,
+            vec![Plane {
+                data: vec![0; 16],
+                stride: 8,
+            }],
+            &limits,
+        )
+        .unwrap();
+        let error = Profile7Composer::new()
+            .compose(&rgba, None, None, &limits)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+}
