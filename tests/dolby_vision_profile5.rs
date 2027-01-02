@@ -334,3 +334,12 @@ fn frames_whose_rpus_cannot_be_resolved_stay_the_base_layer() {
     assert_eq!(frames, decode(&configuration, &base_layer));
     assert_eq!(frames[0].color_description, None);
 }
+
+/// A frame of a profile 5 stream that carries no RPU is reshaped by the last RPU resolved.
+#[test]
+fn a_frame_without_an_rpu_reuses_the_last_reshaping() {
+    let (configuration, samples) = track();
+    let expected = decode(&configuration, &samples);
+    let samples = [samples[0].clone(), without_rpu(&samples[1])];
+    assert_eq!(decode(&configuration, &samples), expected);
+}
