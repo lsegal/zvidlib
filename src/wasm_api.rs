@@ -2401,8 +2401,24 @@ async fn encode_browser_audio_frame(
         }
     }
 
-    let codec = track.borrow().codec;
-    if encodes_in_software(codec) {
+    let (codec, on_software, has_session) = {
+        let state = track.borrow();
+        (
+            state.codec,
+            state.software.is_some(),
+            state.session.is_some(),
+        )
+    };
+    // A browser whose `AudioEncoder` codes Opus may still refuse more than
+    // two channels (multichannel Opus is optional in `WebCodecs`); the track
+    // is then coded by zvidlib's own encoder from its first buffer on.
+    let refused_by_webcodecs = codec == Codec::Opus
+        && channels > 2
+        && !on_software
+        && !has_session
+        && !crate::web_encoder::webcodecs_audio_encoder_supports(codec, sample_rate, channels)
+            .await;
+    if on_software || refused_by_webcodecs || encodes_in_software(codec) {
         return encode_software_audio_frame(
             track,
             index,
@@ -2442,7 +2458,9 @@ async fn encode_browser_audio_frame(
 
 /// Whether `codec` is encoded by zvidlib's own encoder rather than
 /// `WebCodecs`: always for Vorbis, FLAC and PCM, which browsers do not
-/// encode, and for Opus where the browser has no `AudioEncoder`.
+/// encode, and for Opus where the browser has no `AudioEncoder`. (Opus with
+/// more than two channels also falls back when the browser's `AudioEncoder`
+/// refuses the layout; see [`encode_browser_audio_frame`].)
 fn encodes_in_software(codec: Codec) -> bool {
     match codec {
         Codec::Vorbis | Codec::Flac | Codec::Pcm => true,
@@ -4952,6 +4970,112 @@ mod tests {
             snr > 10.0,
             "the browser's Opus decodes {snr:.1} dB from its input: misaligned pre-skip?"
         );
+    }
+
+    /// Issue #999: a 5.1 Opus track is written whether or not the browser's
+    /// `AudioEncoder` takes six channels; where it refuses, zvidlib's own
+    /// encoder codes the track, in mapping family 1 either way, and every
+    /// channel reads back in its place.
+    #[wasm_bindgen_test(async)]
+    async fn put_encodes_surround_opus_whatever_webcodecs_supports() {
+        const CHANNELS: usize = 6;
+        const FRAMES_PER_BUFFER: u64 = 4_800;
+        const BUFFERS: u64 = 5;
+        let options = WasmCreateOptions::new(None).unwrap();
+        let mut output = WasmMediaOutput {
+            browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Opus))),
+            ..browser_output(&options)
+        };
+        // The last channel is the LFE, which carries only low frequencies.
+        let frequency = |channel: usize| {
+            if channel == CHANNELS - 1 {
+                50.0
+            } else {
+                220.0 * 1.5_f32.powi(channel as i32)
+            }
+        };
+        let input: Vec<f32> = (0..FRAMES_PER_BUFFER * BUFFERS)
+            .flat_map(|i| {
+                let t = i as f32 / 48_000.0;
+                (0..CHANNELS).map(move |channel| {
+                    0.3 * (2.0 * std::f32::consts::PI * frequency(channel) * t).sin()
+                })
+            })
+            .collect();
+        let audio = output.audio(0).unwrap();
+        for buffer_index in 0..BUFFERS {
+            let start = buffer_index * FRAMES_PER_BUFFER;
+            let range =
+                WasmSampleRange(CoreSampleRange::new(start, start + FRAMES_PER_BUFFER).unwrap());
+            let samples =
+                &input[start as usize * CHANNELS..(start + FRAMES_PER_BUFFER) as usize * CHANNELS];
+            let buffer =
+                WasmAudioBuffer::new(&range, 48_000, CHANNELS as u16, Float32Array::from(samples))
+                    .unwrap();
+            JsFuture::from(audio.put(BigInt::from(buffer_index).into(), &buffer, None))
+                .await
+                .expect("encoding a 5.1 buffer must succeed");
+        }
+        let blob: Blob = JsFuture::from(output.finish())
+            .await
+            .expect("the 5.1 Opus output must finish")
+            .unchecked_into();
+        let bytes = Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
+
+        let source = MemorySource::new(bytes);
+        let movie = crate::Mp4Demuxer::open(&source, crate::Mp4DemuxerOptions::default())
+            .await
+            .unwrap();
+        let track = &movie.tracks[0];
+        let head = track.opus_config().unwrap();
+        assert_eq!(usize::from(head.channels), CHANNELS);
+        assert_eq!(head.channel_mapping_family, 1);
+        assert_eq!(head.channel_mapping, [0, 4, 1, 2, 3, 5]);
+        let packets = track
+            .to_encoded_audio_samples(&source, &Limits::default())
+            .await
+            .unwrap();
+        let length = FRAMES_PER_BUFFER * BUFFERS;
+        let mut reader = crate::AudioSampleReader::new(
+            crate::NativeOpusDecoder::new(&head, Limits::default()).unwrap(),
+            packets.clone(),
+            48_000,
+            CHANNELS as u16,
+            track.audio_timing(movie.movie_timescale).unwrap(),
+            crate::opus_preroll_packets(&packets),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(reader.presentation_length(), length);
+        let decoded = reader
+            .get_range(
+                CoreSampleRange::new(0, length).unwrap(),
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .samples;
+        for channel in 0..CHANNELS {
+            let pick = |samples: &[f32]| -> Vec<f32> {
+                samples
+                    .iter()
+                    .skip(channel)
+                    .step_by(CHANNELS)
+                    .copied()
+                    .collect()
+            };
+            let (reference, decoded) = (pick(&input), pick(&decoded));
+            let noise: f32 = decoded
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum();
+            let signal: f32 = reference.iter().map(|v| v * v).sum();
+            let snr = 10.0 * (signal / noise).log10();
+            assert!(
+                snr > 6.0,
+                "5.1 channel {channel} decodes {snr:.1} dB from its input: reordered?"
+            );
+        }
     }
 
     /// Issue #524: Chrome's own media stack decodes an Opus MP4 zvidlib's
