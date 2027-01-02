@@ -38,15 +38,20 @@
 //! # }
 //! ```
 //!
+//! This is an implementation of the public Dolby Vision bitstream syntax.
+//! [`Profile5Reshaper`] and [`Profile5Reshaping`] reconstruct a profile 5
+//! base layer with it: they reshape the IPT-PQ-c2 picture by its RPU and
+//! convert it to PQ BT.2020, which the native HEVC decoder does by default.
 //! [`DmData::tone_map_metadata`] hands a frame's levels 1, 2, 6 and 8 to
-//! [`crate::tone_map`], which tone maps the decoded picture to SDR or HDR10.
-//!
-//! This is an implementation of the public Dolby Vision bitstream syntax; it
-//! does not decode or reshape pictures.
+//! [`crate::tone_map`], which tone maps the reconstructed picture to SDR or
+//! HDR10.
 
 mod bits;
 mod carriage;
+#[cfg(feature = "hevc-decoder")]
+pub(crate) mod decoder;
 mod dm;
+mod reshape;
 mod rpu;
 #[cfg(test)]
 mod tests;
@@ -54,6 +59,7 @@ mod tone_map;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
+pub use reshape::{Profile5Reshaper, Profile5Reshaping, is_profile5_rpu};
 pub use rpu::{
     BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,
     RpuHeader, RpuMapping, SequenceInfo, UnsignedCoefficient,
