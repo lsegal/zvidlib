@@ -52,11 +52,7 @@ impl VideoDecoderFactory for DolbyVisionHevcDecoderFactory {
     ) -> Result<Box<dyn VideoDecoder>> {
         let inner = zvidlib_hevc_decoder::native_hevc_video_decoder_factory()
             .create(configuration, limits)?;
-        let Some(nal_length_size) = nal_length_size(&configuration.configuration) else {
-            // The native decoder accepted a configuration this cannot read, so leave its
-            // output alone.
-            return Ok(inner);
-        };
+        let nal_length_size = nal_length_size(&configuration.configuration)?;
         Ok(Box::new(DolbyVisionHevcDecoder {
             inner,
             configuration: configuration.clone(),
@@ -71,12 +67,14 @@ impl VideoDecoderFactory for DolbyVisionHevcDecoderFactory {
     }
 }
 
-/// `lengthSizeMinusOne` + 1 from an `hvcC` record.
-fn nal_length_size(configuration: &[u8]) -> Option<usize> {
+/// `lengthSizeMinusOne` + 1 from an `hvcC` record the native decoder has accepted.
+///
+/// The native decoder reads the record the same way and refuses one shorter than its 23-byte
+/// header, so reading it again cannot fail and byte 21 is always there.
+fn nal_length_size(configuration: &[u8]) -> Result<usize> {
     let payload =
-        zvidlib_core::avc_config::configuration_record_payload(configuration, "hvcC", "HEVC")
-            .ok()?;
-    payload.get(21).map(|byte| usize::from(byte & 3) + 1)
+        zvidlib_core::avc_config::configuration_record_payload(configuration, "hvcC", "HEVC")?;
+    Ok(payload.get(21).map_or(4, |byte| usize::from(byte & 3) + 1))
 }
 
 struct DolbyVisionHevcDecoder {
