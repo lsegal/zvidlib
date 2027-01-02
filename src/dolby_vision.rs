@@ -1,0 +1,54 @@
+//! Dolby Vision reference processing units (RPUs): the per-frame metadata a
+//! Dolby Vision stream carries, parsed, edited and written back.
+//!
+//! An HEVC Dolby Vision stream carries one RPU per access unit in a NAL unit
+//! of type 62, and an AV1 one in an ITU-T T.35 metadata OBU (country code
+//! `0xB5`, Dolby's provider code `0x003B`) wrapped in an EMDF container.
+//! [`hevc_sample_rpu`], [`hevc_annex_b_rpu`] and [`av1_temporal_unit_rpu`]
+//! find a frame's RPU in an MP4 or Matroska sample, an Annex B access unit
+//! or an AV1 temporal unit; [`Rpu::from_hevc_nal`] and [`Rpu::from_av1_t35`]
+//! parse one carried unit, and [`Rpu::to_hevc_nal`], [`Rpu::to_av1_t35`] and
+//! [`Rpu::to_av1_metadata_obu`] write it back.
+//!
+//! [`Rpu`] holds the whole RPU: its header, the mapping curves and NLQ
+//! parameters profile 5 and 7 reconstruction needs, and the
+//! display-management payload with its extension blocks. Display-management
+//! levels 1 (frame min/max/avg PQ), 2 (trims per target peak), 5 (active
+//! area), 6 (static MaxCLL/MaxFALL and mastering luminance) and 8 (content
+//! mapping version 4.0 trims per target display) are typed through
+//! [`DmLevel`]; every other level (3, 4, 9, 10, 11, 254, 255 and any future
+//! one) is kept as the raw payload bits of its [`ExtBlock`].
+//!
+//! An RPU parsed and written without edits comes back byte for byte.
+//! Edits go through the public fields or [`DmData::set`], and
+//! [`Rpu::to_bytes`] recomputes `rpu_data_crc32`:
+//!
+//! ```
+//! # fn edit(nal: &[u8]) -> zvidlib::Result<Vec<u8>> {
+//! use zvidlib::dolby_vision::{DmLevel, Rpu};
+//!
+//! let mut rpu = Rpu::from_hevc_nal(nal)?;
+//! if let Some(dm) = rpu.dm.as_mut() {
+//!     if let Some(mut l1) = dm.level1() {
+//!         l1.max_pq = l1.max_pq.min(3079); // cap the frame at 1000 cd/m²
+//!         dm.set(DmLevel::Level1(l1))?;
+//!     }
+//! }
+//! rpu.to_hevc_nal()
+//! # }
+//! ```
+//!
+//! This is an implementation of the public Dolby Vision bitstream syntax; it
+//! does not decode, reshape or tone map pictures.
+
+mod bits;
+mod carriage;
+mod dm;
+mod rpu;
+
+pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
+pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
+pub use rpu::{
+    BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,
+    RpuHeader, RpuMapping, SequenceInfo, UnsignedCoefficient,
+};
