@@ -166,6 +166,18 @@ Copyright (c) 2019-2022 The Project Symphonia Developers.
 
 ---
 
+`crates/zvidlib-mp3-encoder/src/tables.rs` holds the MPEG audio Layer III
+Huffman code tables, scalefactor band boundaries and polyphase synthesis window
+as [Symphonia](https://github.com/pdeljanov/Symphonia)'s MP3 decoder,
+`symphonia-bundle-mp3` 0.5.5, transcribes them from ISO/IEC 11172-3 and ISO/IEC
+13818-3. It is covered by the Mozilla Public License, version 2.0, and keeps its
+notice. A copy of the license is at <https://mozilla.org/MPL/2.0/>, and its
+source is the file itself.
+
+Copyright (c) 2019-2022 The Project Symphonia Developers.
+
+---
+
 `crates/zvidlib-vorbis-encoder/src/vorbis_encoder/` is a port of the encoder in libvorbis 1.3.7
 (https://xiph.org/vorbis/), and its `tables/gen_*.rs` files are generated from
 libvorbis's own tables by `tools/vorbis_encoder/gen_tables.py`. The tools under

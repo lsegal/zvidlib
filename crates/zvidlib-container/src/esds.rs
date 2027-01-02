@@ -69,6 +69,58 @@ pub fn esds_box(audio_specific_config: &[u8]) -> Vec<u8> {
     output
 }
 
+/// Builds the complete `esds` MP4 box declaring an MPEG audio (MP3) track:
+/// object type `0x6B` for MPEG-1 audio, at 32, 44.1 or 48 kHz, or `0x69` for
+/// MPEG-2 audio at the lower rates, with no `DecoderSpecificInfo`, since
+/// every frame header describes the stream (ISO/IEC 14496-3 1.6.2.1 and
+/// ISO/IEC 14496-1 Table 5).
+#[doc(hidden)]
+#[must_use]
+pub fn mpeg_audio_esds_box(mpeg1: bool) -> Vec<u8> {
+    let decoder_config_descriptor = [
+        if mpeg1 { 0x6b } else { 0x69 }, // objectTypeIndication
+        0x15,                            // audio stream, as for AAC
+        0,
+        0,
+        0, // bufferSizeDB
+        0,
+        0,
+        0,
+        0, // maxBitrate
+        0,
+        0,
+        0,
+        0, // avgBitrate
+    ];
+    let mut es_descriptor = vec![0, 0, 0];
+    write_descriptor(&mut es_descriptor, 0x04, &decoder_config_descriptor);
+    write_descriptor(&mut es_descriptor, 0x06, &[0x02]);
+    let mut payload = vec![0, 0, 0, 0];
+    write_descriptor(&mut payload, 0x03, &es_descriptor);
+    let mut output = u32::try_from(payload.len() + 8)
+        .unwrap_or(u32::MAX)
+        .to_be_bytes()
+        .to_vec();
+    output.extend_from_slice(b"esds");
+    output.extend_from_slice(&payload);
+    output
+}
+
+/// The objectTypeIndication of an `esds` box that [`esds_box`] or
+/// [`mpeg_audio_esds_box`] could have written: `None` for any other shape.
+pub(crate) fn esds_object_type_indication(esds: &[u8]) -> Option<u8> {
+    // size, type, version/flags, ES_Descriptor tag and one-byte length,
+    // ES_ID and flags, DecoderConfigDescriptor tag and length.
+    if esds.get(4..8) != Some(b"esds") || esds.get(12) != Some(&0x03) {
+        return None;
+    }
+    let es = esds.get(14..)?;
+    if es.get(3) != Some(&0x04) {
+        return None;
+    }
+    es.get(5).copied()
+}
+
 /// Which AAC profile an encoder produces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]

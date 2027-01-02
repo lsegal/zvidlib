@@ -78,40 +78,12 @@ pub(crate) fn track_mappings(
                 "incompatible or duplicate Dolby Vision configuration",
             ));
         }
-        record.to_record()?;
+        record.validate()?;
     }
     Ok(vision)
 }
 
 impl DolbyVisionConfig {
-    /// Serialize the configuration record with zeroed reserved bits.
-    pub fn to_record(&self) -> Result<[u8; 24]> {
-        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "Dolby Vision field exceeds record width",
-            ));
-        }
-        let mut record = [0; 24];
-        record[0] = self.version_major;
-        record[1] = self.version_minor;
-        record[2] = self.profile << 1 | self.level >> 5;
-        record[3] = self.level << 3
-            | u8::from(self.rpu_present) << 2
-            | u8::from(self.el_present) << 1
-            | u8::from(self.bl_present);
-        record[4] = self.bl_signal_compatibility_id << 4;
-        Ok(record)
-    }
-
-    pub(crate) fn box_type(&self) -> [u8; 4] {
-        match self.profile {
-            0..=7 => *b"dvcC",
-            8..=10 => *b"dvvC",
-            _ => *b"dvwC",
-        }
-    }
-
     /// Reads a configuration record: the payload of a `dvcC`, `dvvC` or
     /// `dvwC` box, or a Matroska `BlockAddIDExtraData`. Only its first five
     /// bytes carry fields, so a record shorter than the specification's 24
@@ -174,6 +146,16 @@ impl DolbyVisionConfig {
             8..=10 => *b"dvvC",
             _ => *b"dvwC",
         }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Dolby Vision field exceeds record width",
+            ));
+        }
+        Ok(())
     }
 
     /// The 24-byte record [`Self::parse`] reads, with every reserved bit
