@@ -341,7 +341,7 @@ What each backend accepts, how it is verified, and the full browser API surface 
 
 ### Dolby Vision
 
-`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet.
+`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet.
 
 | | Supported |
 | --- | --- |
@@ -351,7 +351,7 @@ What each backend accepts, how it is verified, and the full browser API surface 
 | Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
 | Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
 
-Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records, keeping RPUs on remux, and profile 5 reconstruction are separate work (#976, #978, #980).
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records and keeping RPUs on remux are separate work (#976, #978).
 
 #### Profile 7 composition
 
