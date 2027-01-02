@@ -12,7 +12,8 @@ use crate::{
 /// Returns the H.264 encoder factory.
 ///
 /// Takes [`CodecProfile::H264Baseline`], [`CodecProfile::H264Main`] or
-/// [`CodecProfile::H264High`]. [`VideoEncoderConfig::configuration`] is four
+/// [`CodecProfile::H264High`], and [`CodecProfile::H264High422`] in the
+/// pure-Rust encoder. [`VideoEncoderConfig::configuration`] is four
 /// big-endian bytes of target bitrate in bits a second, optionally followed by
 /// four big-endian bytes of keyframe interval in frames (zero meaning one
 /// second). Samples are four-byte length-prefixed access units, and the
@@ -33,7 +34,9 @@ use crate::{
 /// [`CodecProfile::H264Baseline`], which it writes as Constrained Baseline
 /// with CAVLC, [`CodecProfile::H264Main`], which it writes with CABAC and two
 /// B-frames between anchor frames, and [`CodecProfile::H264High`], which it
-/// writes like Main with 8x8 transforms and Intra8x8 prediction too, with
+/// writes like Main with 8x8 transforms and Intra8x8 prediction too, and
+/// [`CodecProfile::H264High422`], which it writes like High with 8-bit 4:2:2
+/// chroma and which no platform encoder takes, with
 /// limited-range `Rgba8` or `Bgra8` input at even dimensions, and besides
 /// the target-bitrate forms it takes an empty configuration (QP 26) or one
 /// byte of fixed QP from 0 to 51. Main and High samples come in decoding
@@ -453,8 +456,11 @@ mod tests {
             assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
         }
         // Main and High too, with B-frames.
-        for (profile, profile_idc) in [(CodecProfile::H264Main, 77), (CodecProfile::H264High, 100)]
-        {
+        for (profile, profile_idc) in [
+            (CodecProfile::H264Main, 77),
+            (CodecProfile::H264High, 100),
+            (CodecProfile::H264High422, 122),
+        ] {
             let mut c = config(HardwarePreference::Avoid, vec![30]);
             c.profile = profile;
             assert_eq!(factory.capability(&c), software);
@@ -466,6 +472,14 @@ mod tests {
                 "profile_idc"
             );
         }
+        // High 4:2:2, which no platform encoder takes, reaches it under
+        // `Prefer` with a target bit rate too.
+        let mut high_422 = config(
+            HardwarePreference::Prefer,
+            1_000_000_u32.to_be_bytes().to_vec(),
+        );
+        high_422.profile = CodecProfile::H264High422;
+        assert_eq!(factory.capability(&high_422), software);
         // A fixed QP, which no platform encoder takes, reaches it for High
         // under `Prefer` too.
         let high = config(HardwarePreference::Prefer, vec![30]);

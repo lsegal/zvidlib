@@ -4,16 +4,18 @@
 
 use crate::frame::{FrameEncoder, Picture, PictureType, ShapeCounts};
 use crate::params::StreamParameters;
-use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode};
+use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode, ffmpeg_decode_422};
 use zvidlib_h264::H264Decoder;
 
-/// The coding tools a test stream uses: CABAC or CAVLC, and whether
-/// macroblocks may use 8x8 transforms, which makes the stream High profile.
-/// A plain `bool` is a CABAC flag without 8x8 transforms.
+/// The coding tools a test stream uses: CABAC or CAVLC, whether
+/// macroblocks may use 8x8 transforms, which makes the stream High profile,
+/// and whether its chroma is 4:2:2, which makes it High 4:2:2. A plain
+/// `bool` is a CABAC flag without 8x8 transforms.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tools {
     pub(crate) cabac: bool,
     pub(crate) transform_8x8: bool,
+    pub(crate) chroma_422: bool,
 }
 
 impl From<bool> for Tools {
@@ -21,12 +23,13 @@ impl From<bool> for Tools {
         Self {
             cabac,
             transform_8x8: false,
+            chroma_422: false,
         }
     }
 }
 
 /// A stream's NAL units, parameter sets first, decoded by zvidlib's own
-/// H.264 decoder into cropped 4:2:0 frames in output order, laid out as
+/// H.264 decoder into cropped 4:2:0 or 4:2:2 frames in output order, laid out as
 /// [`cropped`] lays them.
 pub(crate) fn zvidlib_decode(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut decoder = H264Decoder::new();
@@ -195,14 +198,40 @@ fn split_motion_with(
     picture
 }
 
-/// The cropped 4:2:0 samples of `picture`, as FFmpeg's raw output lays them.
+/// `picture` with 4:2:2 chroma: each 4:2:0 chroma row twice, the second
+/// copy of each shifted by a pattern that changes with `index`, so that the
+/// chroma has detail and motion of its own at the full vertical resolution.
+pub(crate) fn with_422_chroma(picture: &Picture, index: usize) -> Picture {
+    let (mb_width, mb_height) = (picture.y.width / 16, picture.y.height / 16);
+    let mut out = Picture::with_chroma_rows(mb_width, mb_height, 16);
+    out.y = picture.y.clone();
+    for (from, to) in [(&picture.cb, &mut out.cb), (&picture.cr, &mut out.cr)] {
+        let width = from.width;
+        for y in 0..to.height {
+            for x in 0..width {
+                let base = i32::from(from.data[(y / 2) * width + x]);
+                let stripe = if y % 2 == 1 {
+                    (((x + y + index) % 7) as i32 - 3) * 6
+                } else {
+                    0
+                };
+                to.data[y * width + x] = (base + stripe).clamp(16, 240) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// The cropped 4:2:0 or 4:2:2 samples of `picture`, as FFmpeg's raw output
+/// lays them.
 pub(crate) fn cropped(picture: &Picture, width: usize, height: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(width * height * 3 / 2);
+    let mut out = Vec::with_capacity(width * height * 2);
     for y in 0..height {
         out.extend_from_slice(&picture.y.data[y * picture.y.width..][..width]);
     }
+    let chroma_height = height * picture.chroma_rows() / 16;
     for plane in [&picture.cb, &picture.cr] {
-        for y in 0..height / 2 {
+        for y in 0..chroma_height {
             out.extend_from_slice(&plane.data[y * plane.width..][..width / 2]);
         }
     }
@@ -281,6 +310,7 @@ pub(crate) fn encode_pictures(
     let Tools {
         cabac,
         transform_8x8,
+        chroma_422,
     } = tools.into();
     let parameters = StreamParameters {
         width: width as u32,
@@ -289,6 +319,7 @@ pub(crate) fn encode_pictures(
         cabac,
         b_pictures: b_pictures > 0,
         transform_8x8,
+        chroma_422,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -301,7 +332,10 @@ pub(crate) fn encode_pictures(
     let mut units = vec![parameters.sps(), parameters.pps()];
     let mut reconstructions: Vec<Option<Picture>> = vec![None; frames];
     for (index, kind) in coding_order(frames, keyframe_interval, b_pictures) {
-        let source = picture(width, height, index);
+        let mut source = picture(width, height, index);
+        if chroma_422 {
+            source = with_422_chroma(&source, index);
+        }
         let (nal, coded) = encoder.encode(&source, kind, index as u64, qp(kind));
         assert_eq!(coded, kind, "frame {index}");
         *match kind {
@@ -381,7 +415,11 @@ fn encode_and_compare(
     );
     let what = format!("{width}x{height} qp {qp} ({tools:?}, {b_pictures} B pictures)");
     assert_zvidlib_decodes(&units, &expected, &what);
-    let decoded = ffmpeg_decode("h264", &annex_b(&units), width, height);
+    let decoded = if tools.chroma_422 {
+        ffmpeg_decode_422("h264", &annex_b(&units), width, height)
+    } else {
+        ffmpeg_decode("h264", &annex_b(&units), width, height)
+    };
     assert_eq!(
         decoded.len(),
         frames,
@@ -779,6 +817,7 @@ fn compare_split_motion_with(
     let Tools {
         cabac,
         transform_8x8,
+        ..
     } = tools;
     let parameters = StreamParameters {
         width: width as u32,
@@ -787,6 +826,7 @@ fn compare_split_motion_with(
         cabac,
         b_pictures: b_pictures > 0,
         transform_8x8,
+        chroma_422: false,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),
@@ -957,6 +997,16 @@ fn high(cabac: bool) -> Tools {
     Tools {
         cabac,
         transform_8x8: true,
+        chroma_422: false,
+    }
+}
+
+/// High 4:2:2 tools: CABAC, 8x8 transforms and 4:2:2 chroma.
+fn high_422() -> Tools {
+    Tools {
+        cabac: true,
+        transform_8x8: true,
+        chroma_422: true,
     }
 }
 
@@ -1024,6 +1074,63 @@ fn ffmpeg_and_zvidlib_reproduce_high_profile_exactly() {
 }
 
 #[test]
+fn zvidlib_and_ffmpeg_reproduce_high_422_exactly() {
+    // 4:2:2 chroma is as tall as the luma: its 2x4 DC transform, taller
+    // intra prediction and motion compensation, eight-level DC blocks and
+    // extra horizontal deblocking edges must all match the decoders. Key
+    // frames only, runs of P pictures, B pictures between anchors, fine to
+    // coarse quantizers, smooth, detailed and unevenly moving content, and
+    // a cropped size. FFmpeg's comparison is skipped when it is missing.
+    let ffmpeg = ffmpeg_available();
+    if !ffmpeg {
+        eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
+    }
+    let compare = |picture: Drawing, (width, height), frames, interval, b_pictures, qp| {
+        let counts = &mut Intra4x4Counts::default();
+        let (units, expected) = encode(
+            picture,
+            width,
+            height,
+            frames,
+            interval,
+            b_pictures,
+            qp,
+            high_422(),
+            counts,
+        );
+        let what = format!("4:2:2 {width}x{height} qp {qp} ({b_pictures} B pictures)");
+        assert_zvidlib_decodes(&units, &expected, &what);
+        if ffmpeg {
+            let decoded = ffmpeg_decode_422("h264", &annex_b(&units), width, height);
+            assert_eq!(decoded.len(), frames, "{what}: FFmpeg's frame count");
+            for (index, (decoded, expected)) in decoded.iter().zip(&expected).enumerate() {
+                assert!(
+                    decoded == expected,
+                    "{what}: FFmpeg's output frame {index} differs from the reconstruction"
+                );
+            }
+        }
+        counts.intra8x8.iter().sum::<usize>() + counts.inter8x8
+    };
+    let mut transform_8x8 = 0;
+    compare(moving_picture, (64, 48), 3, 1, 0, 26);
+    for qp in [0, 12, 26, 40, 51] {
+        for b_pictures in [0, 2] {
+            for picture in [moving_picture as Drawing, detailed_picture] {
+                transform_8x8 += compare(picture, (64, 48), 7, 100, b_pictures, qp);
+            }
+        }
+    }
+    compare(moving_picture, (70, 38), 10, 4, 2, 22);
+    compare(detailed_picture, (70, 38), 10, 4, 0, 22);
+    for qp in [20, 30] {
+        compare(split_motion_picture, (96, 64), 7, 40, 0, qp);
+        compare(split_motion_picture, (96, 64), 7, 40, 2, qp);
+    }
+    assert!(transform_8x8 > 0, "4:2:2 streams use 8x8 transforms too");
+}
+
+#[test]
 fn ffmpeg_and_zvidlib_reproduce_high_profile_partitions_exactly() {
     if !ffmpeg_available() {
         eprintln!("skipping the FFmpeg comparison because ffmpeg is unavailable");
@@ -1067,6 +1174,7 @@ fn main_or_high(
     let tools = Tools {
         cabac: true,
         transform_8x8,
+        chroma_422: false,
     };
     let counts = &mut Intra4x4Counts::default();
     let (units, reconstructions) = encode_pictures(

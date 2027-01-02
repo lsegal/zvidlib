@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust H.264 encoder writes High 4:2:2 streams: configure `native_h264_video_encoder_factory()` with `CodecProfile::H264High422` and it converts `Rgba8` or `Bgra8` frames to 8-bit 4:2:2, keeping every row of chroma that 4:2:0 halves, and codes them with High's tools, at a fixed QP or a target bit rate. The `avcC` record declares High 4:2:2 (`profile_idc` 122, codec string `avc1.7A00xx`), and FFmpeg and zvidlib's own decoder reproduce the encoder's pictures exactly (issue #1013).
 
 ## 0.5.1030 - 2027-01-02
 - Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).

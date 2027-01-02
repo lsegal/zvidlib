@@ -618,10 +618,11 @@ impl PictureCoder<'_> {
         // over each 8x8 quarter, so any macroblock may use 8x8 transforms.
         let luma = self.inter_luma(mbx, mby, &source, &prediction, true);
         let chroma = code_chroma(
-            [&source_chroma[0], &source_chroma[1]],
-            [&chroma_prediction[0], &chroma_prediction[1]],
+            &source_chroma,
+            &chroma_prediction,
             self.qp,
             false,
+            self.chroma_rows,
         );
         // With one reference picture a list there are no `ref_idx`
         // elements. Each list's vector differences follow in decoding order,

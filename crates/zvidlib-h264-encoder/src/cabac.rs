@@ -380,10 +380,14 @@ fn residual_block(bins: &mut impl Bins, cat: BlockCat, inc: usize, coefficients:
     let significant = SIGNIFICANT[cat_index];
     let last_significant = LAST_SIGNIFICANT[cat_index];
     for (i, &value) in coefficients[..last_index].iter().enumerate() {
-        // Chroma DC of 4:2:0 shares one context from the third
-        // coefficient on, and 8x8 blocks map positions to contexts.
+        // Chroma DC contexts step every `NumC8x8` coefficients, one for
+        // 4:2:0's four and two for 4:2:2's eight, up to the third (section
+        // 9.3.3.1.3), and 8x8 blocks map positions to contexts.
         let (inc, last_inc) = match cat {
-            BlockCat::ChromaDc => (i.min(2), i.min(2)),
+            BlockCat::ChromaDc => {
+                let inc = (i / (coefficients.len() / 4)).min(2);
+                (inc, inc)
+            }
             BlockCat::Luma8x8 => (
                 usize::from(SIGNIFICANT_8X8[i]),
                 usize::from(LAST_SIGNIFICANT_8X8[i]),

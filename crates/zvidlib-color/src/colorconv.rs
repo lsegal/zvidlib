@@ -659,8 +659,31 @@ mod neon {
 pub fn frame_to_yuv420(
     frame: &zvidlib_core::VideoFrame,
     orientation: zvidlib_core::Orientation,
+    padded: (usize, usize),
+    planes: [&mut [u8]; 3],
+) {
+    frame_to_yuv(frame, orientation, padded, planes, true);
+}
+
+/// [`frame_to_yuv420`] with 4:2:2 chroma: Cb and Cr are `padded_width / 2`
+/// wide and `padded_height` high, each sample the average of two
+/// horizontally adjacent pixels.
+pub fn frame_to_yuv422(
+    frame: &zvidlib_core::VideoFrame,
+    orientation: zvidlib_core::Orientation,
+    padded: (usize, usize),
+    planes: [&mut [u8]; 3],
+) {
+    frame_to_yuv(frame, orientation, padded, planes, false);
+}
+
+/// [`frame_to_yuv420`], or [`frame_to_yuv422`] unless `subsample_y`.
+fn frame_to_yuv(
+    frame: &zvidlib_core::VideoFrame,
+    orientation: zvidlib_core::Orientation,
     (padded_width, padded_height): (usize, usize),
     [luma, cb, cr]: [&mut [u8]; 3],
+    subsample_y: bool,
 ) {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;
@@ -696,13 +719,26 @@ pub fn frame_to_yuv420(
         let y = pair * 2 * padded_width;
         luma_row(&top, &mut luma[y..y + padded_width]);
         luma_row(&bottom, &mut luma[y + padded_width..y + 2 * padded_width]);
-        let c = pair * chroma_width;
-        chroma_row_pair(
-            &top,
-            &bottom,
-            &mut cb[c..c + chroma_width],
-            &mut cr[c..c + chroma_width],
-        );
+        if subsample_y {
+            let c = pair * chroma_width;
+            chroma_row_pair(
+                &top,
+                &bottom,
+                &mut cb[c..c + chroma_width],
+                &mut cr[c..c + chroma_width],
+            );
+        } else {
+            // Each row averaged with itself subsamples it horizontally only.
+            for (row, pixels) in [&top, &bottom].into_iter().enumerate() {
+                let c = (pair * 2 + row) * chroma_width;
+                chroma_row_pair(
+                    pixels,
+                    pixels,
+                    &mut cb[c..c + chroma_width],
+                    &mut cr[c..c + chroma_width],
+                );
+            }
+        }
     }
 }
 
@@ -751,6 +787,70 @@ mod tests {
             check(isa);
         }
         simd::set_override(None);
+    }
+
+    #[test]
+    fn yuv422_keeps_every_row_of_chroma_that_yuv420_averages() {
+        // 6x3, padded to 8x4: red rows between blue ones, so each row's
+        // chroma differs from its neighbor's.
+        let (width, height) = (6usize, 3usize);
+        let mut data = vec![0u8; width * height * 4];
+        for (index, pixel) in data.chunks_exact_mut(4).enumerate() {
+            let red = (index / width) % 2 == 1;
+            pixel.copy_from_slice(if red {
+                &[220, 30, 30, 255]
+            } else {
+                &[30, 30, 220, 255]
+            });
+        }
+        let frame = zvidlib_core::VideoFrame {
+            dimensions: zvidlib_core::VideoDimensions {
+                width: width as u32,
+                height: height as u32,
+            },
+            pixel_format: zvidlib_core::PixelFormat::Rgba8,
+            color_range: zvidlib_core::ColorRange::Limited,
+            planes: vec![zvidlib_core::Plane {
+                data,
+                stride: width * 4,
+            }],
+        };
+        let orientation = zvidlib_core::Orientation::TopLeft;
+        let (padded_width, padded_height) = (8, 4);
+        let mut luma = vec![0u8; padded_width * padded_height];
+        let (mut cb, mut cr) = (vec![0u8; 16], vec![0u8; 16]);
+        frame_to_yuv422(
+            &frame,
+            orientation,
+            (padded_width, padded_height),
+            [&mut luma, &mut cb, &mut cr],
+        );
+        let mut luma420 = vec![0u8; padded_width * padded_height];
+        let (mut cb420, mut cr420) = (vec![0u8; 8], vec![0u8; 8]);
+        frame_to_yuv420(
+            &frame,
+            orientation,
+            (padded_width, padded_height),
+            [&mut luma420, &mut cb420, &mut cr420],
+        );
+        assert_eq!(luma, luma420, "the luma is the same");
+        let blue = |row: &[u8]| row.iter().all(|&v| v == row[0]) && row[0] > 200;
+        let red = |row: &[u8]| row.iter().all(|&v| v == row[0]) && row[0] < 128;
+        // Rows 0 and 2 are blue, row 1 red, and the padding repeats row 2.
+        for (y, is_blue) in [true, false, true, true].into_iter().enumerate() {
+            let row = &cb[y * 4..y * 4 + 4];
+            assert!(
+                if is_blue { blue(row) } else { red(row) },
+                "Cb row {y}: {row:?}"
+            );
+            let row = &cr[y * 4..y * 4 + 4];
+            assert!(
+                if is_blue { red(row) } else { !red(row) },
+                "Cr row {y}: {row:?}"
+            );
+        }
+        // 4:2:0 averages rows 0 and 1 into its first chroma row.
+        assert!(cb420[0] < cb[0] && cb420[0] > cb[4]);
     }
 
     #[test]

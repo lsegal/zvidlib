@@ -29,8 +29,8 @@ use crate::inter::{
 };
 use crate::params::{LOG2_MAX_FRAME_NUM, LOG2_MAX_POC_LSB};
 use crate::predict::{
-    ChromaMode, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4, Neighbors8, Plane,
-    chroma_mc, intra_chroma, intra4, intra8, intra16,
+    ChromaMode, ChromaNeighbors, Intra4Mode, Intra16Mode, LumaReference, Neighbors, Neighbors4,
+    Neighbors8, Plane, chroma_mc, intra_chroma, intra4, intra8, intra16,
 };
 mod b_mb;
 
@@ -38,13 +38,13 @@ use crate::tables::{
     INTER_CBP_TO_CODE, INTRA_CBP_TO_CODE, LUMA_BLOCK_XY, ZIGZAG_4X4, ZIGZAG_8X8, chroma_qp,
 };
 use crate::transform::{
-    dequantize_4x4, dequantize_8x8, dequantize_chroma_dc, dequantize_luma_dc, forward_4x4,
-    forward_8x8, hadamard_2x2, hadamard_4x4, inverse_4x4, inverse_8x8, quantize_4x4, quantize_8x8,
-    quantize_dc,
+    dequantize_4x4, dequantize_8x8, dequantize_chroma_dc, dequantize_chroma_dc422,
+    dequantize_luma_dc, forward_4x4, forward_8x8, hadamard_2x2, hadamard_2x4, hadamard_4x4,
+    inverse_4x4, inverse_8x8, quantize_4x4, quantize_8x8, quantize_dc,
 };
 use b_mb::BType;
 
-/// A 4:2:0 picture whose dimensions are whole macroblocks.
+/// A 4:2:0 or 4:2:2 picture whose dimensions are whole macroblocks.
 #[derive(Clone, Debug)]
 pub(crate) struct Picture {
     pub(crate) y: Plane,
@@ -53,14 +53,35 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
+    /// A 4:2:0 picture.
+    #[cfg(test)]
     pub(crate) fn new(mb_width: usize, mb_height: usize) -> Self {
+        Self::with_chroma_rows(mb_width, mb_height, 8)
+    }
+
+    /// A picture whose macroblocks have `chroma_rows` rows of chroma: 8 for
+    /// 4:2:0, 16 for 4:2:2.
+    pub(crate) fn with_chroma_rows(mb_width: usize, mb_height: usize, chroma_rows: usize) -> Self {
         Self {
             y: Plane::new(mb_width * 16, mb_height * 16),
-            cb: Plane::new(mb_width * 8, mb_height * 8),
-            cr: Plane::new(mb_width * 8, mb_height * 8),
+            cb: Plane::new(mb_width * 8, mb_height * chroma_rows),
+            cr: Plane::new(mb_width * 8, mb_height * chroma_rows),
         }
     }
+
+    /// The rows of chroma in each macroblock: 8 for 4:2:0, 16 for 4:2:2.
+    pub(crate) fn chroma_rows(&self) -> usize {
+        8 * self.cb.height / (self.y.height / 2)
+    }
 }
+
+/// The Cb and Cr samples of one macroblock, 8 wide and 8 (4:2:0) or 16
+/// (4:2:2) high, row by row; 4:2:0 leaves the second half unused.
+pub(crate) type Chroma = [[u8; 128]; 2];
+
+/// The 4:2:2 chroma DC scan (equation 8-330): the scan position of each DC
+/// level, in raster order of the 2-wide, 4-high matrix of 4x4 blocks.
+const CHROMA_DC422_SCAN: [usize; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
 
 /// What later macroblocks, and the B pictures that take this picture as
 /// their colocated one, need to know about a coded macroblock.
@@ -100,8 +121,9 @@ struct MbState {
     /// interleaved counts under CAVLC and the 8x8 block's count under
     /// CABAC, as the neighbors' `nC` and `coded_block_flag` contexts read.
     luma: [u8; 16],
-    /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order.
-    chroma: [[u8; 4]; 2],
+    /// `TotalCoeff` of each chroma AC block, Cb then Cr, raster order: four
+    /// blocks for 4:2:0, eight for 4:2:2.
+    chroma: [[u8; 8]; 2],
 }
 
 /// Quantized luma residual of a macroblock and its reconstruction.
@@ -167,10 +189,14 @@ enum IntraLuma {
 
 /// Quantized chroma residual of a macroblock and its reconstruction.
 struct ChromaResidual {
-    dc: [[i32; 4]; 2],
-    ac: [[[i32; 16]; 4]; 2],
+    /// The DC levels of each component, in raster order of its 4x4 blocks:
+    /// four for 4:2:0, eight for 4:2:2.
+    dc: [[i32; 8]; 2],
+    ac: [[[i32; 16]; 8]; 2],
+    /// The 4x4 blocks of each component: 4 for 4:2:0, 8 for 4:2:2.
+    blocks: usize,
     cbp: u8,
-    recon: [[u8; 64]; 2],
+    recon: Chroma,
 }
 
 /// A residual block of the current macroblock, for its neighbor-dependent
@@ -433,7 +459,8 @@ impl FrameEncoder {
             references: [list0.map(|a| &a.picture), list1.map(|a| &a.picture)],
             luma_references: [list0.map(|a| &a.luma), list1.map(|a| &a.luma)],
             colocated: list1.map(|a| a.states.as_slice()),
-            recon: Picture::new(self.mb_width, self.mb_height),
+            recon: Picture::with_chroma_rows(self.mb_width, self.mb_height, source.chroma_rows()),
+            chroma_rows: source.chroma_rows(),
             states: vec![MbState::default(); self.mb_width * self.mb_height],
             mb_width: self.mb_width,
             mb_height: self.mb_height,
@@ -817,25 +844,30 @@ fn code_luma_intra16(source: &[u8; 256], prediction: &[u8; 256], qp: u8) -> Luma
     result
 }
 
+/// Codes the chroma residual of a macroblock with `rows` rows of chroma (8
+/// for 4:2:0, 16 for 4:2:2) at luma quantizer `qp`.
 fn code_chroma(
-    source: [&[u8; 64]; 2],
-    prediction: [&[u8; 64]; 2],
+    source: &Chroma,
+    prediction: &Chroma,
     qp: u8,
     intra: bool,
+    rows: usize,
 ) -> ChromaResidual {
     let qpc = chroma_qp(qp);
+    let blocks = rows / 2;
     let mut result = ChromaResidual {
-        dc: [[0; 4]; 2],
-        ac: [[[0; 16]; 4]; 2],
+        dc: [[0; 8]; 2],
+        ac: [[[0; 16]; 8]; 2],
+        blocks,
         cbp: 0,
-        recon: [[0; 64]; 2],
+        recon: [[0; 128]; 2],
     };
     for component in 0..2 {
-        let mut dc = [0i32; 4];
-        for (index, levels) in result.ac[component].iter_mut().enumerate() {
+        let mut dc = [0i32; 8];
+        for (index, levels) in result.ac[component][..blocks].iter_mut().enumerate() {
             let mut block = residual_4x4(
-                source[component],
-                prediction[component],
+                &source[component],
+                &prediction[component],
                 8,
                 index % 2,
                 index / 2,
@@ -849,8 +881,16 @@ fn code_chroma(
             }
             *levels = block;
         }
-        hadamard_2x2(&mut dc);
-        quantize_dc(&mut dc, qpc, intra);
+        if blocks == 8 {
+            // The 4:2:2 DC is quantized at QP'c + 3 (section 8.5.11.2).
+            hadamard_2x4(&mut dc);
+            quantize_dc(&mut dc, qpc + 3, intra);
+        } else {
+            let mut dc4 = [dc[0], dc[1], dc[2], dc[3]];
+            hadamard_2x2(&mut dc4);
+            quantize_dc(&mut dc4, qpc, intra);
+            dc = [dc4[0], dc4[1], dc4[2], dc4[3], 0, 0, 0, 0];
+        }
         if result.cbp == 0 && dc.iter().any(|&v| v != 0) {
             result.cbp = 1;
         }
@@ -858,14 +898,20 @@ fn code_chroma(
     }
     for component in 0..2 {
         let mut scaled_dc = result.dc[component];
-        dequantize_chroma_dc(&mut scaled_dc, qpc);
-        for index in 0..4 {
+        if blocks == 8 {
+            dequantize_chroma_dc422(&mut scaled_dc, qpc);
+        } else {
+            let mut dc4 = [scaled_dc[0], scaled_dc[1], scaled_dc[2], scaled_dc[3]];
+            dequantize_chroma_dc(&mut dc4, qpc);
+            scaled_dc[..4].copy_from_slice(&dc4);
+        }
+        for index in 0..blocks {
             let mut block = result.ac[component][index];
             dequantize_4x4(&mut block, qpc, true);
             block[0] = scaled_dc[index];
             reconstruct_4x4(
                 &mut block,
-                prediction[component],
+                &prediction[component],
                 &mut result.recon[component],
                 8,
                 index % 2,
@@ -887,6 +933,8 @@ struct PictureCoder<'a> {
     /// The macroblocks of list 1's picture, for direct prediction.
     colocated: Option<&'a [MbState]>,
     recon: Picture,
+    /// The rows of chroma in each macroblock: 8 for 4:2:0, 16 for 4:2:2.
+    chroma_rows: usize,
     states: Vec<MbState>,
     mb_width: usize,
     mb_height: usize,
@@ -1125,11 +1173,16 @@ impl PictureCoder<'_> {
         read_block::<16, 256>(&self.source.y, mbx * 16, mby * 16)
     }
 
-    fn source_chroma(&self, mbx: usize, mby: usize) -> [[u8; 64]; 2] {
-        [
-            read_block::<8, 64>(&self.source.cb, mbx * 8, mby * 8),
-            read_block::<8, 64>(&self.source.cr, mbx * 8, mby * 8),
-        ]
+    fn source_chroma(&self, mbx: usize, mby: usize) -> Chroma {
+        let rows = self.chroma_rows;
+        [&self.source.cb, &self.source.cr].map(|plane| {
+            let mut out = [0u8; 128];
+            for y in 0..rows {
+                let start = (mby * rows + y) * plane.width + mbx * 8;
+                out[y * 8..][..8].copy_from_slice(&plane.data[start..start + 8]);
+            }
+            out
+        })
     }
 
     /// Writes the prediction from `list`'s reference with `mv` of the luma
@@ -1144,7 +1197,7 @@ impl PictureCoder<'_> {
         list: usize,
         mv: Mv,
         luma: &mut [u8; 256],
-        chroma: &mut [[u8; 64]; 2],
+        chroma: &mut Chroma,
     ) {
         let reference = self.references[list].expect("inter prediction needs a reference");
         let luma_reference = self.luma_references[list].expect("a reference has interpolated luma");
@@ -1155,13 +1208,22 @@ impl PictureCoder<'_> {
         for row in 0..h {
             luma[(y + row) * 16 + x..][..w].copy_from_slice(&block[row * w..][..w]);
         }
-        let (cw, ch, cx, cy) = (w / 2, h / 2, x / 2, y / 2);
+        // 4:2:2 chroma is as tall as the luma, so its vertical vector is in
+        // quarter chroma samples: twice the value in eighths (section
+        // 8.4.1.4).
+        let rows = self.chroma_rows;
+        let (shift, chroma_mv) = if rows == 16 {
+            (0, (mv.0, mv.1 * 2))
+        } else {
+            (1, mv)
+        };
+        let (cw, ch, cx, cy) = (w / 2, h >> shift, x / 2, y >> shift);
         for (plane, out) in [&reference.cb, &reference.cr].into_iter().zip(chroma) {
             chroma_mc(
                 plane,
-                (mbx * 8 + cx, mby * 8 + cy),
+                (mbx * 8 + cx, mby * rows + cy),
                 (cw, ch),
-                mv,
+                chroma_mv,
                 &mut block,
             );
             for row in 0..ch {
@@ -1178,9 +1240,9 @@ impl PictureCoder<'_> {
         mby: usize,
         shape: Shape,
         mvs: &[Mv; 16],
-    ) -> ([u8; 256], [[u8; 64]; 2]) {
+    ) -> ([u8; 256], Chroma) {
         let mut luma = [0u8; 256];
-        let mut chroma = [[0u8; 64]; 2];
+        let mut chroma = [[0u8; 128]; 2];
         for p in shape.partitions() {
             let mv = mvs[p.y * 4 + p.x];
             self.predict_partition(mbx, mby, p, 0, mv, &mut luma, &mut chroma);
@@ -1193,12 +1255,7 @@ impl PictureCoder<'_> {
     /// rounded average of both (default weighted prediction, section
     /// 8.4.2.3.1). Samples are interpolated one at a time, so predicting a
     /// uniform field whole gives the same samples.
-    fn field_prediction(
-        &self,
-        mbx: usize,
-        mby: usize,
-        field: &Field,
-    ) -> ([u8; 256], [[u8; 64]; 2]) {
+    fn field_prediction(&self, mbx: usize, mby: usize, field: &Field) -> ([u8; 256], Chroma) {
         let uniform = field
             .iter()
             .all(|list| list.iter().all(|&mv| mv == list[0]));
@@ -1210,9 +1267,10 @@ impl PictureCoder<'_> {
                 .collect()
         };
         let mut luma = [0u8; 256];
-        let mut chroma = [[0u8; 64]; 2];
+        let mut chroma = [[0u8; 128]; 2];
         let mut luma1 = [0u8; 256];
-        let mut chroma1 = [[0u8; 64]; 2];
+        let mut chroma1 = [[0u8; 128]; 2];
+        let shift = usize::from(self.chroma_rows == 8);
         for p in parts {
             let block = p.y * 4 + p.x;
             debug_assert!(
@@ -1228,7 +1286,7 @@ impl PictureCoder<'_> {
                         average(&mut luma[row * 16 + x..][..w], &luma1[row * 16 + x..][..w]);
                     }
                     for (out, other) in chroma.iter_mut().zip(&chroma1) {
-                        for row in y / 2..(y + h) / 2 {
+                        for row in y >> shift..(y + h) >> shift {
                             let at = row * 8 + x / 2;
                             average(&mut out[at..][..w / 2], &other[at..][..w / 2]);
                         }
@@ -1255,13 +1313,7 @@ impl PictureCoder<'_> {
             return false;
         }
         let source_chroma = self.source_chroma(mbx, mby);
-        code_chroma(
-            [&source_chroma[0], &source_chroma[1]],
-            [&chroma[0], &chroma[1]],
-            self.qp,
-            false,
-        )
-        .cbp == 0
+        code_chroma(&source_chroma, &chroma, self.qp, false, self.chroma_rows).cbp == 0
     }
 
     /// The cheapest available Intra16x16 mode and its SATD.
@@ -2011,17 +2063,18 @@ impl PictureCoder<'_> {
         )
     }
 
-    fn store(
-        &mut self,
-        mbx: usize,
-        mby: usize,
-        luma: &[u8; 256],
-        chroma: &[[u8; 64]; 2],
-        state: MbState,
-    ) {
+    fn store(&mut self, mbx: usize, mby: usize, luma: &[u8; 256], chroma: &Chroma, state: MbState) {
         write_block_samples::<16>(&mut self.recon.y, mbx * 16, mby * 16, luma);
-        write_block_samples::<8>(&mut self.recon.cb, mbx * 8, mby * 8, &chroma[0]);
-        write_block_samples::<8>(&mut self.recon.cr, mbx * 8, mby * 8, &chroma[1]);
+        let rows = self.chroma_rows;
+        for (plane, block) in [&mut self.recon.cb, &mut self.recon.cr]
+            .into_iter()
+            .zip(chroma)
+        {
+            for y in 0..rows {
+                let start = (mby * rows + y) * plane.width + mbx * 8;
+                plane.data[start..start + 8].copy_from_slice(&block[y * 8..][..8]);
+            }
+        }
         self.states[mby * self.mb_width + mbx] = state;
     }
 
@@ -2082,9 +2135,13 @@ impl PictureCoder<'_> {
                 .map(|s| s.chroma[component][by * 2 + 1])
         };
         let top = if by > 0 {
-            Some(current.chroma[component][bx])
+            Some(current.chroma[component][(by - 1) * 2 + bx])
         } else {
-            self.state(x, y - 1).map(|s| s.chroma[component][2 + bx])
+            // The bottom row of the macroblock above: block 2 + bx of
+            // 4:2:0, 6 + bx of 4:2:2.
+            let bottom = self.chroma_rows / 2 - 2;
+            self.state(x, y - 1)
+                .map(|s| s.chroma[component][bottom + bx])
         };
         (left, top)
     }
@@ -2155,14 +2212,24 @@ impl PictureCoder<'_> {
         if residual.cbp == 0 {
             return;
         }
+        let blocks = residual.blocks;
         for (component, dc) in residual.dc.iter().enumerate() {
-            if self.write_residual(Block::ChromaDc { component }, state, mbx, mby, dc) != 0 {
+            let mut scan = [0i32; 8];
+            if blocks == 8 {
+                for (raster, &k) in CHROMA_DC422_SCAN.iter().enumerate() {
+                    scan[k] = dc[raster];
+                }
+            } else {
+                scan[..4].copy_from_slice(&dc[..4]);
+            }
+            let block = Block::ChromaDc { component };
+            if self.write_residual(block, state, mbx, mby, &scan[..blocks]) != 0 {
                 state.coded_dc |= 2 << component;
             }
         }
         if residual.cbp == 2 {
             for component in 0..2 {
-                for index in 0..4 {
+                for index in 0..blocks {
                     let (bx, by) = (index % 2, index / 2);
                     let block = &residual.ac[component][index];
                     let scan: [i32; 15] = std::array::from_fn(|k| block[ZIGZAG_4X4[k + 1]]);
@@ -2176,28 +2243,32 @@ impl PictureCoder<'_> {
 
     fn code_intra_mb(&mut self, mbx: usize, mby: usize, luma: IntraLuma) {
         let source_chroma = self.source_chroma(mbx, mby);
-        let cb_neighbors = Neighbors::<8>::gather(&self.recon.cb, mbx * 8, mby * 8);
-        let cr_neighbors = Neighbors::<8>::gather(&self.recon.cr, mbx * 8, mby * 8);
-        let mut best = (ChromaMode::Dc, u32::MAX, [[0u8; 64]; 2]);
+        let rows = self.chroma_rows;
+        let (x, y) = (mbx * 8, mby * rows);
+        let cb_neighbors = ChromaNeighbors::gather(&self.recon.cb, x, y, rows);
+        let cr_neighbors = ChromaNeighbors::gather(&self.recon.cr, x, y, rows);
+        let mut best = (ChromaMode::Dc, u32::MAX, [[0u8; 128]; 2]);
         for chroma_mode in ChromaMode::ALL {
             if !chroma_mode.available(&cb_neighbors) {
                 continue;
             }
-            let mut predictions = [[0u8; 64]; 2];
+            let mut predictions = [[0u8; 128]; 2];
             intra_chroma(chroma_mode, &cb_neighbors, &mut predictions[0]);
             intra_chroma(chroma_mode, &cr_neighbors, &mut predictions[1]);
-            let cost = satd(&source_chroma[0], &predictions[0], 8)
-                + satd(&source_chroma[1], &predictions[1], 8);
+            let samples = 8 * rows;
+            let cost = satd(&source_chroma[0][..samples], &predictions[0][..samples], 8)
+                + satd(&source_chroma[1][..samples], &predictions[1][..samples], 8);
             if cost < best.1 {
                 best = (chroma_mode, cost, predictions);
             }
         }
         let (chroma_mode, _, chroma_prediction) = best;
         let chroma = code_chroma(
-            [&source_chroma[0], &source_chroma[1]],
-            [&chroma_prediction[0], &chroma_prediction[1]],
+            &source_chroma,
+            &chroma_prediction,
             self.qp,
             true,
+            self.chroma_rows,
         );
 
         let kind = self.kind;
@@ -2370,10 +2441,11 @@ impl PictureCoder<'_> {
             !matches!(shape, Shape::P8x8(sub) if sub.iter().any(|&s| s != SubMbType::P8x8));
         let luma = self.inter_luma(mbx, mby, &source, &prediction, allow_8x8);
         let chroma = code_chroma(
-            [&source_chroma[0], &source_chroma[1]],
-            [&chroma_prediction[0], &chroma_prediction[1]],
+            &source_chroma,
+            &chroma_prediction,
             self.qp,
             false,
+            self.chroma_rows,
         );
         // With one reference picture there are no `ref_idx_l0` elements;
         // the vector differences follow in decoding order.
