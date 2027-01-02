@@ -104,7 +104,10 @@ fn amplifying_rpu(blocks: impl FnOnce(&mut Vec<bool>)) -> Vec<u8> {
     }
     let mut bytes: Vec<u8> = bits
         .chunks(8)
-        .map(|byte| byte.iter().fold(0u8, |acc, bit| (acc << 1) | u8::from(*bit)))
+        .map(|byte| {
+            byte.iter()
+                .fold(0u8, |acc, bit| (acc << 1) | u8::from(*bit))
+        })
         .collect();
     let crc = crc32(&bytes);
     bytes.extend_from_slice(&crc.to_be_bytes());

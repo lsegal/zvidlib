@@ -246,7 +246,10 @@ fn edited_values_survive_a_write_and_parse_with_a_valid_crc() {
         assert_eq!(dm.level5().unwrap().active_area_top_offset, 0);
         assert_eq!(dm.level2()[0].trim_power, 1000);
         // The blocks were rewritten in place, not appended.
-        assert_eq!(dm.ext_blocks().count(), rpu.dm.as_ref().unwrap().ext_blocks().count());
+        assert_eq!(
+            dm.ext_blocks().count(),
+            rpu.dm.as_ref().unwrap().ext_blocks().count()
+        );
     }
     for (_, mut rpu) in av1_rpus() {
         let dm = rpu.dm.as_mut().unwrap();
