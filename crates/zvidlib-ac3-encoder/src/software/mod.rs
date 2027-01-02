@@ -242,12 +242,13 @@ pub(crate) fn create_eac3(
         }],
     }
     .to_dec3();
+    let has_dependent = plan.substreams.len() > 1;
     let encoders = plan
         .substreams
         .into_iter()
         .zip(rates)
         .map(|((layout, dependent), bit_rate)| {
-            FrameEncoder::new(
+            let encoder = FrameEncoder::new(
                 layout,
                 sample_rate,
                 Syntax::Eac3 {
@@ -256,7 +257,12 @@ pub(crate) fn create_eac3(
                     dependent,
                 },
             )
-            .expect("caller validated the sample rate")
+            .expect("caller validated the sample rate");
+            if has_dependent && dependent.is_none() {
+                encoder.with_uniform_switching()
+            } else {
+                encoder
+            }
         })
         .collect();
     Box::new(SoftwareAc3Encoder::new(

@@ -170,6 +170,9 @@ pub(crate) struct FrameEncoder {
     syntax: Syntax,
     /// Audio blocks per frame.
     blocks: usize,
+    /// Whether every full-bandwidth channel switches to short transforms
+    /// in a block where any does.
+    uniform_switching: bool,
     /// The full-bandwidth channels' end bin and its `chbwcod`.
     end: usize,
     bandwidth_code: u32,
@@ -195,6 +198,7 @@ impl FrameEncoder {
             sample_rate,
             syntax,
             blocks,
+            uniform_switching: false,
             end: 73 + 3 * bandwidth_code as usize,
             bandwidth_code,
             detectors,
@@ -205,6 +209,18 @@ impl FrameEncoder {
 
     pub(crate) fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// Switches every full-bandwidth channel to short transforms in each
+    /// block where any channel switches. FFmpeg's decoder, reading an E-AC-3
+    /// independent substream that has a dependent one, treats its overlap as
+    /// a downmix in each block whose channels switch differently and
+    /// "upmixes" it, copying the center channel's overlap into the right
+    /// channel's and clearing the center's; switching together never makes
+    /// such a block.
+    pub(crate) fn with_uniform_switching(mut self) -> Self {
+        self.uniform_switching = true;
+        self
     }
 
     /// Audio blocks per frame.
@@ -320,6 +336,18 @@ impl FrameEncoder {
                 }
             }
             channels.push(channel);
+        }
+        if self.uniform_switching {
+            for block in 0..self.blocks {
+                if channels[..full_bandwidth]
+                    .iter()
+                    .any(|channel| channel.short[block])
+                {
+                    for channel in &mut channels[..full_bandwidth] {
+                        channel.short[block] = true;
+                    }
+                }
+            }
         }
         let rematrix = if self.layout.acmod == 2 {
             rematrix(&mut channels, self.blocks)
