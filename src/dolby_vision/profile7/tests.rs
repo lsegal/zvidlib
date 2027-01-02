@@ -153,10 +153,7 @@ fn configuration_for(parameter_sets: &[&[u8]]) -> Result<VideoDecoderConfig> {
 fn enhancement_layer_configurations_follow_the_sps() {
     // 4:2:2 crops two luma columns per horizontal offset and one row per
     // vertical offset; 4:4:4 crops one of each.
-    for (chroma, window, expected) in [
-        (2, [1, 1, 2, 2], (60, 28)),
-        (3, [1, 0, 0, 3], (63, 29)),
-    ] {
+    for (chroma, window, expected) in [(2, [1, 1, 2, 2], (60, 28)), (3, [1, 0, 0, 3], (63, 29))] {
         let sps = sps(chroma, 64, 32, window);
         let configuration = configuration_for(&[&VPS, &sps, &PPS]).unwrap();
         assert_eq!(
@@ -169,10 +166,7 @@ fn enhancement_layer_configurations_follow_the_sps() {
         assert_eq!(configuration.profile, CodecProfile::HevcMain10);
         assert_eq!(&configuration.configuration[4..8], b"hvcC");
         // chromaFormat follows the SPS.
-        assert_eq!(
-            configuration.configuration[8 + 16],
-            0xfc | chroma as u8
-        );
+        assert_eq!(configuration.configuration[8 + 16], 0xfc | chroma as u8);
     }
 }
 
