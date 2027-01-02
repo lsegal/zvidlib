@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).
+
+## 0.5.1027 - 2027-01-02
 - Dolby Vision RPUs: the new `zvidlib::dolby_vision` module parses, edits and writes the per-frame Dolby Vision metadata HEVC streams carry in NAL units of type 62 and AV1 streams in ITU-T T.35 metadata OBUs, in pure Rust on every target. `Rpu` holds the header, the mapping curves and NLQ parameters, and the display-management payload; levels 1, 2, 5, 6 and 8 are typed (`Level1`, `Level2`, `Level5`, `Level6`, `Level8`) and every other level is kept as raw bits. An unedited RPU writes back byte for byte, and edits recompute its CRC. `hevc_sample_rpu`, `hevc_annex_b_rpu` and `av1_temporal_unit_rpu` find a frame's RPU in an MP4 or Matroska sample, an Annex B access unit or an AV1 temporal unit (issue #977).
 
 ## 0.5.1026 - 2026-12-27
