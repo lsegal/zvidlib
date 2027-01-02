@@ -63,6 +63,7 @@ mod compose;
 #[cfg(feature = "hevc-decoder")]
 pub(crate) mod decoder;
 mod dm;
+mod platform;
 #[cfg(feature = "hevc-decoder")]
 mod profile7;
 mod reshape;
@@ -78,6 +79,9 @@ pub use zvidlib_container::dolby_vision::{
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
+pub use platform::{DolbyVisionDecodePath, webcodecs_codec_string};
+#[allow(unused_imports)]
+pub(crate) use platform::{Candidate, Selected, select};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 #[cfg(feature = "hevc-decoder")]
 pub use profile7::{
