@@ -90,7 +90,9 @@ pub use zvidlib_container::dolby_vision::{
     MATROSKA_BLOCK_ADD_ID_TYPE_DVWC,
 };
 
-pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
+pub use carriage::{
+    HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, base_layer_sample, hevc_annex_b_rpu, hevc_sample_rpu,
+};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 #[allow(unused_imports)]
