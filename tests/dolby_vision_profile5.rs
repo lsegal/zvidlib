@@ -270,10 +270,10 @@ fn reconstruction_survives_suppressed_output_and_reset() {
 #[test]
 fn an_exact_frame_reader_returns_reconstructed_frames() {
     let (configuration, samples) = track();
-    let expected = decode(&configuration, &samples);
     for output_format in [PixelFormat::Yuv420p10, PixelFormat::Rgba8] {
         let mut configuration = configuration.clone();
         configuration.output_format = output_format;
+        let expected = decode(&configuration, &samples);
         let mut reader = zvidlib::ExactFrameReader::new(
             &native_hevc_video_decoder_factory(),
             configuration,
@@ -283,15 +283,16 @@ fn an_exact_frame_reader_returns_reconstructed_frames() {
         .unwrap()
         .with_color_description(coded_color());
         let cancellation = CancellationToken::new();
-        let frame = reader.get(zvidlib::FrameIndex(1), &cancellation).unwrap();
-        assert_eq!(frame.pixel_format, output_format);
-        // A reader tagging with the track's coded color, which profile 5's
-        // IPT-PQ-c2 base layer has none of, keeps the decoder's HDR10 (#979).
+        // Profile 5 has no compatible base layer color to override the decoder's tag.
         assert_eq!(reader.color_description(), None);
-        assert_eq!(frame.color_description, Some(ColorDescription::HDR10));
-        assert_eq!(frame.color_range, ColorRange::Limited);
-        if output_format == PixelFormat::Yuv420p10 {
-            assert_eq!(frame, expected[1]);
+        for (index, decoded) in expected.iter().enumerate().rev() {
+            let frame = reader
+                .get(zvidlib::FrameIndex(index as u64), &cancellation)
+                .unwrap();
+            assert_eq!(frame.pixel_format, output_format);
+            assert_eq!(frame.color_description, Some(ColorDescription::HDR10));
+            assert_eq!(frame.color_range, ColorRange::Limited);
+            assert_eq!(&frame, decoded);
         }
     }
 }
