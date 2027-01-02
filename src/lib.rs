@@ -24,6 +24,10 @@ pub use zvidlib_container::{
 };
 #[doc(inline)]
 pub use zvidlib_core::{api, audio, codec, io, media, timeline, transfer};
+/// HDR tone mapping: Dolby Vision metadata driven conversion to SDR and
+/// HDR10, and the static-metadata PQ/HLG fallback.
+#[doc(inline)]
+pub use zvidlib_color::tone_map;
 /// Opus configuration records, packet timing and, with the `opus-decoder` or
 /// `opus-encoder` feature, the native Opus codec.
 #[cfg(any(feature = "opus-decoder", feature = "opus-encoder"))]
