@@ -98,16 +98,16 @@ fn lowpass_for_rate(kbps: u32) -> f64 {
 
 /// Each variable bit rate quality's threshold offset in dB and lowpass.
 const VBR_QUALITY: [(f32, f64); 10] = [
-    (-6.0, 19_500.0),
-    (-4.5, 19_000.0),
-    (-3.0, 18_600.0),
-    (-1.5, 18_000.0),
-    (0.0, 17_500.0),
-    (1.5, 16_500.0),
-    (3.0, 15_500.0),
-    (4.5, 14_500.0),
-    (6.0, 13_000.0),
-    (8.0, 11_000.0),
+    (-15.5, 19_500.0),
+    (-13.5, 19_000.0),
+    (-11.5, 18_600.0),
+    (-10.0, 18_000.0),
+    (-8.5, 17_500.0),
+    (-7.0, 16_500.0),
+    (-5.5, 15_500.0),
+    (-4.0, 14_500.0),
+    (-2.5, 13_000.0),
+    (-0.5, 11_000.0),
 ];
 
 struct Channel {
@@ -279,7 +279,6 @@ impl FrameEncoder {
                 (false, _, false) => BlockType::Long,
             };
             self.previous_block = block;
-            if std::env::var_os("ZVID_MP3_DEBUG").is_some() { eprint!("{}", match block { BlockType::Long => 'L', BlockType::Start => 'S', BlockType::Short => '#', BlockType::Stop => 'E' }); }
             self.transform(&current, block);
         }
         self.attack_before = self.attack_waiting;
@@ -510,7 +509,6 @@ impl FrameEncoder {
             // Drift the offset toward what this frame needed, so the next
             // frames start close to it.
             self.offset_db = (0.7 * self.offset_db + 0.3 * offset).clamp(-40.0, 60.0);
-            if std::env::var_os("ZVID_MP3_DEBUG2").is_some() { eprintln!("off {:.1} frame {:.1} ms {} bits {:?}", self.offset_db, offset, mid_side, granules.iter().map(|g| g.bits()).collect::<Vec<_>>()); }
         } else if needed > capacity {
             let budgets: Vec<u32> = granules
                 .iter()

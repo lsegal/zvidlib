@@ -57,12 +57,22 @@ pub(crate) struct Model {
     /// The absolute threshold per long and short band.
     long_quiet: [f32; 22],
     short_quiet: [f32; 13],
+    /// Each short band's center, in Bark.
+    short_bark: [f32; 13],
 }
 
 /// How far under a tonal partition's energy its noise must stay, and under
 /// a noise-like one's (ISO/IEC 11172-3 psychoacoustic model 2).
 const TONE_MASKING_NOISE_DB: f64 = 29.0;
-const NOISE_MASKING_TONE_DB: f64 = 6.0;
+const NOISE_MASKING_TONE_DB: f64 = 3.0;
+
+/// How many more decibels under a noise-like partition's energy its noise
+/// must stay at `bark`: low frequencies' noise is far more audible than the
+/// plain noise-masking offset has it, and the highest's less, as LAME's
+/// tuning finds too.
+fn low_frequency_tilt(bark: f32) -> f64 {
+    (20.0 - f64::from(bark)).clamp(-5.0, 16.0)
+}
 
 /// The energy MDCT lines of a full-scale sine add up to in a granule,
 /// which the absolute threshold places at 96 dB SPL.
@@ -154,8 +164,13 @@ impl Model {
                 1.0 / 3.0,
             )
         });
+        let short_bark = std::array::from_fn(|band| {
+            let center = f64::from(short_bands[band] + short_bands[band + 1]) / 2.0;
+            bark(center * line_hz * 3.0) as f32
+        });
         Self {
             rate_index,
+            short_bark,
             partitions,
             spreading,
             long_quiet,
@@ -191,9 +206,12 @@ impl Model {
                     .sum::<f64>()
                     / window.len() as f64;
                 let flatness_db = 10.0 * (log_mean.exp() / f64::from(mean)).log10();
-                (flatness_db / -25.0).clamp(0.0, 1.0)
+                // Gaussian noise's MDCT lines are about 5.5 dB from flat,
+                // and a steady tone's 30 or more.
+                ((-flatness_db - 6.0) / 20.0).clamp(0.0, 1.0)
             };
-            let snr_db = tonality * TONE_MASKING_NOISE_DB + (1.0 - tonality) * NOISE_MASKING_TONE_DB;
+            let snr_db = tonality * TONE_MASKING_NOISE_DB
+                + (1.0 - tonality) * (NOISE_MASKING_TONE_DB + low_frequency_tilt(partition.bark));
             let mut threshold = spread * 10_f64.powf(-snr_db / 10.0) as f32;
             if let Some(&before) = previous.get(p) {
                 threshold = threshold.min(2.0 * before);
@@ -234,24 +252,26 @@ impl Model {
                     .sum();
             }
         }
-        /// Noise 7 dB under a band's energy is masked by it; a band masks
-        /// the one above it by 12 dB less and the one below by 25 dB less,
-        /// and a window the next by 8 dB less.
-        const OWN: f32 = 0.2;
-        const UPWARD: f32 = 0.063;
-        const DOWNWARD: f32 = 0.003_2;
+        /// Noise 7 dB under a band's energy is masked by it, less the low
+        /// frequencies' tilt; a band masks the one above it by 12 dB less
+        /// and the one below by 25 dB less, and a window the next by 8 dB
+        /// less.
+        const OWN_DB: f64 = 7.0;
+        const UPWARD: f32 = 0.063 / 0.2;
+        const DOWNWARD: f32 = 0.003_2 / 0.2;
         const FORWARD: f32 = 0.16;
         for window in 0..3 {
             for band in 0..13 {
                 let energy = |band: usize| masking.energy[3 * band + window];
                 let mut spread = energy(band);
                 if band > 0 {
-                    spread += UPWARD / OWN * energy(band - 1);
+                    spread += UPWARD * energy(band - 1);
                 }
                 if band < 12 {
-                    spread += DOWNWARD / OWN * energy(band + 1);
+                    spread += DOWNWARD * energy(band + 1);
                 }
-                let mut allowed = OWN * spread;
+                let own = 10_f64.powf(-(OWN_DB + low_frequency_tilt(self.short_bark[band])) / 10.0);
+                let mut allowed = own as f32 * spread;
                 if window > 0 {
                     allowed = allowed.max(FORWARD * masking.allowed[3 * band + window - 1]);
                 }
@@ -289,24 +309,29 @@ mod tests {
     #[test]
     fn a_tone_masks_less_than_noise_of_the_same_energy() {
         let model = Model::new(44_100, 0);
+        let bands = &LONG_BANDS[0];
+        // Band 10 (lines 52 to 62) and its neighbors.
+        let (start, end) = (usize::from(bands[9]), usize::from(bands[12]));
         let mut tone = [0.0_f32; 576];
-        tone[40] = 0.5;
+        tone[57] = 0.5;
         let mut noise = [0.0_f32; 576];
         let mut seed = 7_u32;
-        for value in &mut noise[30..50] {
+        for value in &mut noise[start..end] {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            *value = ((seed >> 16) as f32 / 65_536.0 - 0.5) * 0.2;
+            *value = (seed >> 16) as f32 / 65_536.0 - 0.5;
         }
-        let scale = (tone[40] * tone[40] / noise.iter().map(|v| v * v).sum::<f32>()).sqrt();
+        let band = |lines: &[f32; 576]| -> f32 {
+            lines[usize::from(bands[10])..usize::from(bands[11])].iter().map(|v| v * v).sum()
+        };
+        let scale = (band(&tone) / band(&noise)).sqrt();
         for value in &mut noise {
             *value *= scale;
         }
         let tonal = model.long(&tone, &mut Vec::new());
         let noisy = model.long(&noise, &mut Vec::new());
-        let band = LONG_BANDS[0].iter().position(|&start| start > 40).unwrap() - 1;
-        assert!((tonal.energy[band] - noisy.energy[band]).abs() / tonal.energy[band] < 0.5);
-        assert!(tonal.allowed[band] * 4.0 < noisy.allowed[band]);
-        assert!(tonal.allowed[band] < tonal.energy[band] / 20.0);
+        assert!((tonal.energy[10] - noisy.energy[10]).abs() < 1e-3 * tonal.energy[10]);
+        assert!(tonal.allowed[10] * 4.0 < noisy.allowed[10]);
+        assert!(tonal.allowed[10] < tonal.energy[10] / 30.0);
         // Silence leaves only the absolute threshold.
         let quiet = model.long(&[0.0; 576], &mut Vec::new());
         assert_eq!(quiet.allowed[..22], model.long_quiet);
