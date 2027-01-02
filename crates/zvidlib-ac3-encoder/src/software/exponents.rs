@@ -33,20 +33,22 @@ pub(crate) fn exponent(value: f32) -> u8 {
     exponent
 }
 
-/// Chooses each block's exponent strategy for one channel, as FFmpeg's
-/// encoder does: block 0 and any block whose exponents moved too far from
-/// the previous block's, or that switches to short transforms, sends new
-/// exponents, and each run of blocks sharing them is coded more coarsely
-/// the fewer blocks it spans. `lfe` channels only have D15.
+/// Chooses the exponent strategy of each of a frame's `blocks` blocks for
+/// one channel, as FFmpeg's encoder does: block 0 and any block whose
+/// exponents moved too far from the previous block's, or that switches to
+/// short transforms, sends new exponents, and each run of blocks sharing
+/// them is coded more coarsely the fewer blocks it spans. `lfe` channels
+/// only have D15.
 pub(crate) fn strategies(
     exponents: &[[u8; 256]; 6],
+    blocks: usize,
     end: usize,
     short: &[bool; 6],
     lfe: bool,
 ) -> [u8; 6] {
     let mut strategy = [REUSE; 6];
     strategy[0] = D15;
-    for block in 1..6 {
+    for block in 1..blocks {
         let difference: u32 = exponents[block][..end]
             .iter()
             .zip(&exponents[block - 1][..end])
@@ -60,9 +62,9 @@ pub(crate) fn strategies(
         return strategy;
     }
     let mut block = 0;
-    while block < 6 {
+    while block < blocks {
         let mut next = block + 1;
-        while next < 6 && strategy[next] == REUSE {
+        while next < blocks && strategy[next] == REUSE {
             next += 1;
         }
         strategy[block] = match next - block {
@@ -203,20 +205,23 @@ mod tests {
     fn runs_of_reused_blocks_pick_coarser_strategies_when_short() {
         let flat = [[10_u8; 256]; 6];
         let short = [false; 6];
-        assert_eq!(strategies(&flat, 253, &short, false), [D15, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            strategies(&flat, 6, 253, &short, false),
+            [D15, 0, 0, 0, 0, 0]
+        );
         let mut switched = short;
         switched[3] = true;
         assert_eq!(
-            strategies(&flat, 253, &switched, false),
+            strategies(&flat, 6, 253, &switched, false),
             [D25, 0, 0, D25, 0, 0]
         );
         switched[4] = true;
         assert_eq!(
-            strategies(&flat, 253, &switched, false),
+            strategies(&flat, 6, 253, &switched, false),
             [D25, 0, 0, D45, D25, 0]
         );
         assert_eq!(
-            strategies(&flat, 7, &switched, true),
+            strategies(&flat, 6, 7, &switched, true),
             [D15, 0, 0, D15, D15, 0]
         );
     }
