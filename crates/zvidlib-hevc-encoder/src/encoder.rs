@@ -77,10 +77,17 @@ use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 /// 8-bit Main 4:4:4 from limited-range `Rgba8` or `Bgra8`, converted to YCbCr
 /// with full-resolution chroma. Its streams declare `general_profile_idc` 4
 /// with the profile's constraint flags in their parameter sets and `hvcC`, and
-/// the lossless PCM point keeps every sample at the full depth. No platform
-/// encoder offers these profiles, so `Prefer` is the software encoder and
-/// `Require` reports [`CodecSupport::HardwareUnavailable`]; any other input
-/// format is [`CodecSupport::UnsupportedProfile`].
+/// the lossless PCM point keeps every sample at the full depth. `Prefer` and
+/// `Require` ask the hardware for target-bitrate Main 4:2:2 10 (from
+/// `Yuv422p10`), Main 4:4:4 10 (from `Yuv444p10`) and 8-bit Main 4:4:4 (from
+/// `Rgba8` or `Bgra8`): VideoToolbox on Macs whose media engine encodes the
+/// profile, and the hardware Media Foundation encoders that offer it. A
+/// platform stream whose `hvcC` does not declare the requested profile,
+/// chroma format and depth is refused, never handed out as Main. Without
+/// one, and for the 12-bit profiles and the other operating points, `Prefer`
+/// is the software encoder and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`]; any other input format is
+/// [`CodecSupport::UnsupportedProfile`].
 ///
 /// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
 /// with the configuration's range, and RGB input is converted with its
@@ -177,37 +184,54 @@ type Main444_12 = RextSample<12, 3>;
 
 /// What the factory can do with a [`CodecProfile::HevcRext`] configuration.
 ///
-/// No platform encoder zvidlib drives offers a Range Extensions profile, so
-/// only the software encoder codes one: `Avoid` and `Prefer` select it, and
-/// `Require` reports [`CodecSupport::HardwareUnavailable`]. An input format
-/// that is no Range Extensions profile's - 8-bit or 10-bit 4:2:0, which are
-/// Main and Main 10, or any other - is [`CodecSupport::UnsupportedProfile`].
+/// `Prefer` and `Require` ask the platform encoder for target-bitrate Main
+/// 4:2:2 10, Main 4:4:4 10 and 8-bit Main 4:4:4 where the host's hardware
+/// codes them: VideoToolbox on Macs whose media engine does, and hardware
+/// Media Foundation encoders that offer the profile. Without one - and for
+/// every other Range Extensions format or operating point - `Prefer` selects
+/// the software encoder and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`]. An input format that is no Range
+/// Extensions profile's - 8-bit or 10-bit 4:2:0, which are Main and Main 10,
+/// or any other - is [`CodecSupport::UnsupportedProfile`].
 fn rext_capability(c: &VideoEncoderConfig) -> CodecSupport {
     if RextFormat::of(c.input_format).is_none() {
         return CodecSupport::UnsupportedProfile;
     }
-    if c.hardware == HardwarePreference::Require {
-        return CodecSupport::HardwareUnavailable;
+    if c.hardware != HardwarePreference::Avoid {
+        if let Some(implementation) = platform::capability(c) {
+            return CodecSupport::Supported { implementation };
+        }
+        if c.hardware == HardwarePreference::Require {
+            return CodecSupport::HardwareUnavailable;
+        }
     }
     native_capability(c)
 }
 
 fn create_rext(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
-    let support = rext_capability(c);
-    if !support.is_supported() {
-        return Err(match support {
-            CodecSupport::UnsupportedProfile => Error::new(
-                ErrorKind::Unsupported,
-                "native HEVC Range Extensions encoding takes Yuv420p12, Yuv422p10,                  Yuv422p12, Yuv444p10, Yuv444p12, RGBA8 or BGRA8 input",
-            ),
-            CodecSupport::HardwareUnavailable => Error::new(
-                ErrorKind::Unsupported,
-                "hardware HEVC Range Extensions encoding is unavailable (no platform                  encoder offers it)",
-            ),
-            other => support_error(other),
-        });
+    let Some(format) = RextFormat::of(c.input_format) else {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "HEVC Range Extensions encoding takes Yuv420p12, Yuv422p10, Yuv422p12, Yuv444p10, \
+             Yuv444p12, RGBA8 or BGRA8 input",
+        ));
+    };
+    if c.hardware != HardwarePreference::Avoid {
+        match platform::create(c, limits) {
+            Ok(encoder) => return Ok(encoder),
+            Err(error) if c.hardware == HardwarePreference::Require => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "hardware HEVC Range Extensions encoding is unavailable ({})",
+                        error.message()
+                    ),
+                ));
+            }
+            Err(_) => {}
+        }
     }
-    match RextFormat::of(c.input_format).expect("rext_capability checked the input format") {
+    match format {
         RextFormat::Main12 => create_native::<Main12>(c, limits),
         RextFormat::Main422_10 => create_native::<Main422_10>(c, limits),
         RextFormat::Main422_12 => create_native::<Main422_12>(c, limits),
@@ -387,7 +411,7 @@ mod platform {
     use super::{OperatingPoint, parse_operating_point};
     use crate::{
         CodecImplementation, CodecProfile, CodecSupport, ColorRange, Error, ErrorKind,
-        HardwarePreference, Limits, Result, VideoEncoder, VideoEncoderConfig,
+        HardwarePreference, Limits, PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
     };
 
     /// The Media Foundation request `c` resolves to, or why it cannot be one.
@@ -407,11 +431,24 @@ mod platform {
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
         }
+        let format = match (c.profile, c.input_format) {
+            (CodecProfile::HevcMain10, _) => OutputFormat::HevcMain10,
+            (CodecProfile::HevcRext, PixelFormat::Yuv422p10) => OutputFormat::HevcMain422_10,
+            (CodecProfile::HevcRext, PixelFormat::Yuv444p10) => OutputFormat::HevcMain444_10,
+            (CodecProfile::HevcRext, PixelFormat::Rgba8 | PixelFormat::Bgra8) => {
+                OutputFormat::HevcMain444
+            }
+            (CodecProfile::HevcRext, _) => {
+                return Err(
+                    "Media Foundation HEVC Range Extensions encoding requires Yuv422p10, \
+                     Yuv444p10, Rgba8 or Bgra8 input"
+                        .into(),
+                );
+            }
+            _ => OutputFormat::Hevc,
+        };
         let settings = Settings {
-            format: match c.profile {
-                CodecProfile::HevcMain10 => OutputFormat::HevcMain10,
-                _ => OutputFormat::Hevc,
-            },
+            format,
             width: c.coded_dimensions.width,
             height: c.coded_dimensions.height,
             input_format: c.input_format,
@@ -433,10 +470,10 @@ mod platform {
     }
 
     /// The Media Foundation encoders a preference allows, in order. Main 10
-    /// is only asked of the hardware ones; without one, `Prefer` falls back
-    /// to the native encoder.
+    /// and the Range Extensions profiles are only asked of the hardware ones;
+    /// without one, `Prefer` falls back to the native encoder.
     fn classes(c: &VideoEncoderConfig) -> &'static [MftClass] {
-        if c.hardware == HardwarePreference::Prefer && c.profile != CodecProfile::HevcMain10 {
+        if c.hardware == HardwarePreference::Prefer && c.profile == CodecProfile::HevcMain {
             &[MftClass::Hardware, MftClass::Software]
         } else {
             &[MftClass::Hardware]
@@ -492,10 +529,17 @@ mod platform {
         };
         match (c.profile, c.input_format) {
             (_, PixelFormat::Rgba8 | PixelFormat::Bgra8)
-            | (CodecProfile::HevcMain10, PixelFormat::Yuv420p10) => {}
+            | (CodecProfile::HevcMain10, PixelFormat::Yuv420p10)
+            | (CodecProfile::HevcRext, PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10) => {}
             (CodecProfile::HevcMain10, _) => {
                 return Err(
                     "VideoToolbox HEVC Main 10 encoding requires Rgba8, Bgra8 or Yuv420p10 input",
+                );
+            }
+            (CodecProfile::HevcRext, _) => {
+                return Err(
+                    "VideoToolbox HEVC Range Extensions encoding requires Yuv422p10, Yuv444p10, \
+                     Rgba8 or Bgra8 input",
                 );
             }
             _ => return Err("VideoToolbox HEVC encoding requires Rgba8 or Bgra8 input"),
@@ -535,10 +579,23 @@ mod platform {
         })
     }
 
+    /// Whether the host's hardware codes `c`'s profile at its size: for a
+    /// Range Extensions configuration, the profile its input format is
+    /// coded as.
+    fn available(c: &VideoEncoderConfig) -> bool {
+        match c.profile {
+            CodecProfile::HevcRext => {
+                videotoolbox_encoder::is_rext_available(c.input_format, c.coded_dimensions)
+            }
+            profile => {
+                videotoolbox_encoder::is_profile_available(Codec::Hevc, profile, c.coded_dimensions)
+            }
+        }
+    }
+
     pub(super) fn capability(c: &VideoEncoderConfig) -> Option<CodecImplementation> {
         settings(c).ok()?;
-        videotoolbox_encoder::is_profile_available(Codec::Hevc, c.profile, c.coded_dimensions)
-            .then_some(CodecImplementation::Hardware)
+        available(c).then_some(CodecImplementation::Hardware)
     }
 
     /// Why `Require` cannot be met: a configuration VideoToolbox cannot take
@@ -555,10 +612,14 @@ mod platform {
 
     pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
         let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
-        if !videotoolbox_encoder::is_profile_available(Codec::Hevc, c.profile, c.coded_dimensions) {
+        if !available(c) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 match c.profile {
+                    CodecProfile::HevcRext => {
+                        "hardware HEVC Range Extensions encoding is unavailable (VideoToolbox \
+                         has no hardware encoder for this profile and size)"
+                    }
                     CodecProfile::HevcMain10 => {
                         "hardware HEVC Main 10 encoding is unavailable (VideoToolbox has no \
                          hardware HEVC Main 10 encoder for this size)"
