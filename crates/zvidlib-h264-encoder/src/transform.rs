@@ -74,6 +74,31 @@ pub(crate) fn hadamard_2x2(block: &mut [i32; 4]) {
     *block = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d];
 }
 
+/// The 4:2:2 chroma DC transform `A c B` (section 8.5.11.1), `A` the 4x4
+/// and `B` the 2x2 Hadamard matrix, of the 2-wide, 4-high matrix `c` in
+/// raster order. Both matrices are symmetric, so the same transform serves
+/// the encoder's forward one.
+pub(crate) fn hadamard_2x4(block: &mut [i32; 8]) {
+    let mut f = [0i32; 8];
+    for col in 0..2 {
+        let c: [i32; 4] = std::array::from_fn(|row| block[row * 2 + col]);
+        let rows = [
+            c[0] + c[1] + c[2] + c[3],
+            c[0] + c[1] - c[2] - c[3],
+            c[0] - c[1] - c[2] + c[3],
+            c[0] - c[1] + c[2] - c[3],
+        ];
+        for (row, value) in rows.into_iter().enumerate() {
+            f[row * 2 + col] = value;
+        }
+    }
+    for row in 0..4 {
+        let (a, b) = (f[row * 2], f[row * 2 + 1]);
+        block[row * 2] = a + b;
+        block[row * 2 + 1] = a - b;
+    }
+}
+
 /// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed, with
 /// its magnitude at most `max_level`.
 fn quantize(value: i32, mf: i32, offset: i64, shift: u32, max_level: i32) -> i32 {
@@ -165,6 +190,23 @@ pub(crate) fn dequantize_chroma_dc(levels: &mut [i32; 4], qp: u8) {
     let q6 = u32::from(qp / 6);
     for value in levels.iter_mut() {
         *value = ((*value * scale) << q6) >> 5;
+    }
+}
+
+/// Inverse transform and scaling of 4:2:2 chroma DC levels (section
+/// 8.5.11), in raster order of the 2-wide, 4-high matrix of 4x4 blocks, with
+/// `qpc` equal to QP'c: the DC is scaled at QP'c + 3.
+pub(crate) fn dequantize_chroma_dc422(levels: &mut [i32; 8], qpc: u8) {
+    hadamard_2x4(levels);
+    let qp = qpc + 3;
+    let scale = 16 * DEQUANT_V[usize::from(qp % 6)][0];
+    let q6 = u32::from(qp / 6);
+    for value in levels.iter_mut() {
+        *value = if q6 >= 6 {
+            (*value * scale) << (q6 - 6)
+        } else {
+            (*value * scale + (1 << (5 - q6))) >> (6 - q6)
+        };
     }
 }
 

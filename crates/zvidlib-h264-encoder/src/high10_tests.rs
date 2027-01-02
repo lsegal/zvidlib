@@ -12,7 +12,9 @@ use zvidlib_bench_support::ffmpeg::{ffmpeg_available, ffmpeg_decode_10bit};
 /// `picture` at 10 bits: each 8-bit sample four times over plus a pattern of
 /// the two low bits 8-bit content lacks, with a patch at each end of the
 /// range so prediction, interpolation and reconstruction clip at 0 and 1023.
-fn ten_bit(picture: fn(usize, usize, usize) -> Picture) -> impl Fn(usize, usize, usize) -> Picture {
+pub(crate) fn ten_bit(
+    picture: fn(usize, usize, usize) -> Picture,
+) -> impl Fn(usize, usize, usize) -> Picture {
     move |width, height, index| {
         let mut picture = picture(width, height, index);
         for (plane, scale) in [
@@ -56,6 +58,7 @@ fn encode_high10(
         b_pictures: b_pictures > 0,
         transform_8x8: true,
         bit_depth: 10,
+        chroma_422: false,
     };
     let mut encoder = FrameEncoder::new(
         width.div_ceil(16),

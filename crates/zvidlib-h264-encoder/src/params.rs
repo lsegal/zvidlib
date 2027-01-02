@@ -22,6 +22,10 @@ const HIGH_CONSTRAINT_FLAGS: u8 = 0;
 /// streams with 10-bit samples.
 const HIGH10_PROFILE_IDC: u8 = 110;
 
+/// High 4:2:2: `profile_idc` 122 with no constraint flags, the profile of
+/// High streams with 4:2:2 chroma, at 8 or 10 bits.
+const HIGH_422_PROFILE_IDC: u8 = 122;
+
 /// `log2_max_frame_num_minus4`: `frame_num` counts modulo 16.
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 4;
 
@@ -61,7 +65,8 @@ pub(crate) const MAX_FRAME_MACROBLOCKS: u64 = 139_264;
 /// Every level's limit on either picture dimension, `sqrt(8 * MaxFS)`
 /// macroblocks, is checked too. Each kbit/s of MaxBR allows the profile's
 /// `cpb_br_vcl_factor` bits a second (`cpbBrVclFactor`, table A-2): 1000 for
-/// Baseline and Main, 1250 for High and 3000 for High 10.
+/// Baseline and Main, 1250 for High, 3000 for High 10 and 4000 for High
+/// 4:2:2.
 pub(crate) fn level_idc(
     mb_width: u64,
     mb_height: u64,
@@ -103,6 +108,8 @@ pub(crate) struct StreamParameters {
     /// The bit depth of luma and chroma samples: 8, or 10 for a High stream,
     /// which makes it High 10.
     pub(crate) bit_depth: u8,
+    /// 4:2:2 chroma, which makes a High stream High 4:2:2.
+    pub(crate) chroma_422: bool,
 }
 
 impl StreamParameters {
@@ -116,7 +123,9 @@ impl StreamParameters {
 
     /// `profile_idc` and the byte of constraint flags after it.
     fn profile(&self) -> (u8, u8) {
-        if self.bit_depth > 8 {
+        if self.chroma_422 {
+            (HIGH_422_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
+        } else if self.bit_depth > 8 {
             (HIGH10_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
         } else if self.transform_8x8 {
             (HIGH_PROFILE_IDC, HIGH_CONSTRAINT_FLAGS)
@@ -136,7 +145,7 @@ impl StreamParameters {
         w.bits(8, u32::from(self.level_idc));
         w.ue(0); // seq_parameter_set_id
         if self.high_family() {
-            w.ue(1); // chroma_format_idc: 4:2:0
+            w.ue(self.chroma_format_idc());
             w.ue(u32::from(self.bit_depth - 8)); // bit_depth_luma_minus8
             w.ue(u32::from(self.bit_depth - 8)); // bit_depth_chroma_minus8
             w.flag(false); // qpprime_y_zero_transform_bypass_flag
@@ -156,8 +165,11 @@ impl StreamParameters {
         w.ue(self.mb_height() - 1);
         w.flag(true); // frame_mbs_only_flag
         w.flag(true); // direct_8x8_inference_flag
+        // Cropping counts chroma samples: CropUnitY is 1 for 4:2:2, whose
+        // chroma is as tall as the luma.
         let crop_right = (self.mb_width() * 16 - self.width) / 2;
-        let crop_bottom = (self.mb_height() * 16 - self.height) / 2;
+        let crop_unit_y = if self.chroma_422 { 1 } else { 2 };
+        let crop_bottom = (self.mb_height() * 16 - self.height) / crop_unit_y;
         let cropped = crop_right > 0 || crop_bottom > 0;
         w.flag(cropped);
         if cropped {
@@ -227,10 +239,19 @@ impl StreamParameters {
         nal_unit(NalType::Pps, 3, &w.finish_rbsp())
     }
 
-    /// Whether the profile is High or High 10, whose sequence parameter set
-    /// and `avcC` record carry the chroma format and bit depths.
+    /// Whether the profile is High, High 10 or High 4:2:2, whose sequence
+    /// parameter set and `avcC` record carry the chroma format and bit
+    /// depths.
     fn high_family(&self) -> bool {
-        matches!(self.profile().0, HIGH_PROFILE_IDC | HIGH10_PROFILE_IDC)
+        matches!(
+            self.profile().0,
+            HIGH_PROFILE_IDC | HIGH10_PROFILE_IDC | HIGH_422_PROFILE_IDC
+        )
+    }
+
+    /// `chroma_format_idc`: 1 for 4:2:0, 2 for 4:2:2.
+    fn chroma_format_idc(&self) -> u32 {
+        if self.chroma_422 { 2 } else { 1 }
     }
 
     /// The complete `avcC` box (ISO/IEC 14496-15 section 5.3.3.1) with
@@ -256,10 +277,10 @@ impl StreamParameters {
         if self.high_family() {
             let depth = self.bit_depth - 8;
             record.extend_from_slice(&[
-                0xFC | 1,     // chroma_format: 4:2:0
-                0xF8 | depth, // bit_depth_luma_minus8
-                0xF8 | depth, // bit_depth_chroma_minus8
-                0,            // numOfSequenceParameterSetExt
+                0xFC | self.chroma_format_idc() as u8, // chroma_format
+                0xF8 | depth,                          // bit_depth_luma_minus8
+                0xF8 | depth,                          // bit_depth_chroma_minus8
+                0,                                     // numOfSequenceParameterSetExt
             ]);
         }
         let mut boxed = Vec::with_capacity(record.len() + 8);
@@ -303,6 +324,7 @@ mod tests {
             b_pictures: false,
             transform_8x8: false,
             bit_depth: 8,
+            chroma_422: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[4..8], b"avcC");
@@ -325,6 +347,7 @@ mod tests {
             b_pictures: false,
             transform_8x8: false,
             bit_depth: 8,
+            chroma_422: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -351,6 +374,7 @@ mod tests {
             b_pictures: true,
             transform_8x8: false,
             bit_depth: 8,
+            chroma_422: false,
         };
         let avcc = params.avcc_box();
         assert_eq!(&avcc[8..12], &[1, 77, 0x40, 30]);
@@ -373,6 +397,7 @@ mod tests {
             b_pictures: true,
             transform_8x8: false,
             bit_depth: 8,
+            chroma_422: false,
         };
         let high = StreamParameters {
             transform_8x8: true,
@@ -406,6 +431,7 @@ mod tests {
             b_pictures: true,
             transform_8x8: true,
             bit_depth: 8,
+            chroma_422: false,
         };
         let high10 = StreamParameters {
             bit_depth: 10,
@@ -423,5 +449,51 @@ mod tests {
         assert_ne!(high.sps(), high10.sps());
 
         assert_eq!(high.pps(), high10.pps());
+    }
+
+    #[test]
+    fn chroma_422_streams_declare_high_422_profile() {
+        let high = StreamParameters {
+            width: 64,
+            height: 48,
+            level_idc: 30,
+            cabac: true,
+            b_pictures: true,
+            transform_8x8: true,
+            bit_depth: 8,
+            chroma_422: false,
+        };
+        let high_422 = StreamParameters {
+            chroma_422: true,
+            ..high
+        };
+        let avcc = high_422.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 122, 0, 30]);
+        assert_eq!(&avcc[17..19], &[122, 0], "the SPS agrees");
+        // The record ends with 4:2:2, 8-bit luma and chroma, and no SPS
+        // extensions.
+        assert_eq!(&avcc[avcc.len() - 4..], &[0xFE, 0xF8, 0xF8, 0]);
+        // Only chroma_format_idc changes in the SPS: ue(1) "010" becomes
+        // ue(2) "011", right after seq_parameter_set_id's "1".
+        let (sps, sps_422) = (high.sps(), high_422.sps());
+        assert_eq!(sps[4] >> 4, 0b1010);
+        assert_eq!(sps_422[4] >> 4, 0b1011);
+        assert_eq!(high.pps(), high_422.pps(), "the PPS does not change");
+        // At 10 bits the record declares High 4:2:2 still, with 10-bit
+        // depths.
+        let high_422_10 = StreamParameters {
+            bit_depth: 10,
+            ..high_422
+        };
+        let avcc = high_422_10.avcc_box();
+        assert_eq!(&avcc[8..12], &[1, 122, 0, 30]);
+        assert_eq!(&avcc[avcc.len() - 4..], &[0xFE, 0xFA, 0xFA, 0]);
+        let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc[8..]).unwrap();
+        assert_eq!(record.codec_string(), "avc1.7A001E");
+        assert_eq!(record.chroma_format_idc, 2);
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (10, 10));
+        // High 4:2:2 allows four times MaxBR: 80 Mbit/s fits level 4.
+        assert_eq!(level_idc(120, 68, 30.0, Some(80_000_000), 4000), 40);
+        assert_eq!(level_idc(120, 68, 30.0, Some(80_000_000), 3000), 41);
     }
 }

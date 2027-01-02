@@ -12,8 +12,9 @@ use crate::{
 /// Returns the H.264 encoder factory.
 ///
 /// Takes [`CodecProfile::H264Baseline`], [`CodecProfile::H264Main`] or
-/// [`CodecProfile::H264High`], and [`CodecProfile::H264High10`], which only
-/// the pure-Rust encoder writes. [`VideoEncoderConfig::configuration`] is four
+/// [`CodecProfile::H264High`], and [`CodecProfile::H264High10`] and
+/// [`CodecProfile::H264High422`], which only the pure-Rust encoder writes.
+/// [`VideoEncoderConfig::configuration`] is four
 /// big-endian bytes of target bitrate in bits a second, optionally followed by
 /// four big-endian bytes of keyframe interval in frames (zero meaning one
 /// second). Samples are four-byte length-prefixed access units, and the
@@ -37,7 +38,10 @@ use crate::{
 /// writes like Main with 8x8 transforms and Intra8x8 prediction too, with
 /// limited-range `Rgba8` or `Bgra8` input at even dimensions, and
 /// [`CodecProfile::H264High10`], which it writes like High with 10-bit
-/// samples from limited-range `Yuv420p10` input, under every preference but
+/// samples from limited-range `Yuv420p10` input, and
+/// [`CodecProfile::H264High422`], which it writes like High with 4:2:2
+/// chroma from `Rgba8` or `Bgra8` input at 8 bits or `Yuv422p10` input at 10,
+/// both under every preference but
 /// `Require` (which reports [`CodecSupport::HardwareUnavailable`]); besides
 /// the target-bitrate forms it takes an empty configuration (QP 26) or one
 /// byte of fixed QP from 0 to 51. Main and High samples come in decoding
@@ -462,8 +466,11 @@ mod tests {
             assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
         }
         // Main and High too, with B-frames.
-        for (profile, profile_idc) in [(CodecProfile::H264Main, 77), (CodecProfile::H264High, 100)]
-        {
+        for (profile, profile_idc) in [
+            (CodecProfile::H264Main, 77),
+            (CodecProfile::H264High, 100),
+            (CodecProfile::H264High422, 122),
+        ] {
             let mut c = config(HardwarePreference::Avoid, vec![30]);
             c.profile = profile;
             assert_eq!(factory.capability(&c), software);
@@ -475,6 +482,14 @@ mod tests {
                 "profile_idc"
             );
         }
+        // High 4:2:2, which no platform encoder takes, reaches it under
+        // `Prefer` with a target bit rate too.
+        let mut high_422 = config(
+            HardwarePreference::Prefer,
+            1_000_000_u32.to_be_bytes().to_vec(),
+        );
+        high_422.profile = CodecProfile::H264High422;
+        assert_eq!(factory.capability(&high_422), software);
         // A fixed QP, which no platform encoder takes, reaches it for High
         // under `Prefer` too.
         let high = config(HardwarePreference::Prefer, vec![30]);
@@ -482,9 +497,18 @@ mod tests {
         // Never under `Require`, and never for the profiles it does not write.
         let require = baseline(HardwarePreference::Require, vec![30]);
         assert!(!factory.capability(&require).is_supported());
-        let mut high422 = config(HardwarePreference::Prefer, vec![30]);
-        high422.profile = CodecProfile::H264High422;
-        assert!(!factory.capability(&high422).is_supported());
+        let mut hevc = config(HardwarePreference::Prefer, vec![30]);
+        hevc.profile = CodecProfile::HevcMain;
+        assert!(!factory.capability(&hevc).is_supported());
+        // 10-bit High 4:2:2 takes `Yuv422p10`, and never under `Require`.
+        let mut high_422_10 = config(HardwarePreference::Prefer, vec![30]);
+        high_422_10.profile = CodecProfile::H264High422;
+        high_422_10.input_format = PixelFormat::Yuv422p10;
+        assert_eq!(factory.capability(&high_422_10), software);
+        let encoder = factory.create(&high_422_10, &Limits::default()).unwrap();
+        assert_eq!(encoder.backend_name(), "zvidlib");
+        high_422_10.hardware = HardwarePreference::Require;
+        assert!(!factory.capability(&high_422_10).is_supported());
     }
 
     /// High 10 goes to the pure-Rust encoder under every preference but

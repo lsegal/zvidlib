@@ -36,10 +36,12 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// Returns the native H.264 encoder backend.
 ///
 /// The encoder accepts [`Codec::H264`] with [`CodecProfile::H264Baseline`],
-/// [`CodecProfile::H264Main`] or [`CodecProfile::H264High`] and
-/// limited-range [`PixelFormat::Rgba8`] or
-/// [`PixelFormat::Bgra8`] CPU frames, or with [`CodecProfile::H264High10`]
-/// and limited-range [`PixelFormat::Yuv420p10`] ones, of even dimensions up to 16880 pixels a
+/// [`CodecProfile::H264Main`], [`CodecProfile::H264High`] or
+/// [`CodecProfile::H264High422`] and limited-range [`PixelFormat::Rgba8`] or
+/// [`PixelFormat::Bgra8`] CPU frames, with [`CodecProfile::H264High10`]
+/// limited-range [`PixelFormat::Yuv420p10`] ones, or with
+/// [`CodecProfile::H264High422`] limited-range [`PixelFormat::Yuv422p10`]
+/// ones too, of even dimensions up to 16880 pixels a
 /// side (and at most 139264 macroblocks, level 6.2's largest frame), top-down
 /// or bottom-up. It emits one four-byte length-prefixed slice NAL unit per
 /// sample, with the sequence and picture parameter sets in the `avcC` box of
@@ -69,6 +71,11 @@ const CONFIGURATION_HELP: &str = "the native H.264 encoder's configuration is em
 /// codec string is `avc1.6E00xx`; its quantizers take the QP a configuration
 /// names as `QPY`, scaling samples four times as fine as an 8-bit stream's
 /// do at the same QP, and a target bit rate may steer it down to QP -12.
+/// High 4:2:2 configurations get a High 4:2:2 stream (`profile_idc` 122,
+/// codec string `avc1.7A00xx`), coded like a High one with 4:2:2 chroma,
+/// which keeps every row of chroma that 4:2:0 halves: at 8 bits from `Rgba8`
+/// or `Bgra8` frames, converted to 4:2:2, or at 10 bits, like High 10, from
+/// `Yuv422p10` frames' samples as they are.
 ///
 /// It is a dependency-free, pure-Rust implementation: CAVLC or CABAC entropy
 /// coding, IDR key frames of intra macroblocks, each predicted as one 16x16
@@ -131,6 +138,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 | CodecProfile::H264Main
                 | CodecProfile::H264High
                 | CodecProfile::H264High10
+                | CodecProfile::H264High422
         ) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -140,6 +148,15 @@ impl VideoEncoderFactory for H264EncoderFactory {
         if c.profile == CodecProfile::H264High10 {
             if c.input_format != PixelFormat::Yuv420p10 {
                 return invalid("native H.264 High 10 encoding requires Yuv420p10 input");
+            }
+        } else if c.profile == CodecProfile::H264High422 {
+            if !matches!(
+                c.input_format,
+                PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Yuv422p10
+            ) {
+                return invalid(
+                    "native H.264 High 4:2:2 encoding requires RGBA8, BGRA8 or Yuv422p10 input",
+                );
             }
         } else if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
             return invalid("native H.264 encoding requires RGBA8 or BGRA8 input");
@@ -152,7 +169,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             return invalid("H.264 coded dimensions must be nonzero");
         }
         if dimensions.width % 2 != 0 || dimensions.height % 2 != 0 {
-            return invalid("4:2:0 H.264 frames must have even dimensions");
+            return invalid("H.264 frames must have even dimensions");
         }
         if dimensions.width > MAX_DIMENSION || dimensions.height > MAX_DIMENSION {
             return invalid("H.264 frames are at most 16880 pixels wide and high");
@@ -185,7 +202,8 @@ impl VideoEncoderFactory for H264EncoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "native H.264 encoder requires the Baseline, Main, High or High 10 profile",
+                    "native H.264 encoder requires the Baseline, Main, High, High 10 or High 4:2:2 \
+                     profile",
                 ));
             }
             CodecSupport::HardwareUnavailable => {
@@ -214,16 +232,21 @@ impl VideoEncoderFactory for H264EncoderFactory {
         }
         let mb_width = dimensions.width.div_ceil(16);
         let mb_height = dimensions.height.div_ceil(16);
-        let high10 = c.profile == CodecProfile::H264High10;
-        let depth = if high10 { HIGH10_DEPTH } else { 8 };
-        // High 10 is High with 10-bit samples, and High is Main with 8x8
-        // transforms.
-        let high = high10 || c.profile == CodecProfile::H264High;
+        let chroma_422 = c.profile == CodecProfile::H264High422;
+        // High 4:2:2 takes 10-bit samples from `Yuv422p10` frames.
+        let ten_bit = c.profile == CodecProfile::H264High10
+            || (chroma_422 && c.input_format == PixelFormat::Yuv422p10);
+        let depth = if ten_bit { HIGH10_DEPTH } else { 8 };
+        // High 10 is High with 10-bit samples, High 4:2:2 High with 4:2:2
+        // chroma, and High is Main with 8x8 transforms.
+        let high = ten_bit || chroma_422 || c.profile == CodecProfile::H264High;
         let main = high || c.profile == CodecProfile::H264Main;
         // The source, the picture being coded and the reference, each 4:2:0
-        // with two bytes a sample; Main and High also hold a second reference
-        // and the frames waiting for the anchor after them.
-        let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * 768;
+        // (384 samples a macroblock) or 4:2:2 (512) with two bytes a sample;
+        // Main and High also hold a second reference and the frames waiting
+        // for the anchor after them.
+        let macroblock_bytes = if chroma_422 { 1024 } else { 768 };
+        let frame_bytes = u64::from(mb_width) * u64::from(mb_height) * macroblock_bytes;
         let frames = if main { 4 + B_PICTURES as u64 } else { 3 };
         if frame_bytes.saturating_mul(frames) > limits.max_allocation_bytes {
             return Err(Error::new(
@@ -270,6 +293,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
             b_pictures: main,
             transform_8x8: high,
             bit_depth: depth as u8,
+            chroma_422,
         };
         Ok(Box::new(H264Encoder {
             declared: EncoderConfig {
@@ -293,6 +317,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
                 .with_bit_depth(depth),
             main,
             depth,
+            chroma_422,
             pending: Vec::new(),
             rate,
             keyframe_interval: u64::from(keyframe_interval),
@@ -304,6 +329,7 @@ impl VideoEncoderFactory for H264EncoderFactory {
 /// level's MaxBR allows a profile.
 fn cpb_br_vcl_factor(profile: CodecProfile) -> u64 {
     match profile {
+        CodecProfile::H264High422 => 4000,
         CodecProfile::H264High10 => 3000,
         CodecProfile::H264High => 1250,
         _ => 1000,
@@ -394,8 +420,10 @@ struct H264Encoder {
     finished: bool,
     frames: FrameEncoder,
     main: bool,
-    /// The sample bit depth: 8, or 10 for High 10.
+    /// The sample bit depth: 8, or 10 for High 10 and 10-bit High 4:2:2.
     depth: u32,
+    /// Whether frames are coded with 4:2:2 chroma, as High 4:2:2 streams are.
+    chroma_422: bool,
     /// Input frames of a Main stream waiting for the anchor after them, with
     /// their indexes.
     pending: Vec<(u64, Picture)>,
@@ -466,7 +494,7 @@ impl H264Encoder {
                 "H.264 input frame does not match the configured dimensions, format, and range",
             ));
         }
-        let picture = source_picture(frame, source.orientation, self.depth)?;
+        let picture = source_picture(frame, source.orientation, self.depth, self.chroma_422)?;
         self.next_index += 1;
 
         let mut order = Vec::new();
@@ -555,14 +583,20 @@ impl H264Encoder {
     }
 }
 
-/// Converts an `Rgba8` or `Bgra8` frame to a BT.601 limited-range 4:2:0
-/// picture of whole macroblocks, or at `depth` 10 takes a `Yuv420p10`
-/// frame's planes, padded by repeating the last column and row.
-fn source_picture(frame: &VideoFrame, orientation: Orientation, depth: u32) -> Result<Picture> {
+/// Converts an `Rgba8` or `Bgra8` frame to a BT.601 limited-range 4:2:0 or,
+/// when `chroma_422`, 4:2:2 picture of whole macroblocks, or at `depth` 10
+/// takes a `Yuv420p10` or `Yuv422p10` frame's planes, padded by repeating the
+/// last column and row.
+fn source_picture(
+    frame: &VideoFrame,
+    orientation: Orientation,
+    depth: u32,
+    chroma_422: bool,
+) -> Result<Picture> {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;
     if depth > 8 {
-        return yuv420p10_picture(frame, orientation);
+        return ten_bit_picture(frame, orientation, chroma_422);
     }
     let plane = frame
         .planes
@@ -575,7 +609,11 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation, depth: u32) -> R
             "H.264 input plane is smaller than its stride and dimensions",
         ));
     }
-    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let mut picture = Picture::with_chroma_rows(
+        width.div_ceil(16),
+        height.div_ceil(16),
+        chroma_rows(chroma_422),
+    );
     let (padded_width, padded_height) = (picture.y.width, picture.y.height);
     let mut planes = [
         vec![0u8; picture.y.data.len()],
@@ -583,7 +621,12 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation, depth: u32) -> R
         vec![0u8; picture.cr.data.len()],
     ];
     let [luma, cb, cr] = &mut planes;
-    colorconv::frame_to_yuv420(
+    let convert = if chroma_422 {
+        colorconv::frame_to_yuv422
+    } else {
+        colorconv::frame_to_yuv420
+    };
+    convert(
         frame,
         orientation,
         (padded_width, padded_height),
@@ -600,23 +643,38 @@ fn source_picture(frame: &VideoFrame, orientation: Orientation, depth: u32) -> R
     Ok(picture)
 }
 
-/// A `Yuv420p10` frame's planes as a 4:2:0 picture of whole macroblocks,
-/// padded by repeating the last column and row: 10-bit samples in the low
-/// bits of little-endian 16-bit words, with anything above 1023 clipped to it.
-fn yuv420p10_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Picture> {
+/// The rows of chroma in a macroblock: 16 for 4:2:2, 8 for 4:2:0.
+fn chroma_rows(chroma_422: bool) -> usize {
+    if chroma_422 { 16 } else { 8 }
+}
+
+/// A `Yuv420p10` frame's planes as a 4:2:0 picture, or when `chroma_422` a
+/// `Yuv422p10` frame's as a 4:2:2 one, of whole macroblocks, padded by
+/// repeating the last column and row: 10-bit samples in the low bits of
+/// little-endian 16-bit words, with anything above 1023 clipped to it.
+fn ten_bit_picture(
+    frame: &VideoFrame,
+    orientation: Orientation,
+    chroma_422: bool,
+) -> Result<Picture> {
     let width = frame.dimensions.width as usize;
     let height = frame.dimensions.height as usize;
     let [y, cb, cr] = &frame.planes[..] else {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "H.264 Yuv420p10 input requires three planes",
+            "H.264 10-bit YUV input requires three planes",
         ));
     };
-    let mut picture = Picture::new(width.div_ceil(16), height.div_ceil(16));
+    let mut picture = Picture::with_chroma_rows(
+        width.div_ceil(16),
+        height.div_ceil(16),
+        chroma_rows(chroma_422),
+    );
+    let chroma_height = if chroma_422 { height } else { height / 2 };
     for (source, plane, (w, h)) in [
         (y, &mut picture.y, (width, height)),
-        (cb, &mut picture.cb, (width / 2, height / 2)),
-        (cr, &mut picture.cr, (width / 2, height / 2)),
+        (cb, &mut picture.cb, (width / 2, chroma_height)),
+        (cr, &mut picture.cr, (width / 2, chroma_height)),
     ] {
         let row_bytes = w * 2;
         if source.stride < row_bytes || source.data.len() < source.stride * (h - 1) + row_bytes {
@@ -770,8 +828,14 @@ mod tests {
         high10.profile = CodecProfile::H264High10;
         high10.input_format = PixelFormat::Yuv420p10;
         assert_eq!(factory.capability(&high10), supported);
+        // High 4:2:2 takes RGBA or BGRA at 8 bits and Yuv422p10 at 10.
+        let mut high_422 = configuration(64, 48, vec![]);
+        high_422.profile = CodecProfile::H264High422;
+        assert_eq!(factory.capability(&high_422), supported);
+        let high_422_10 = high422_10_configuration(64, 48, vec![]);
+        assert_eq!(factory.capability(&high_422_10), supported);
         let mut c = configuration(64, 48, vec![]);
-        c.profile = CodecProfile::H264High422;
+        c.profile = CodecProfile::HevcMain;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
 
         let invalid = |c: &VideoEncoderConfig| {
@@ -809,6 +873,12 @@ mod tests {
         let mut c = high10.clone();
         c.color_range = ColorRange::Full;
         assert!(invalid(&c), "full-range High 10");
+        let mut c = high_422.clone();
+        c.input_format = PixelFormat::Yuv420p10;
+        assert!(invalid(&c), "4:2:0 input to High 4:2:2");
+        let mut c = high10.clone();
+        c.input_format = PixelFormat::Yuv422p10;
+        assert!(invalid(&c), "4:2:2 input to High 10");
 
         let error = factory
             .create(&configuration(63, 48, vec![]), &Limits::default())
@@ -890,6 +960,48 @@ mod tests {
                 (high.pts, high.dts, high.is_sync)
             );
         }
+    }
+
+    #[test]
+    fn the_high_422_profile_declares_high_422_and_codes_422_chroma() {
+        let mut config = configuration(64, 48, vec![26]);
+        config.profile = CodecProfile::H264High422;
+        let encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let avcc = encoder.config().decoder_config.clone();
+        let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc).unwrap();
+        assert_eq!((record.profile_idc, record.constraint_flags), (122, 0));
+        assert_eq!(record.chroma_format_idc, 2);
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (8, 8));
+        assert_eq!(
+            record.codec_string(),
+            format!("avc1.7A00{:02X}", record.level_idc)
+        );
+        assert_eq!(record.codec_profile().unwrap(), CodecProfile::H264High422);
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFE, 0xF8, 0xF8, 0],
+            "4:2:2, 8 bits"
+        );
+        // zvidlib's decoder outputs every frame with 4:2:2 chroma, at both
+        // operating points, and finer quantizers spend more bits.
+        let mut sizes = Vec::new();
+        for configuration_bytes in [vec![20], vec![34], 200_000u32.to_be_bytes().to_vec()] {
+            config.configuration = configuration_bytes;
+            let samples = encode_all(&config, 8, false, false);
+            let pictures = decode_pictures(&avcc, &samples);
+            assert_eq!(pictures.len(), 8);
+            for picture in &pictures {
+                assert_eq!((picture.chroma_format_idc, picture.bit_depth), (2, 8));
+                assert_eq!(picture.planes[1].len(), 32 * 48);
+            }
+            sizes.push(samples.iter().map(|s| s.data.len()).sum::<usize>());
+        }
+        assert!(
+            sizes[0] > sizes[1],
+            "QP 20 spends more than QP 34: {sizes:?}"
+        );
     }
 
     #[test]
@@ -984,16 +1096,22 @@ mod tests {
 
     #[test]
     fn target_bitrate_is_met_on_average() {
-        // 160x96 at 30 frames a second for three seconds.
-        for bits_per_second in [100_000u32, 400_000] {
-            let config = configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+        // 160x96 at 30 frames a second for three seconds, 4:2:0 and 4:2:2.
+        for (profile, bits_per_second) in [
+            (CodecProfile::H264Baseline, 100_000u32),
+            (CodecProfile::H264Baseline, 400_000),
+            (CodecProfile::H264High422, 100_000),
+            (CodecProfile::H264High422, 400_000),
+        ] {
+            let mut config = configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+            config.profile = profile;
             let samples = encode_all(&config, 90, false, false);
             let bits: usize = samples.iter().map(|s| s.data.len() * 8).sum();
             let rate = bits as f64 / 3.0;
             let ratio = rate / f64::from(bits_per_second);
             assert!(
                 (0.6..1.5).contains(&ratio),
-                "{bits_per_second} b/s target produced {rate:.0} b/s"
+                "{profile:?}: {bits_per_second} b/s target produced {rate:.0} b/s"
             );
         }
     }
@@ -1251,5 +1369,154 @@ mod tests {
         });
         let error = block_on(encoder.encode(FrameIndex(0), source)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    fn high422_10_configuration(
+        width: u32,
+        height: u32,
+        configuration: Vec<u8>,
+    ) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            profile: CodecProfile::H264High422,
+            input_format: PixelFormat::Yuv422p10,
+            ..self::configuration(width, height, configuration)
+        }
+    }
+
+    /// [`ten_bit_planes`] with 4:2:2 chroma: each chroma row twice, the
+    /// second copy offset so that the rows differ.
+    fn ten_bit_422_planes(width: u32, height: u32, index: u32) -> [Vec<u16>; 3] {
+        let [y, cb, cr] = ten_bit_planes(width, height, index);
+        let chroma_width = width as usize / 2;
+        let taller = |plane: Vec<u16>| -> Vec<u16> {
+            plane
+                .chunks_exact(chroma_width)
+                .flat_map(|row| {
+                    let odd: Vec<u16> = row.iter().map(|&v| (v + 37).min(1023)).collect();
+                    [row.to_vec(), odd]
+                })
+                .flatten()
+                .collect()
+        };
+        [y, taller(cb), taller(cr)]
+    }
+
+    /// `planes` as a `Yuv422p10` frame, top-down.
+    fn yuv422p10_frame(width: u32, height: u32, planes: &[Vec<u16>; 3]) -> VideoFrame {
+        let planes = planes
+            .iter()
+            .enumerate()
+            .map(|(index, samples)| {
+                let pw = if index == 0 {
+                    width as usize
+                } else {
+                    width as usize / 2
+                };
+                let data = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                FramePlane {
+                    data,
+                    stride: pw * 2,
+                }
+            })
+            .collect();
+        VideoFrame::new(
+            VideoDimensions { width, height },
+            PixelFormat::Yuv422p10,
+            ColorRange::Limited,
+            planes,
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    /// Encodes `frames` frames of [`ten_bit_422_planes`], returning the
+    /// encoder's `avcC` box and its samples.
+    fn encode_high422_10(
+        config: &VideoEncoderConfig,
+        frames: u32,
+    ) -> (Vec<u8>, Vec<EncodedSample>) {
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(config, &Limits::default())
+            .unwrap();
+        let (width, height) = (
+            config.coded_dimensions.width,
+            config.coded_dimensions.height,
+        );
+        let mut samples = Vec::new();
+        for index in 0..frames {
+            let frame = yuv422p10_frame(width, height, &ten_bit_422_planes(width, height, index));
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: Orientation::TopLeft,
+            });
+            samples.extend(block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap());
+        }
+        samples.extend(block_on(encoder.finish()).unwrap());
+        (encoder.config().decoder_config.clone(), samples)
+    }
+
+    /// Decodes an encoder's output with zvidlib's H.264 decoder into its
+    /// pictures in output order.
+    fn decode_pictures(
+        avcc: &[u8],
+        samples: &[EncodedSample],
+    ) -> Vec<zvidlib_h264::DecodedPicture> {
+        let mut decoder = zvidlib_h264::H264Decoder::new();
+        let (_, units) = zvidlib_h264::parse_avcc(&avcc[8..]).unwrap();
+        for unit in &units {
+            decoder.decode_nal(unit).unwrap();
+        }
+        for sample in samples {
+            decoder.decode_nal(&sample.data[4..]).unwrap();
+            decoder.end_access_unit().unwrap();
+        }
+        decoder.flush().unwrap();
+        decoder.take_output()
+    }
+
+    #[test]
+    fn ten_bit_high_422_streams_declare_10_bits_and_decode_at_ten_bits() {
+        // A cropped size, whose padding repeats the last column and row.
+        let config = high422_10_configuration(70, 38, vec![22]);
+        let (avcc, samples) = encode_high422_10(&config, 8);
+        let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc).unwrap();
+        assert_eq!((record.profile_idc, record.chroma_format_idc), (122, 2));
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (10, 10));
+        assert!(record.codec_string().starts_with("avc1.7A00"));
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFE, 0xFA, 0xFA, 0],
+            "4:2:2, 10 bits"
+        );
+        let decoded = decode(&avcc, &samples);
+        assert_eq!(decoded.len(), 8);
+        for (index, (depth, decoded)) in decoded.iter().enumerate() {
+            assert_eq!(*depth, 10);
+            let source = ten_bit_422_planes(70, 38, index as u32).concat();
+            assert_eq!(decoded.len(), source.len(), "4:2:2 planes");
+            let error = decoded
+                .iter()
+                .zip(&source)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum::<f64>()
+                / source.len() as f64;
+            let psnr = 10.0 * (1023.0 * 1023.0 / error.max(1e-9)).log10();
+            assert!(psnr > 40.0, "frame {index}: {psnr:.2} dB");
+        }
+    }
+
+    #[test]
+    fn ten_bit_high_422_target_bitrate_is_met_on_average() {
+        for bits_per_second in [150_000u32, 600_000] {
+            let config = high422_10_configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+            let (avcc, samples) = encode_high422_10(&config, 90);
+            assert_eq!(decode(&avcc, &samples).len(), 90);
+            let bits: usize = samples.iter().map(|s| s.data.len() * 8).sum();
+            let ratio = bits as f64 / 3.0 / f64::from(bits_per_second);
+            assert!(
+                (0.6..1.5).contains(&ratio),
+                "{bits_per_second} b/s target gave {ratio:.2} of it"
+            );
+        }
     }
 }

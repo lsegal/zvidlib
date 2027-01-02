@@ -28,6 +28,19 @@ pub fn ffmpeg_decode(format: &str, stream: &[u8], width: usize, height: usize) -
         .collect()
 }
 
+/// Decodes an Annex B stream with FFmpeg to cropped 8-bit 4:2:2 frames: the
+/// counterpart of [`ffmpeg_decode`] for 4:2:2 streams.
+///
+/// # Panics
+/// As [`ffmpeg_decode`].
+pub fn ffmpeg_decode_422(format: &str, stream: &[u8], width: usize, height: usize) -> Vec<Vec<u8>> {
+    let frame = width * height * 2;
+    decode_raw(format, stream, "yuv422p", frame)
+        .chunks(frame)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 /// Decodes an Annex B stream with FFmpeg to cropped 10-bit 4:2:0 frames, each
 /// sample in a `u16`: the counterpart of [`ffmpeg_decode`] for Main 10 streams.
 ///
@@ -48,6 +61,26 @@ pub fn ffmpeg_decode_10bit(
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect()
         })
+        .collect()
+}
+
+/// Decodes an Annex B stream with FFmpeg to cropped 10-bit 4:2:2 frames as
+/// little-endian bytes (FFmpeg's `yuv422p10le` layout, which zvidlib's H.264
+/// decoder outputs too): the counterpart of [`ffmpeg_decode_422`] for 10-bit
+/// streams.
+///
+/// # Panics
+/// As [`ffmpeg_decode`].
+pub fn ffmpeg_decode_422_10bit(
+    format: &str,
+    stream: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<Vec<u8>> {
+    let frame = width * height * 4;
+    decode_raw(format, stream, "yuv422p10le", frame)
+        .chunks(frame)
+        .map(<[u8]>::to_vec)
         .collect()
 }
 
