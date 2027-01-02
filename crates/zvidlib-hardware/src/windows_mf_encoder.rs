@@ -1,4 +1,5 @@
-//! Windows Media Foundation HEVC Main and Main 10, H.264, VP9 profile 0 and AV1 Main encode: the GPU
+//! Windows Media Foundation HEVC Main, Main 10 and Range Extensions, H.264, VP9 profile 0 and AV1
+//! Main encode: the GPU
 //! vendor's hardware MFT when one is registered (NVENC, Quick Sync, AMF), else,
 //! for HEVC, Microsoft's software HEVC MFT from the HEVC Video Extensions, and
 //! for H.264, the software H.264 MFT Windows ships.
@@ -41,6 +42,14 @@
 //! is asked for as `eAVEncVP9VProfile_420_10` and fed the same way, and its
 //! probe encode's key frame has to be a 10-bit profile 2 one.
 //!
+//! The HEVC Format Range Extensions profiles Main 4:2:2 10, 8-bit Main 4:4:4
+//! and Main 4:4:4 10 are asked of the hardware MFTs only, as
+//! `eAVEncH265VProfile_Main_422_10`, `_Main_444_8` and `_Main_444_10`, fed
+//! `Yuv422p10` as Y210, RGBA or BGRA converted on the CPU at full chroma
+//! resolution as AYUV, and `Yuv444p10` as Y410. An MFT that takes the profile
+//! but writes a stream whose SPS does not declare it - Main or Main 10, or the
+//! wrong chroma format or depth - is refused rather than used.
+//!
 //! An HEVC stream configured with a [`ColorDescription`] converts RGB input
 //! with its matrix instead (BT.709 and BT.2020 non-constant luminance on the
 //! CPU, so the samples never depend on which matrix an MFT honors), declares
@@ -79,16 +88,18 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT470_2_SysBG, MFVideoPrimaries_BT709,
-    MFVideoPrimaries_BT2020, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
-    MFVideoTransFunc_2020, MFVideoTransFunc_2084, MFVideoTransFunc_HLG,
-    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
-    eAVEncVP9VProfile_420_8, eAVEncVP9VProfile_420_10,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_ARGB32, MFVideoFormat_AV1, MFVideoFormat_AYUV,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoFormat_VP90, MFVideoFormat_Y210, MFVideoFormat_Y410, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_BT470_2_SysBG, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
+    MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransFunc_2020, MFVideoTransFunc_2084,
+    MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_422_10,
+    eAVEncH265VProfile_Main_444_8, eAVEncH265VProfile_Main_444_10, eAVEncVP9VProfile_420_8,
+    eAVEncVP9VProfile_420_10,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -159,12 +170,23 @@ pub enum OutputFormat {
     Av1,
     /// VP9 profile 2 at 10 bits, rate controlled to [`Settings::quality`].
     Vp9Profile2,
+    /// HEVC Main 4:2:2 10, a Format Range Extensions profile, rate controlled
+    /// to [`Settings::bits_per_second`].
+    HevcMain422_10,
+    /// 8-bit HEVC Main 4:4:4, rate controlled to [`Settings::bits_per_second`].
+    HevcMain444,
+    /// HEVC Main 4:4:4 10, rate controlled to [`Settings::bits_per_second`].
+    HevcMain444_10,
 }
 
 impl OutputFormat {
     fn subtype(self) -> GUID {
         match self {
-            Self::Hevc | Self::HevcMain10 => MFVideoFormat_HEVC,
+            Self::Hevc
+            | Self::HevcMain10
+            | Self::HevcMain422_10
+            | Self::HevcMain444
+            | Self::HevcMain444_10 => MFVideoFormat_HEVC,
             Self::H264(_) => MFVideoFormat_H264,
             Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
             Self::Av1 => MFVideoFormat_AV1,
@@ -182,12 +204,19 @@ impl OutputFormat {
             Self::Vp9 => eAVEncVP9VProfile_420_8.0 as u32,
             Self::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
             Self::Vp9Profile2 => eAVEncVP9VProfile_420_10.0 as u32,
+            Self::HevcMain422_10 => eAVEncH265VProfile_Main_422_10.0 as u32,
+            Self::HevcMain444 => eAVEncH265VProfile_Main_444_8.0 as u32,
+            Self::HevcMain444_10 => eAVEncH265VProfile_Main_444_10.0 as u32,
         }
     }
 
     fn codec(self) -> Codec {
         match self {
-            Self::Hevc | Self::HevcMain10 => Codec::Hevc,
+            Self::Hevc
+            | Self::HevcMain10
+            | Self::HevcMain422_10
+            | Self::HevcMain444
+            | Self::HevcMain444_10 => Codec::Hevc,
             Self::H264(_) => Codec::H264,
             Self::Vp9 | Self::Vp9Profile2 => Codec::Vp9,
             Self::Av1 => Codec::Av1,
@@ -202,13 +231,31 @@ impl OutputFormat {
             Self::Vp9 => "VP9",
             Self::Av1 => "AV1",
             Self::Vp9Profile2 => "VP9 profile 2",
+            Self::HevcMain422_10 => "HEVC Main 4:2:2 10",
+            Self::HevcMain444 => "HEVC Main 4:4:4",
+            Self::HevcMain444_10 => "HEVC Main 4:4:4 10",
+        }
+    }
+
+    /// For a Format Range Extensions profile, the `chroma_format_idc` and
+    /// bit depth its stream has to declare.
+    fn rext(self) -> Option<(u8, u8)> {
+        match self {
+            Self::HevcMain422_10 => Some((2, 10)),
+            Self::HevcMain444 => Some((3, 8)),
+            Self::HevcMain444_10 => Some((3, 10)),
+            _ => None,
         }
     }
 
     /// The NAL unit syntax of the formats framed as NAL units.
     fn nal(self) -> Option<NalCodec> {
         match self {
-            Self::Hevc | Self::HevcMain10 => Some(NalCodec::Hevc),
+            Self::Hevc
+            | Self::HevcMain10
+            | Self::HevcMain422_10
+            | Self::HevcMain444
+            | Self::HevcMain444_10 => Some(NalCodec::Hevc),
             Self::H264(_) => Some(NalCodec::H264),
             Self::Vp9 | Self::Vp9Profile2 | Self::Av1 => None,
         }
@@ -243,17 +290,31 @@ impl Settings {
     /// Why this backend cannot take `self`, if it cannot.
     pub fn unsupported_reason(&self) -> Option<String> {
         let name = self.format.name();
-        let (yuv, yuv_name) = match self.format {
-            OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2 => {
-                (PixelFormat::Yuv420p10, "Yuv420p10")
-            }
-            _ => (PixelFormat::Yuv420p8, "Yuv420p8"),
+        let rgb = &[PixelFormat::Rgba8, PixelFormat::Bgra8][..];
+        let (accepted, accepted_name): (&[PixelFormat], &str) = match self.format {
+            OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2 => (
+                &[
+                    PixelFormat::Rgba8,
+                    PixelFormat::Bgra8,
+                    PixelFormat::Yuv420p10,
+                ],
+                "Rgba8, Bgra8 or Yuv420p10",
+            ),
+            OutputFormat::HevcMain422_10 => (&[PixelFormat::Yuv422p10], "Yuv422p10"),
+            OutputFormat::HevcMain444 => (rgb, "Rgba8 or Bgra8"),
+            OutputFormat::HevcMain444_10 => (&[PixelFormat::Yuv444p10], "Yuv444p10"),
+            _ => (
+                &[
+                    PixelFormat::Rgba8,
+                    PixelFormat::Bgra8,
+                    PixelFormat::Yuv420p8,
+                ],
+                "Rgba8, Bgra8 or Yuv420p8",
+            ),
         };
-        if !matches!(self.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
-            && self.input_format != yuv
-        {
+        if !accepted.contains(&self.input_format) {
             return Some(format!(
-                "Media Foundation {name} encoding accepts Rgba8, Bgra8 or {yuv_name} input"
+                "Media Foundation {name} encoding accepts {accepted_name} input"
             ));
         }
         if self.width % 2 != 0 || self.height % 2 != 0 {
@@ -267,7 +328,7 @@ impl Settings {
             ));
         }
         if let Some(color) = self.color_description {
-            if !matches!(self.format, OutputFormat::Hevc | OutputFormat::HevcMain10) {
+            if self.format.codec() != Codec::Hevc {
                 return Some(format!(
                     "Media Foundation {name} encoding cannot signal a color description"
                 ));
@@ -339,6 +400,16 @@ enum Feed {
     P010,
     /// 32-bit BGRA in memory, converted to YUV by the MFT on the GPU.
     Argb32,
+    /// 10-bit packed 4:2:2: Y0, Cb, Y1, Cr little-endian words for each
+    /// pair of pixels, each sample in the high ten bits, for Main 4:2:2 10.
+    Y210,
+    /// 10-bit packed 4:4:4: one little-endian 32-bit word a pixel with Cb in
+    /// bits 0-9, Y in 10-19, Cr in 20-29 and alpha in 30-31, for Main 4:4:4
+    /// 10.
+    Y410,
+    /// 8-bit packed 4:4:4: Cr, Cb, Y and alpha bytes a pixel, converted from
+    /// RGB on the CPU, for 8-bit Main 4:4:4.
+    Ayuv,
 }
 
 impl Feed {
@@ -347,6 +418,9 @@ impl Feed {
             Self::Nv12 => MFVideoFormat_NV12,
             Self::P010 => MFVideoFormat_P010,
             Self::Argb32 => MFVideoFormat_ARGB32,
+            Self::Y210 => MFVideoFormat_Y210,
+            Self::Y410 => MFVideoFormat_Y410,
+            Self::Ayuv => MFVideoFormat_AYUV,
         }
     }
 
@@ -354,7 +428,7 @@ impl Feed {
         match self {
             Self::Nv12 => width,
             Self::P010 => width * 2,
-            Self::Argb32 => width * 4,
+            Self::Argb32 | Self::Y210 | Self::Y410 | Self::Ayuv => width * 4,
         }
     }
 
@@ -374,6 +448,13 @@ impl Feed {
                 frame
             }
             Self::Argb32 => [0, 0, 0, 255].repeat(luma),
+            Self::Y210 => [64_u16 << 6, 512 << 6, 64 << 6, 512 << 6]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>()
+                .repeat(luma / 2),
+            Self::Y410 => y410(64, 512, 512).to_le_bytes().repeat(luma),
+            Self::Ayuv => [128, 128, 16, 255].repeat(luma),
         }
     }
 
@@ -382,9 +463,15 @@ impl Feed {
         match self {
             Self::Nv12 => width * height * 3 / 2,
             Self::P010 => width * height * 3,
-            Self::Argb32 => width * height * 4,
+            Self::Argb32 | Self::Y210 | Self::Y410 | Self::Ayuv => width * height * 4,
         }
     }
+}
+
+/// One Y410 pixel: Cb in bits 0-9, Y in 10-19, Cr in 20-29, opaque alpha in
+/// 30-31.
+fn y410(y: u16, cb: u16, cr: u16) -> u32 {
+    u32::from(cb & 0x3ff) | u32::from(y & 0x3ff) << 10 | u32::from(cr & 0x3ff) << 20 | 3 << 30
 }
 
 /// The input layouts to offer an MFT of `class` for `settings`, in order: ARGB32
@@ -399,6 +486,11 @@ fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
     );
     let gpu_rgb = rgb && class == MftClass::Hardware && settings.matrix_weights().is_none();
     match (settings.format, gpu_rgb) {
+        // The Range Extensions layouts are always converted on the CPU, so
+        // the chroma is never subsampled by an MFT that took ARGB32.
+        (OutputFormat::HevcMain422_10, _) => &[Feed::Y210],
+        (OutputFormat::HevcMain444, _) => &[Feed::Ayuv],
+        (OutputFormat::HevcMain444_10, _) => &[Feed::Y410],
         (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, true) => &[Feed::Argb32, Feed::P010],
         (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, false) => &[Feed::P010],
         (_, true) => &[Feed::Argb32, Feed::Nv12],
@@ -1201,7 +1293,7 @@ impl Core {
                     mft = Mft::open(activate, class, &settings)?;
                 }
                 let declared = Declared::Nal(sets);
-                if declared.decoder_config(&settings).is_none() {
+                let Some(decoder_config) = declared.decoder_config(&settings) else {
                     return Err(codec(format!(
                         "encoder parameter sets do not describe an {} stream{}",
                         settings.format.name(),
@@ -1211,6 +1303,19 @@ impl Core {
                             ""
                         }
                     )));
+                };
+                // A Range Extensions request never gets a Main or Main 10
+                // stream, whatever profile the MFT accepted.
+                if let Some((chroma_format_idc, bit_depth)) = settings.format.rext()
+                    && !annexb::hvcc_declares_rext(&decoder_config, chroma_format_idc, bit_depth)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "encoder did not code the {} profile it accepted",
+                            settings.format.name()
+                        ),
+                    ));
                 }
                 declared
             }
@@ -1723,11 +1828,15 @@ impl MfVideoEncoder {
             ));
         }
         let (width, height) = (width as usize, height as usize);
+        let chroma_rows = match frame.pixel_format {
+            PixelFormat::Yuv422p10 | PixelFormat::Yuv444p10 => height,
+            _ => height / 2,
+        };
         let row = |plane: usize, y: usize, bytes: usize| {
             let y = match source.orientation {
                 Orientation::TopLeft => y,
                 Orientation::BottomLeft => {
-                    let rows = if plane == 0 { height } else { height / 2 };
+                    let rows = if plane == 0 { height } else { chroma_rows };
                     rows - 1 - y
                 }
             };
@@ -1790,6 +1899,54 @@ impl MfVideoEncoder {
                     }
                 }
             }
+            (Feed::Y210, PixelFormat::Yuv422p10) => {
+                let word = |bytes: &[u8]| (u16::from_le_bytes([bytes[0], bytes[1]]) & 0x3ff) << 6;
+                for (y, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+                    let (luma, cb, cr) = (row(0, y, width * 2), row(1, y, width), row(2, y, width));
+                    for (((pair, luma), cb), cr) in dst
+                        .chunks_exact_mut(8)
+                        .zip(luma.chunks_exact(4))
+                        .zip(cb.chunks_exact(2))
+                        .zip(cr.chunks_exact(2))
+                    {
+                        for (to, from) in
+                            pair.chunks_exact_mut(2)
+                                .zip([&luma[..2], cb, &luma[2..], cr])
+                        {
+                            to.copy_from_slice(&word(from).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            (Feed::Y410, PixelFormat::Yuv444p10) => {
+                let sample = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
+                for (y, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+                    let planes = [0, 1, 2].map(|plane| row(plane, y, width * 2));
+                    for (x, to) in dst.chunks_exact_mut(4).enumerate() {
+                        let [luma, cb, cr] = planes.map(|plane| sample(&plane[x * 2..]));
+                        to.copy_from_slice(&y410(luma, cb, cr).to_le_bytes());
+                    }
+                }
+            }
+            (Feed::Ayuv, format @ (PixelFormat::Rgba8 | PixelFormat::Bgra8)) => {
+                let order = match format {
+                    PixelFormat::Bgra8 => [2, 1, 0],
+                    _ => [0, 1, 2],
+                };
+                let weights = settings.matrix_weights();
+                for (y, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+                    for (to, from) in dst
+                        .chunks_exact_mut(4)
+                        .zip(row(0, y, width * 4).chunks_exact(4))
+                    {
+                        let (luma, cb, cr) = rgb_to_ycbcr_444(
+                            [from[order[0]], from[order[1]], from[order[2]]],
+                            weights,
+                        );
+                        to.copy_from_slice(&[cr, cb, luma, 255]);
+                    }
+                }
+            }
             (Feed::Nv12, format @ (PixelFormat::Rgba8 | PixelFormat::Bgra8)) => {
                 let bgra = format == PixelFormat::Bgra8;
                 let weights = settings.matrix_weights();
@@ -1838,6 +1995,38 @@ impl MfVideoEncoder {
         }
         Ok(out)
     }
+}
+
+/// One RGB pixel as studio-swing 8-bit Y, Cb and Cr, without chroma
+/// subsampling: the native HEVC encoder's Main 4:4:4 conversion, BT.601's
+/// integer coefficients or, with a color description's matrix, its luma
+/// weights `kr` and `kb`.
+fn rgb_to_ycbcr_444([r, g, b]: [u8; 3], weights: Option<(f32, f32)>) -> (u8, u8, u8) {
+    let (luma, cb, cr) = match weights {
+        None => {
+            let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+            (
+                ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16,
+                ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128,
+                ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128,
+            )
+        }
+        Some((kr, kb)) => {
+            let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+            let value = kr * r + (1.0 - kr - kb) * g + kb * b;
+            let chroma = 224.0 / 255.0;
+            (
+                (16.0 + value * 219.0 / 255.0).round() as i32,
+                (128.0 + (b - value) / (2.0 * (1.0 - kb)) * chroma).round() as i32,
+                (128.0 + (r - value) / (2.0 * (1.0 - kr)) * chroma).round() as i32,
+            )
+        }
+    };
+    (
+        luma.clamp(16, 235) as u8,
+        cb.clamp(16, 240) as u8,
+        cr.clamp(16, 240) as u8,
+    )
 }
 
 /// Copies RGBA pixels to BGRA or back; the swap is its own inverse.
@@ -3256,6 +3445,269 @@ mod tests {
             let psnr =
                 10.0 * (1023.0_f64.powi(2) / (squared / (a.len() / 2) as f64).max(1e-9)).log10();
             assert!(psnr > 30.0, "frame {index}: luma PSNR {psnr:.1} dB");
+        }
+    }
+
+    /// A planar 10-bit frame of `format` (`Yuv422p10` or `Yuv444p10`) whose
+    /// every sample differs from its neighbors.
+    fn planar10_frame(width: u32, height: u32, format: PixelFormat) -> VideoFrame {
+        let chroma_width = match format {
+            PixelFormat::Yuv422p10 => width / 2,
+            _ => width,
+        };
+        let plane = |w: u32, seed: u32| Plane {
+            data: (0..w * height)
+                .flat_map(|i| (((i * 37 + seed) % 876 + 64) as u16).to_le_bytes())
+                .collect(),
+            stride: w as usize * 2,
+        };
+        VideoFrame::new(
+            VideoDimensions::new(width, height, &Limits::default()).unwrap(),
+            format,
+            ColorRange::Limited,
+            vec![
+                plane(width, 0),
+                plane(chroma_width, 300),
+                plane(chroma_width, 600),
+            ],
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn rext_settings(format: OutputFormat, input_format: PixelFormat) -> Settings {
+        Settings {
+            format,
+            width: 8,
+            height: 4,
+            ..round_trip_settings(input_format)
+        }
+    }
+
+    #[test]
+    fn range_extensions_settings_take_their_own_input_and_ask_for_their_profile() {
+        for (format, input, feed, profile, rext) in [
+            (
+                OutputFormat::HevcMain422_10,
+                PixelFormat::Yuv422p10,
+                Feed::Y210,
+                eAVEncH265VProfile_Main_422_10,
+                (2, 10),
+            ),
+            (
+                OutputFormat::HevcMain444,
+                PixelFormat::Rgba8,
+                Feed::Ayuv,
+                eAVEncH265VProfile_Main_444_8,
+                (3, 8),
+            ),
+            (
+                OutputFormat::HevcMain444_10,
+                PixelFormat::Yuv444p10,
+                Feed::Y410,
+                eAVEncH265VProfile_Main_444_10,
+                (3, 10),
+            ),
+        ] {
+            assert_eq!(format.codec(), Codec::Hevc);
+            assert_eq!(format.nal(), Some(NalCodec::Hevc));
+            assert_eq!(format.subtype(), MFVideoFormat_HEVC);
+            assert_eq!(format.profile(), profile.0 as u32);
+            assert_eq!(format.rext(), Some(rext));
+            let settings = rext_settings(format, input);
+            assert_eq!(settings.unsupported_reason(), None, "{format:?}");
+            // Always converted on the CPU, whatever the MFT class.
+            for class in [MftClass::Hardware, MftClass::Software] {
+                assert_eq!(feeds(&settings, class), &[feed], "{format:?}");
+            }
+            // Main 10's input, or any other 4:2:0, is not this profile's.
+            for other in [PixelFormat::Yuv420p10, PixelFormat::Yuv420p8] {
+                let reason = rext_settings(format, other).unsupported_reason().unwrap();
+                assert!(reason.contains(format.name()), "{reason}");
+            }
+            // An MFT that offers the profile and the layout takes it.
+            let (chosen, seen) = negotiate_with(
+                settings,
+                MftClass::Hardware,
+                &[profile],
+                &[MFVideoFormat_NV12, feed.subtype()],
+            );
+            assert_eq!(chosen, Ok(feed), "{format:?}");
+            assert_eq!(seen.inputs, [feed.subtype()]);
+            // One without the profile refuses the output type, and one
+            // without the layout is never offered another.
+            let (chosen, _) = negotiate_with(
+                settings,
+                MftClass::Hardware,
+                &[eAVEncH265VProfile_Main_420_10],
+                &[feed.subtype()],
+            );
+            assert!(chosen.is_err(), "{format:?}");
+            let (chosen, seen) = negotiate_with(
+                settings,
+                MftClass::Hardware,
+                &[profile],
+                &[MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_ARGB32],
+            );
+            assert!(chosen.is_err(), "{format:?}");
+            assert_eq!(seen.inputs, [feed.subtype()]);
+        }
+        assert_eq!(OutputFormat::Hevc.rext(), None);
+        assert_eq!(OutputFormat::HevcMain10.rext(), None);
+        // 10-bit 4:2:2 and 4:4:4 are not 8-bit Main 4:4:4's input, nor RGB
+        // the 10-bit profiles'.
+        let reason = rext_settings(OutputFormat::HevcMain444, PixelFormat::Yuv444p10)
+            .unsupported_reason()
+            .unwrap();
+        assert!(reason.contains("Rgba8 or Bgra8"), "{reason}");
+        assert!(
+            rext_settings(OutputFormat::HevcMain422_10, PixelFormat::Rgba8)
+                .unsupported_reason()
+                .is_some()
+        );
+        // Range Extensions streams signal a color description as Main does.
+        let described = Settings {
+            color_description: Some(ColorDescription::HDR10),
+            ..rext_settings(OutputFormat::HevcMain444_10, PixelFormat::Yuv444p10)
+        };
+        assert_eq!(described.unsupported_reason(), None);
+    }
+
+    #[test]
+    fn packed_range_extensions_layouts_keep_every_sample() {
+        let word = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
+        for feed in [Feed::Y210, Feed::Y410, Feed::Ayuv] {
+            assert_eq!(feed.stride(8), 32);
+            assert_eq!(feed.frame_len(8, 4), 8 * 4 * 4);
+            assert_eq!(feed.black(8, 4).len(), feed.frame_len(8, 4));
+        }
+        assert_eq!(Feed::Y210.black(2, 1), [0, 16, 0, 128, 0, 16, 0, 128]);
+        assert_eq!(Feed::Y410.black(1, 1), y410(64, 512, 512).to_le_bytes());
+        assert_eq!(y410(64, 512, 512), 512 | 64 << 10 | 512 << 20 | 3 << 30);
+        assert_eq!(Feed::Ayuv.black(1, 1), [128, 128, 16, 255]);
+
+        for (format, input, feed) in [
+            (
+                OutputFormat::HevcMain422_10,
+                PixelFormat::Yuv422p10,
+                Feed::Y210,
+            ),
+            (
+                OutputFormat::HevcMain444_10,
+                PixelFormat::Yuv444p10,
+                Feed::Y410,
+            ),
+        ] {
+            let settings = rext_settings(format, input);
+            let source = planar10_frame(8, 4, input);
+            let sample = |plane: usize, x: usize, y: usize| {
+                let plane = &source.planes[plane];
+                word(&plane.data[y * plane.stride + x * 2..])
+            };
+            for (orientation, flip) in [
+                (Orientation::TopLeft, false),
+                (Orientation::BottomLeft, true),
+            ] {
+                let packed = MfVideoEncoder::payload(
+                    feed,
+                    &settings,
+                    FrameSource::Cpu(CpuFrameSource {
+                        frame: &source,
+                        orientation,
+                    }),
+                )
+                .unwrap();
+                assert_eq!(packed.len(), feed.frame_len(8, 4));
+                for y in 0..4 {
+                    let from = if flip { 3 - y } else { y };
+                    let row = &packed[y * 32..][..32];
+                    for x in 0..8 {
+                        let (luma, cb, cr) = match feed {
+                            Feed::Y210 => {
+                                let pair = &row[x / 2 * 8..];
+                                let luma = word(&pair[(x % 2) * 4..]) >> 6;
+                                (luma, word(&pair[2..]) >> 6, word(&pair[6..]) >> 6)
+                            }
+                            _ => {
+                                let pixel =
+                                    u32::from_le_bytes(row[x * 4..][..4].try_into().unwrap());
+                                assert_eq!(pixel >> 30, 3, "opaque");
+                                (
+                                    (pixel >> 10 & 0x3ff) as u16,
+                                    (pixel & 0x3ff) as u16,
+                                    (pixel >> 20 & 0x3ff) as u16,
+                                )
+                            }
+                        };
+                        let chroma_x = if feed == Feed::Y210 { x / 2 } else { x };
+                        assert_eq!(luma, sample(0, x, from), "{feed:?} Y {x},{y}");
+                        assert_eq!(cb, sample(1, chroma_x, from), "{feed:?} Cb {x},{y}");
+                        assert_eq!(cr, sample(2, chroma_x, from), "{feed:?} Cr {x},{y}");
+                    }
+                }
+            }
+        }
+
+        // RGBA and BGRA are the same picture, converted per pixel.
+        let rgba = frame(8, 4, 3, PixelFormat::Rgba8);
+        let bgra = frame(8, 4, 3, PixelFormat::Bgra8);
+        let convert = |frame: &VideoFrame| {
+            MfVideoEncoder::payload(
+                Feed::Ayuv,
+                &rext_settings(OutputFormat::HevcMain444, frame.pixel_format),
+                FrameSource::Cpu(CpuFrameSource {
+                    frame,
+                    orientation: Orientation::TopLeft,
+                }),
+            )
+            .unwrap()
+        };
+        let ayuv = convert(&rgba);
+        assert_eq!(ayuv, convert(&bgra));
+        for (to, from) in ayuv
+            .chunks_exact(4)
+            .zip(rgba.planes[0].data.chunks_exact(4))
+        {
+            let (luma, cb, cr) = rgb_to_ycbcr_444([from[0], from[1], from[2]], None);
+            assert_eq!(to, [cr, cb, luma, 255]);
+        }
+        // Full-resolution chroma: neighbors of different color keep
+        // different Cb, which 4:2:0 would have merged.
+        assert!(ayuv.chunks_exact(8).any(|pair| pair[1] != pair[5]));
+        assert_eq!(rgb_to_ycbcr_444([0, 0, 0], None), (16, 128, 128));
+        assert_eq!(rgb_to_ycbcr_444([255, 255, 255], None), (235, 128, 128));
+        let bt709 = colorconv::matrix_weights(1).flatten();
+        assert_eq!(rgb_to_ycbcr_444([255, 255, 255], bt709), (235, 128, 128));
+        assert_eq!(rgb_to_ycbcr_444([0, 0, 255], bt709).1, 240);
+    }
+
+    /// On a host with a hardware MFT that offers a Range Extensions profile,
+    /// the stream it declares is that profile and no other.
+    #[test]
+    fn a_hardware_rext_mft_declares_the_profile_it_was_asked_for() {
+        let limits = Limits::default();
+        for (format, input) in [
+            (OutputFormat::HevcMain422_10, PixelFormat::Yuv422p10),
+            (OutputFormat::HevcMain444, PixelFormat::Rgba8),
+            (OutputFormat::HevcMain444_10, PixelFormat::Yuv444p10),
+        ] {
+            let settings = Settings {
+                format,
+                ..round_trip_settings(input)
+            };
+            let encoder = match create(settings, MftClass::Hardware, &limits) {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    eprintln!("skipping hardware {}: {error}", format.name());
+                    continue;
+                }
+            };
+            let (chroma_format_idc, bit_depth) = format.rext().unwrap();
+            assert!(annexb::hvcc_declares_rext(
+                &encoder.config().decoder_config,
+                chroma_format_idc,
+                bit_depth
+            ));
         }
     }
 }

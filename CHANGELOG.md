@@ -5,6 +5,9 @@ All notable changes to zvidlib will be documented in this file.
 ## Unreleased
 - MP3 encodes in pure Rust on every target, `wasm32` included. `native_mp3_audio_encoder_factory()` and `mp3_audio_encoder_factory(Mp3RateControl)`, behind the new `mp3-encoder` feature (the `mp3` shorthand now includes it), write MPEG-1 Layer III at 32, 44.1 and 48 kHz and MPEG-2 at 16, 22.05 and 24 kHz, mono or joint stereo with mid/side, at a constant bit rate or a variable one by quality (0 to 9, as LAME's `-V`). MP4 output writes an `mp4a` sample entry naming MPEG-1 (`0x6B`) or MPEG-2 (`0x69`) audio, Matroska output an `A_MPEG/L3` track, and the new `Mp3Muxer` a plain `.mp3` stream behind a Xing or Info frame whose LAME tag carries the encoder delay and padding, so every container trims back to exactly the samples encoded (issue #1001).
 
+## 0.5.1039 - 2027-01-02
+- The HEVC encoder uses hardware for the Range Extensions profiles where the host has it. For target-bitrate Main 4:2:2 10 (`Yuv422p10`), Main 4:4:4 10 (`Yuv444p10`) and 8-bit Main 4:4:4 (`Rgba8` or `Bgra8`), `Prefer` and `Require` pick VideoToolbox on Macs whose media engine encodes the profile, such as an Apple M1, and the hardware Media Foundation encoders that offer it. A hardware stream whose `hvcC` does not declare the requested profile is refused rather than passed off as Main. Without such hardware, and for the 12-bit profiles, `Prefer` still encodes in pure Rust and `Require` still reports `HardwareUnavailable` (issue #1019).
+
 ## 0.5.1038 - 2027-01-02
 
 ## 0.5.1037 - 2027-01-02
