@@ -23,8 +23,10 @@ use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecProfile, CodecSupport,
     ColorRange, CpuFrameSource, FrameIndex, FrameRate, FrameSource, HardwarePreference, Limits,
     MediaOutput, Mp4Demuxer, Mp4DemuxerOptions, Orientation, OutputOptions, PixelFormat, Plane,
-    SampleRange, Timeline, VideoDimensions, VideoEncoderConfig, VideoEncoderFactory, VideoFrame,
-    native_aac_audio_encoder_factory, native_h264_video_encoder_factory,
+    SampleRange, Timeline, VideoDecoderConfig, VideoDimensions, VideoEncoderConfig,
+    VideoEncoderConformanceVector, VideoEncoderFactory, VideoFrame,
+    native_aac_audio_encoder_factory, native_h264_video_decoder_factory,
+    native_h264_video_encoder_factory, verify_video_encoder_conformance,
 };
 
 const WIDTH: u32 = 640;
@@ -399,5 +401,132 @@ fn h264_baseline_output_with_audio_decodes_in_ffmpeg() {
     round_trip(
         CodecProfile::H264Baseline,
         &["Baseline", "Constrained Baseline"],
+    );
+}
+
+/// A moving 10-bit 4:2:0 gradient, as `Yuv420p10` planes of little-endian
+/// words in limited range.
+fn yuv420p10_frame(index: u32) -> VideoFrame {
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let plane = |width: usize, height: usize, value: &dyn Fn(usize, usize) -> u16| Plane {
+        data: (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| value(x, y).to_le_bytes()))
+            .collect(),
+        stride: width * 2,
+    };
+    let shift = index as usize * 5;
+    VideoFrame::new(
+        VideoDimensions::new(WIDTH, HEIGHT, &Limits::default()).unwrap(),
+        PixelFormat::Yuv420p10,
+        ColorRange::Limited,
+        vec![
+            plane(w, h, &|x, y| {
+                64 + (((x + shift) * 700 / w + y * 150 / h) % 876) as u16
+            }),
+            plane(w / 2, h / 2, &|x, _| 312 + ((x + shift) * 400 / w) as u16),
+            plane(w / 2, h / 2, &|_, y| 312 + (y * 800 / h) as u16),
+        ],
+        &Limits::default(),
+    )
+    .unwrap()
+}
+
+/// Encodes `frames` under `Require` in `profile` from `input_format` where
+/// the host's hardware reports the profile, and decodes the stream with
+/// zvidlib's own pure-Rust decoder within the PSNR bound. Skipped, saying
+/// so, on a host without one.
+fn hardware_round_trip(
+    profile: CodecProfile,
+    input_format: PixelFormat,
+    frames: Vec<VideoFrame>,
+    profile_idc: u8,
+    chroma_format_idc: u8,
+) {
+    let mut required = configuration(profile);
+    required.input_format = input_format;
+    required.hardware = HardwarePreference::Require;
+    let factory = native_h264_video_encoder_factory();
+    let support = factory.capability(&required);
+    if !support.is_supported() {
+        eprintln!(
+            "skipping: no hardware H.264 {profile:?} encoder from {input_format:?} ({support:?})"
+        );
+        return;
+    }
+    let encoder = factory.create(&required, &Limits::default()).unwrap();
+    assert_ne!(encoder.backend_name(), "zvidlib");
+    let record = zvidlib::AvcConfigurationRecord::parse(&encoder.config().decoder_config).unwrap();
+    assert_eq!(record.codec_profile().unwrap(), profile);
+    assert_eq!(
+        (record.profile_idc, record.chroma_format_idc),
+        (profile_idc, chroma_format_idc)
+    );
+    drop(encoder);
+    let frame_count = frames.len() as u64;
+    let vector = VideoEncoderConformanceVector {
+        name: format!("h264-hardware-{profile:?}"),
+        decoder_configuration: VideoDecoderConfig {
+            codec: Codec::H264,
+            profile,
+            coded_dimensions: required.coded_dimensions,
+            output_format: input_format,
+            color_range: ColorRange::Limited,
+            hardware: HardwarePreference::Avoid,
+            configuration: Vec::new(),
+        },
+        configuration: required,
+        frames,
+        minimum_psnr_db: MINIMUM_PSNR_DB,
+    };
+    let report = block_on(verify_video_encoder_conformance(
+        &factory,
+        &native_h264_video_decoder_factory(),
+        &vector,
+        Limits::default(),
+    ))
+    .unwrap();
+    assert_eq!(report.frames_encoded, frame_count);
+    eprintln!(
+        "hardware {profile:?}: minimum PSNR {:.2} dB",
+        report.minimum_observed_psnr_db
+    );
+}
+
+#[test]
+fn hardware_h264_high_422_decodes_with_zvidlib() {
+    let dimensions = VideoDimensions::new(WIDTH, HEIGHT, &Limits::default()).unwrap();
+    let frames = (0..15)
+        .map(|index| {
+            VideoFrame::new(
+                dimensions,
+                PixelFormat::Rgba8,
+                ColorRange::Limited,
+                vec![Plane {
+                    data: rgba_frame(index),
+                    stride: WIDTH as usize * 4,
+                }],
+                &Limits::default(),
+            )
+            .unwrap()
+        })
+        .collect();
+    hardware_round_trip(
+        CodecProfile::H264High422,
+        PixelFormat::Rgba8,
+        frames,
+        122,
+        2,
+    );
+}
+
+#[test]
+fn hardware_h264_high_10_decodes_with_zvidlib() {
+    let frames = (0..15).map(yuv420p10_frame).collect();
+    hardware_round_trip(
+        CodecProfile::H264High10,
+        PixelFormat::Yuv420p10,
+        frames,
+        110,
+        1,
     );
 }

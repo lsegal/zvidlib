@@ -42,6 +42,10 @@
 //! is asked for as `eAVEncVP9VProfile_420_10` and fed the same way, and its
 //! probe encode's key frame has to be a 10-bit profile 2 one.
 //!
+//! H.264 High 10 is asked for as `eAVEncH264VProfile_High10` and fed
+//! `Yuv420p10` as P010 the same way, and High 4:2:2 as `eAVEncH264VProfile_422`
+//! from RGBA or BGRA handed to a hardware MFT as ARGB32, which converts it to
+//! 4:2:2 itself; an MFT without the profile refuses the output type.
 //! The HEVC Format Range Extensions profiles Main 4:2:2 10, 8-bit Main 4:4:4
 //! and Main 4:4:4 10 are asked of the hardware MFTs only, as
 //! `eAVEncH265VProfile_Main_422_10`, `_Main_444_8` and `_Main_444_10`, fed
@@ -96,10 +100,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
     MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
-    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_422_10,
-    eAVEncH265VProfile_Main_444_8, eAVEncH265VProfile_Main_444_10, eAVEncVP9VProfile_420_8,
-    eAVEncVP9VProfile_420_10,
+    eAVEncH264VProfile_422, eAVEncH264VProfile_Base, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_High10, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+    eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_422_10, eAVEncH265VProfile_Main_444_8,
+    eAVEncH265VProfile_Main_444_10, eAVEncVP9VProfile_420_8, eAVEncVP9VProfile_420_10,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -161,8 +165,8 @@ pub enum OutputFormat {
     Hevc,
     /// HEVC Main 10, rate controlled to [`Settings::bits_per_second`].
     HevcMain10,
-    /// H.264 in the given Baseline, Main or High profile, rate controlled to
-    /// [`Settings::bits_per_second`].
+    /// H.264 in the given Baseline, Main, High, High 10 or High 4:2:2
+    /// profile, rate controlled to [`Settings::bits_per_second`].
     H264(CodecProfile),
     /// VP9 profile 0, rate controlled to [`Settings::quality`].
     Vp9,
@@ -200,6 +204,8 @@ impl OutputFormat {
             Self::HevcMain10 => eAVEncH265VProfile_Main_420_10.0 as u32,
             Self::H264(CodecProfile::H264Baseline) => eAVEncH264VProfile_Base.0 as u32,
             Self::H264(CodecProfile::H264Main) => eAVEncH264VProfile_Main.0 as u32,
+            Self::H264(CodecProfile::H264High10) => eAVEncH264VProfile_High10.0 as u32,
+            Self::H264(CodecProfile::H264High422) => eAVEncH264VProfile_422.0 as u32,
             Self::H264(_) => eAVEncH264VProfile_High.0 as u32,
             Self::Vp9 => eAVEncVP9VProfile_420_8.0 as u32,
             Self::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
@@ -227,6 +233,8 @@ impl OutputFormat {
         match self {
             Self::Hevc => "HEVC",
             Self::HevcMain10 => "HEVC Main 10",
+            Self::H264(CodecProfile::H264High10) => "H.264 High 10",
+            Self::H264(CodecProfile::H264High422) => "H.264 High 4:2:2",
             Self::H264(_) => "H.264",
             Self::Vp9 => "VP9",
             Self::Av1 => "AV1",
@@ -292,6 +300,10 @@ impl Settings {
         let name = self.format.name();
         let rgb = &[PixelFormat::Rgba8, PixelFormat::Bgra8][..];
         let (accepted, accepted_name): (&[PixelFormat], &str) = match self.format {
+            OutputFormat::H264(CodecProfile::H264High10) => {
+                (&[PixelFormat::Yuv420p10], "Yuv420p10")
+            }
+            OutputFormat::H264(CodecProfile::H264High422) => (rgb, "Rgba8 or Bgra8"),
             OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2 => (
                 &[
                     PixelFormat::Rgba8,
@@ -476,7 +488,8 @@ fn y410(y: u16, cb: u16, cr: u16) -> u32 {
 
 /// The input layouts to offer an MFT of `class` for `settings`, in order: ARGB32
 /// first where a hardware encoder may convert RGB itself, then the 4:2:0 layout
-/// of the output's bit depth. Only a BT.601 conversion is left to the MFT: the
+/// of the output's bit depth. H.264 High 4:2:2 has no YUV layout to fall back
+/// on, so only a hardware MFT converting RGB itself takes it. Only a BT.601 conversion is left to the MFT: the
 /// CPU converts with any other matrix, so the samples match what the stream
 /// signals whichever matrix an MFT honors.
 fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
@@ -486,13 +499,25 @@ fn feeds(settings: &Settings, class: MftClass) -> &'static [Feed] {
     );
     let gpu_rgb = rgb && class == MftClass::Hardware && settings.matrix_weights().is_none();
     match (settings.format, gpu_rgb) {
+        (OutputFormat::H264(CodecProfile::H264High422), true) => &[Feed::Argb32],
+        (OutputFormat::H264(CodecProfile::H264High422), false) => &[],
+        (
+            OutputFormat::HevcMain10
+            | OutputFormat::Vp9Profile2
+            | OutputFormat::H264(CodecProfile::H264High10),
+            true,
+        ) => &[Feed::Argb32, Feed::P010],
+        (
+            OutputFormat::HevcMain10
+            | OutputFormat::Vp9Profile2
+            | OutputFormat::H264(CodecProfile::H264High10),
+            false,
+        ) => &[Feed::P010],
         // The Range Extensions layouts are always converted on the CPU, so
         // the chroma is never subsampled by an MFT that took ARGB32.
         (OutputFormat::HevcMain422_10, _) => &[Feed::Y210],
         (OutputFormat::HevcMain444, _) => &[Feed::Ayuv],
         (OutputFormat::HevcMain444_10, _) => &[Feed::Y410],
-        (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, true) => &[Feed::Argb32, Feed::P010],
-        (OutputFormat::HevcMain10 | OutputFormat::Vp9Profile2, false) => &[Feed::P010],
         (_, true) => &[Feed::Argb32, Feed::Nv12],
         (_, false) => &[Feed::Nv12],
     }
@@ -542,10 +567,17 @@ fn negotiate(transform: &IMFTransform, class: MftClass, settings: &Settings) -> 
             Err(error) => last = Some(error),
         }
     }
-    Err(windows_error(
-        "encoder rejected the input format",
-        last.expect("at least one input format is tried"),
-    ))
+    match last {
+        Some(error) => Err(windows_error("encoder rejected the input format", error)),
+        None => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "no input layout can feed a {} {} encoder this input",
+                class.label(),
+                settings.format.name()
+            ),
+        )),
+    }
 }
 
 /// Whether an MFT of `class` can take `settings`, by configuring one.
@@ -3084,6 +3116,90 @@ mod tests {
             format: OutputFormat::Av1,
             quality: Some(70),
             ..round_trip_settings(input_format)
+        }
+    }
+
+    fn h264_settings(profile: CodecProfile, input_format: PixelFormat) -> Settings {
+        Settings {
+            format: OutputFormat::H264(profile),
+            ..round_trip_settings(input_format)
+        }
+    }
+
+    /// H.264 High 10 is asked for as `eAVEncH264VProfile_High10` and fed
+    /// `Yuv420p10` as P010, never 8-bit NV12; an MFT without the profile is
+    /// not used.
+    #[test]
+    fn h264_high_10_asks_for_its_profile_and_feeds_p010() {
+        let high10 = vec![eAVEncH264VProfile_High10.0 as u32];
+        let settings = h264_settings(CodecProfile::H264High10, PixelFormat::Yuv420p10);
+        assert_eq!(settings.unsupported_reason(), None);
+        assert_eq!(settings.format.name(), "H.264 High 10");
+        let (chosen, seen) = negotiate_with_profiles(
+            settings,
+            MftClass::Hardware,
+            high10.clone(),
+            &[MFVideoFormat_NV12, MFVideoFormat_P010],
+        );
+        assert_eq!(chosen, Ok(Feed::P010));
+        assert_eq!(seen.profiles, high10);
+        assert_eq!(seen.inputs, [MFVideoFormat_P010]);
+        let (chosen, _) = negotiate_with_profiles(
+            settings,
+            MftClass::Hardware,
+            vec![eAVEncH264VProfile_High.0 as u32],
+            &[MFVideoFormat_P010],
+        );
+        assert!(chosen.is_err());
+        // RGB would lose its ten bits on the way, so only `Yuv420p10` is taken.
+        for format in [PixelFormat::Rgba8, PixelFormat::Yuv420p8] {
+            let reason = h264_settings(CodecProfile::H264High10, format)
+                .unsupported_reason()
+                .unwrap();
+            assert!(reason.contains("Yuv420p10"), "{reason}");
+        }
+    }
+
+    /// H.264 High 4:2:2 is asked for as `eAVEncH264VProfile_422` and fed only
+    /// ARGB32 to a hardware MFT, which converts it to 4:2:2 itself: no 4:2:0
+    /// layout is offered, and a software MFT gets nothing to negotiate.
+    #[test]
+    fn h264_high_422_asks_for_its_profile_and_feeds_argb32_only() {
+        let high422 = vec![eAVEncH264VProfile_422.0 as u32];
+        let settings = h264_settings(CodecProfile::H264High422, PixelFormat::Bgra8);
+        assert_eq!(settings.unsupported_reason(), None);
+        assert_eq!(settings.format.name(), "H.264 High 4:2:2");
+        let (chosen, seen) = negotiate_with_profiles(
+            settings,
+            MftClass::Hardware,
+            high422.clone(),
+            &[MFVideoFormat_NV12, MFVideoFormat_ARGB32],
+        );
+        assert_eq!(chosen, Ok(Feed::Argb32));
+        assert_eq!(seen.profiles, high422);
+        assert_eq!(seen.inputs, [MFVideoFormat_ARGB32]);
+        let (chosen, seen) = negotiate_with_profiles(
+            settings,
+            MftClass::Hardware,
+            high422.clone(),
+            &[MFVideoFormat_NV12],
+        );
+        assert!(chosen.is_err());
+        assert_eq!(seen.inputs, [MFVideoFormat_ARGB32]);
+        let (chosen, seen) = negotiate_with_profiles(
+            settings,
+            MftClass::Software,
+            high422,
+            &[MFVideoFormat_NV12, MFVideoFormat_ARGB32],
+        );
+        let reason = chosen.unwrap_err();
+        assert!(reason.contains("no input layout"), "{reason}");
+        assert!(seen.inputs.is_empty());
+        for format in [PixelFormat::Yuv422p10, PixelFormat::Yuv420p8] {
+            let reason = h264_settings(CodecProfile::H264High422, format)
+                .unsupported_reason()
+                .unwrap();
+            assert!(reason.contains("Rgba8 or Bgra8"), "{reason}");
         }
     }
 

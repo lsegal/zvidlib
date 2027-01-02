@@ -1,6 +1,11 @@
 //! macOS VideoToolbox hardware HEVC Main, Main 10 and Range Extensions, H.264, VP9 profile 0 and
 //! AV1 Main encoder.
 //!
+//! H.264 High 10 and High 4:2:2 are asked for only through profile-level constants looked up at
+//! run time, since the SDK headers declare neither: `kVTProfileLevel_H264_High422_AutoLevel` is
+//! exported by recent VideoToolbox releases, and a High 10 one by none so far. A Mac without the
+//! constant, or whose hardware encoder does not list it, is reported as not encoding the profile.
+//!
 //! A `VTCompressionSession` that is required to be hardware-backed, in real-time mode, with frame
 //! reordering off so decode order is presentation order and every sample's DTS equals its PTS.
 //! Frames are copied into BGRA pixel buffers from the session's own pool - a straight row copy for
@@ -54,7 +59,7 @@
 //! instead: the session is invalidated at once, and VideoToolbox discards what it had not yet
 //! emitted rather than being waited on.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -121,6 +126,13 @@ const CF_NUMBER_SINT32: isize = 3;
 const CF_NUMBER_FLOAT64: isize = 6;
 /// `kVTEncodeInfo_FrameDropped`.
 const FRAME_DROPPED: u32 = 1 << 1;
+
+/// `RTLD_DEFAULT` on Apple platforms: search every image loaded into the process.
+const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
 
 type OutputCallback = unsafe extern "C" fn(
     refcon: *mut c_void,
@@ -390,9 +402,10 @@ pub fn is_available(codec: Codec, dimensions: VideoDimensions) -> bool {
 /// `profile`.
 ///
 /// HEVC Main 10 is checked against the profile levels the hardware encoder lists as supported,
-/// which older media engines leave it out of. A Format Range Extensions profile depends on the
-/// input format it is coded from, so HEVC `HevcRext` is never available here; ask
-/// [`is_rext_available`] instead. Every other profile the encoder takes is [`is_available`].
+/// which older media engines leave it out of. H.264 High 10 and High 4:2:2 have to be listed:
+/// their profile-level constant has to exist in this VideoToolbox (see
+/// [`h264_profile_level`]) and the hardware encoder has to name it.
+/// For HEVC range extensions, use [`is_rext_available`] instead.
 #[doc(hidden)]
 pub fn is_profile_available(
     codec: Codec,
@@ -403,11 +416,64 @@ pub fn is_profile_available(
         // SAFETY: a framework constant.
         (Codec::Hevc, CodecProfile::HevcMain10) => supports(
             codec,
-            Some(unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel }),
+            Some((
+                unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel },
+                Listing::Optional,
+            )),
             dimensions,
         ),
+        (Codec::H264, CodecProfile::H264High10 | CodecProfile::H264High422) => {
+            match h264_profile_level(profile) {
+                Some(level) => supports(codec, Some((level, Listing::Required)), dimensions),
+                None => false,
+            }
+        }
         (Codec::Hevc, CodecProfile::HevcRext) => false,
         _ => is_available(codec, dimensions),
+    }
+}
+
+/// Whether [`supports`] takes an encoder that lists no profile levels at all at its word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// An encoder that lists no values is taken to encode the profile; session creation still
+    /// checks it.
+    Optional,
+    /// The encoder has to list the profile level.
+    Required,
+}
+
+/// The `kVTCompressionPropertyKey_ProfileLevel` value an H.264 `profile` is asked for with, or
+/// `None` when this VideoToolbox has none for it.
+///
+/// Baseline, Main and High are linked constants. High 10 and High 4:2:2 are looked up by name at
+/// run time, so a build runs on macOS releases that lack them.
+fn h264_profile_level(profile: CodecProfile) -> Option<CFStringRef> {
+    // SAFETY: framework constants.
+    unsafe {
+        match profile {
+            CodecProfile::H264Baseline => Some(kVTProfileLevel_H264_Baseline_AutoLevel),
+            CodecProfile::H264Main => Some(kVTProfileLevel_H264_Main_AutoLevel),
+            CodecProfile::H264High10 => runtime_constant(c"kVTProfileLevel_H264_High10_AutoLevel"),
+            CodecProfile::H264High422 => {
+                runtime_constant(c"kVTProfileLevel_H264_High422_AutoLevel")
+            }
+            _ => Some(kVTProfileLevel_H264_High_AutoLevel),
+        }
+    }
+}
+
+/// The `CFStringRef` constant a loaded framework exports as `symbol`, if one does.
+fn runtime_constant(symbol: &CStr) -> Option<CFStringRef> {
+    // SAFETY: `dlsym` only reads the name; a non-null result is the address of the exported
+    // constant, a `CFStringRef` the framework keeps alive for the life of the process.
+    unsafe {
+        let address = dlsym(RTLD_DEFAULT, symbol.as_ptr());
+        if address.is_null() {
+            return None;
+        }
+        let value = *address.cast::<CFStringRef>();
+        (!value.is_null()).then_some(value)
     }
 }
 
@@ -558,28 +624,26 @@ fn rext_session_prepares(
 /// supported profile levels. Unlike [`supports`], an encoder that lists none is not taken at its
 /// word.
 fn supports_listed(codec: Codec, profile_level: CFStringRef, dimensions: VideoDimensions) -> bool {
-    supported_profile_levels(codec, dimensions, |values| {
-        // SAFETY: `values` is a live CFArray borrowed for the call.
-        unsafe {
-            values.is_some_and(|values| {
-                (0..CFArrayGetCount(values))
-                    .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
-            })
-        }
-    })
-    .unwrap_or(false)
+    supports(codec, Some((profile_level, Listing::Required)), dimensions)
 }
 
 /// Whether a hardware `codec` encoder exists for this size and, when `profile_level` is given,
 /// does not leave that `kVTCompressionPropertyKey_ProfileLevel` value out of the ones it lists.
-/// An encoder that lists no values is taken at its word that it has the codec; session creation
-/// still checks the profile.
-fn supports(codec: Codec, profile_level: Option<CFStringRef>, dimensions: VideoDimensions) -> bool {
+/// An encoder that lists no values is taken at its word that it has the codec unless the
+/// [`Listing`] requires the value to be listed; session creation still checks the profile.
+fn supports(
+    codec: Codec,
+    profile_level: Option<(CFStringRef, Listing)>,
+    dimensions: VideoDimensions,
+) -> bool {
     supported_profile_levels(codec, dimensions, |values| {
-        let (Some(profile_level), Some(values)) = (profile_level, values) else {
+        let Some((profile_level, listing)) = profile_level else {
             return true;
         };
-        // SAFETY: `values` is a live CFArray borrowed for the call.
+        let Some(values) = values else {
+            return listing == Listing::Optional;
+        };
+        // SAFETY: values is borrowed for this call.
         unsafe {
             (0..CFArrayGetCount(values))
                 .any(|index| CFEqual(CFArrayGetValueAtIndex(values, index), profile_level) != 0)
@@ -904,11 +968,11 @@ impl VideoToolboxEncoder {
                     Some(kVTProfileLevel_HEVC_Main10_AutoLevel)
                 }
                 (Codec::Hevc, _) => Some(kVTProfileLevel_HEVC_Main_AutoLevel),
-                (Codec::H264, CodecProfile::H264Baseline) => {
-                    Some(kVTProfileLevel_H264_Baseline_AutoLevel)
-                }
-                (Codec::H264, CodecProfile::H264Main) => Some(kVTProfileLevel_H264_Main_AutoLevel),
-                (Codec::H264, _) => Some(kVTProfileLevel_H264_High_AutoLevel),
+                (Codec::H264, profile) => Some(h264_profile_level(profile).ok_or_else(|| {
+                    unsupported(format!(
+                        "this VideoToolbox has no H.264 {profile:?} profile level to ask for"
+                    ))
+                })?),
                 _ => None,
             };
             if let Some(profile) = profile {
