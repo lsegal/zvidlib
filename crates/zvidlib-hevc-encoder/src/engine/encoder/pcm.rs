@@ -271,7 +271,11 @@ pub(crate) fn write_vps_cfg(
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
 ) -> Vec<u8> {
-    write_vps_cfg_at::<u8>(level_idc, max_dec_pic_buffering_minus1, max_num_reorder_pics)
+    write_vps_cfg_at::<u8>(
+        level_idc,
+        max_dec_pic_buffering_minus1,
+        max_num_reorder_pics,
+    )
 }
 
 /// [`write_vps_cfg`] for a stream of `S` samples, whose

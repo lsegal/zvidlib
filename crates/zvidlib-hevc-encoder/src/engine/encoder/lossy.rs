@@ -2432,9 +2432,7 @@ fn decide_chroma_mode<S: Sample>(
         let distortion = coded
             .iter()
             .zip(&planes)
-            .map(|(block, &(plane, _))| {
-                sum_squared_error(plane, cx, cy, cbw, cbh, &block.samples)
-            })
+            .map(|(block, &(plane, _))| sum_squared_error(plane, cx, cy, cbw, cbh, &block.samples))
             .sum::<u64>();
         let cost = distortion.saturating_add(bits * lambda / 256);
         if best

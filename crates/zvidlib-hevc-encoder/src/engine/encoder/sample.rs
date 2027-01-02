@@ -42,7 +42,10 @@ pub trait Sample:
 
     /// The dimensions of a chroma plane of a `width` by `height` picture.
     fn chroma_dims(width: usize, height: usize) -> (usize, usize) {
-        (width >> Self::CHROMA_SHIFT_X, height >> Self::CHROMA_SHIFT_Y)
+        (
+            width >> Self::CHROMA_SHIFT_X,
+            height >> Self::CHROMA_SHIFT_Y,
+        )
     }
 
     /// The sample as a signed value.

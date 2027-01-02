@@ -387,14 +387,24 @@ fn lossless_rext_round_trips_bit_exactly() {
             .iter()
             .map(|planes| yuv_frame(width as u32, height as u32, format, planes))
             .collect();
-        let mp4 = encode_to_mp4(&config(width as u32, height as u32, format, Vec::new()), &frames);
+        let mp4 = encode_to_mp4(
+            &config(width as u32, height as u32, format, Vec::new()),
+            &frames,
+        );
         let idc = chroma_format_idc((sub_w, sub_h));
         let decoded = decode_mp4(&mp4, depth, idc, frames.len());
-        assert!(decoded == sources, "{format:?}: zvidlib decode is not lossless");
+        assert!(
+            decoded == sources,
+            "{format:?}: zvidlib decode is not lossless"
+        );
         let name = format!("lossless-{format:?}");
-        if let Some(ffmpeg) = ffmpeg_decode(&mp4, &pix_fmt(depth, (sub_w, sub_h)), &name, &sources[0])
+        if let Some(ffmpeg) =
+            ffmpeg_decode(&mp4, &pix_fmt(depth, (sub_w, sub_h)), &name, &sources[0])
         {
-            assert!(ffmpeg == sources, "{format:?}: FFmpeg decode is not lossless");
+            assert!(
+                ffmpeg == sources,
+                "{format:?}: FFmpeg decode is not lossless"
+            );
         }
     }
 }
@@ -460,12 +470,14 @@ fn rgba_and_bgra_input_encode_to_main_444() {
         let mp4 = encode_to_mp4(&config(width, height, format, Vec::new()), &frames);
         let decoded = decode_mp4(&mp4, 8, 3, frames.len());
         for picture in &decoded {
-            assert_eq!(picture[1].len(), (width * height) as usize, "full-resolution chroma");
+            assert_eq!(
+                picture[1].len(),
+                (width * height) as usize,
+                "full-resolution chroma"
+            );
         }
         // The two byte orders are the same picture, so they code the same.
-        if let Some(ffmpeg) =
-            ffmpeg_decode(&mp4, "yuv444p", &format!("{format:?}"), &decoded[0])
-        {
+        if let Some(ffmpeg) = ffmpeg_decode(&mp4, "yuv444p", &format!("{format:?}"), &decoded[0]) {
             assert!(ffmpeg == decoded, "{format:?}: FFmpeg diverged");
         }
         coded.push(decoded);

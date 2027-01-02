@@ -46,8 +46,7 @@ fn moving_frame<S: Sample>(width: usize, height: usize, index: usize) -> Planes<
         (0..cw * ch)
             .map(|i| {
                 let (x, r) = ((i % cw) as f64 * step_x, (i / cw) as f64 * step_y);
-                let v = 512.0
-                    + 120.0 * ((x + t * 1.25) * 0.09 + phase).sin()
+                let v = 512.0 + 120.0 * ((x + t * 1.25) * 0.09 + phase).sin()
                     - 80.0 * ((r + t * 0.75) * 0.11).cos()
                     + 40.0 * ((x * 0.6 + r * 0.45) + phase).sin();
                 S::clip((v * scale).round() as i32)
@@ -209,7 +208,9 @@ fn sps_and_constraints(au: &[u8]) -> (SeqParameterSet, [u8; 9]) {
 fn check_parameter_sets<S: Sample>(flags: [u8; 9]) {
     let (width, height) = (32, 32);
     let (y, cb, cr) = moving_frame::<S>(width, height, 0);
-    let lossy = encode_idr_residual_au(&y, &cb, &cr, width, height, 22).unwrap().0;
+    let lossy = encode_idr_residual_au(&y, &cb, &cr, width, height, 22)
+        .unwrap()
+        .0;
     let pcm = encode_idr_pcm_au(&y, &cb, &cr, width, height).unwrap();
     for au in [lossy, pcm] {
         let (sps, constraints) = sps_and_constraints(&au);

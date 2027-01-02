@@ -24,7 +24,7 @@ use crate::{
 };
 use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 
-/// Returns the HEVC Main and Main 10 encoder factory.
+/// Returns the HEVC Main, Main 10 and Range Extensions encoder factory.
 ///
 /// [`VideoEncoderConfig::configuration`] selects the operating point: empty
 /// for lossless PCM, one `SliceQpY` byte in `0..=51` for a fixed quantizer, or
@@ -69,6 +69,18 @@ use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 /// Foundation encoders that offer it. Without one, `Prefer` falls back to the
 /// software encoder (never to Microsoft's software MFT) and `Require` reports
 /// [`CodecSupport::HardwareUnavailable`].
+///
+/// [`CodecProfile::HevcRext`] codes the Format Range Extensions profiles in
+/// the software encoder, at every operating point: Main 12 from
+/// [`PixelFormat::Yuv420p12`], Main 4:2:2 10 and 12 from `Yuv422p10` and
+/// `Yuv422p12`, Main 4:4:4 10 and 12 from `Yuv444p10` and `Yuv444p12`, and
+/// 8-bit Main 4:4:4 from limited-range `Rgba8` or `Bgra8`, converted to YCbCr
+/// with full-resolution chroma. Its streams declare `general_profile_idc` 4
+/// with the profile's constraint flags in their parameter sets and `hvcC`, and
+/// the lossless PCM point keeps every sample at the full depth. No platform
+/// encoder offers these profiles, so `Prefer` is the software encoder and
+/// `Require` reports [`CodecSupport::HardwareUnavailable`]; any other input
+/// format is [`CodecSupport::UnsupportedProfile`].
 ///
 /// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
 /// with the configuration's range, and RGB input is converted with its

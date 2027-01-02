@@ -285,11 +285,7 @@ impl<'a, S: Sample> References<'a, S> {
                 cb: Some(cb),
                 cr: Some(cr),
                 mv_l: mv,
-                mv_c: derive_chroma_mv(
-                    mv,
-                    1 << S::CHROMA_SHIFT_X,
-                    1 << S::CHROMA_SHIFT_Y,
-                ),
+                mv_c: derive_chroma_mv(mv, 1 << S::CHROMA_SHIFT_X, 1 << S::CHROMA_SHIFT_Y),
             }
         };
         let l0 = list(self.l0, motion.pred_flag_l0, motion.mv_l0);
