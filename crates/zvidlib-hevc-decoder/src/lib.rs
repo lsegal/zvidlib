@@ -899,8 +899,9 @@ mod tests {
         }
     }
 
-    /// The 12-frame HEVC Main 10 fixture's decoder configuration and decode-order samples.
-    fn main10_fixture(
+    /// An MP4 fixture's decoder configuration, for `Rgba8` output, and its decode-order samples.
+    fn mp4_fixture(
+        bytes: &[u8],
         profile: CodecProfile,
         hardware: HardwarePreference,
     ) -> (VideoDecoderConfig, Vec<EncodedVideoSample>) {
@@ -909,9 +910,7 @@ mod tests {
         use crate::mp4_demux::Mp4Demuxer;
 
         let limits = Limits::default();
-        let source = MemorySource::new(
-            include_bytes!("../tests/fixtures/bbb_hevc_main10_128x72.mp4").to_vec(),
-        );
+        let source = MemorySource::new(bytes.to_vec());
         let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
         let track = &movie.tracks[0];
         let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
@@ -925,6 +924,123 @@ mod tests {
             configuration: track.decoder_config.clone(),
         };
         (configuration, samples)
+    }
+
+    /// The 12-frame HEVC Main 10 fixture's decoder configuration and decode-order samples.
+    fn main10_fixture(
+        profile: CodecProfile,
+        hardware: HardwarePreference,
+    ) -> (VideoDecoderConfig, Vec<EncodedVideoSample>) {
+        mp4_fixture(
+            include_bytes!("../tests/fixtures/bbb_hevc_main10_128x72.mp4"),
+            profile,
+            hardware,
+        )
+    }
+
+    /// The `f64` limited-range conversion of one picture sample with the matrix `Kr`/`Kb`
+    /// gives, rounded to 8 bits.
+    fn reference_rgb(picture: &Picture, (kr, kb): (f64, f64), x: usize, y: usize) -> [u8; 3] {
+        let scale =
+            |sample: u16, bit_depth: u8| f64::from(sample) / f64::from(1_u32 << (bit_depth - 8));
+        let (chroma_width, _) = picture.plane_dims(HevcPlane::Cb);
+        let chroma_at = (y / 2) * chroma_width + x / 2;
+        let depth_c = picture.bit_depth_chroma();
+        let luma = (scale(
+            picture.plane(HevcPlane::Luma)[y * picture.width_luma() + x],
+            picture.bit_depth_luma(),
+        ) - 16.0)
+            / 219.0;
+        let pb = (scale(picture.plane(HevcPlane::Cb)[chroma_at], depth_c) - 128.0) / 224.0;
+        let pr = (scale(picture.plane(HevcPlane::Cr)[chroma_at], depth_c) - 128.0) / 224.0;
+        let red = luma + 2.0 * (1.0 - kr) * pr;
+        let blue = luma + 2.0 * (1.0 - kb) * pb;
+        let green = (luma - kr * red - kb * blue) / (1.0 - kr - kb);
+        [red, green, blue].map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// Issue #1021: `Rgba8` output converts with the matrix the SPS VUI signals. An 8-bit
+    /// BT.709 stream (the SIMD kernel) and a 10-bit BT.2020 NCL one (the high-bit-depth kernel)
+    /// each decode, through `VideoDecoder`, to within three 8-bit steps of the `f64` conversion
+    /// of their own decoded samples with that matrix, the fixed-point kernel's floor error; the
+    /// BT.601 conversion every picture used to get is further off than that.
+    ///
+    /// The fixtures are three frames of FFmpeg's `testsrc2` at 64x48, encoded by libx265 with
+    /// `-x265-params colormatrix=bt709:colorprim=bt709:transfer=bt709` (yuv420p) and
+    /// `colormatrix=bt2020nc:colorprim=bt2020:transfer=smpte2084` (yuv420p10le).
+    #[test]
+    fn rgba_output_converts_with_the_signaled_matrix() {
+        use zvidlib_color::MatrixCoefficients;
+
+        let limits = Limits::default();
+        let cancellation = CancellationToken::new();
+        for (bytes, profile, code, matrix) in [
+            (
+                &include_bytes!("../tests/fixtures/testsrc2_hevc_bt709_64x48.mp4")[..],
+                CodecProfile::HevcMain,
+                1,
+                MatrixCoefficients::Bt709,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/testsrc2_hevc_main10_bt2020_64x48.mp4")[..],
+                CodecProfile::HevcMain10,
+                9,
+                MatrixCoefficients::Bt2020Ncl,
+            ),
+        ] {
+            let (configuration, samples) = mp4_fixture(bytes, profile, HardwarePreference::Avoid);
+            let new_decoder = || {
+                let parsed = ParsedConfiguration::parse(&configuration, &limits).unwrap();
+                HevcDecoder::new(configuration.clone(), limits, parsed).unwrap()
+            };
+
+            let mut decoder = new_decoder();
+            let mut frames = Vec::new();
+            for sample in &samples {
+                frames.extend(decoder.submit(sample, &cancellation).unwrap());
+            }
+            frames.extend(decoder.drain(&cancellation).unwrap());
+            frames.sort_by_key(|frame| frame.presentation_index);
+
+            let mut decoder = new_decoder();
+            let mut pictures = Vec::new();
+            for sample in &samples {
+                decoder.push_sample(sample, &cancellation).unwrap();
+                pictures.extend(decoder.collect_pictures_with_matrix(false).unwrap());
+            }
+            decoder.sequence.flush().unwrap();
+            pictures.extend(decoder.collect_pictures_with_matrix(true).unwrap());
+            pictures.sort_by_key(|(index, ..)| *index);
+
+            assert_eq!(frames.len(), samples.len());
+            assert_eq!(pictures.len(), frames.len());
+            let (width, height) = (
+                configuration.coded_dimensions.width as usize,
+                configuration.coded_dimensions.height as usize,
+            );
+            let (mut worst, mut worst_bt601) = (0, 0);
+            for (frame, (_, picture, studio)) in frames.iter().zip(&pictures) {
+                assert_eq!(*studio, StudioMatrix::from_matrix_coefficients(code));
+                assert_eq!(frame.frame.pixel_format, PixelFormat::Rgba8);
+                let plane = &frame.frame.planes[0];
+                for y in 0..height {
+                    for x in 0..width {
+                        let got = &plane.data[y * plane.stride + x * 4..][..3];
+                        let expected = reference_rgb(picture, matrix.kr_kb(), x, y);
+                        let bt601 = reference_rgb(picture, MatrixCoefficients::Bt601.kr_kb(), x, y);
+                        for channel in 0..3 {
+                            worst = worst.max(got[channel].abs_diff(expected[channel]));
+                            worst_bt601 = worst_bt601.max(got[channel].abs_diff(bt601[channel]));
+                        }
+                    }
+                }
+            }
+            assert!(worst <= 3, "{matrix:?}: {worst} steps from the reference");
+            assert!(
+                worst_bt601 > 3,
+                "{matrix:?}: the fixture has to tell its matrix from BT.601"
+            );
+        }
     }
 
     /// Issue #508: the 10-bit samples themselves are FFmpeg's `yuv420p10le` decode of the same

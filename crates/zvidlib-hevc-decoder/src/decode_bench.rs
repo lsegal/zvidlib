@@ -613,7 +613,7 @@ impl HevcStageInputs {
             &self.convert_config,
             &Limits::default(),
         )
-            .expect("the prepared picture is Main-profile 8-bit 4:2:0");
+        .expect("the prepared picture is Main-profile 8-bit 4:2:0");
         let mut digest = Digest::new();
         for plane in &frame.planes {
             digest.push_bytes(&plane.data);

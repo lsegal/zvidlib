@@ -456,12 +456,18 @@ unsafe fn convert_row_neon(
             );
             let y_term = multiply_high_lanes(y_scaled, matrix.y);
             let clip = |value| vminq_s32(vmaxq_s32(value, zero), max);
-            let red = clip(vaddq_s32(y_term, multiply_high_lanes(v_scaled, matrix.v_to_r)));
+            let red = clip(vaddq_s32(
+                y_term,
+                multiply_high_lanes(v_scaled, matrix.v_to_r),
+            ));
             let green = clip(vaddq_s32(
                 vaddq_s32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_g)),
                 multiply_high_lanes(v_scaled, matrix.v_to_g),
             ));
-            let blue = clip(vaddq_s32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_b)));
+            let blue = clip(vaddq_s32(
+                y_term,
+                multiply_high_lanes(u_scaled, matrix.u_to_b),
+            ));
             let packed = vorrq_s32(
                 vorrq_s32(red, vshlq_n_s32(green, 8)),
                 vorrq_s32(vshlq_n_s32(blue, 16), vdupq_n_s32(OPAQUE)),
@@ -521,12 +527,18 @@ unsafe fn convert_row_sse41(
             );
             let y_term = multiply_high_lanes(y_scaled, matrix.y);
             let clip = |value| _mm_min_epi32(_mm_max_epi32(value, zero), max);
-            let red = clip(_mm_add_epi32(y_term, multiply_high_lanes(v_scaled, matrix.v_to_r)));
+            let red = clip(_mm_add_epi32(
+                y_term,
+                multiply_high_lanes(v_scaled, matrix.v_to_r),
+            ));
             let green = clip(_mm_add_epi32(
                 _mm_add_epi32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_g)),
                 multiply_high_lanes(v_scaled, matrix.v_to_g),
             ));
-            let blue = clip(_mm_add_epi32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_b)));
+            let blue = clip(_mm_add_epi32(
+                y_term,
+                multiply_high_lanes(u_scaled, matrix.u_to_b),
+            ));
             let packed = _mm_or_si128(
                 _mm_or_si128(red, _mm_slli_epi32(green, 8)),
                 _mm_or_si128(_mm_slli_epi32(blue, 16), _mm_set1_epi32(OPAQUE)),
@@ -656,8 +668,14 @@ mod tests {
                 "{matrix:?}"
             );
         }
-        assert_eq!(StudioMatrix::from_matrix_coefficients(1), StudioMatrix::BT709);
-        assert_eq!(StudioMatrix::from_matrix_coefficients(9), StudioMatrix::BT2020_NCL);
+        assert_eq!(
+            StudioMatrix::from_matrix_coefficients(1),
+            StudioMatrix::BT709
+        );
+        assert_eq!(
+            StudioMatrix::from_matrix_coefficients(9),
+            StudioMatrix::BT2020_NCL
+        );
         for unsupported in [0, 2, 5, 6, 10, 255] {
             assert_eq!(
                 StudioMatrix::from_matrix_coefficients(unsupported),
