@@ -106,7 +106,7 @@ pub enum PcmEncodeError {
         /// Requested luma height.
         height: usize,
     },
-    /// A supplied plane's length does not match the 4:2:0 geometry.
+    /// A supplied plane's length does not match the picture's chroma format.
     PlaneSize {
         /// Which plane (`"y"`, `"cb"`, `"cr"`).
         plane: &'static str,
@@ -183,33 +183,76 @@ fn level_idc_for_tiles(cols: u32, rows: u32) -> u8 {
 
 /// §7.3.3 `profile_tier_level( 1, 0 )` — Main profile, Main tier.
 pub(crate) fn write_ptl(w: &mut BitWriter, level_idc: u8) {
-    write_ptl_at(w, level_idc, 8);
+    write_ptl_at::<u8>(w, level_idc);
 }
 
-/// [`write_ptl`] for a stream of `bit_depth` samples: Main at 8 bits and,
-/// at 10, Main 10 (§A.3.3).
-pub(crate) fn write_ptl_at(w: &mut BitWriter, level_idc: u8, bit_depth: u8) {
-    let main10 = bit_depth > 8;
+/// Whether a stream of `S` samples is a Format Range Extensions stream
+/// (§A.3.5, `general_profile_idc` 4) rather than Main or Main 10: any chroma
+/// format but 4:2:0, or more than ten bits.
+pub(crate) const fn is_range_extensions<S: Sample>() -> bool {
+    S::CHROMA_FORMAT_IDC != 1 || S::BIT_DEPTH > 10
+}
+
+/// [`write_ptl`] for a stream of `S` samples: Main at 8-bit 4:2:0, Main 10
+/// (§A.3.3) at 10-bit 4:2:0, and otherwise the Format Range Extensions
+/// profile (§A.3.5) whose Table A.2 constraint flags admit the stream's depth
+/// and chroma format: Main 12, Main 4:2:2 10 or 12, or Main 4:4:4, 4:4:4 10
+/// or 4:4:4 12.
+pub(crate) fn write_ptl_at<S: Sample>(w: &mut BitWriter, level_idc: u8) {
+    let bit_depth = S::BIT_DEPTH;
+    let rext = is_range_extensions::<S>();
+    let main10 = !rext && bit_depth > 8;
     w.put_bits(0, 2); // general_profile_space
     w.put_bit(0); // general_tier_flag
-    // general_profile_idc = 1 (Main) or 2 (Main 10)
-    w.put_bits(if main10 { 2 } else { 1 }, 5);
+    // general_profile_idc = 1 (Main), 2 (Main 10) or 4 (Range Extensions)
+    let profile_idc = if rext {
+        4
+    } else if main10 {
+        2
+    } else {
+        1
+    };
+    w.put_bits(profile_idc, 5);
     // general_profile_compatibility_flag[0..32]: a Main stream is also
-    // decodable by Main 10 (2) decoders; a Main 10 stream is only Main 10.
+    // decodable by Main 10 (2) decoders; a Main 10 stream is only Main 10,
+    // and a Range Extensions stream only Range Extensions.
     let mut compat: u32 = 0;
-    if !main10 {
-        compat |= 1 << (31 - 1); // flag[1] — Main
+    if rext {
+        compat |= 1 << (31 - 4); // flag[4] — Format Range Extensions
+    } else {
+        if !main10 {
+            compat |= 1 << (31 - 1); // flag[1] — Main
+        }
+        compat |= 1 << (31 - 2); // flag[2] — Main 10
     }
-    compat |= 1 << (31 - 2); // flag[2] — Main 10
     w.put_bits(compat, 32);
     w.put_bit(1); // general_progressive_source_flag
     w.put_bit(0); // general_interlaced_source_flag
     w.put_bit(1); // general_non_packed_constraint_flag
     w.put_bit(1); // general_frame_only_constraint_flag
-    // Main and Main 10 profiles: general_reserved_zero_43bits.
-    w.put_bits(0, 32);
-    w.put_bits(0, 11);
-    // Profile 1: general_inbld_flag = 0.
+    if rext {
+        // Table A.2: the flags of the one profile this depth and chroma
+        // format fall under. The stream carries P and B pictures, so it is
+        // neither Intra nor one-picture-only.
+        let chroma = S::CHROMA_FORMAT_IDC;
+        w.put_bit(u8::from(bit_depth <= 12)); // general_max_12bit_constraint_flag
+        w.put_bit(u8::from(bit_depth <= 10)); // general_max_10bit_constraint_flag
+        w.put_bit(u8::from(bit_depth <= 8)); // general_max_8bit_constraint_flag
+        w.put_bit(u8::from(chroma <= 2)); // general_max_422chroma_constraint_flag
+        w.put_bit(u8::from(chroma <= 1)); // general_max_420chroma_constraint_flag
+        w.put_bit(0); // general_max_monochrome_constraint_flag
+        w.put_bit(0); // general_intra_constraint_flag
+        w.put_bit(0); // general_one_picture_only_constraint_flag
+        w.put_bit(1); // general_lower_bit_rate_constraint_flag
+        // general_reserved_zero_34bits
+        w.put_bits(0, 32);
+        w.put_bits(0, 2);
+    } else {
+        // Main and Main 10 profiles: general_reserved_zero_43bits.
+        w.put_bits(0, 32);
+        w.put_bits(0, 11);
+    }
+    // general_inbld_flag (profiles 1 to 5) = 0.
     w.put_bit(0);
     w.put_bits(u32::from(level_idc), 8); // general_level_idc
     // max_sub_layers_minus1 == 0: no sub-layer PTL syntax.
@@ -228,21 +271,15 @@ pub(crate) fn write_vps_cfg(
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
 ) -> Vec<u8> {
-    write_vps_cfg_at(
-        level_idc,
-        max_dec_pic_buffering_minus1,
-        max_num_reorder_pics,
-        8,
-    )
+    write_vps_cfg_at::<u8>(level_idc, max_dec_pic_buffering_minus1, max_num_reorder_pics)
 }
 
-/// [`write_vps_cfg`] for a stream of `bit_depth` samples, whose
+/// [`write_vps_cfg`] for a stream of `S` samples, whose
 /// `profile_tier_level( )` [`write_ptl_at`] writes.
-pub(crate) fn write_vps_cfg_at(
+pub(crate) fn write_vps_cfg_at<S: Sample>(
     level_idc: u8,
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
-    bit_depth: u8,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // vps_video_parameter_set_id
@@ -252,7 +289,7 @@ pub(crate) fn write_vps_cfg_at(
     w.put_bits(0, 3); // vps_max_sub_layers_minus1
     w.put_bit(1); // vps_temporal_id_nesting_flag
     w.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
-    write_ptl_at(&mut w, level_idc, bit_depth);
+    write_ptl_at::<S>(&mut w, level_idc);
     w.put_bit(1); // vps_sub_layer_ordering_info_present_flag
     w.ue(max_dec_pic_buffering_minus1); // vps_max_dec_pic_buffering_minus1[0]
     w.ue(max_num_reorder_pics); // vps_max_num_reorder_pics[0]
@@ -303,7 +340,7 @@ pub(crate) fn write_sps_with_dpb(
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
 ) -> Vec<u8> {
-    write_sps_with_dpb_at(
+    write_sps_with_dpb_at::<u8>(
         width,
         height,
         level_idc,
@@ -312,15 +349,14 @@ pub(crate) fn write_sps_with_dpb(
         max_transform_hierarchy_depth_inter,
         max_dec_pic_buffering_minus1,
         max_num_reorder_pics,
-        8,
     )
 }
 
-/// [`write_sps_with_dpb`] for `bit_depth` samples: `BitDepthY`, `BitDepthC`
-/// and the PCM sample depths are all `bit_depth`, and the profile is Main 10
-/// above 8 bits.
+/// [`write_sps_with_dpb`] for `S` samples: `BitDepthY`, `BitDepthC` and the
+/// PCM sample depths are all `S::BIT_DEPTH`, `chroma_format_idc` is
+/// `S::CHROMA_FORMAT_IDC`, and the profile is the one [`write_ptl_at`] picks.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_sps_with_dpb_at(
+pub(crate) fn write_sps_with_dpb_at<S: Sample>(
     width: usize,
     height: usize,
     level_idc: u8,
@@ -329,16 +365,19 @@ pub(crate) fn write_sps_with_dpb_at(
     max_transform_hierarchy_depth_inter: u32,
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
-    bit_depth: u8,
 ) -> Vec<u8> {
+    let bit_depth = S::BIT_DEPTH;
     let depth_minus8 = u32::from(bit_depth) - 8;
     let mut w = BitWriter::new();
     w.put_bits(0, 4); // sps_video_parameter_set_id
     w.put_bits(0, 3); // sps_max_sub_layers_minus1
     w.put_bit(1); // sps_temporal_id_nesting_flag
-    write_ptl_at(&mut w, level_idc, bit_depth);
+    write_ptl_at::<S>(&mut w, level_idc);
     w.ue(0); // sps_seq_parameter_set_id
-    w.ue(1); // chroma_format_idc = 4:2:0
+    w.ue(u32::from(S::CHROMA_FORMAT_IDC)); // chroma_format_idc
+    if S::CHROMA_FORMAT_IDC == 3 {
+        w.put_bit(0); // separate_color_plane_flag
+    }
     w.ue(width as u32); // pic_width_in_luma_samples
     w.ue(height as u32); // pic_height_in_luma_samples
     w.put_bit(0); // conformance_window_flag
@@ -643,7 +682,8 @@ fn write_pcm_ctu<S: Sample>(
     x0: usize,
     y0: usize,
 ) {
-    let cw = width / 2;
+    let cw = width >> S::CHROMA_SHIFT_X;
+    let (cbw, cbh) = (CTB >> S::CHROMA_SHIFT_X, CTB >> S::CHROMA_SHIFT_Y);
     cabac.encode_decision(w, &mut ctxs.part_mode[0], 1);
     cabac.encode_terminate(w, 1);
     w.align_zero();
@@ -654,11 +694,11 @@ fn write_pcm_ctu<S: Sample>(
         let row = (y0 + j) * width + x0;
         S::put_pcm_row(w, &y[row..row + CTB]);
     }
-    let (cx, cy) = (x0 / 2, y0 / 2);
+    let (cx, cy) = (x0 >> S::CHROMA_SHIFT_X, y0 >> S::CHROMA_SHIFT_Y);
     for plane in [cb, cr] {
-        for j in 0..CTB / 2 {
+        for j in 0..cbh {
             let row = (cy + j) * cw + cx;
-            S::put_pcm_row(w, &plane[row..row + CTB / 2]);
+            S::put_pcm_row(w, &plane[row..row + cbw]);
         }
     }
     cabac.reinit();
@@ -916,9 +956,10 @@ fn encode_au<S: Sample>(
             Ok(())
         }
     };
+    let (cw, ch) = S::chroma_dims(width, height);
     check("y", y, width * height)?;
-    check("cb", cb, width * height / 4)?;
-    check("cr", cr, width * height / 4)?;
+    check("cb", cb, cw * ch)?;
+    check("cr", cr, cw * ch)?;
 
     let level_idc = opts.tiles.map_or_else(
         || level_idc_for(width * height),
@@ -927,12 +968,12 @@ fn encode_au<S: Sample>(
     let dependent_mode = opts.independent_slices.is_empty() && segments > 1;
     let sao = opts.sao_luma_band || opts.sao_luma_eo_vertical;
     let mut units = vec![
-        nal_unit(32, 0, 0, &write_vps_cfg_at(level_idc, 1, 0, S::BIT_DEPTH)), // VPS_NUT
+        nal_unit(32, 0, 0, &write_vps_cfg_at::<S>(level_idc, 1, 0)), // VPS_NUT
         nal_unit(
             33,
             0,
             0,
-            &write_sps_with_dpb_at(
+            &write_sps_with_dpb_at::<S>(
                 width,
                 height,
                 level_idc,
@@ -941,7 +982,6 @@ fn encode_au<S: Sample>(
                 0,
                 1,
                 0,
-                S::BIT_DEPTH,
             ),
         ), // SPS_NUT
         nal_unit(
