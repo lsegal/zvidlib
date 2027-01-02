@@ -286,6 +286,11 @@ path = "tests/dolby_vision_profile5.rs"
 required-features = ["hevc-decoder"]
 
 [[test]]
+name = "dolby_vision_profile5_tone_map"
+path = "tests/dolby_vision_profile5_tone_map.rs"
+required-features = ["hevc-decoder"]
+
+[[test]]
 name = "preview_index"
 path = "tests/preview_index.rs"
 required-features = ["hevc-decoder"]

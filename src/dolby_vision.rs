@@ -58,7 +58,9 @@
 //! `WebCodecs` Dolby Vision decoder is asked for.
 //!
 //! This is an implementation of the public Dolby Vision bitstream syntax.
-//! Nothing here tone maps pictures.
+//! [`DmData::tone_map_metadata`] hands a frame's levels 1, 2, 6 and 8 to
+//! [`crate::tone_map`], which tone maps the reconstructed or composed picture
+//! to SDR or HDR10.
 //!
 //! The stream-level signaling is here too: [`DolbyVisionConfig`], the
 //! decoder configuration record the MP4 and Matroska demuxers report in
@@ -80,6 +82,7 @@ mod reshape;
 mod rpu;
 #[cfg(test)]
 mod tests;
+mod tone_map;
 
 pub use zvidlib_container::dolby_vision::{
     DOVI_VIDEO_STREAM_DESCRIPTOR_TAG, DolbyVisionConfig, DolbyVisionDescriptor, DolbyVisionProfile,
