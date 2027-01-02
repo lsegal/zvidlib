@@ -973,26 +973,22 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<(Vec<u8>, Vec<Option<usi
                     );
                 }
                 let mut audio = Vec::new();
-                // An HE-AAC track's SamplingFrequency is its AAC-LC core's
-                // rate, and OutputSamplingFrequency the rate SBR decodes at.
-                let core_rate = if config.encoder.codec == Codec::Aac {
-                    let asc = aac_track_config(config)?.audio_specific_config;
-                    Some(AudioSpecificConfig::parse(&asc)?.core_sample_rate)
-                        .filter(|&core| core != config.encoder.timescale)
-                } else {
-                    None
-                };
                 write_float(
                     &mut audio,
                     ebml::SAMPLING_FREQUENCY,
-                    f64::from(core_rate.unwrap_or(config.encoder.timescale)),
+                    f64::from(config.encoder.timescale),
                 );
-                if core_rate.is_some() {
-                    write_float(
-                        &mut audio,
-                        ebml::OUTPUT_SAMPLING_FREQUENCY,
-                        f64::from(config.encoder.timescale),
-                    );
+                if config.encoder.codec == Codec::Aac {
+                    let asc = aac_track_config(config)?.audio_specific_config;
+                    if AudioSpecificConfig::parse(&asc)?.core_sample_rate
+                        != config.encoder.timescale
+                    {
+                        write_float(
+                            &mut audio,
+                            ebml::OUTPUT_SAMPLING_FREQUENCY,
+                            f64::from(config.encoder.timescale),
+                        );
+                    }
                 }
                 write_uint(&mut audio, ebml::CHANNELS, u64::from(channels));
                 if config.encoder.codec == Codec::Pcm {
