@@ -69,18 +69,6 @@ Every decoder returns the same pixels whichever backend runs it. `HardwarePrefer
 
 zvidlib detects the container from the bytes, never from a file name or MIME type.
 
-### Dolby Vision
-
-#### Tone mapping
-
-`zvidlib::tone_map` converts decoded HDR frames (10- or 12-bit planar YUV, BT.2020) to SDR (8-bit 4:2:0, BT.709, a 100-nit display) or to HDR10 (10-bit 4:2:0 PQ for a display of a given peak). It runs on every platform, WebAssembly included.
-
-- **Dolby Vision metadata**: `tone_map_dolby_vision` takes a PQ frame (a profile 8.1 base layer, or reshaped profile 5 or composed profile 7 output) and its RPU's `DmData::tone_map_metadata()`. Each frame's level 1 minimum and maximum set the source range of an ITU-R BT.2390 EETF, which maps the maximum of each pixel's R, G and B to the target and scales all three channels alike. The target's level 8 trim, or else its level 2 trim, then applies its slope, offset and power, saturation gain and chroma weight. A level 8 trim is matched by target display index: index 1 is the predefined 100-nit SDR target, and other indexes need the RPU's level 10 block.
-- **HDR10 static metadata**: `Hdr10Metadata::from_dolby_vision` gives the ST 2086 mastering display and CTA-861.3 MaxCLL/MaxFALL for the output, from level 6 or else from the RPU's source range and the largest level 1 values. Its `payload()` methods return the bytes of the SEI messages and `mdcv`/`clli` boxes.
-- **Fallback**: `tone_map` uses the Dolby Vision path when the frame has an RPU with level 1 metadata and a PQ base layer. Otherwise (no RPU, no display-management metadata, or an HLG base layer such as profile 8.4's) it tone maps from the stream's static metadata, as `tone_map_static` does. For PQ the source peak is MaxCLL, or the mastering peak, or 1000 nits. For HLG it is the BT.2100 1000-nit reference display.
-
-Known gaps: the curve is zvidlib's own, built from BT.2390 and the published meaning of each metadata level. It is not Dolby's proprietary display management, so output is close to a certified Dolby Vision display but does not match it. Level 2 and 8 `ms_weight`, level 8's mid-contrast, clip trim and saturation and hue vectors, and levels 3, 9 and 11 are not applied. Trims apply only to a target within 20 PQ codes of their own; zvidlib does not interpolate between trims. MaxFALL estimated from level 1 averages PQ values rather than light.
-
 ### Platforms
 
 | Target | Status |
@@ -348,6 +336,30 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 | ALAC (`NativeAlacDecoder`) | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's | **Software**: pure-Rust ALAC decoder derived from Symphonia's |
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
+
+### Dolby Vision
+
+`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. It does not decode or reshape Dolby Vision pictures; `zvidlib::tone_map` tone maps decoded ones, as [Tone mapping](#tone-mapping) describes.
+
+| | Supported |
+| --- | --- |
+| Carriage | HEVC NAL units of type 62 (`hevc_sample_rpu` for MP4 and Matroska samples, `hevc_annex_b_rpu` for Annex B access units, `Rpu::from_hevc_nal` and `Rpu::to_hevc_nal`); AV1 ITU-T T.35 metadata OBUs with Dolby's EMDF wrapper (`av1_temporal_unit_rpu`, `Rpu::from_av1_t35`, `Rpu::to_av1_t35` and `Rpu::to_av1_metadata_obu`) |
+| RPU syntax | `rpu_type` 2: the header and sequence information, polynomial and MMR mapping curves, linear dead-zone NLQ parameters, and the display-management payload with its content mapping version 2.9 and 4.0 extension blocks. That covers the RPUs of profiles 5, 7, 8 and 10 |
+| Typed levels | L1 (frame min/max/avg PQ), L2 (trims per target peak), L5 (active area), L6 (MaxCLL, MaxFALL and mastering luminance) and L8 (content mapping version 4.0 trims per target display, with its optional mid-contrast, clip trim, saturation and hue fields) through `DmData::level1` and its siblings, edited with `DmData::set` |
+| Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
+| Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
+
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records, keeping RPUs on remux, and profile 5 and 7 reconstruction are separate work (#976, #978, #980, #981).
+
+#### Tone mapping
+
+`zvidlib::tone_map` converts decoded HDR frames (10- or 12-bit planar YUV, BT.2020) to SDR (8-bit 4:2:0, BT.709, a 100-nit display) or to HDR10 (10-bit 4:2:0 PQ for a display of a given peak). It runs on every platform, WebAssembly included.
+
+- **Dolby Vision metadata**: `tone_map_dolby_vision` takes a PQ frame (a profile 8.1 base layer, or reshaped profile 5 or composed profile 7 output) and its RPU's `DmData::tone_map_metadata()`. Each frame's level 1 minimum and maximum set the source range of an ITU-R BT.2390 EETF, which maps the maximum of each pixel's R, G and B to the target and scales all three channels alike. The target's level 8 trim, or else its level 2 trim, then applies its slope, offset and power, saturation gain and chroma weight. A level 8 trim is matched by target display index: index 1 is the predefined 100-nit SDR target, and other indexes need the RPU's level 10 block.
+- **HDR10 static metadata**: `Hdr10Metadata::from_dolby_vision` gives the ST 2086 mastering display and CTA-861.3 MaxCLL/MaxFALL for the output, from level 6 or else from the RPU's source range and the largest level 1 values. Its `payload()` methods return the bytes of the SEI messages and `mdcv`/`clli` boxes.
+- **Fallback**: `tone_map` uses the Dolby Vision path when the frame has an RPU with level 1 metadata and a PQ base layer. Otherwise (no RPU, no display-management metadata, or an HLG base layer such as profile 8.4's) it tone maps from the stream's static metadata, as `tone_map_static` does. For PQ the source peak is MaxCLL, or the mastering peak, or 1000 nits. For HLG it is the BT.2100 1000-nit reference display.
+
+Known gaps: the curve is zvidlib's own, built from BT.2390 and the published meaning of each metadata level. It is not Dolby's proprietary display management, so output is close to a certified Dolby Vision display but does not match it. Level 2 and 8 `ms_weight`, level 8's mid-contrast, clip trim and saturation and hue vectors, and levels 3, 9 and 11 are not applied. Trims apply only to a target within 20 PQ codes of their own; zvidlib does not interpolate between trims. MaxFALL estimated from level 1 averages PQ values rather than light.
 
 ### Using a release
 
