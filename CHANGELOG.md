@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1027 - 2027-01-02
 - Dolby Vision RPUs: the new `zvidlib::dolby_vision` module parses, edits and writes the per-frame Dolby Vision metadata HEVC streams carry in NAL units of type 62 and AV1 streams in ITU-T T.35 metadata OBUs, in pure Rust on every target. `Rpu` holds the header, the mapping curves and NLQ parameters, and the display-management payload; levels 1, 2, 5, 6 and 8 are typed (`Level1`, `Level2`, `Level5`, `Level6`, `Level8`) and every other level is kept as raw bits. An unedited RPU writes back byte for byte, and edits recompute its CRC. `hevc_sample_rpu`, `hevc_annex_b_rpu` and `av1_temporal_unit_rpu` find a frame's RPU in an MP4 or Matroska sample, an Annex B access unit or an AV1 temporal unit (issue #977).
 
 ## 0.5.1026 - 2026-12-27
