@@ -1,6 +1,6 @@
 //! The in-loop deblocking filter (H.264 section 8.7) for frame pictures of
 //! one slice whose macroblocks share one quantizer, with the slice's alpha
-//! and beta offsets at zero.
+//! and beta offsets at zero, at a bit depth of 8 to 10.
 //!
 //! The encoder runs it over the whole reconstruction once every macroblock is
 //! coded, because intra prediction reads unfiltered neighbors, and the result
@@ -82,27 +82,34 @@ pub(crate) struct MbEdgeInfo {
     pub(crate) transform_8x8: bool,
 }
 
-/// The thresholds of one plane at one quantizer.
+/// The thresholds of one plane at one quantizer and bit depth.
 #[derive(Clone, Copy)]
 struct Thresholds {
     alpha: i32,
     beta: i32,
     tc0: [i32; 3],
+    /// The largest sample value.
+    max: i32,
 }
 
 impl Thresholds {
-    fn new(qp: u8) -> Self {
+    /// The thresholds at `qp` (`QPY`, or `QPC` for chroma, never below zero
+    /// here) for `depth`-bit samples, which scale `alpha`, `beta` and `tC0`
+    /// by `1 << (depth - 8)` (equations 8-460, 8-461 and 8-463).
+    fn new(qp: u8, depth: u32) -> Self {
         // Both offsets are zero, so indexA and indexB equal qPav.
         let index = usize::from(qp.min(51));
+        let scale = 1 << (depth - 8);
         let tc0 = if index >= 17 {
-            TC0[index - 17].map(i32::from)
+            TC0[index - 17].map(|tc0| i32::from(tc0) * scale)
         } else {
             [0; 3]
         };
         Self {
-            alpha: i32::from(ALPHA[index]),
-            beta: i32::from(BETA[index]),
+            alpha: i32::from(ALPHA[index]) * scale,
+            beta: i32::from(BETA[index]) * scale,
             tc0,
+            max: (1 << depth) - 1,
         }
     }
 }
@@ -131,13 +138,13 @@ fn strength(mb_p: &MbEdgeInfo, p: usize, mb_q: &MbEdgeInfo, q: usize, mb_edge: b
 
 /// Filters one line of samples across an edge (section 8.7.2.3 and 8.7.2.4):
 /// `q0` is at `at`, and `step` moves from `q0` towards `q1`.
-fn filter_line(data: &mut [u8], at: usize, step: usize, bs: u8, t: &Thresholds, chroma: bool) {
+fn filter_line(data: &mut [u16], at: usize, step: usize, bs: u8, t: &Thresholds, chroma: bool) {
     let s = |i: usize| i32::from(data[i]);
     let (p0, p1, q0, q1) = (s(at - step), s(at - 2 * step), s(at), s(at + step));
     if (p0 - q0).abs() >= t.alpha || (p1 - p0).abs() >= t.beta || (q1 - q0).abs() >= t.beta {
         return;
     }
-    let clip = |v: i32| v.clamp(0, 255) as u8;
+    let clip = |v: i32| v.clamp(0, t.max) as u16;
     if chroma {
         if bs < 4 {
             let tc = t.tc0[usize::from(bs) - 1] + 1;
@@ -145,8 +152,8 @@ fn filter_line(data: &mut [u8], at: usize, step: usize, bs: u8, t: &Thresholds, 
             data[at - step] = clip(p0 + delta);
             data[at] = clip(q0 - delta);
         } else {
-            data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-            data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+            data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
+            data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
         }
         return;
     }
@@ -162,28 +169,28 @@ fn filter_line(data: &mut [u8], at: usize, step: usize, bs: u8, t: &Thresholds, 
         data[at] = clip(q0 - delta);
         if ap {
             data[at - 2 * step] =
-                (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+                (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u16;
         }
         if aq {
             data[at + step] =
-                (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+                (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u16;
         }
         return;
     }
     let strong = (p0 - q0).abs() < (t.alpha >> 2) + 2;
     if ap && strong {
-        data[at - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-        data[at - 2 * step] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-        data[at - 3 * step] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+        data[at - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+        data[at - 2 * step] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u16;
+        data[at - 3 * step] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u16;
     } else {
-        data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+        data[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u16;
     }
     if aq && strong {
-        data[at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-        data[at + step] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
-        data[at + 2 * step] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+        data[at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
+        data[at + step] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u16;
+        data[at + 2 * step] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u16;
     } else {
-        data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+        data[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u16;
     }
 }
 
@@ -251,16 +258,18 @@ fn filter_edge(
 }
 
 /// Deblocks `picture` in place, macroblock by macroblock in raster order,
-/// from each macroblock's edge information and the picture's quantizer.
+/// from each macroblock's edge information, the picture's quantizer `QPY`
+/// (which filters as zero when it is negative) and its bit depth.
 pub(crate) fn deblock_picture(
     picture: &mut Picture,
     infos: &[MbEdgeInfo],
-    mb_width: usize,
-    mb_height: usize,
+    (mb_width, mb_height): (usize, usize),
     qp: u8,
+    depth: u32,
 ) {
-    let luma = Thresholds::new(qp);
-    let chroma = Thresholds::new(chroma_qp(qp));
+    let luma = Thresholds::new(qp, depth);
+    let chroma = Thresholds::new(chroma_qp(qp), depth);
+
     for mby in 0..mb_height {
         for mbx in 0..mb_width {
             for vertical in [true, false] {
@@ -382,7 +391,7 @@ mod tests {
 
     #[test]
     fn filtering_smooths_a_step_and_keeps_real_edges() {
-        let t = Thresholds::new(36);
+        let t = Thresholds::new(36, 8);
         // A small step across the edge is softened.
         let mut line = [60, 60, 60, 60, 70, 70, 70, 70];
         filter_line(&mut line, 4, 1, 2, &t, false);
@@ -393,7 +402,29 @@ mod tests {
         assert_eq!(line, [20, 20, 20, 20, 200, 200, 200, 200]);
         // Below indexA 16 nothing is filtered.
         let mut line = [60, 60, 60, 60, 62, 62, 62, 62];
-        filter_line(&mut line, 4, 1, 4, &Thresholds::new(15), false);
+        filter_line(&mut line, 4, 1, 4, &Thresholds::new(15, 8), false);
         assert_eq!(line, [60, 60, 60, 60, 62, 62, 62, 62]);
     }
+
+    #[test]
+    fn ten_bit_thresholds_scale_by_four_and_clip_to_ten_bits() {
+        let (eight, ten) = (Thresholds::new(40, 8), Thresholds::new(40, 10));
+        assert_eq!(ten.alpha, eight.alpha * 4);
+        assert_eq!(ten.beta, eight.beta * 4);
+        assert_eq!(ten.tc0, eight.tc0.map(|tc0| tc0 * 4));
+        assert_eq!((eight.max, ten.max), (255, 1023));
+        // The step of the 8-bit test at four times the scale is softened
+        // too, and a step beyond the scaled alpha is still an edge.
+        let mut line = [240, 240, 240, 240, 280, 280, 280, 280];
+        filter_line(&mut line, 4, 1, 2, &ten, false);
+        assert!(line[3] > 240 && line[4] < 280, "{line:?}");
+        let mut line = [80, 80, 80, 80, 800, 800, 800, 800];
+        filter_line(&mut line, 4, 1, 4, &ten, false);
+        assert_eq!(line, [80, 80, 80, 80, 800, 800, 800, 800]);
+        // Near the top of the range, the filter stays within ten bits.
+        let mut line = [1023, 1023, 1023, 1020, 1000, 1000, 1000, 1000];
+        filter_line(&mut line, 4, 1, 4, &ten, false);
+        assert!(line.iter().all(|&s| s <= 1023), "{line:?}");
+    }
+
 }
