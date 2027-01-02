@@ -150,7 +150,8 @@ def base_layer(rgb):
     luma1 = [c[1] for c in LUMA1]
     i = ipt[..., 0]
     at_pivot = luma0[0] + luma0[1] * P + luma0[2] * P * P
-    assert i.min() >= luma0[0] and i.max() <= sum(luma1), "I is outside the curve"
+    if i.min() < luma0[0] or i.max() > sum(luma1):
+        raise ValueError("I is outside the luma curve")
     x = np.where(
         i < at_pivot,
         solve_quadratic(luma0, i, 0, P),
@@ -167,7 +168,8 @@ def base_layer(rgb):
     o2 = [c[1] for c in CT_ORDER2]
     rest = CT_CONSTANT[1] + o1[0] * y + o1[2] * v + o2[0] * y * y
     u = (ct - rest) / (o1[1] + o1[3] * y)
-    assert u.min() >= 0 and u.max() <= 1, "Ct is outside the curve"
+    if u.min() < 0 or u.max() > 1:
+        raise ValueError("Ct is outside the chroma curve")
     return y_codes, np.round(u * 1023), np.round(v * 1023)
 
 
@@ -221,9 +223,8 @@ def crc32(data):
     return crc
 
 
-def rpu(first):
-    """One RPU's bytes, rpu_type through rpu_data_crc32."""
-    w = Bits()
+def write_header(w, first):
+    """`rpu_data_header`: a 10-bit profile 5 base layer with no residual."""
     w.u(6, 2)  # rpu_type
     w.u(11, 18)  # rpu_format
     w.u(4, 0)  # vdr_rpu_profile
@@ -243,62 +244,79 @@ def rpu(first):
     w.flag(1)  # disable_residual_flag
     w.flag(first)  # vdr_dm_metadata_present_flag
     w.flag(not first)  # use_prev_vdr_rpu_flag
-    if not first:
-        w.ue(0)  # prev_vdr_rpu_id
+
+
+def write_mapping(w):
+    """`rpu_data_mapping`: the curves this script reshapes with."""
+    w.ue(0)  # vdr_rpu_id
+    w.ue(0)  # mapping_color_space
+    w.ue(0)  # mapping_chroma_format_idc
+    for pivots in ([0, PIVOT, 1023], [0, 1023], [0, 1023]):
+        w.ue(len(pivots) - 2)
+        previous = 0
+        for pivot in pivots:
+            w.u(10, pivot - previous)
+            previous = pivot
+    w.ue(0)  # num_x_partitions_minus1
+    w.ue(0)  # num_y_partitions_minus1
+    for piece in (LUMA0, LUMA1):
+        w.ue(0)  # mapping_idc: polynomial
+        w.ue(1)  # poly_order_minus1
+        for c in piece:
+            w.coefficient(c)
+    w.ue(1)  # mapping_idc: MMR
+    w.u(2, 1)  # mmr_order_minus1
+    w.coefficient(CT_CONSTANT)
+    for c in CT_ORDER1 + CT_ORDER2:
+        w.coefficient(c)
+    w.ue(0)  # mapping_idc: polynomial
+    w.ue(1)  # poly_order_minus1
+    for c in CP:
+        w.coefficient(c)
+
+
+# `vdr_dm_data_payload` fields after the matrices: signal_eotf, its three
+# parameters, signal_bit_depth, signal_color_space, signal_chroma_format,
+# signal_full_range_flag, source_min_pq, source_max_pq (1,000 cd/m²) and
+# source_diagonal, as (bits, value).
+DM_SIGNAL = [
+    (16, 65535), (16, 0), (16, 0), (32, 0), (5, 12), (2, 0), (2, 0), (2, 1),
+    (12, 62), (12, 3079), (10, 42),
+]
+
+
+def write_dm(w):
+    """`vdr_dm_data_payload`, with one level 1 extension block."""
+    w.ue(0)  # affected_dm_metadata_id
+    w.ue(0)  # current_dm_metadata_id
+    w.ue(0)  # scene_refresh_flag
+    for c in YCC_TO_RGB:
+        w.s(16, c)
+    for o in YCC_OFFSET:
+        w.u(32, o)
+    for c in RGB_TO_LMS:
+        w.s(16, c)
+    for bits, value in DM_SIGNAL:
+        w.u(bits, value)
+    w.ue(1)  # num_ext_blocks
+    w.align()
+    w.ue(5)  # ext_block_length
+    w.u(8, 1)  # ext_block_level
+    for value in (62, 3079, 1800):  # L1 min, max and average PQ
+        w.u(12, value)
+    w.u(4, 0)
+
+
+def rpu(first):
+    """One RPU's bytes, rpu_type through rpu_data_crc32. The first carries
+    the mapping and display-management data; a later one reuses them."""
+    w = Bits()
+    write_header(w, first)
+    if first:
+        write_mapping(w)
+        write_dm(w)
     else:
-        w.ue(0)  # vdr_rpu_id
-        w.ue(0)  # mapping_color_space
-        w.ue(0)  # mapping_chroma_format_idc
-        for pivots in ([0, PIVOT, 1023], [0, 1023], [0, 1023]):
-            w.ue(len(pivots) - 2)
-            previous = 0
-            for pivot in pivots:
-                w.u(10, pivot - previous)
-                previous = pivot
-        w.ue(0)  # num_x_partitions_minus1
-        w.ue(0)  # num_y_partitions_minus1
-        for piece in (LUMA0, LUMA1):
-            w.ue(0)  # mapping_idc: polynomial
-            w.ue(1)  # poly_order_minus1
-            for c in piece:
-                w.coefficient(c)
-        w.ue(1)  # mapping_idc: MMR
-        w.u(2, 1)  # mmr_order_minus1
-        w.coefficient(CT_CONSTANT)
-        for c in CT_ORDER1 + CT_ORDER2:
-            w.coefficient(c)
-        w.ue(0)
-        w.ue(1)
-        for c in CP:
-            w.coefficient(c)
-        # vdr_dm_data_payload
-        w.ue(0)  # affected_dm_metadata_id
-        w.ue(0)  # current_dm_metadata_id
-        w.ue(0)  # scene_refresh_flag
-        for c in YCC_TO_RGB:
-            w.s(16, c)
-        for o in YCC_OFFSET:
-            w.u(32, o)
-        for c in RGB_TO_LMS:
-            w.s(16, c)
-        w.u(16, 65535)  # signal_eotf
-        w.u(16, 0)
-        w.u(16, 0)
-        w.u(32, 0)
-        w.u(5, 12)  # signal_bit_depth
-        w.u(2, 0)  # signal_color_space
-        w.u(2, 0)  # signal_chroma_format
-        w.u(2, 1)  # signal_full_range_flag
-        w.u(12, 62)  # source_min_pq
-        w.u(12, 3079)  # source_max_pq: 1,000 cd/m²
-        w.u(10, 42)  # source_diagonal
-        w.ue(1)  # num_ext_blocks
-        w.align()
-        w.ue(5)  # ext_block_length
-        w.u(8, 1)  # ext_block_level
-        for value in (62, 3079, 1800):  # L1 min, max and average PQ
-            w.u(12, value)
-        w.u(4, 0)
+        w.ue(0)  # prev_vdr_rpu_id
     body = w.bytes()
     return body + crc32(body).to_bytes(4, "big")
 
@@ -338,8 +356,7 @@ def main():
     rgb = picture()
     reference = to_hdr10(rgb)
     with open(os.path.join(FIXTURES, "dv_p5_iptpqc2_reference.yuv"), "wb") as f:
-        for plane in reference:
-            f.write(plane.astype("<u2").tobytes())
+        f.writelines(plane.astype("<u2").tobytes() for plane in reference)
 
     planes = base_layer(rgb)
     frame = b"".join(plane.astype("<u2").tobytes() for plane in planes)
@@ -367,7 +384,8 @@ def main():
             out += b"\x00\x00\x00\x01" + unit
             if (unit[0] >> 1) & 0x3F < 32:  # a slice ends the access unit
                 out += b"\x00\x00\x00\x01" + rpu_nal(rpus.pop(0))
-        assert not rpus, "the stream does not have two pictures"
+        if rpus:
+            raise ValueError("the stream does not have two pictures")
         with_rpu = os.path.join(tmp, "p5.hevc")
         with open(with_rpu, "wb") as f:
             f.write(out)
