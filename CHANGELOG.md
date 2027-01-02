@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust H.264 encoder writes High 10: `native_h264_video_encoder_factory()` takes `CodecProfile::H264High10` with limited-range `Yuv420p10` input and codes it like High (CABAC, B-frames, 8x8 transforms) with 10-bit samples, fixed QP or target bitrate, on every target. Its `avcC` record declares High 10 4:2:0 at 10 bits, so the WebCodecs codec string is `avc1.6E00xx`, and zvidlib's and FFmpeg's decoders reproduce its reconstruction bit for bit. A target bitrate can steer it to quantizers below QP 0, down to -12. No platform encoder takes High 10 yet, so `Require` reports `HardwareUnavailable`. Baseline, Main and High output is unchanged (issue #1012).
+
+## 0.5.1033 - 2027-01-02
 - Decoded video frames carry the color they are coded in: `VideoFrame` has a new `color_description` field, which readers opened on a container track fill from the new `Track::coded_color_description()` (the MP4 `colr` box, or else the `hvcC`, `av1C` or `vpcC` color signal), and `ExactFrameReader::with_color_description` sets for a reader of your own. Dolby Vision profiles 8.1, 8.4 and 10 decode through their cross-compatible base layer with frames tagged BT.2020 with PQ (8.1, 10.1) or HLG (8.4, 10.4), and 8.2 and 10.2 with BT.709, from the track's compatibility ID; `ColorDescription::dolby_vision_base_layer` gives the mapping. Profile 5 frames the pure-Rust HEVC decoder reconstructs, and `Profile5Reshaping::apply` output, are tagged `ColorDescription::HDR10`, as are `Profile7Composer::compose` frames. **Breaking:** `VideoFrame` has a new public field, so code that builds one with a struct literal must set it (issue #979).
 
 ## 0.5.1032 - 2027-01-02
