@@ -1,4 +1,4 @@
-//! AAC-LC encoding: the platform's encoder where there is one, and zvidlib's
+//! AAC encoding: the platform's encoder where there is one, and zvidlib's
 //! own pure-Rust encoder everywhere else.
 //!
 //! macOS encodes through AudioToolbox and Windows through Microsoft's Media
@@ -7,6 +7,14 @@
 //! encoder written for this crate with no dependencies: a sine-window MDCT
 //! with block switching, a psychoacoustic model, mid/side stereo, and a rate
 //! loop over scalefactors and Huffman codebooks. It handles mono through 5.1.
+//!
+//! HE-AAC v1 ([`CodecProfile::AacHighEfficiency`]) and v2
+//! ([`CodecProfile::AacHighEfficiencyV2`]) encode only on a platform encoder
+//! that accepts them: the pure-Rust encoder has no spectral band replication
+//! or parametric stereo yet, so it reports them unsupported. Their
+//! `AudioSpecificConfig` signals SBR and PS hierarchically, naming object type
+//! 5 or 29 ahead of the AAC-LC core and giving the output sample rate, twice
+//! the core's, as the extension rate.
 //!
 //! Every backend reports its own encoder delay as
 //! [`crate::AudioGapless::priming`] and measures
@@ -33,10 +41,63 @@ use crate::{
     CodecProfile, CodecSupport, Error, ErrorKind, HardwarePreference, Limits, Result,
 };
 
-/// AAC-LC always encodes 1024 samples per frame.
-const FRAME_LENGTH: u32 = 1024;
+/// Which AAC profile an encoder produces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum AacProfile {
+    /// AAC-LC.
+    LowComplexity,
+    /// HE-AAC v1: AAC-LC plus spectral band replication.
+    HighEfficiency,
+    /// HE-AAC v2: HE-AAC v1 over a mono core plus parametric stereo.
+    HighEfficiencyV2,
+}
 
-/// Returns the AAC-LC encoder factory that prefers the platform encoder.
+impl AacProfile {
+    fn from_codec_profile(profile: CodecProfile) -> Option<Self> {
+        match profile {
+            CodecProfile::AacLowComplexity => Some(Self::LowComplexity),
+            CodecProfile::AacHighEfficiency => Some(Self::HighEfficiency),
+            CodecProfile::AacHighEfficiencyV2 => Some(Self::HighEfficiencyV2),
+            _ => None,
+        }
+    }
+
+    /// The PCM frames, at the output sample rate, each access unit decodes
+    /// to: 1024 for AAC-LC, and twice that for HE-AAC, whose 1024-sample core
+    /// runs at half the output rate.
+    #[must_use]
+    pub const fn frame_length(self) -> u32 {
+        match self {
+            Self::LowComplexity => 1024,
+            Self::HighEfficiency | Self::HighEfficiencyV2 => 2048,
+        }
+    }
+
+    const fn is_high_efficiency(self) -> bool {
+        !matches!(self, Self::LowComplexity)
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::LowComplexity => "AAC-LC",
+            Self::HighEfficiency => "HE-AAC",
+            Self::HighEfficiencyV2 => "HE-AAC v2",
+        }
+    }
+}
+
+/// AAC-LC always encodes 1024 samples per frame.
+const FRAME_LENGTH: u32 = AacProfile::LowComplexity.frame_length();
+
+/// The profile of a configuration that already passed
+/// [`capability_without_backend`].
+fn profile_of(configuration: &AudioEncoderConfig) -> AacProfile {
+    AacProfile::from_codec_profile(configuration.profile)
+        .expect("caller already validated the profile")
+}
+
+/// Returns the AAC encoder factory that prefers the platform encoder.
 ///
 /// The same as [`aac_audio_encoder_factory`] with
 /// [`HardwarePreference::Prefer`]: macOS encodes through AudioToolbox and
@@ -56,7 +117,7 @@ pub fn native_aac_audio_encoder_factory() -> impl AudioEncoderFactory {
     aac_audio_encoder_factory(HardwarePreference::Prefer)
 }
 
-/// Returns an AAC-LC encoder factory with an explicit backend preference.
+/// Returns an AAC encoder factory with an explicit backend preference.
 ///
 /// * [`HardwarePreference::Require`] uses only the platform encoder
 ///   (AudioToolbox or Media Foundation) and reports
@@ -71,6 +132,14 @@ pub fn native_aac_audio_encoder_factory() -> impl AudioEncoderFactory {
 /// order: front left, front right, front center, LFE, back left, back right
 /// for 5.1; front left, right and center for three channels, then back
 /// center for four, or back left and back right for five.
+///
+/// HE-AAC v1 ([`CodecProfile::AacHighEfficiency`]) and v2
+/// ([`CodecProfile::AacHighEfficiencyV2`]) take mono or stereo input (v2
+/// stereo only) at 16, 22.05, 24, 32, 44.1 or 48 kHz, the output rate; the
+/// AAC-LC core runs at half of it. Only a platform encoder produces them, so
+/// [`HardwarePreference::Avoid`], and any target or configuration without
+/// one, reports [`CodecSupport::UnsupportedProfile`] or
+/// [`CodecSupport::HardwareUnavailable`] rather than falling back.
 pub fn aac_audio_encoder_factory(hardware: HardwarePreference) -> impl AudioEncoderFactory {
     AacEncoderFactory { hardware }
 }
@@ -89,18 +158,19 @@ impl AacEncoderFactory {
                 reason: "the platform AAC encoders are used for mono or stereo input".into(),
             };
         }
+        let profile = profile_of(configuration);
         let bit_rate = parse_audio_bit_rate(&configuration.configuration).flatten();
         #[cfg(target_os = "macos")]
         {
-            audiotoolbox::capability(configuration, bit_rate)
+            audiotoolbox::capability(configuration, profile, bit_rate)
         }
         #[cfg(windows)]
         {
-            windows_mf::capability(configuration, bit_rate)
+            windows_mf::capability(configuration, profile, bit_rate)
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = bit_rate;
+            let _ = (bit_rate, profile);
             CodecSupport::HardwareUnavailable
         }
     }
@@ -110,17 +180,18 @@ impl AacEncoderFactory {
         limits: &Limits,
     ) -> Result<Box<dyn AudioEncoder>> {
         let bit_rate = parse_audio_bit_rate(&configuration.configuration).flatten();
+        let profile = profile_of(configuration);
         #[cfg(target_os = "macos")]
         {
-            audiotoolbox::create(configuration, bit_rate, limits)
+            audiotoolbox::create(configuration, profile, bit_rate, limits)
         }
         #[cfg(windows)]
         {
-            windows_mf::create(configuration, bit_rate, limits)
+            windows_mf::create(configuration, profile, bit_rate, limits)
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = (bit_rate, limits);
+            let _ = (bit_rate, profile, limits);
             Err(Error::new(
                 ErrorKind::Unsupported,
                 "platform AAC encoding is only available on macOS and Windows",
@@ -134,12 +205,69 @@ impl AacEncoderFactory {
     }
 }
 
+impl AacEncoderFactory {
+    /// HE-AAC has no software fallback: it encodes on the platform encoder or
+    /// not at all.
+    fn create_high_efficiency(
+        &self,
+        configuration: &AudioEncoderConfig,
+        profile: AacProfile,
+        limits: &Limits,
+    ) -> Result<Box<dyn AudioEncoder>> {
+        if self.hardware == HardwarePreference::Avoid {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "zvidlib's pure-Rust AAC encoder does not encode {} yet; \
+                     it needs a platform encoder",
+                    profile.name()
+                ),
+            ));
+        }
+        match Self::platform_capability(configuration) {
+            CodecSupport::Supported { .. } => Self::create_platform(configuration, limits),
+            CodecSupport::InvalidConfiguration { reason } => Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("{} cannot be encoded here: {reason}", profile.name()),
+            )),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "no platform encoder on this target encodes {} for this configuration, \
+                     and zvidlib's pure-Rust AAC encoder does not encode it yet",
+                    profile.name()
+                ),
+            )),
+        }
+    }
+}
+
+fn unsupported_profile_message(configuration: &AudioEncoderConfig) -> String {
+    match AacProfile::from_codec_profile(configuration.profile) {
+        Some(AacProfile::HighEfficiencyV2) => format!(
+            "HE-AAC v2 encodes stereo input only, not {} channels",
+            configuration.channels
+        ),
+        Some(_) => "the AAC encoder does not support this profile".into(),
+        None => "the AAC encoder supports the AAC-LC, HE-AAC and HE-AAC v2 profiles".into(),
+    }
+}
+
 const SOFTWARE: CodecSupport = CodecSupport::Supported {
     implementation: CodecImplementation::Software,
 };
 
 impl AudioEncoderFactory for AacEncoderFactory {
     fn capability(&self, configuration: &AudioEncoderConfig) -> CodecSupport {
+        let without_backend = capability_without_backend(configuration);
+        if without_backend.is_supported() && profile_of(configuration).is_high_efficiency() {
+            // The pure-Rust encoder has no SBR or PS, so only a platform
+            // encoder can take HE-AAC, whatever the preference.
+            return match self.hardware {
+                HardwarePreference::Avoid => CodecSupport::UnsupportedProfile,
+                _ => Self::platform_capability(configuration),
+            };
+        }
         software_or_platform_capability(
             self.hardware,
             capability_without_backend(configuration),
@@ -163,7 +291,7 @@ impl AudioEncoderFactory for AacEncoderFactory {
             CodecSupport::UnsupportedProfile => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "the AAC encoder supports the Low Complexity profile",
+                    unsupported_profile_message(configuration),
                 ));
             }
             CodecSupport::InvalidConfiguration { reason } => {
@@ -175,6 +303,10 @@ impl AudioEncoderFactory for AacEncoderFactory {
                     "the AAC encoder does not support this configuration",
                 ));
             }
+        }
+        let profile = profile_of(configuration);
+        if profile.is_high_efficiency() {
+            return self.create_high_efficiency(configuration, profile, limits);
         }
         match self.hardware {
             HardwarePreference::Avoid => Ok(Self::create_software(configuration)),
@@ -201,8 +333,22 @@ fn capability_without_backend(configuration: &AudioEncoderConfig) -> CodecSuppor
     if configuration.codec != Codec::Aac {
         return CodecSupport::UnsupportedCodec;
     }
-    if configuration.profile != CodecProfile::AacLowComplexity {
+    let Some(profile) = AacProfile::from_codec_profile(configuration.profile) else {
         return CodecSupport::UnsupportedProfile;
+    };
+    // Parametric stereo rebuilds a stereo image from a mono core, so v2 has
+    // nothing to offer any other channel count.
+    if profile == AacProfile::HighEfficiencyV2 && configuration.channels != 2 {
+        return CodecSupport::UnsupportedProfile;
+    }
+    if profile.is_high_efficiency() && high_efficiency_core_rate(configuration.sample_rate).is_none()
+    {
+        return CodecSupport::InvalidConfiguration {
+            reason: format!(
+                "HE-AAC encodes at 16, 22.05, 24, 32, 44.1 or 48 kHz, not {} Hz",
+                configuration.sample_rate
+            ),
+        };
     }
     if parse_audio_bit_rate(&configuration.configuration).is_none() {
         return CodecSupport::InvalidConfiguration {
@@ -275,28 +421,81 @@ fn sampling_frequency_index(sample_rate: u32) -> Option<u8> {
     }
 }
 
-/// Builds the 2-byte `AudioSpecificConfig` (ISO/IEC 14496-3) for AAC-LC at
-/// `sample_rate`/`channels`: `audioObjectType(5)=2`, `samplingFrequencyIndex(4)`,
-/// `channelConfiguration(4)`, then `frameLengthFlag`, `dependsOnCoreCoder`, and
-/// `extensionFlag` all zero (1024-sample frames, no dependency, no extension).
-fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
-    const AAC_LC: u8 = 2;
-    let frequency_index =
-        sampling_frequency_index(sample_rate).expect("caller already validated the sample rate");
-    // Channel configurations 1 through 6 are exactly 1 through 6 channels.
-    let channel_configuration =
-        u8::try_from(channels).expect("caller already validated the channel count");
-    let byte0 = (AAC_LC << 3) | (frequency_index >> 1);
-    let byte1 = ((frequency_index & 1) << 7) | (channel_configuration << 3);
-    [byte0, byte1]
+/// The AAC-LC core's sample rate under HE-AAC at output rate `sample_rate`:
+/// half of it, for the output rates from 16 to 48 kHz whose half is itself an
+/// MPEG-4 audio sampling rate.
+fn high_efficiency_core_rate(sample_rate: u32) -> Option<u32> {
+    matches!(
+        sample_rate,
+        16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
+    )
+    .then_some(sample_rate / 2)
 }
 
-/// Builds the complete `esds` MP4 box declaring an AAC-LC track: an
+/// Builds the `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1) for `profile` at
+/// output rate `sample_rate` with `channels` input channels.
+///
+/// AAC-LC is 2 bytes: `audioObjectType(5)=2`, `samplingFrequencyIndex(4)`,
+/// `channelConfiguration(4)`, then `frameLengthFlag`, `dependsOnCoreCoder`,
+/// and `extensionFlag` all zero (1024-sample frames, no dependency, no
+/// extension).
+///
+/// HE-AAC signals SBR (and PS) explicitly and hierarchically, so a decoder
+/// that does not look inside the access units still learns the output format:
+/// `audioObjectType` 5 (or 29 for v2), the core's `samplingFrequencyIndex`
+/// and `channelConfiguration` (1 for v2, whose core is mono), the output
+/// rate's `extensionSamplingFrequencyIndex`, then the core's
+/// `audioObjectType` 2 and its `GASpecificConfig`: 25 bits, zero-padded to 4
+/// bytes.
+fn audio_specific_config(profile: AacProfile, sample_rate: u32, channels: u16) -> Vec<u8> {
+    const AAC_LC: u32 = 2;
+    const SBR: u32 = 5;
+    const PS: u32 = 29;
+    let index = |rate| {
+        u32::from(sampling_frequency_index(rate).expect("caller already validated the sample rate"))
+    };
+    // Channel configurations 1 through 6 are exactly 1 through 6 channels.
+    let channel_configuration = u32::from(channels);
+    let mut bits = 0_u32;
+    let mut length = 0_u32;
+    let mut write = |value: u32, width: u32| {
+        bits = (bits << width) | value;
+        length += width;
+    };
+    match profile {
+        AacProfile::LowComplexity => {
+            write(AAC_LC, 5);
+            write(index(sample_rate), 4);
+            write(channel_configuration, 4);
+            write(0, 3);
+        }
+        AacProfile::HighEfficiency | AacProfile::HighEfficiencyV2 => {
+            let core_rate = high_efficiency_core_rate(sample_rate)
+                .expect("caller already validated the sample rate");
+            let (object_type, core_channels) = if profile == AacProfile::HighEfficiencyV2 {
+                (PS, 1)
+            } else {
+                (SBR, channel_configuration)
+            };
+            write(object_type, 5);
+            write(index(core_rate), 4);
+            write(core_channels, 4);
+            write(index(sample_rate), 4);
+            write(AAC_LC, 5);
+            write(0, 3);
+        }
+    }
+    let bytes = length.div_ceil(8);
+    let aligned = bits << (bytes * 8 - length);
+    aligned.to_be_bytes()[(4 - bytes as usize)..].to_vec()
+}
+
+/// Builds the complete `esds` MP4 box declaring an AAC track: an
 /// `ES_Descriptor` wrapping a `DecoderConfigDescriptor` (object type `0x40`,
 /// MPEG-4 audio stream type) whose `DecoderSpecificInfo` is the
 /// `AudioSpecificConfig`, followed by the file-format `SLConfigDescriptor`.
-fn esds_box(sample_rate: u32, channels: u16) -> Vec<u8> {
-    zvidlib_container::esds::esds_box(&audio_specific_config(sample_rate, channels))
+fn esds_box(profile: AacProfile, sample_rate: u32, channels: u16) -> Vec<u8> {
+    zvidlib_container::esds::esds_box(&audio_specific_config(profile, sample_rate, channels))
 }
 
 #[cfg(test)]
@@ -307,19 +506,25 @@ mod tests {
     fn audio_specific_config_encodes_aac_lc_stereo_48k() {
         // audioObjectType=2, samplingFrequencyIndex=3 (48000), channelConfiguration=2:
         // 00010 0011 0010 000 -> 0x11, 0x90.
-        assert_eq!(audio_specific_config(48_000, 2), [0x11, 0x90]);
+        assert_eq!(
+            audio_specific_config(AacProfile::LowComplexity, 48_000, 2),
+            [0x11, 0x90]
+        );
     }
 
     #[test]
     fn audio_specific_config_encodes_aac_lc_mono_44100() {
         // audioObjectType=2, samplingFrequencyIndex=4 (44100), channelConfiguration=1:
         // 00010 0100 0001 000 -> 0x12, 0x08.
-        assert_eq!(audio_specific_config(44_100, 1), [0x12, 0x08]);
+        assert_eq!(
+            audio_specific_config(AacProfile::LowComplexity, 44_100, 1),
+            [0x12, 0x08]
+        );
     }
 
     #[test]
     fn esds_box_round_trips_descriptor_lengths() {
-        let esds = esds_box(48_000, 2);
+        let esds = esds_box(AacProfile::LowComplexity, 48_000, 2);
         assert_eq!(&esds[4..8], b"esds");
         let declared_len = u32::from_be_bytes(esds[0..4].try_into().unwrap()) as usize;
         assert_eq!(declared_len, esds.len());

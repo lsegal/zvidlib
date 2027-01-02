@@ -42,7 +42,7 @@ use crate::{
     SampleDependency,
 };
 
-use super::{FRAME_LENGTH, esds_box, gapless_padding};
+use super::{AacProfile, FRAME_LENGTH, esds_box, gapless_padding};
 
 /// The input scale the AAC bit stream's quantizer and the decoders' output
 /// assume: 16-bit PCM, where a decoder's output of 32768 is full scale.
@@ -326,7 +326,7 @@ impl SoftwareAacEncoder {
             config: EncoderConfig {
                 codec: Codec::Aac,
                 timescale: sample_rate,
-                decoder_config: esds_box(sample_rate, configuration.channels),
+                decoder_config: esds_box(AacProfile::LowComplexity, sample_rate, configuration.channels),
             },
             format: AudioEncoderFormat {
                 sample_rate,
