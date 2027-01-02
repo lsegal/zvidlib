@@ -122,6 +122,17 @@ impl MpegTsStream {
             .find(|descriptor| descriptor.tag == 0xb0)
             .map(|descriptor| descriptor.data.as_slice())
     }
+
+    /// The stream's Dolby Vision video stream descriptor, parsed, when it has
+    /// one that parses. A video track's [`Track::dolby_vision`] is its
+    /// [`crate::DolbyVisionDescriptor::config`].
+    pub fn dolby_vision(&self) -> Option<crate::DolbyVisionDescriptor> {
+        let body = self.dolby_vision_descriptor()?;
+        let length = u8::try_from(body.len()).ok()?;
+        let mut descriptor = vec![0xb0, length];
+        descriptor.extend_from_slice(body);
+        crate::DolbyVisionDescriptor::parse(&descriptor).ok()
+    }
 }
 
 /// Every track of an MPEG transport stream, indexed whole. See the
@@ -1248,6 +1259,7 @@ fn build_video_track(
         decoder_config,
         color_description,
         color_range,
+        dolby_vision: stream.dolby_vision().map(|descriptor| descriptor.config()),
         edits: Vec::new(),
         presentation_order: presentation_order(&samples),
         samples,
@@ -2044,6 +2056,7 @@ fn build_audio_track(
         decoder_config: format.decoder_config,
         color_description: None,
         color_range: None,
+        dolby_vision: None,
         edits,
         presentation_order: (0..samples.len()).collect(),
         samples,
