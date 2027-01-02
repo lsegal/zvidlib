@@ -317,6 +317,7 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
         );
         if picture.bit_depth == 8 {
             color_convert::convert_yuv420_to_rgba(
+                color_convert::StudioMatrix::BT601,
                 luma,
                 width,
                 cb,
@@ -330,6 +331,7 @@ pub fn picture_to_rgba(picture: &DecodedPicture, limits: &Limits) -> Result<Vide
         } else {
             let depth = picture.bit_depth as u8;
             color_convert::convert_high_bit_depth_yuv420_to_rgba(
+                color_convert::StudioMatrix::BT601,
                 luma,
                 width,
                 depth,

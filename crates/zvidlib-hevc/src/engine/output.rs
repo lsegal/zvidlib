@@ -246,6 +246,7 @@ mod tests {
             output,
             picture: Picture::new(8, 8, 1, 8, 8),
             output_context,
+            matrix_coeffs: None,
         }
     }
 
