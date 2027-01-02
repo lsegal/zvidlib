@@ -13,8 +13,9 @@
 //! and `end_of_slice_segment_flag`.
 //!
 //! Every picture is an IDR (`IDR_N_LP`) with in-band VPS/SPS/PPS, so
-//! the stream is seekable anywhere and decoder-stateless. 4:2:0 8-bit
-//! only; picture dimensions must be multiples of 16 (the CTB size —
+//! the stream is seekable anywhere and decoder-stateless. The sample type
+//! sets the depth and chroma format (8-bit 4:2:0 Main, 10-bit 4:2:0 Main 10,
+//! or a Range Extensions format); picture dimensions must be multiples of 16 (the CTB size —
 //! this bootstrap writes no conformance-window cropping).
 //!
 //! In-loop filters are neutralized the conformant way: SAO off in the
@@ -591,7 +592,7 @@ fn write_idr_slice_segments<S: Sample>(
             if sao {
                 // SPS SAO enabled: the slice SAO flags are present.
                 w.put_bit(1); // slice_sao_luma_flag
-                w.put_bit(0); // slice_sao_chroma_flag (4:2:0 present)
+                w.put_bit(0); // slice_sao_chroma_flag (present when ChromaArrayType != 0)
             }
             w.se(SLICE_QP - 26); // slice_qp_delta
             if opts.deblocking || sao {
@@ -842,7 +843,7 @@ fn write_tiled_idr_slice<S: Sample>(
     h.finish()
 }
 
-/// Encode one 4:2:0 8-bit frame as a self-contained IDR access unit
+/// Encode one frame as a self-contained IDR access unit
 /// (`VPS + SPS + PPS + IDR_N_LP` in Annex B form). The decode is
 /// bit-exact lossless: every coding unit is a §7.3.8.7 PCM block.
 ///

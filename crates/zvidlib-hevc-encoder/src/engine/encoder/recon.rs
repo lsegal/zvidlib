@@ -60,7 +60,8 @@ use crate::engine::transform::{BlockParams, Component as TfComponent, PredMode, 
 const CTB_LOG2: u32 = 4;
 /// `CtbSizeY`.
 const CTB: usize = 1 << CTB_LOG2;
-/// `ChromaArrayType` — 4:2:0, the only format the encoder writes.
+/// `ChromaArrayType` of [`reconstruct_picture`]'s 8-bit 4:2:0 pictures. The
+/// in-loop filter passes take the reconstruction's own, `Sample::CHROMA_FORMAT_IDC`.
 const CHROMA_ARRAY_TYPE: u8 = 1;
 /// `BitDepthY` / `BitDepthC`.
 const BIT_DEPTH: u8 = 8;

@@ -11,7 +11,8 @@
 //! nothing in the encoder ever quantizes. This module is the other writer: the
 //! same fixed geometry (`CtbSizeY == MinCbSizeY == 16`, one unsplit
 //! `PART_2Nx2N` intra coding unit per CTB, one 16x16 luma transform block and
-//! two 8x8 chroma ones), but with `pcm_flag == 0` and a §7.3.8.11
+//! the unsplit chroma ones: 8x8 at 4:2:0, two stacked 8x8 at 4:2:2 and 16x16
+//! at 4:4:4), but with `pcm_flag == 0` and a §7.3.8.11
 //! `residual_coding( )` body carrying quantized levels.
 //!
 //! ## Why the reconstruction is produced here
@@ -332,12 +333,14 @@ struct Plane<'a, S = u8> {
     height: usize,
 }
 
-/// Encode one 4:2:0 frame as a self-contained IDR access unit whose
+/// Encode one frame as a self-contained IDR access unit whose
 /// coding units carry quantized residual, and return it together with the
 /// picture a conforming decoder reconstructs from it.
 ///
-/// The sample type `S` sets the depth: `u8` codes an 8-bit HEVC Main picture
-/// and `u16` a 10-bit Main 10 one, with the parameter sets to match.
+/// The sample type `S` sets the depth and chroma format: `u8` codes an 8-bit
+/// 4:2:0 HEVC Main picture, `u16` a 10-bit Main 10 one, and a
+/// [`crate::engine::encoder::sample::RextSample`] a Range Extensions one,
+/// with the parameter sets to match.
 ///
 /// `qp` is `SliceQpY`, in `-QpBdOffsetY..=51`: 0..=51 at 8 bits and -12..=51
 /// at 10. At the bottom of that range the quantizer is at its finest
@@ -384,7 +387,7 @@ pub fn encode_idr_residual_au_rate_constrained<S: Sample>(
     encode_idr_residual_au_at(y, cb, cr, width, height, qp, ModeSearch::RateDistortion)
 }
 
-/// Encode one 4:2:0 frame as a P picture predicted from `reference`,
+/// Encode one frame as a P picture predicted from `reference`,
 /// and return the access unit (its one `TRAIL_R` slice NAL unit, since the
 /// parameter sets travel with the IDR picture that opened the sequence)
 /// together with the picture a conforming decoder reconstructs from it.
@@ -474,7 +477,7 @@ impl<'a, S: Sample> Prediction<'a, S> {
     }
 }
 
-/// Encode one 4:2:0 frame as an inter picture at `PicOrderCntVal`
+/// Encode one frame as an inter picture at `PicOrderCntVal`
 /// `poc`, predicted as `prediction` says, and return its access unit (one
 /// slice NAL unit: `TRAIL_R` for a P picture, `TRAIL_N` for a B picture)
 /// with the picture a conforming decoder reconstructs from it.
