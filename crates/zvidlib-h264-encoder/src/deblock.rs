@@ -426,5 +426,4 @@ mod tests {
         filter_line(&mut line, 4, 1, 4, &ten, false);
         assert!(line.iter().all(|&s| s <= 1023), "{line:?}");
     }
-
 }

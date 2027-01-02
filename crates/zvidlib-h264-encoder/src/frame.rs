@@ -39,9 +39,10 @@ use crate::tables::{
 };
 use crate::transform::{
     dequantize_4x4, dequantize_8x8, dequantize_chroma_dc, dequantize_luma_dc, forward_4x4,
-    forward_8x8, hadamard_2x2, hadamard_4x4, inverse_4x4, inverse_8x8, quantize_4x4, quantize_8x8,
-    quantize_dc,
+    forward_8x8, hadamard_2x2, hadamard_4x4, inverse_4x4, inverse_8x8, max_level, quantize_4x4,
+    quantize_8x8, quantize_dc,
 };
+
 use b_mb::BType;
 
 /// A picture's quantizers at its bit depth (sections 7.4.2.1.1 and 8.5.8):
@@ -89,6 +90,11 @@ impl Quantizer {
     /// The largest sample value.
     fn max(self) -> i32 {
         max_sample(self.depth)
+    }
+
+    /// The largest coefficient level magnitude.
+    fn max_level(self) -> i32 {
+        max_level(self.depth)
     }
 }
 
@@ -730,7 +736,13 @@ fn write_samples(out: &mut [u16], width: usize, x0: usize, y0: usize, block: &[u
 
 /// The residual of the 4x4 block at `(bx, by)` (in 4-sample units) of an
 /// `N`-wide block.
-fn residual_4x4(source: &[u16], prediction: &[u16], width: usize, bx: usize, by: usize) -> [i32; 16] {
+fn residual_4x4(
+    source: &[u16],
+    prediction: &[u16],
+    width: usize,
+    bx: usize,
+    by: usize,
+) -> [i32; 16] {
     std::array::from_fn(|i| {
         let at = (by * 4 + i / 4) * width + bx * 4 + i % 4;
         i32::from(source[at]) - i32::from(prediction[at])
@@ -772,7 +784,7 @@ fn code_luma_inter(
         let (bx, by) = (raster % 4, raster / 4);
         let mut block = residual_4x4(source, prediction, 16, bx, by);
         forward_4x4(&mut block);
-        quantize_4x4(&mut block, qp, false, false);
+        quantize_4x4(&mut block, qp, false, false, quantizer.max_level());
         if block.iter().any(|&v| v != 0) {
             result.cbp |= 1 << ((by / 2) * 2 + bx / 2);
         }
@@ -796,7 +808,13 @@ fn code_luma_inter(
 
 /// The residual of the 8x8 block at `(bx, by)` (in 8-sample units) of a
 /// `width`-wide block.
-fn residual_8x8(source: &[u16], prediction: &[u16], width: usize, bx: usize, by: usize) -> [i32; 64] {
+fn residual_8x8(
+    source: &[u16],
+    prediction: &[u16],
+    width: usize,
+    bx: usize,
+    by: usize,
+) -> [i32; 64] {
     std::array::from_fn(|i| {
         let at = (by * 8 + i / 8) * width + bx * 8 + i % 8;
         i32::from(source[at]) - i32::from(prediction[at])
@@ -844,7 +862,7 @@ fn code_luma_inter8(
         let (bx, by) = (index % 2, index / 2);
         let mut block = residual_8x8(source, prediction, 16, bx, by);
         forward_8x8(&mut block);
-        quantize_8x8(&mut block, qp, false);
+        quantize_8x8(&mut block, qp, false, quantizer.max_level());
         if block.iter().any(|&v| v != 0) {
             result.cbp |= 1 << index;
         }
@@ -889,7 +907,7 @@ fn code_luma_intra16(
         let mut block = residual_4x4(source, prediction, 16, bx, by);
         forward_4x4(&mut block);
         dc[raster] = block[0];
-        quantize_4x4(&mut block, qp, true, true);
+        quantize_4x4(&mut block, qp, true, true, quantizer.max_level());
         block[0] = 0;
         if block.iter().any(|&v| v != 0) {
             result.cbp = 15;
@@ -900,7 +918,7 @@ fn code_luma_intra16(
     for value in &mut dc {
         *value >>= 1;
     }
-    quantize_dc(&mut dc, qp, true);
+    quantize_dc(&mut dc, qp, true, quantizer.max_level());
     result.dc = dc;
     let mut scaled_dc = dc;
     dequantize_luma_dc(&mut scaled_dc, qp);
@@ -946,7 +964,7 @@ fn code_chroma(
             );
             forward_4x4(&mut block);
             dc[index] = block[0];
-            quantize_4x4(&mut block, qpc, intra, true);
+            quantize_4x4(&mut block, qpc, intra, true, quantizer.max_level());
             block[0] = 0;
             if block.iter().any(|&v| v != 0) {
                 result.cbp = 2;
@@ -954,7 +972,7 @@ fn code_chroma(
             *levels = block;
         }
         hadamard_2x2(&mut dc);
-        quantize_dc(&mut dc, qpc, intra);
+        quantize_dc(&mut dc, qpc, intra, quantizer.max_level());
         if result.cbp == 0 && dc.iter().any(|&v| v != 0) {
             result.cbp = 1;
         }
@@ -1487,7 +1505,7 @@ impl PictureCoder<'_> {
                 let mode_bits = if mode as u8 == predicted { 1 } else { 4 };
                 let mut levels = residual_4x4(&source_block, &prediction, 4, 0, 0);
                 forward_4x4(&mut levels);
-                quantize_4x4(&mut levels, self.qp.luma, true, false);
+                quantize_4x4(&mut levels, self.qp.luma, true, false, self.qp.max_level());
                 let (level_bits, total) = block_bits(&levels, nc);
                 let mut block = levels;
                 dequantize_4x4(&mut block, self.qp.luma, false);
@@ -1592,7 +1610,7 @@ impl PictureCoder<'_> {
                 let mode_bits = if mode as u8 == predicted { 1 } else { 4 };
                 let mut levels = residual_8x8(&source_block, &prediction, 8, 0, 0);
                 forward_8x8(&mut levels);
-                quantize_8x8(&mut levels, self.qp.luma, true);
+                quantize_8x8(&mut levels, self.qp.luma, true, self.qp.max_level());
                 let (level_bits, block_totals) = self.bits_8x8(&totals, mbx, mby, index, &levels);
                 // Under CABAC, the rate of its 64-coefficient block instead.
                 let level_bits = match &self.cabac {
@@ -2296,8 +2314,18 @@ impl PictureCoder<'_> {
                 continue;
             }
             let mut predictions = [[0u16; 64]; 2];
-            intra_chroma(chroma_mode, &cb_neighbors, self.qp.depth, &mut predictions[0]);
-            intra_chroma(chroma_mode, &cr_neighbors, self.qp.depth, &mut predictions[1]);
+            intra_chroma(
+                chroma_mode,
+                &cb_neighbors,
+                self.qp.depth,
+                &mut predictions[0],
+            );
+            intra_chroma(
+                chroma_mode,
+                &cr_neighbors,
+                self.qp.depth,
+                &mut predictions[1],
+            );
             let cost = satd(&source_chroma[0], &predictions[0], 8)
                 + satd(&source_chroma[1], &predictions[1], 8);
             if cost < best.1 {
@@ -2830,7 +2858,6 @@ fn field_mvs(field: &Field) -> [[Mv; 16]; 2] {
 fn average(a: &mut [u16], b: &[u16]) {
     for (a, b) in a.iter_mut().zip(b) {
         *a = (*a + *b + 1) >> 1;
-
     }
 }
 

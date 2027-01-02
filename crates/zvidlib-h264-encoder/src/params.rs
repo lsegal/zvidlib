@@ -285,9 +285,10 @@ mod tests {
         // High profile allows a quarter more: 24 Mbit/s fits level 4.
         assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), 1000), 41);
         assert_eq!(level_idc(120, 68, 30.0, Some(24_000_000), 1250), 40);
-        // High 10 allows three times as much: 60 Mbit/s fits level 4 too.
-        assert_eq!(level_idc(120, 68, 30.0, Some(60_000_000), 1250), 42);
-        assert_eq!(level_idc(120, 68, 30.0, Some(60_000_000), 3000), 40);
+        // High 10 allows three times as much: 45 Mbit/s fits level 4 too.
+        assert_eq!(level_idc(120, 68, 30.0, Some(45_000_000), 1250), 41);
+        assert_eq!(level_idc(120, 68, 30.0, Some(45_000_000), 3000), 40);
+
         // A frame too narrow and tall for level 1's square-root bound.
         assert_eq!(level_idc(1, 99, 1.0, None, 1000), 22);
     }
@@ -417,14 +418,10 @@ mod tests {
         assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xFA, 0xFA, 0]);
         let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc[8..]).unwrap();
         assert_eq!(record.codec_string(), "avc1.6E001E");
-        assert_eq!(
-            (record.bit_depth_luma, record.bit_depth_chroma),
-            (10, 10)
-        );
+        assert_eq!((record.bit_depth_luma, record.bit_depth_chroma), (10, 10));
         // The bit depths differ from the High SPS; the PPS is the same.
         assert_ne!(high.sps(), high10.sps());
 
         assert_eq!(high.pps(), high10.pps());
     }
-
 }

@@ -642,7 +642,6 @@ fn yuv420p10_picture(frame: &VideoFrame, orientation: Orientation) -> Result<Pic
     Ok(picture)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,8 +766,12 @@ mod tests {
         let mut high = configuration(64, 48, vec![]);
         high.profile = CodecProfile::H264High;
         assert_eq!(factory.capability(&high), supported);
+        let mut high10 = configuration(64, 48, vec![]);
+        high10.profile = CodecProfile::H264High10;
+        high10.input_format = PixelFormat::Yuv420p10;
+        assert_eq!(factory.capability(&high10), supported);
         let mut c = configuration(64, 48, vec![]);
-        c.profile = CodecProfile::H264High10;
+        c.profile = CodecProfile::H264High422;
         assert_eq!(factory.capability(&c), CodecSupport::UnsupportedProfile);
 
         let invalid = |c: &VideoEncoderConfig| {
@@ -795,6 +798,17 @@ mod tests {
         let mut c = configuration(64, 48, vec![]);
         c.frame_duration = 0;
         assert!(invalid(&c), "zero frame duration");
+        // High 10 takes 10-bit YUV and nothing else; the 8-bit profiles take
+        // RGBA or BGRA.
+        let mut c = high10.clone();
+        c.input_format = PixelFormat::Rgba8;
+        assert!(invalid(&c), "8-bit input to High 10");
+        let mut c = high.clone();
+        c.input_format = PixelFormat::Yuv420p10;
+        assert!(invalid(&c), "10-bit input to High");
+        let mut c = high10.clone();
+        c.color_range = ColorRange::Full;
+        assert!(invalid(&c), "full-range High 10");
 
         let error = factory
             .create(&configuration(63, 48, vec![]), &Limits::default())
@@ -1008,5 +1022,234 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidState);
         assert_eq!(encoder.config().codec, Codec::H264);
         assert_eq!(&encoder.config().decoder_config[4..8], b"avcC");
+    }
+
+    fn high10_configuration(width: u32, height: u32, configuration: Vec<u8>) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            profile: CodecProfile::H264High10,
+            input_format: PixelFormat::Yuv420p10,
+            ..self::configuration(width, height, configuration)
+        }
+    }
+
+    /// The 10-bit samples of a moving frame's three planes, top-down, with
+    /// detail in the two low bits and values up to 1023.
+    fn ten_bit_planes(width: u32, height: u32, index: u32) -> [Vec<u16>; 3] {
+        let (w, h) = (width as usize, height as usize);
+        let plane = |pw: usize, ph: usize, base: f64, swing: f64| -> Vec<u16> {
+            (0..pw * ph)
+                .map(|at| {
+                    let (x, y) = ((at % pw) as f64, (at / pw) as f64);
+                    let fx = x + f64::from(index) * 1.25;
+                    let value =
+                        base + swing * (fx * 0.21).sin() * (y * 0.13).cos() + ((at * 7) % 4) as f64;
+                    value.clamp(0.0, 1023.0) as u16
+                })
+                .collect()
+        };
+        [
+            plane(w, h, 560.0, 460.0),
+            plane(w / 2, h / 2, 512.0, 200.0),
+            plane(w / 2, h / 2, 480.0, 150.0),
+        ]
+    }
+
+    /// `planes` as a `Yuv420p10` frame, stored bottom-up when `bottom_up`.
+    fn yuv420p10_frame(
+        width: u32,
+        height: u32,
+        planes: &[Vec<u16>; 3],
+        bottom_up: bool,
+    ) -> VideoFrame {
+        let planes = planes
+            .iter()
+            .enumerate()
+            .map(|(index, samples)| {
+                let (pw, ph) = if index == 0 {
+                    (width as usize, height as usize)
+                } else {
+                    (width as usize / 2, height as usize / 2)
+                };
+                // Rows padded past their samples, to exercise the stride.
+                let stride = pw * 2 + 6;
+                let mut data = vec![0xFFu8; stride * ph];
+                for row in 0..ph {
+                    let stored = if bottom_up { ph - 1 - row } else { row };
+                    for (x, sample) in samples[row * pw..][..pw].iter().enumerate() {
+                        data[stored * stride + x * 2..][..2].copy_from_slice(&sample.to_le_bytes());
+                    }
+                }
+                FramePlane { data, stride }
+            })
+            .collect();
+        VideoFrame::new(
+            VideoDimensions { width, height },
+            PixelFormat::Yuv420p10,
+            ColorRange::Limited,
+            planes,
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    /// Encodes `frames` frames of [`ten_bit_planes`], returning the encoder's
+    /// `avcC` box and its samples.
+    fn encode_high10(
+        config: &VideoEncoderConfig,
+        frames: u32,
+        bottom_up: bool,
+    ) -> (Vec<u8>, Vec<EncodedSample>) {
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(config, &Limits::default())
+            .unwrap();
+        let (width, height) = (
+            config.coded_dimensions.width,
+            config.coded_dimensions.height,
+        );
+        let mut samples = Vec::new();
+        for index in 0..frames {
+            let frame = yuv420p10_frame(
+                width,
+                height,
+                &ten_bit_planes(width, height, index),
+                bottom_up,
+            );
+            let source = FrameSource::Cpu(CpuFrameSource {
+                frame: &frame,
+                orientation: if bottom_up {
+                    Orientation::BottomLeft
+                } else {
+                    Orientation::TopLeft
+                },
+            });
+            samples.extend(block_on(encoder.encode(FrameIndex(u64::from(index)), source)).unwrap());
+        }
+        samples.extend(block_on(encoder.finish()).unwrap());
+        (encoder.config().decoder_config.clone(), samples)
+    }
+
+    /// Decodes an encoder's output with zvidlib's H.264 decoder, returning
+    /// each picture's bit depth and 16-bit samples in output order.
+    fn decode(avcc: &[u8], samples: &[EncodedSample]) -> Vec<(u32, Vec<u16>)> {
+        let mut decoder = zvidlib_h264::H264Decoder::new();
+        let (_, units) = zvidlib_h264::parse_avcc(&avcc[8..]).unwrap();
+        for unit in &units {
+            decoder.decode_nal(unit).unwrap();
+        }
+        for sample in samples {
+            decoder.decode_nal(&sample.data[4..]).unwrap();
+            decoder.end_access_unit().unwrap();
+        }
+        decoder.flush().unwrap();
+        decoder
+            .take_output()
+            .into_iter()
+            .map(|picture| {
+                let samples = picture
+                    .planes
+                    .concat()
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                (picture.bit_depth, samples)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn high10_streams_declare_high_10_and_decode_at_ten_bits() {
+        // A cropped size, whose padding repeats the last column and row.
+        let config = high10_configuration(70, 38, vec![22]);
+        let (avcc, samples) = encode_high10(&config, 8, false);
+        assert_eq!(&avcc[8..11], &[1, 110, 0], "High 10 profile");
+        assert_eq!(
+            &avcc[avcc.len() - 4..],
+            &[0xFD, 0xFA, 0xFA, 0],
+            "4:2:0, 10 bits"
+        );
+        let record = zvidlib_core::AvcConfigurationRecord::parse(&avcc).unwrap();
+        assert!(
+            record.codec_string().starts_with("avc1.6E00"),
+            "{}",
+            record.codec_string()
+        );
+        assert_eq!(record.codec_profile().unwrap(), CodecProfile::H264High10);
+        // Coded like High, with B pictures between anchors.
+        let pts: Vec<i64> = samples.iter().map(|s| s.pts).collect();
+        assert_eq!(pts, [0, 3, 1, 2, 6, 4, 5, 7]);
+        let decoded = decode(&avcc, &samples);
+        assert_eq!(decoded.len(), 8);
+        for (index, (depth, decoded)) in decoded.iter().enumerate() {
+            assert_eq!(*depth, 10);
+            let source = ten_bit_planes(70, 38, index as u32).concat();
+            assert_eq!(decoded.len(), source.len());
+            let error = decoded
+                .iter()
+                .zip(&source)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum::<f64>()
+                / source.len() as f64;
+            let psnr = 10.0 * (1023.0 * 1023.0 / error.max(1e-9)).log10();
+            assert!(psnr > 40.0, "frame {index}: {psnr:.2} dB");
+        }
+        // Bottom-up frames code the same pictures.
+        assert_eq!(encode_high10(&config, 8, true).1, samples);
+    }
+
+    #[test]
+    fn high10_target_bitrate_is_met_on_average() {
+        // 160x96 at 30 frames a second for three seconds, including a rate
+        // high enough to steer the quantizer below QP 0.
+        for bits_per_second in [150_000u32, 600_000, 1_500_000] {
+            let config = high10_configuration(160, 96, bits_per_second.to_be_bytes().to_vec());
+            let (avcc, samples) = encode_high10(&config, 90, false);
+            assert_eq!(decode(&avcc, &samples).len(), 90);
+            let bits: usize = samples.iter().map(|s| s.data.len() * 8).sum();
+            let rate = bits as f64 / 3.0;
+            let ratio = rate / f64::from(bits_per_second);
+            assert!(
+                (0.6..1.5).contains(&ratio),
+                "{bits_per_second} b/s target produced {rate:.0} b/s"
+            );
+        }
+    }
+
+    #[test]
+    fn high10_quantizers_reach_below_zero_under_a_target_bitrate() {
+        let mut rate = RateControl::target(50_000_000, 30, 1, 64 * 48, -12);
+        for _ in 0..40 {
+            rate.update(100, PictureType::P, 30.0);
+        }
+        assert_eq!(rate.qp(), -12);
+        // 8-bit streams stop at 0.
+        let mut rate = RateControl::target(50_000_000, 30, 1, 64 * 48, 0);
+        for _ in 0..40 {
+            rate.update(100, PictureType::P, 30.0);
+        }
+        assert_eq!(rate.qp(), 0);
+    }
+
+    #[test]
+    fn high10_rejects_frames_without_three_planes() {
+        let config = high10_configuration(32, 32, vec![]);
+        let mut encoder = native_h264_video_encoder_factory()
+            .create(&config, &Limits::default())
+            .unwrap();
+        let mut frame = yuv420p10_frame(32, 32, &ten_bit_planes(32, 32, 0), false);
+        frame.planes.truncate(2);
+        let source = FrameSource::Cpu(CpuFrameSource {
+            frame: &frame,
+            orientation: Orientation::TopLeft,
+        });
+        let error = block_on(encoder.encode(FrameIndex(0), source)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let mut frame = yuv420p10_frame(32, 32, &ten_bit_planes(32, 32, 0), false);
+        frame.planes[1].data.truncate(10);
+        let source = FrameSource::Cpu(CpuFrameSource {
+            frame: &frame,
+            orientation: Orientation::TopLeft,
+        });
+        let error = block_on(encoder.encode(FrameIndex(0), source)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

@@ -847,8 +847,7 @@ impl LumaReference {
                 let g = |dy: usize| padded[(prow + dy - 2) * wide + pcol];
                 full[at + col] = g(2) as u16;
                 horizontal[at + col] = clip((b1[prow * stride + col] + 16) >> 5, max);
-                vertical[at + col] =
-                    clip((tap(g(0), g(1), g(2), g(3), g(4), g(5)) + 16) >> 5, max);
+                vertical[at + col] = clip((tap(g(0), g(1), g(2), g(3), g(4), g(5)) + 16) >> 5, max);
                 let b = |dy: usize| b1[(prow + dy - 2) * stride + col];
                 let j1 = tap(b(0), b(1), b(2), b(3), b(4), b(5));
                 center[at + col] = clip((j1 + 512) >> 10, max);
@@ -940,7 +939,6 @@ impl LumaReference {
                     let second = &q[start + qo..start + qo + width];
                     for ((o, &a), &c) in out_row.iter_mut().zip(first).zip(second) {
                         *o = (a + c + 1) >> 1;
-
                     }
                 }
             }
@@ -979,21 +977,29 @@ mod reference_tests {
 
     #[test]
     fn interpolated_planes_predict_exactly_like_the_direct_filter() {
-        let mut plane = Plane::new(48, 32);
-        let mut seed = 7u32;
-        for sample in &mut plane.data {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            *sample = u16::from((seed >> 16) as u8);
-        }
-        let reference = LumaReference::new(&plane, 8);
-        for (x0, y0) in [(0, 0), (16, 16), (32, 0)] {
-            for mvy in -70..=70 {
-                for mvx in [-300, -71, -5, -1, 0, 1, 2, 3, 6, 61, 255] {
-                    let mut direct = [0u16; 256];
-                    let mut fast = [0u16; 256];
-                    luma_mc(&plane, 8, x0, y0, (mvx, mvy), &mut direct);
-                    reference.predict(x0, y0, (mvx, mvy), &mut fast);
-                    assert_eq!(direct, fast, "block ({x0}, {y0}) vector ({mvx}, {mvy})");
+        // Random samples over the whole range of each depth, so the filters
+        // clip at both ends.
+        for depth in [8, 10] {
+            let mut plane = Plane::new(48, 32);
+            let mut seed = 7u32;
+            for sample in &mut plane.data {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                *sample = ((seed >> 16) & ((1 << depth) - 1)) as u16;
+            }
+            let reference = LumaReference::new(&plane, depth);
+            for (x0, y0) in [(0, 0), (16, 16), (32, 0)] {
+                for mvy in -70..=70 {
+                    for mvx in [-300, -71, -5, -1, 0, 1, 2, 3, 6, 61, 255] {
+                        let mut direct = [0u16; 256];
+                        let mut fast = [0u16; 256];
+                        luma_mc(&plane, depth, x0, y0, (mvx, mvy), &mut direct);
+                        reference.predict(x0, y0, (mvx, mvy), &mut fast);
+                        assert_eq!(
+                            direct, fast,
+                            "{depth} bits: block ({x0}, {y0}) vector ({mvx}, {mvy})"
+                        );
+                        assert!(direct.iter().all(|&s| s < 1 << depth));
+                    }
                 }
             }
         }
