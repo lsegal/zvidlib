@@ -20,7 +20,7 @@ pub use engine::profile as decode_profile;
 pub use zvidlib_hevc::engine;
 
 #[allow(unused_imports)]
-use zvidlib_color::color_convert;
+use zvidlib_color::color_convert::{self, StudioMatrix};
 #[allow(unused_imports)]
 use zvidlib_core::*;
 // The platform backends the factory selects between.
@@ -496,21 +496,21 @@ impl HevcDecoder {
     }
 
     fn collect(&mut self, flush: bool) -> Result<Vec<DecodedVideoFrame>> {
-        let pictures = self.collect_pictures(flush)?;
+        let pictures = self.collect_pictures_with_matrix(flush)?;
         if !self.output_wanted {
             // The pictures are still taken from the output queue above, which is what keeps the
             // decoder's own bookkeeping straight; only their conversion is skipped.
             return Ok(Vec::new());
         }
         let mut output = Vec::with_capacity(pictures.len());
-        for (presentation_index, picture) in pictures {
+        for (presentation_index, picture, matrix) in pictures {
             output.push(DecodedVideoFrame {
                 presentation_index,
                 frame: match self.configuration.output_format {
                     PixelFormat::Yuv420p10 => {
                         picture_to_yuv420p10(&picture, &self.configuration, &self.limits)?
                     }
-                    _ => picture_to_rgba(&picture, &self.configuration, &self.limits)?,
+                    _ => picture_to_rgba(&picture, matrix, &self.configuration, &self.limits)?,
                 },
             });
         }
@@ -528,6 +528,22 @@ impl HevcDecoder {
     ///
     /// [`collect`]: Self::collect
     fn collect_pictures(&mut self, flush: bool) -> Result<Vec<(FrameIndex, Picture)>> {
+        Ok(self
+            .collect_pictures_with_matrix(flush)?
+            .into_iter()
+            .map(|(index, picture, _)| (index, picture))
+            .collect())
+    }
+
+    /// [`collect_pictures`], with the matrix each picture's `Rgba8` conversion
+    /// uses: its SPS VUI `matrix_coeffs`, or BT.601 when none is signaled
+    /// (issue #1021).
+    ///
+    /// [`collect_pictures`]: Self::collect_pictures
+    fn collect_pictures_with_matrix(
+        &mut self,
+        flush: bool,
+    ) -> Result<Vec<(FrameIndex, Picture, StudioMatrix)>> {
         self.output.extend(self.sequence.take_decoded());
         if flush {
             self.output.flush();
@@ -541,7 +557,10 @@ impl HevcDecoder {
                     malformed("HEVC decoder produced a picture without a submitted identity")
                 })?
                 .0;
-            output.push((presentation_index, decoded.picture));
+            let matrix = decoded
+                .matrix_coeffs
+                .map_or(StudioMatrix::BT601, StudioMatrix::from_matrix_coefficients);
+            output.push((presentation_index, decoded.picture, matrix));
         }
         Ok(output)
     }
@@ -721,6 +740,7 @@ fn picture_to_yuv420p10(
 /// own stage rather than left in the unattributed remainder.
 fn picture_to_rgba(
     picture: &Picture,
+    matrix: StudioMatrix,
     configuration: &VideoDecoderConfig,
     limits: &Limits,
 ) -> Result<VideoFrame> {
@@ -759,6 +779,7 @@ fn picture_to_rgba(
     let mut rgba = vec![0_u8; length];
     if chroma_array_type == 1 && picture.bit_depth_luma() == 8 && picture.bit_depth_chroma() == 8 {
         color_convert::convert_yuv420_to_rgba(
+            matrix,
             luma,
             picture.width_luma(),
             cb,
@@ -781,6 +802,7 @@ fn picture_to_rgba(
             subsampled_y: sub_height == 2,
         });
         color_convert::convert_high_bit_depth_yuv_to_rgba(
+            matrix,
             luma,
             picture.width_luma(),
             picture.bit_depth_luma(),
@@ -948,7 +970,8 @@ mod tests {
                 &picture.to_planar_le16(),
             ));
             assert_eq!(&digest.to_hex(), expected, "frame {}", index.0);
-            let rgba = picture_to_rgba(picture, &configuration, &limits).unwrap();
+            let rgba =
+                picture_to_rgba(picture, StudioMatrix::BT601, &configuration, &limits).unwrap();
             let digest = crate::conformance::FrameDigest::from_frame(&rgba).unwrap();
             assert_eq!(&digest.to_hex(), expected_rgba, "frame {} RGBA", index.0);
         }

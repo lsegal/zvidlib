@@ -32,7 +32,7 @@ use super::engine::sao::{
 };
 use super::engine::transform::{BlockParams, Component as TxComponent, PredMode, residual_block};
 use super::engine::{BitReader, CabacEngine, ContextModel};
-use super::{HevcDecoder, ParsedConfiguration, picture_to_rgba};
+use super::{HevcDecoder, ParsedConfiguration, StudioMatrix, picture_to_rgba};
 use crate::{
     CancellationToken, Codec, CodecProfile, ColorRange, EncodedVideoSample, HardwarePreference,
     Limits, PixelFormat, VideoDecoder, VideoDecoderConfig, VideoDimensions,
@@ -607,7 +607,12 @@ impl HevcStageInputs {
     /// [`color_convert`]: super::color_convert
     #[must_use]
     pub fn run_color_convert(&self) -> Vec<u8> {
-        let frame = picture_to_rgba(&self.picture, &self.convert_config, &Limits::default())
+        let frame = picture_to_rgba(
+            &self.picture,
+            StudioMatrix::BT601,
+            &self.convert_config,
+            &Limits::default(),
+        )
             .expect("the prepared picture is Main-profile 8-bit 4:2:0");
         let mut digest = Digest::new();
         for plane in &frame.planes {
@@ -1285,7 +1290,10 @@ mod tests {
                 .submit_pictures(sample, &cancellation)
                 .unwrap()
             {
-                actual.push(picture_to_rgba(&picture, &configuration, &limits).unwrap());
+                actual.push(
+                    picture_to_rgba(&picture, StudioMatrix::BT601, &configuration, &limits)
+                        .unwrap(),
+                );
             }
         }
         assert_eq!(actual, expected);

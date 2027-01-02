@@ -2,8 +2,8 @@
 //! conversion.
 //!
 //! This is the pass every decoded picture takes on its way out of
-//! `super::picture_to_rgba`: the fixed BT.601/709 limited-range integer
-//! matrix, applied per sample, with the chroma planes read at half resolution
+//! `super::picture_to_rgba`: a limited-range integer [`StudioMatrix`] (the
+//! stream's BT.601, BT.709 or BT.2020 matrix, issue #1021), applied per sample, with the chroma planes read at half resolution
 //! in both directions. It is not decoding, but it is on the path of both
 //! whole-frame benchmark groups, and the issue #189 stage attribution recorded
 //! in `benches/README.md` measured it at a third of everything those groups
@@ -22,6 +22,9 @@
 //! B = Clip3(0, 255, yTerm + (uScaled ·  16525) >> 16)
 //! A = 255
 //! ```
+//!
+//! with BT.601's coefficients shown; BT.709 and BT.2020 substitute their own
+//! [`StudioMatrix`] values, which the kernels broadcast once per row.
 //!
 //! which is embarrassingly parallel per sample: a constant integer matrix, an
 //! arithmetic right shift, and a clip. The vector backends compute four
@@ -43,7 +46,7 @@
 //! the vector kernels wrap. That is not a divergence: a decoded 8-bit picture's
 //! samples are clipped to `0..=255` by reconstruction, so `yScaled` stays in
 //! `-128..=1912` and the chroma terms in `-1024..=1016`, and the widest product
-//! the matrix can form is `1912 · 16525 ≈ 3.2e7` — three orders of magnitude
+//! any matrix can form is `1912 · 17545 ≈ 3.4e7` (BT.2020's blue) — three orders of magnitude
 //! inside `i32`. No saturation is reachable, so saturating and wrapping
 //! arithmetic agree on every input this kernel is given.
 //!
@@ -62,18 +65,83 @@ use core::arch::x86_64::*;
 
 pub use crate::kernel_isa::{Isa, detected_isa};
 
-/// Luma-to-RGB matrix coefficients, in the decoder's Q16 fixed point.
-const Y_COEFF: i32 = 9_539;
-const V_TO_R: i32 = 13_075;
-const U_TO_G: i32 = -3_209;
-const V_TO_G: i32 = -6_660;
-const U_TO_B: i32 = 16_525;
+/// A limited-range YUV-to-RGB matrix, as the Q16 fixed-point coefficients
+/// the kernels evaluate on the 11-bit sample scale (issue #1021).
+///
+/// Each coefficient is `8192 · c` rounded to nearest, where `c` is the
+/// matrix's studio-swing coefficient: `255/219` for luma, and for chroma the
+/// `Kr`/`Kb` derivation of H.273 §8.3 scaled by `255/224`. [`Self::BT601`]'s
+/// values are the ones the kernels always used, so a picture that signals no
+/// matrix converts exactly as it did before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioMatrix {
+    y: i32,
+    v_to_r: i32,
+    u_to_g: i32,
+    v_to_g: i32,
+    u_to_b: i32,
+}
+
+impl StudioMatrix {
+    /// ITU-R BT.601 (`matrix_coefficients` 5 and 6), and the fallback for a
+    /// picture that signals no matrix or one the kernels do not implement.
+    pub const BT601: Self = Self {
+        y: 9_539,
+        v_to_r: 13_075,
+        u_to_g: -3_209,
+        v_to_g: -6_660,
+        u_to_b: 16_525,
+    };
+    /// ITU-R BT.709 (`matrix_coefficients` 1).
+    pub const BT709: Self = Self {
+        y: 9_539,
+        v_to_r: 14_686,
+        u_to_g: -1_747,
+        v_to_g: -4_366,
+        u_to_b: 17_305,
+    };
+    /// ITU-R BT.2020 non-constant luminance (`matrix_coefficients` 9).
+    pub const BT2020_NCL: Self = Self {
+        y: 9_539,
+        v_to_r: 13_752,
+        u_to_g: -1_535,
+        v_to_g: -5_328,
+        u_to_b: 17_545,
+    };
+
+    /// The matrix for an H.273 `matrix_coefficients` code point: BT.709 for
+    /// 1, BT.2020 NCL for 9, and BT.601 for every other value, including 2
+    /// (unspecified).
+    #[must_use]
+    pub const fn from_matrix_coefficients(matrix_coefficients: u8) -> Self {
+        match matrix_coefficients {
+            1 => Self::BT709,
+            9 => Self::BT2020_NCL,
+            _ => Self::BT601,
+        }
+    }
+
+    /// One pixel from its samples on the 11-bit scale, offsets removed.
+    #[inline]
+    fn pixel(&self, y_scaled: i32, u_scaled: i32, v_scaled: i32, out: &mut [u8]) {
+        let y_term = multiply_high(y_scaled, self.y);
+        out[0] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, self.v_to_r)));
+        out[1] = clip_u8(
+            y_term
+                .saturating_add(multiply_high(u_scaled, self.u_to_g))
+                .saturating_add(multiply_high(v_scaled, self.v_to_g)),
+        );
+        out[2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, self.u_to_b)));
+        out[3] = 255;
+    }
+}
 
 /// The `A = 255` byte, pre-placed in the high lane of the packed pixel.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const OPAQUE: i32 = 0xFF00_0000_u32 as i32;
 
-/// Converts a whole 8-bit 4:2:0 picture to RGBA on the detected backend.
+/// Converts a whole 8-bit 4:2:0 picture to RGBA with `matrix` on the
+/// detected backend.
 ///
 /// `luma`, `cb` and `cr` are the picture's row-major planes with the given
 /// strides in samples; `rgba` is the destination with `rgba_stride` bytes per
@@ -84,6 +152,7 @@ const OPAQUE: i32 = 0xFF00_0000_u32 as i32;
 /// Panics if any plane or the destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_yuv420_to_rgba(
+    matrix: StudioMatrix,
     luma: &[u16],
     luma_stride: usize,
     cb: &[u16],
@@ -96,6 +165,7 @@ pub fn convert_yuv420_to_rgba(
 ) {
     convert_yuv420_to_rgba_with(
         detected_isa(),
+        matrix,
         luma,
         luma_stride,
         cb,
@@ -119,6 +189,7 @@ pub fn convert_yuv420_to_rgba(
 #[allow(clippy::too_many_arguments)]
 pub fn convert_yuv420_to_rgba_with(
     isa: Isa,
+    matrix: StudioMatrix,
     luma: &[u16],
     luma_stride: usize,
     cb: &[u16],
@@ -136,24 +207,31 @@ pub fn convert_yuv420_to_rgba_with(
         let cb_row = &cb[chroma_base..chroma_base + chroma_width];
         let cr_row = &cr[chroma_base..chroma_base + chroma_width];
         let out_row = &mut rgba[y * rgba_stride..y * rgba_stride + width * 4];
-        convert_row_with(isa, luma_row, cb_row, cr_row, out_row);
+        convert_row_with(isa, &matrix, luma_row, cb_row, cr_row, out_row);
     }
 }
 
 /// One output row, on `isa`.
-fn convert_row_with(isa: Isa, luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
+fn convert_row_with(
+    isa: Isa,
+    matrix: &StudioMatrix,
+    luma: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    out: &mut [u8],
+) {
     match isa {
-        Isa::Scalar => convert_row_scalar(luma, cb, cr, out, 0),
+        Isa::Scalar => convert_row_scalar(matrix, luma, cb, cr, out, 0),
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `Isa::Sse41` is only reachable on a CPU `detect` or
         // `crate::simd::available` confirmed supports SSE4.1.
-        Isa::Sse41 => unsafe { convert_row_sse41(luma, cb, cr, out) },
+        Isa::Sse41 => unsafe { convert_row_sse41(matrix, luma, cb, cr, out) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above, for AVX2.
-        Isa::Avx2 => unsafe { convert_row_avx2(luma, cb, cr, out) },
+        Isa::Avx2 => unsafe { convert_row_avx2(matrix, luma, cb, cr, out) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is architecturally mandatory on aarch64.
-        Isa::Neon => unsafe { convert_row_neon(luma, cb, cr, out) },
+        Isa::Neon => unsafe { convert_row_neon(matrix, luma, cb, cr, out) },
     }
 }
 
@@ -162,21 +240,19 @@ fn convert_row_with(isa: Isa, luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u
 /// The vector backends call it with the first index their whole-vector loop did
 /// not cover, so the tail of an odd-width row runs the same arithmetic that
 /// defines the result.
-fn convert_row_scalar(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8], start: usize) {
+fn convert_row_scalar(
+    matrix: &StudioMatrix,
+    luma: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    out: &mut [u8],
+    start: usize,
+) {
     for x in start..luma.len() {
         let y_scaled = i32::from(luma[x]) * 8 - 128;
         let u_scaled = i32::from(cb[x / 2]) * 8 - 1024;
         let v_scaled = i32::from(cr[x / 2]) * 8 - 1024;
-        let y_term = multiply_high(y_scaled, Y_COEFF);
-        let at = x * 4;
-        out[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, V_TO_R)));
-        out[at + 1] = clip_u8(
-            y_term
-                .saturating_add(multiply_high(u_scaled, U_TO_G))
-                .saturating_add(multiply_high(v_scaled, V_TO_G)),
-        );
-        out[at + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, U_TO_B)));
-        out[at + 3] = 255;
+        matrix.pixel(y_scaled, u_scaled, v_scaled, &mut out[x * 4..x * 4 + 4]);
     }
 }
 
@@ -191,6 +267,7 @@ fn convert_row_scalar(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8], star
 /// destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_high_bit_depth_yuv420_to_rgba(
+    matrix: StudioMatrix,
     luma: &[u16],
     luma_stride: usize,
     luma_bit_depth: u8,
@@ -205,6 +282,7 @@ pub fn convert_high_bit_depth_yuv420_to_rgba(
 ) {
     assert!((8..=11).contains(&luma_bit_depth) && (8..=11).contains(&chroma_bit_depth));
     convert_high_bit_depth_yuv_to_rgba(
+        matrix,
         luma,
         luma_stride,
         luma_bit_depth,
@@ -242,7 +320,7 @@ pub struct ChromaPlanes<'a> {
 /// to RGBA (issues #508 and #887): 4:2:0, 4:2:2 and 4:4:4 when `chroma` is
 /// given, and monochrome with neutral chroma when it is `None`.
 ///
-/// The matrix is the 8-bit kernel's. Only the scaling in front of it changes:
+/// `matrix` is applied as the 8-bit kernel applies it. Only the scaling in front of it changes:
 /// the 8-bit kernel's `8·Y` is `Y` at 11 bits, so a sample of up to 11 bits is
 /// shifted up by `11 - BitDepth` and keeps every bit it was decoded with rather
 /// than being rounded to 8 bits first, and a 12- to 16-bit sample is rounded
@@ -260,6 +338,7 @@ pub struct ChromaPlanes<'a> {
 /// destination is too small for the dimensions.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_high_bit_depth_yuv_to_rgba(
+    matrix: StudioMatrix,
     luma: &[u16],
     luma_stride: usize,
     luma_bit_depth: u8,
@@ -301,16 +380,7 @@ pub fn convert_high_bit_depth_yuv_to_rgba(
                 ),
                 None => (0, 0),
             };
-            let y_term = multiply_high(y_scaled, Y_COEFF);
-            let at = x * 4;
-            out_row[at] = clip_u8(y_term.saturating_add(multiply_high(v_scaled, V_TO_R)));
-            out_row[at + 1] = clip_u8(
-                y_term
-                    .saturating_add(multiply_high(u_scaled, U_TO_G))
-                    .saturating_add(multiply_high(v_scaled, V_TO_G)),
-            );
-            out_row[at + 2] = clip_u8(y_term.saturating_add(multiply_high(u_scaled, U_TO_B)));
-            out_row[at + 3] = 255;
+            matrix.pixel(y_scaled, u_scaled, v_scaled, &mut out_row[x * 4..x * 4 + 4]);
         }
     }
 }
@@ -340,7 +410,13 @@ pub fn clip_u8(value: i32) -> u8 {
 /// Four pixels per step in `i32` lanes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn convert_row_neon(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
+unsafe fn convert_row_neon(
+    matrix: &StudioMatrix,
+    luma: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    out: &mut [u8],
+) {
     /// `[a, b] -> [a, a, b, b]`: the 4:2:0 horizontal chroma upsample of
     /// the two samples at `pair`, widened to `i32`.
     #[inline]
@@ -378,14 +454,14 @@ unsafe fn convert_row_neon(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8])
                 vshlq_n_s32(duplicate(cr.as_ptr().add(x / 2)), 3),
                 vdupq_n_s32(1024),
             );
-            let y_term = multiply_high_lanes(y_scaled, Y_COEFF);
+            let y_term = multiply_high_lanes(y_scaled, matrix.y);
             let clip = |value| vminq_s32(vmaxq_s32(value, zero), max);
-            let red = clip(vaddq_s32(y_term, multiply_high_lanes(v_scaled, V_TO_R)));
+            let red = clip(vaddq_s32(y_term, multiply_high_lanes(v_scaled, matrix.v_to_r)));
             let green = clip(vaddq_s32(
-                vaddq_s32(y_term, multiply_high_lanes(u_scaled, U_TO_G)),
-                multiply_high_lanes(v_scaled, V_TO_G),
+                vaddq_s32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_g)),
+                multiply_high_lanes(v_scaled, matrix.v_to_g),
             ));
-            let blue = clip(vaddq_s32(y_term, multiply_high_lanes(u_scaled, U_TO_B)));
+            let blue = clip(vaddq_s32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_b)));
             let packed = vorrq_s32(
                 vorrq_s32(red, vshlq_n_s32(green, 8)),
                 vorrq_s32(vshlq_n_s32(blue, 16), vdupq_n_s32(OPAQUE)),
@@ -394,13 +470,19 @@ unsafe fn convert_row_neon(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8])
         }
         x += 4;
     }
-    convert_row_scalar(luma, cb, cr, out, x);
+    convert_row_scalar(matrix, luma, cb, cr, out, x);
 }
 
 /// Four pixels per step in `i32` lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn convert_row_sse41(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
+unsafe fn convert_row_sse41(
+    matrix: &StudioMatrix,
+    luma: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    out: &mut [u8],
+) {
     /// `[a, b] -> [a, a, b, b]`: the 4:2:0 horizontal chroma upsample.
     #[inline]
     #[target_feature(enable = "sse4.1")]
@@ -437,14 +519,14 @@ unsafe fn convert_row_sse41(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]
                 _mm_slli_epi32(duplicate(cr.as_ptr().add(x / 2)), 3),
                 _mm_set1_epi32(1024),
             );
-            let y_term = multiply_high_lanes(y_scaled, Y_COEFF);
+            let y_term = multiply_high_lanes(y_scaled, matrix.y);
             let clip = |value| _mm_min_epi32(_mm_max_epi32(value, zero), max);
-            let red = clip(_mm_add_epi32(y_term, multiply_high_lanes(v_scaled, V_TO_R)));
+            let red = clip(_mm_add_epi32(y_term, multiply_high_lanes(v_scaled, matrix.v_to_r)));
             let green = clip(_mm_add_epi32(
-                _mm_add_epi32(y_term, multiply_high_lanes(u_scaled, U_TO_G)),
-                multiply_high_lanes(v_scaled, V_TO_G),
+                _mm_add_epi32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_g)),
+                multiply_high_lanes(v_scaled, matrix.v_to_g),
             ));
-            let blue = clip(_mm_add_epi32(y_term, multiply_high_lanes(u_scaled, U_TO_B)));
+            let blue = clip(_mm_add_epi32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_b)));
             let packed = _mm_or_si128(
                 _mm_or_si128(red, _mm_slli_epi32(green, 8)),
                 _mm_or_si128(_mm_slli_epi32(blue, 16), _mm_set1_epi32(OPAQUE)),
@@ -453,13 +535,19 @@ unsafe fn convert_row_sse41(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]
         }
         x += 4;
     }
-    convert_row_scalar(luma, cb, cr, out, x);
+    convert_row_scalar(matrix, luma, cb, cr, out, x);
 }
 
 /// Eight pixels per step in `i32` lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn convert_row_avx2(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8]) {
+unsafe fn convert_row_avx2(
+    matrix: &StudioMatrix,
+    luma: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    out: &mut [u8],
+) {
     /// `[a, b, c, d] -> [a, a, b, b, c, c, d, d]`: the horizontal upsample.
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -503,19 +591,19 @@ unsafe fn convert_row_avx2(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8])
                 _mm256_slli_epi32(duplicate(cr.as_ptr().add(x / 2), pattern), 3),
                 _mm256_set1_epi32(1024),
             );
-            let y_term = multiply_high_lanes(y_scaled, Y_COEFF);
+            let y_term = multiply_high_lanes(y_scaled, matrix.y);
             let clip = |value| _mm256_min_epi32(_mm256_max_epi32(value, zero), max);
             let red = clip(_mm256_add_epi32(
                 y_term,
-                multiply_high_lanes(v_scaled, V_TO_R),
+                multiply_high_lanes(v_scaled, matrix.v_to_r),
             ));
             let green = clip(_mm256_add_epi32(
-                _mm256_add_epi32(y_term, multiply_high_lanes(u_scaled, U_TO_G)),
-                multiply_high_lanes(v_scaled, V_TO_G),
+                _mm256_add_epi32(y_term, multiply_high_lanes(u_scaled, matrix.u_to_g)),
+                multiply_high_lanes(v_scaled, matrix.v_to_g),
             ));
             let blue = clip(_mm256_add_epi32(
                 y_term,
-                multiply_high_lanes(u_scaled, U_TO_B),
+                multiply_high_lanes(u_scaled, matrix.u_to_b),
             ));
             let packed = _mm256_or_si256(
                 _mm256_or_si256(red, _mm256_slli_epi32(green, 8)),
@@ -525,13 +613,98 @@ unsafe fn convert_row_avx2(luma: &[u16], cb: &[u16], cr: &[u16], out: &mut [u8])
         }
         x += 8;
     }
-    convert_row_scalar(luma, cb, cr, out, x);
+    convert_row_scalar(matrix, luma, cb, cr, out, x);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColorRange;
+    use crate::frame::MatrixCoefficients;
     use crate::simd::{self, SimdIsa};
+    use crate::yuv_to_rgba::Conversion;
+
+    const MATRICES: [StudioMatrix; 3] = [
+        StudioMatrix::BT601,
+        StudioMatrix::BT709,
+        StudioMatrix::BT2020_NCL,
+    ];
+
+    /// Issue #1021: every table is its matrix's `Kr`/`Kb` derivation in Q16 on the 11-bit
+    /// scale, rounded to nearest, which for BT.601 is the table the kernels always used.
+    #[test]
+    fn every_matrix_table_is_derived_from_its_kr_and_kb() {
+        for (table, matrix) in [
+            (StudioMatrix::BT601, MatrixCoefficients::Bt601),
+            (StudioMatrix::BT709, MatrixCoefficients::Bt709),
+            (StudioMatrix::BT2020_NCL, MatrixCoefficients::Bt2020Ncl),
+        ] {
+            let (kr, kb) = matrix.kr_kb();
+            let kg = 1.0 - kr - kb;
+            let q16 = |value: f64| (value * 8192.0).round() as i32;
+            let v_to_r = 2.0 * (1.0 - kr) * 255.0 / 224.0;
+            let u_to_b = 2.0 * (1.0 - kb) * 255.0 / 224.0;
+            assert_eq!(
+                table,
+                StudioMatrix {
+                    y: q16(255.0 / 219.0),
+                    v_to_r: q16(v_to_r),
+                    u_to_g: q16(-kb * u_to_b / kg),
+                    v_to_g: q16(-kr * v_to_r / kg),
+                    u_to_b: q16(u_to_b),
+                },
+                "{matrix:?}"
+            );
+        }
+        assert_eq!(StudioMatrix::from_matrix_coefficients(1), StudioMatrix::BT709);
+        assert_eq!(StudioMatrix::from_matrix_coefficients(9), StudioMatrix::BT2020_NCL);
+        for unsupported in [0, 2, 5, 6, 10, 255] {
+            assert_eq!(
+                StudioMatrix::from_matrix_coefficients(unsupported),
+                StudioMatrix::BT601
+            );
+        }
+    }
+
+    /// Issue #1021: each matrix's fixed-point pixels stay within three output steps of the
+    /// `f64` limited-range conversion the AV1 and VP9 decoders define, over a grid that covers
+    /// the whole sample range. Each `>> 16` floors, and green sums three floored products.
+    #[test]
+    fn every_matrix_converts_within_three_steps_of_the_f64_reference() {
+        for (table, matrix) in [
+            (StudioMatrix::BT601, MatrixCoefficients::Bt601),
+            (StudioMatrix::BT709, MatrixCoefficients::Bt709),
+            (StudioMatrix::BT2020_NCL, MatrixCoefficients::Bt2020Ncl),
+        ] {
+            let reference = Conversion::new(ColorRange::Limited, matrix);
+            let mut worst = 0;
+            for y in (0..=255_u16).step_by(3) {
+                for cb in (0..=255_u16).step_by(5) {
+                    for cr in (0..=255_u16).step_by(7) {
+                        let mut pixel = [0_u8; 4];
+                        convert_yuv420_to_rgba_with(
+                            Isa::Scalar,
+                            table,
+                            &[y],
+                            1,
+                            &[cb],
+                            &[cr],
+                            1,
+                            1,
+                            1,
+                            &mut pixel,
+                            4,
+                        );
+                        let expected = reference.reference(y as u8, cb as u8, cr as u8);
+                        for (got, want) in pixel[..3].iter().zip(expected) {
+                            worst = worst.max(got.abs_diff(want));
+                        }
+                    }
+                }
+            }
+            assert!(worst <= 3, "{matrix:?} is {worst} steps from the reference");
+        }
+    }
 
     /// Every available backend against the scalar reference, over content that
     /// exercises the clip on both ends and both chroma parities.
@@ -555,10 +728,15 @@ mod tests {
     }
 
     fn convert(isa: Isa, width: usize, height: usize) -> Vec<u8> {
+        convert_in(isa, StudioMatrix::BT601, width, height)
+    }
+
+    fn convert_in(isa: Isa, matrix: StudioMatrix, width: usize, height: usize) -> Vec<u8> {
         let (luma, cb, cr, chroma_width) = planes(width, height);
         let mut rgba = vec![0_u8; width * height * 4];
         convert_yuv420_to_rgba_with(
             isa,
+            matrix,
             &luma,
             width,
             &cb,
@@ -578,13 +756,15 @@ mod tests {
         // odd widths where the last pixel's chroma column is a half sample.
         for width in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64] {
             for height in [1, 2, 3, 8] {
-                let reference = convert(Isa::Scalar, width, height);
-                for isa in backends() {
-                    assert_eq!(
-                        convert(isa, width, height),
-                        reference,
-                        "{isa:?} diverged at {width}x{height}"
-                    );
+                for matrix in MATRICES {
+                    let reference = convert_in(Isa::Scalar, matrix, width, height);
+                    for isa in backends() {
+                        assert_eq!(
+                            convert_in(isa, matrix, width, height),
+                            reference,
+                            "{isa:?} diverged at {width}x{height} with {matrix:?}"
+                        );
+                    }
                 }
             }
         }
@@ -617,6 +797,7 @@ mod tests {
             let mut rgba = [0_u8; 4 * 4];
             convert_yuv420_to_rgba_with(
                 detected_isa(),
+                StudioMatrix::BT601,
                 &[luma_sample; 4],
                 4,
                 &[128; 2],
@@ -645,6 +826,7 @@ mod tests {
         let widen = |plane: &[u16], low: u16| plane.iter().map(|v| v * 4 + low).collect::<Vec<_>>();
         let mut rgba = vec![0_u8; width * height * 4];
         convert_high_bit_depth_yuv420_to_rgba(
+            StudioMatrix::BT601,
             &widen(&luma, 0),
             width,
             10,
@@ -660,6 +842,7 @@ mod tests {
         assert_eq!(rgba, reference);
 
         convert_high_bit_depth_yuv420_to_rgba(
+            StudioMatrix::BT601,
             &widen(&luma, 3),
             width,
             10,
@@ -687,6 +870,7 @@ mod tests {
         let convert_with = |luma: &[u16], luma_bit_depth, chroma: Option<ChromaPlanes<'_>>| {
             let mut rgba = vec![0_u8; width * height * 4];
             convert_high_bit_depth_yuv_to_rgba(
+                StudioMatrix::BT601,
                 luma,
                 width,
                 luma_bit_depth,
