@@ -814,6 +814,7 @@ mod tests {
                 data,
                 stride: width * 4,
             }],
+            color_description: None,
         };
         let orientation = zvidlib_core::Orientation::TopLeft;
         let (padded_width, padded_height) = (8, 4);

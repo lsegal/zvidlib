@@ -34,7 +34,8 @@ use self::color::{Matrices, PqTables, tables};
 use self::curves::Curves;
 use super::Rpu;
 use crate::{
-    ColorRange, Error, ErrorKind, Limits, PixelFormat, Plane, Result, VideoDimensions, VideoFrame,
+    ColorDescription, ColorRange, Error, ErrorKind, Limits, PixelFormat, Plane, Result,
+    VideoDimensions, VideoFrame,
 };
 
 /// How many `vdr_rpu_id` values an RPU can name: the syntax limits the ID
@@ -154,7 +155,8 @@ impl Profile5Reshaping {
     /// `ColorRange::Limited`), or `PixelFormat::Rgba8`, for full-range
     /// PQ-coded BT.2020 R'G'B' with opaque alpha, whatever `range`. Chroma is
     /// upsampled by repeating each sample over its two by two block, and
-    /// downsampled again for `Yuv420p10` by averaging that block.
+    /// downsampled again for `Yuv420p10` by averaging that block. The frame
+    /// is tagged `ColorDescription::HDR10` in `VideoFrame::color_description`.
     ///
     /// # Errors
     ///
@@ -223,7 +225,9 @@ impl Profile5Reshaping {
                 )
             }
         };
-        VideoFrame::new(dimensions, format, range, planes, limits)
+        // Either format is PQ BT.2020, which the frame says (#979).
+        Ok(VideoFrame::new(dimensions, format, range, planes, limits)?
+            .with_color_description(Some(ColorDescription::HDR10)))
     }
 }
 
