@@ -171,6 +171,11 @@ test = false
 # The integration tests that exercise a codec build only with its feature, so a
 # `--no-default-features` build of the test targets still compiles (#635).
 [[test]]
+name = "dolby_vision_profile7"
+path = "tests/dolby_vision_profile7.rs"
+required-features = ["hevc-decoder", "hevc-encoder"]
+
+[[test]]
 name = "native_aac_decoder"
 path = "tests/native_aac_decoder.rs"
 required-features = ["aac-decoder"]
