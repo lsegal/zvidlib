@@ -43,10 +43,12 @@
 
 mod bits;
 mod carriage;
+mod compose;
 mod dm;
 mod rpu;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
+pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 pub use rpu::{
     BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,
