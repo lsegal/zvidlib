@@ -264,6 +264,7 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
         Codec::Flac => b"dfLa",
         Codec::Alac => b"alac",
         Codec::Ac3 => b"dac3",
+        Codec::Mp3 => b"esds",
         Codec::Eac3 => b"dec3",
         Codec::Vp9 => b"vpcC",
         // VP8-in-MP4 is not a standard mapping; VP8 is carried in WebM.
@@ -365,6 +366,30 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 return Err(invalid(
                     "the AC-3 dac3 channel count disagrees with the track format",
                 ));
+            }
+            Ok(())
+        }
+        (Codec::Mp3, Mp4TrackFormat::Audio { channels }) => {
+            // ISO/IEC 14496-3 1.6.2.1: an `mp4a` entry whose `esds` names
+            // MPEG-1 (0x6B) or MPEG-2 (0x69) audio, each frame one sample at
+            // the stream's own rate.
+            let rates: &[u32] =
+                match crate::esds::esds_object_type_indication(&config.encoder.decoder_config) {
+                    Some(0x6b) => &[32_000, 44_100, 48_000],
+                    Some(0x69) => &[16_000, 22_050, 24_000],
+                    _ => {
+                        return Err(invalid(
+                            "an MP3 track's esds must name MPEG-1 (0x6B) or MPEG-2 (0x69) audio",
+                        ));
+                    }
+                };
+            if !rates.contains(&config.encoder.timescale) {
+                return Err(invalid(
+                    "an MP3 track's timescale must be a sample rate of the MPEG audio version its esds names",
+                ));
+            }
+            if !(1..=2).contains(&channels) {
+                return Err(invalid("an MP3 track has one or two channels"));
             }
             Ok(())
         }
@@ -797,7 +822,7 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
         body.extend_from_slice(&crate::colr::nclx_box(color, range));
     }
     if let Some(dv) = track.vision {
-        body.extend(make_box(dv.box_type(), dv.to_record()?.to_vec())?);
+        body.extend(make_box(dv.box_type(), dv.to_record().to_vec())?);
         match dv.profile {
             4 | 5 => return make_box(*b"dvh1", body),
             7 => return make_box(*b"dvhe", body),
@@ -870,7 +895,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
     body.extend_from_slice(&track.config.encoder.decoder_config);
     make_box(
         match track.config.encoder.codec {
-            Codec::Aac => *b"mp4a",
+            Codec::Aac | Codec::Mp3 => *b"mp4a",
             Codec::Opus => *b"Opus",
             Codec::Flac => *b"fLaC",
             Codec::Ac3 => *b"ac-3",

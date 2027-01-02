@@ -343,7 +343,7 @@ fn open_platform(
             limits,
             &record,
             config.box_type(),
-            &config.to_record()?,
+            &config.to_record(),
         )
     }
     #[cfg(all(feature = "hardware", windows))]

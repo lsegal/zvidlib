@@ -78,32 +78,12 @@ pub(crate) fn track_mappings(
                 "incompatible or duplicate Dolby Vision configuration",
             ));
         }
-        record.to_record()?;
+        record.validate()?;
     }
     Ok(vision)
 }
 
 impl DolbyVisionConfig {
-    /// Serialize the configuration record with zeroed reserved bits.
-    pub fn to_record(&self) -> Result<[u8; 24]> {
-        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "Dolby Vision field exceeds record width",
-            ));
-        }
-        let mut record = [0; 24];
-        record[0] = self.version_major;
-        record[1] = self.version_minor;
-        record[2] = self.profile << 1 | self.level >> 5;
-        record[3] = self.level << 3
-            | u8::from(self.rpu_present) << 2
-            | u8::from(self.el_present) << 1
-            | u8::from(self.bl_present);
-        record[4] = self.bl_signal_compatibility_id << 4;
-        Ok(record)
-    }
-
     /// Reads a configuration record: the payload of a `dvcC`, `dvvC` or
     /// `dvwC` box, or a Matroska `BlockAddIDExtraData`. Only its first five
     /// bytes carry fields, so a record shorter than the specification's 24
@@ -166,6 +146,34 @@ impl DolbyVisionConfig {
             8..=10 => *b"dvvC",
             _ => *b"dvwC",
         }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Dolby Vision field exceeds record width",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The 24-byte record [`Self::parse`] reads, with every reserved bit
+    /// zero: the payload of the box [`Self::box_type`] names. A platform
+    /// decoder that takes the configuration as a sample description
+    /// extension is handed these bytes.
+    pub fn to_record(&self) -> [u8; 24] {
+        let packed = (u32::from(self.profile & 0x7f) << 17)
+            | (u32::from(self.level & 0x3f) << 11)
+            | (u32::from(self.rpu_present) << 10)
+            | (u32::from(self.el_present) << 9)
+            | (u32::from(self.bl_present) << 8)
+            | (u32::from(self.bl_signal_compatibility_id & 0x0f) << 4);
+        let mut record = [0; 24];
+        record[0] = self.version_major;
+        record[1] = self.version_minor;
+        record[2..5].copy_from_slice(&packed.to_be_bytes()[1..]);
+        record
     }
 }
 
@@ -420,7 +428,7 @@ mod tests {
         ] {
             let bytes = record(profile, level, flags, compatibility);
             let config = DolbyVisionConfig::parse(&bytes).unwrap();
-            assert_eq!(config.to_record().unwrap().as_slice(), bytes.as_slice());
+            assert_eq!(config.to_record().as_slice(), bytes.as_slice());
         }
         let box_type = |profile| {
             DolbyVisionConfig::parse(&record(profile, 1, [true, false, true], 0))

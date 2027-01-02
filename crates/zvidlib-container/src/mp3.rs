@@ -122,6 +122,13 @@ pub fn mp3_preroll_packets(packet_sizes: impl IntoIterator<Item = usize>) -> usi
 /// leave out.
 pub const MP3_DECODER_DELAY: u32 = 529;
 
+/// The delay, in samples, from an MP3 encoder's input to a decoder's output
+/// that zvidlib's MP3 encoder primes a stream with: LAME's 576-sample
+/// encoder delay and the [`MP3_DECODER_DELAY`], which LAME and FFmpeg's
+/// `libmp3lame` streams share. The Matroska muxer declares it as every
+/// `A_MPEG/L3` track's `CodecDelay`.
+pub const MP3_CODEC_DELAY: u32 = 576 + MP3_DECODER_DELAY;
+
 /// The largest Xing/Info frame [`Mp3InfoFrame::parse`] is given: one MPEG-1
 /// Layer III frame at 320 kbit/s and 32 kHz, with padding, is 1441 bytes, so
 /// no Layer III frame is longer than twice that.
