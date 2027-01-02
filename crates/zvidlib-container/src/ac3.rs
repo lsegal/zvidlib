@@ -262,18 +262,26 @@ impl Eac3Config {
         let frames = sync_frames(packet)?;
         let mut substreams: Vec<Eac3Substream> = Vec::new();
         let mut program_samples = 0_u32;
+        // The independent substream the last independent frame belongs to,
+        // and which dependent substream IDs follow each: a packet of frames
+        // shorter than six blocks repeats every substream's frames.
+        let mut parent: Option<usize> = None;
+        let mut dependent_ids = [0_u8; 8];
         for frame in &frames {
             if frame.bsid <= 10 {
                 return Err(malformed("E-AC-3 packet holds an AC-3 frame"));
             }
             if frame.dependent {
-                let parent = substreams
-                    .last_mut()
+                let index = parent
+                    .filter(|&index| index < substreams.len())
                     .ok_or_else(|| malformed("E-AC-3 dependent substream has no parent"))?;
-                parent.num_dep_sub = parent.num_dep_sub.saturating_add(1).min(15);
+                dependent_ids[index] |= 1 << frame.substream_id;
+                let parent: &mut Eac3Substream = &mut substreams[index];
+                parent.num_dep_sub = dependent_ids[index].count_ones() as u8;
                 parent.chan_loc |= frame.chan_loc;
                 continue;
             }
+            parent = Some(usize::from(frame.substream_id));
             if frame.substream_id == 0 {
                 program_samples += frame.samples;
             }
@@ -703,5 +711,47 @@ mod tests {
         assert_eq!(chan_loc_from_chanmap(1 << (15 - 14)), 1);
         // L, C, R, Ls, Rs, Lts/Rts and LFE have no chan_loc bit.
         assert_eq!(chan_loc_from_chanmap(0xf805), 0);
+    }
+
+    /// A 64-byte E-AC-3 sync frame header of two-block frames at 48 kHz:
+    /// a 3/2 with LFE independent frame, or a 2/2 dependent frame whose
+    /// channel map carries Ls, Rs and Lrs/Rrs.
+    fn two_block_frame(dependent: bool) -> Vec<u8> {
+        let mut bits = BitWriter::default();
+        bits.write(16, 0x0b77);
+        bits.write(2, u32::from(dependent)); // strmtyp
+        bits.write(3, 0); // substreamid
+        bits.write(11, 31); // frmsiz: 32 words
+        bits.write(2, 0); // fscod: 48 kHz
+        bits.write(2, 1); // numblkscod: two blocks
+        bits.write(3, if dependent { 6 } else { 7 });
+        bits.write(1, u32::from(!dependent)); // lfeon
+        bits.write(5, 16); // bsid
+        bits.write(5, 31); // dialnorm
+        bits.write(1, 0); // compre
+        if dependent {
+            bits.write(1, 1); // chanmape
+            bits.write(16, 1 << (15 - 3) | 1 << (15 - 4) | 1 << (15 - 6));
+        }
+        let mut frame = bits.finish();
+        frame.resize(64, 0);
+        frame
+    }
+
+    #[test]
+    fn packets_of_short_frames_count_each_dependent_substream_once() {
+        // 1536 samples of 7.1 in two-block frames: three independent frames,
+        // each followed by the same dependent substream's frame.
+        let packet = [two_block_frame(false), two_block_frame(true)]
+            .concat()
+            .repeat(3);
+        let config = Eac3Config::from_frames(&packet).unwrap();
+        assert_eq!(config.substreams.len(), 1);
+        let main = config.substreams[0];
+        assert_eq!((main.acmod, main.lfe), (7, true));
+        assert_eq!((main.num_dep_sub, main.chan_loc), (1, 0b0_1000_0000));
+        assert_eq!(config.channels(), 8);
+        // 384 bytes over 1536 samples at 48 kHz.
+        assert_eq!(config.data_rate, 96);
     }
 }
