@@ -814,19 +814,17 @@ impl Scanner {
         });
         let before = state.layout.heap_bytes() as u64
             + (state.samples.capacity() * std::mem::size_of::<PendingSample>()) as u64;
-        match result {
-            Ok(Some(pes)) => {
-                let outcome = if state.kind.is_video() {
-                    video_pes(state, pes)
-                } else {
-                    audio_pes(state, pes, &limits)
-                };
-                if outcome.is_err() {
-                    // A stream zvidlib cannot read is left out, not the file.
-                    state.failed = true;
-                }
+        // A PES packet damaged past reading is skipped.
+        if let Ok(Some(pes)) = result {
+            let outcome = if state.kind.is_video() {
+                video_pes(state, pes)
+            } else {
+                audio_pes(state, pes, &limits)
+            };
+            if outcome.is_err() {
+                // A stream zvidlib cannot read is left out, not the file.
+                state.failed = true;
             }
-            Ok(None) | Err(_) => {}
         }
         if state.samples.len() > max_samples as usize {
             return Err(limit("sample count limit exceeded"));
