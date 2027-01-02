@@ -1,8 +1,8 @@
 //! H.264/AVC encoding through the platform encoders (#716), VideoToolbox on
 //! macOS and Media Foundation on Windows, in the same order the HEVC factory
-//! tries them, and then the pure-Rust Baseline, Main and High encoder (#718,
-//! #747, #959) as the last fallback, as the HEVC factory falls back to its
-//! software encoder.
+//! tries them, and then the pure-Rust Baseline, Main, High and High 10
+//! encoder (#718, #747, #959, #1012) as the last fallback, as the HEVC
+//! factory falls back to its software encoder.
 
 use crate::{
     Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
@@ -12,7 +12,8 @@ use crate::{
 /// Returns the H.264 encoder factory.
 ///
 /// Takes [`CodecProfile::H264Baseline`], [`CodecProfile::H264Main`] or
-/// [`CodecProfile::H264High`]. [`VideoEncoderConfig::configuration`] is four
+/// [`CodecProfile::H264High`], and [`CodecProfile::H264High10`], which only
+/// the pure-Rust encoder writes. [`VideoEncoderConfig::configuration`] is four
 /// big-endian bytes of target bitrate in bits a second, optionally followed by
 /// four big-endian bytes of keyframe interval in frames (zero meaning one
 /// second). Samples are four-byte length-prefixed access units, and the
@@ -34,7 +35,10 @@ use crate::{
 /// with CAVLC, [`CodecProfile::H264Main`], which it writes with CABAC and two
 /// B-frames between anchor frames, and [`CodecProfile::H264High`], which it
 /// writes like Main with 8x8 transforms and Intra8x8 prediction too, with
-/// limited-range `Rgba8` or `Bgra8` input at even dimensions, and besides
+/// limited-range `Rgba8` or `Bgra8` input at even dimensions, and
+/// [`CodecProfile::H264High10`], which it writes like High with 10-bit
+/// samples from limited-range `Yuv420p10` input, under every preference but
+/// `Require` (which reports [`CodecSupport::HardwareUnavailable`]); besides
 /// the target-bitrate forms it takes an empty configuration (QP 26) or one
 /// byte of fixed QP from 0 to 51. Main and High samples come in decoding
 /// order, with DTS counting up from zero and each frame's own PTS, so an MP4
@@ -65,6 +69,11 @@ impl H264EncoderFactory {
     /// platform encoders first, except under `Avoid`, then the pure-Rust one.
     fn choose(c: &VideoEncoderConfig) -> (Choice, CodecSupport) {
         let software = zvidlib_h264_encoder::native_h264_video_encoder_factory().capability(c);
+        // No platform encoder is asked for High 10 yet: only the pure-Rust
+        // encoder writes it.
+        if c.codec == Codec::H264 && c.profile == CodecProfile::H264High10 {
+            return (Choice::Software, software);
+        }
         if c.hardware == crate::HardwarePreference::Avoid && software.is_supported() {
             return (Choice::Software, software);
         }
@@ -473,9 +482,51 @@ mod tests {
         // Never under `Require`, and never for the profiles it does not write.
         let require = baseline(HardwarePreference::Require, vec![30]);
         assert!(!factory.capability(&require).is_supported());
-        let mut high10 = config(HardwarePreference::Prefer, vec![30]);
-        high10.profile = CodecProfile::H264High10;
-        assert!(!factory.capability(&high10).is_supported());
+        let mut high422 = config(HardwarePreference::Prefer, vec![30]);
+        high422.profile = CodecProfile::H264High422;
+        assert!(!factory.capability(&high422).is_supported());
+    }
+
+    /// High 10 goes to the pure-Rust encoder under every preference but
+    /// `Require`, fixed QP or target bitrate, and only with `Yuv420p10`
+    /// input.
+    #[test]
+    fn the_h264_factory_encodes_high_10_in_pure_rust() {
+        let factory = native_h264_video_encoder_factory();
+        let software = CodecSupport::Supported {
+            implementation: CodecImplementation::Software,
+        };
+        let high10 = |hardware, configuration| {
+            let mut c = config(hardware, configuration);
+            c.profile = CodecProfile::H264High10;
+            c.input_format = PixelFormat::Yuv420p10;
+            c
+        };
+        for c in [
+            high10(HardwarePreference::Avoid, vec![30]),
+            high10(HardwarePreference::Prefer, vec![30]),
+            high10(
+                HardwarePreference::Prefer,
+                1_000_000_u32.to_be_bytes().to_vec(),
+            ),
+        ] {
+            assert_eq!(factory.capability(&c), software, "{:?}", c.hardware);
+            let encoder = factory.create(&c, &Limits::default()).unwrap();
+            assert_eq!(encoder.backend_name(), "zvidlib");
+            assert_eq!(encoder.config().decoder_config[9], 110, "profile_idc");
+        }
+        let require = high10(HardwarePreference::Require, vec![30]);
+        assert_eq!(
+            factory.capability(&require),
+            CodecSupport::HardwareUnavailable
+        );
+        assert!(factory.create(&require, &Limits::default()).is_err());
+        let mut rgba = high10(HardwarePreference::Prefer, vec![30]);
+        rgba.input_format = PixelFormat::Rgba8;
+        assert!(matches!(
+            factory.capability(&rgba),
+            CodecSupport::InvalidConfiguration { .. }
+        ));
     }
 
     /// A target-bitrate configuration no encoder takes is reported as invalid

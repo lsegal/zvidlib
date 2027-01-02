@@ -101,26 +101,36 @@ pub(crate) fn write_block(writer: &mut BitWriter, coefficients: &[i32], nc: Opti
 
 /// Writes `level_prefix` and `level_suffix` for `levelCode` `code`.
 fn write_level(writer: &mut BitWriter, code: u32, suffix_length: u32) {
-    if suffix_length == 0 {
-        if code < 14 {
-            writer.unary_zeros_then_one(code);
-        } else if code < 30 {
-            writer.unary_zeros_then_one(14);
-            writer.bits(4, code - 14);
-        } else {
-            debug_assert!(code - 30 < 4096, "level beyond Baseline's escape range");
-            writer.unary_zeros_then_one(15);
-            writer.bits(12, code - 30);
-        }
-    } else if code < (15 << suffix_length) {
+    if suffix_length == 0 && code < 14 {
+        writer.unary_zeros_then_one(code);
+        return;
+    }
+    if suffix_length == 0 && code < 30 {
+        writer.unary_zeros_then_one(14);
+        writer.bits(4, code - 14);
+        return;
+    }
+    if suffix_length > 0 && code < (15 << suffix_length) {
         writer.unary_zeros_then_one(code >> suffix_length);
         writer.bits(suffix_length, code & ((1 << suffix_length) - 1));
-    } else {
-        let escape = code - (15 << suffix_length);
-        debug_assert!(escape < 4096, "level beyond Baseline's escape range");
+        return;
+    }
+    // An escape: `level_prefix` 15 and a 12-bit suffix after
+    // `15 << suffixLength`, and 15 more when `suffixLength` is zero
+    // (section 9.2.2.1).
+    let escape = code - (15 << suffix_length) - if suffix_length == 0 { 15 } else { 0 };
+    if escape < 4096 {
         writer.unary_zeros_then_one(15);
         writer.bits(12, escape);
+        return;
     }
+    // Beyond Baseline's range, which only High profile streams of more than
+    // 8 bits reach: `level_prefix` 16 or more adds
+    // `(1 << (level_prefix - 3)) - 4096` and a `level_prefix - 3` bit suffix.
+    let shifted = escape + 4096;
+    let size = 31 - shifted.leading_zeros();
+    writer.unary_zeros_then_one(size + 3);
+    writer.bits(size, shifted - (1 << size));
 }
 
 #[cfg(test)]
@@ -157,6 +167,34 @@ mod tests {
         assert_eq!(bits_of(&[0; 16], Some(0)), "1");
         assert_eq!(bits_of(&[0; 4], None), "01");
         assert_eq!(bits_of(&[0; 16], Some(9)), "000011");
+    }
+
+    #[test]
+    fn levels_beyond_baselines_escape_take_longer_prefixes() {
+        let code = |code: u32, suffix_length: u32| {
+            let mut writer = BitWriter::new();
+            write_level(&mut writer, code, suffix_length);
+            writer.align_with_ones();
+            let bits: String = writer
+                .finish_aligned()
+                .iter()
+                .map(|byte| format!("{byte:08b}"))
+                .collect();
+            bits
+        };
+        // Baseline's last escape: level_prefix 15 and a 12-bit suffix.
+        assert!(code(30 + 4095, 0).starts_with(&format!("{}1{}", "0".repeat(15), "1".repeat(12))));
+        // The next code takes level_prefix 16 and a 13-bit suffix of zero,
+        // with either suffix length.
+        let first = format!("{}1{}", "0".repeat(16), "0".repeat(13));
+        assert!(code(30 + 4096, 0).starts_with(&first));
+        assert!(code((15 << 2) + 4096, 2).starts_with(&first));
+        // And 8192 codes later, level_prefix 17.
+        assert!(code(30 + 4096 + 8192 + 5, 0).starts_with(&format!(
+            "{}1{:014b}",
+            "0".repeat(17),
+            5
+        )));
     }
 
     #[test]
