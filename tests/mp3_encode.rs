@@ -420,9 +420,11 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
                     .chunks_exact(4)
                     .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
                     .collect();
-                // Some FFmpeg builds (Ubuntu's) trim an MP4 edit list's
-                // priming but not its end padding, so allow less than one
-                // frame of tail and compare only the samples encoded.
+                // Some FFmpeg builds (Ubuntu's) leave less than a frame of
+                // the trim in place: an MP4 edit list's end padding, or a
+                // Matroska MP3 track's CodecDelay priming, which they apply
+                // only to Opus. Find where the samples encoded start within
+                // that slack: at the very start or the very end of it.
                 let count = usize::from(channels);
                 assert!(
                     decoded.len() >= pcm.len() && decoded.len() - pcm.len() < 1152 * count,
@@ -430,7 +432,18 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
                     decoded.len(),
                     pcm.len()
                 );
-                let decoded = &decoded[..pcm.len()];
+                let slack = (decoded.len() - pcm.len()) / count;
+                let offset = (0..=slack)
+                    .max_by(|&a, &b| {
+                        let at = |offset: usize| snr(&pcm, &decoded[offset * count..], count, 0, 0);
+                        at(a).total_cmp(&at(b))
+                    })
+                    .unwrap();
+                assert!(
+                    offset == 0 || offset == slack,
+                    "{label}: starts {offset} of {slack} in"
+                );
+                let decoded = &decoded[offset * count..offset * count + pcm.len()];
                 let aligned = snr(&pcm, decoded, usize::from(channels), 0, 0);
                 assert!(aligned > 10.0, "{label}: {aligned} dB");
                 assert_eq!(
