@@ -244,6 +244,35 @@ impl ColorDescription {
         transfer_characteristics: Self::TRANSFER_HLG,
         matrix_coefficients: Self::MATRIX_BT2020_NCL,
     };
+
+    /// The color a Dolby Vision stream's cross-compatible base layer is
+    /// coded in, from the `dv_profile` and `dv_bl_signal_compatibility_id`
+    /// of its decoder configuration record (`dvcC`, `dvvC` or `dvwC`), or
+    /// `None` when the base layer is not one a non-Dolby Vision decoder can
+    /// show as it is.
+    ///
+    /// Only profile 8 (HEVC) and profile 10 (AV1) are covered. Their
+    /// compatibility ID 1 is HDR10 ([`Self::HDR10`]), 2 is SDR
+    /// ([`Self::BT709`]) and 4 is HLG ([`Self::HLG`]), so 8.1 and 10.1 are
+    /// PQ, 8.2 and 10.2 BT.709, and 8.4 and 10.4 HLG. Compatibility ID 0
+    /// (10.0, and profile 5) means the base layer is coded in Dolby's own
+    /// IPT-PQ-c2 signal, which only its RPU reshapes into something
+    /// displayable, and every other profile or ID is not one this library
+    /// decodes through the base layer alone.
+    ///
+    /// The ID is what the stream was mastered for, so it wins over the
+    /// bitstream's own signal: an HLG base layer commonly signals
+    /// `transfer_characteristics` 14 (BT.2020) in its VUI for older
+    /// decoders and carries HLG only in an alternative transfer
+    /// characteristics SEI message.
+    pub const fn dolby_vision_base_layer(profile: u8, compatibility_id: u8) -> Option<Self> {
+        match (profile, compatibility_id) {
+            (8 | 10, 1) => Some(Self::HDR10),
+            (8 | 10, 2) => Some(Self::BT709),
+            (8 | 10, 4) => Some(Self::HLG),
+            _ => None,
+        }
+    }
 }
 
 /// Validated coded dimensions for a video frame.
@@ -279,6 +308,13 @@ pub struct VideoFrame {
     pub pixel_format: PixelFormat,
     pub color_range: ColorRange,
     pub planes: Vec<Plane>,
+    /// The color primaries, transfer characteristics and matrix
+    /// coefficients the frame's samples are coded in, or `None` when the
+    /// stream does not say. [`crate::codec::ExactFrameReader`] tags the
+    /// frames it returns with the description it is given (see
+    /// [`crate::codec::ExactFrameReader::with_color_description`]); a frame
+    /// made by [`VideoFrame::new`] has none.
+    pub color_description: Option<ColorDescription>,
 }
 
 impl VideoFrame {
@@ -324,7 +360,15 @@ impl VideoFrame {
             pixel_format,
             color_range,
             planes,
+            color_description: None,
         })
+    }
+
+    /// This frame tagged with `color_description`.
+    #[must_use]
+    pub fn with_color_description(mut self, color_description: Option<ColorDescription>) -> Self {
+        self.color_description = color_description;
+        self
     }
 }
 
@@ -571,5 +615,56 @@ mod tests {
         assert!(AudioBuffer::new(range, 48_000, 2, vec![0.0; 6], &limits).is_ok());
         let error = AudioBuffer::new(range, 48_000, 2, vec![0.0; 5], &limits).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn dolby_vision_base_layers_map_their_compatibility_id_to_a_color() {
+        for profile in [8, 10] {
+            assert_eq!(
+                ColorDescription::dolby_vision_base_layer(profile, 1),
+                Some(ColorDescription::HDR10)
+            );
+            assert_eq!(
+                ColorDescription::dolby_vision_base_layer(profile, 2),
+                Some(ColorDescription::BT709)
+            );
+            assert_eq!(
+                ColorDescription::dolby_vision_base_layer(profile, 4),
+                Some(ColorDescription::HLG)
+            );
+            for unknown in [0, 3, 5, 6, 7, 15] {
+                assert_eq!(
+                    ColorDescription::dolby_vision_base_layer(profile, unknown),
+                    None
+                );
+            }
+        }
+        // Profile 5's base layer is IPT-PQ-c2 and profile 7's needs its
+        // enhancement layer, whatever ID they carry.
+        for profile in [4, 5, 7, 9] {
+            for id in [0, 1, 2, 4, 6] {
+                assert_eq!(ColorDescription::dolby_vision_base_layer(profile, id), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_frame_has_no_color_description_until_tagged() {
+        let limits = Limits::default();
+        let dimensions = VideoDimensions::new(1, 1, &limits).unwrap();
+        let frame = VideoFrame::new(
+            dimensions,
+            PixelFormat::Rgba8,
+            ColorRange::Limited,
+            vec![Plane {
+                data: vec![0; 4],
+                stride: 4,
+            }],
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(frame.color_description, None);
+        let tagged = frame.with_color_description(Some(ColorDescription::HLG));
+        assert_eq!(tagged.color_description, Some(ColorDescription::HLG));
     }
 }
