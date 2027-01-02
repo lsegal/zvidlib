@@ -326,7 +326,11 @@ impl SoftwareAacEncoder {
             config: EncoderConfig {
                 codec: Codec::Aac,
                 timescale: sample_rate,
-                decoder_config: esds_box(AacProfile::LowComplexity, sample_rate, configuration.channels),
+                decoder_config: esds_box(
+                    AacProfile::LowComplexity,
+                    sample_rate,
+                    configuration.channels,
+                ),
             },
             format: AudioEncoderFormat {
                 sample_rate,

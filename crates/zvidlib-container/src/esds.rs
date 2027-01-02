@@ -192,10 +192,12 @@ pub fn high_efficiency_core_rate(sample_rate: u32) -> Option<u32> {
 /// to 48 kHz), or anything but one to six channels (exactly two for v2).
 #[doc(hidden)]
 #[must_use]
-pub fn audio_specific_config(profile: AacProfile, sample_rate: u32, channels: u16) -> Option<Vec<u8>> {
-    if !(1..=6).contains(&channels)
-        || (profile == AacProfile::HighEfficiencyV2 && channels != 2)
-    {
+pub fn audio_specific_config(
+    profile: AacProfile,
+    sample_rate: u32,
+    channels: u16,
+) -> Option<Vec<u8>> {
+    if !(1..=6).contains(&channels) || (profile == AacProfile::HighEfficiencyV2 && channels != 2) {
         return None;
     }
     const AAC_LC: u32 = 2;
@@ -218,9 +220,9 @@ pub fn audio_specific_config(profile: AacProfile, sample_rate: u32, channels: u1
             write(0, 3);
         }
         AacProfile::HighEfficiency | AacProfile::HighEfficiencyV2 => {
-            let core_index = u32::from(sampling_frequency_index(
-                high_efficiency_core_rate(sample_rate)?,
-            )?);
+            let core_index = u32::from(sampling_frequency_index(high_efficiency_core_rate(
+                sample_rate,
+            )?)?);
             let (object_type, core_channels) = if profile == AacProfile::HighEfficiencyV2 {
                 (PS, 1)
             } else {
@@ -242,6 +244,95 @@ pub fn audio_specific_config(profile: AacProfile, sample_rate: u32, channels: u1
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aac_config::AudioSpecificConfig;
+
+    #[test]
+    fn audio_specific_config_encodes_aac_lc() {
+        // audioObjectType=2, samplingFrequencyIndex=3 (48000), channelConfiguration=2:
+        // 00010 0011 0010 000 -> 0x11, 0x90.
+        assert_eq!(
+            audio_specific_config(AacProfile::LowComplexity, 48_000, 2).unwrap(),
+            [0x11, 0x90]
+        );
+        // samplingFrequencyIndex=4 (44100), channelConfiguration=1 -> 0x12, 0x08.
+        assert_eq!(
+            audio_specific_config(AacProfile::LowComplexity, 44_100, 1).unwrap(),
+            [0x12, 0x08]
+        );
+    }
+
+    /// Issue #1000: HE-AAC names SBR (5) or PS (29) first, then the core's
+    /// rate and channels, the doubled output rate, and the AAC-LC core.
+    #[test]
+    fn audio_specific_config_signals_he_aac_hierarchically() {
+        // 00101 0110 (24 kHz core) 0010 (stereo) 0011 (48 kHz) 00010 000.
+        assert_eq!(
+            audio_specific_config(AacProfile::HighEfficiency, 48_000, 2).unwrap(),
+            [0x2b, 0x11, 0x88, 0x00]
+        );
+        // 11101 0110 0001 (mono core) 0011 00010 000.
+        assert_eq!(
+            audio_specific_config(AacProfile::HighEfficiencyV2, 48_000, 2).unwrap(),
+            [0xeb, 0x09, 0x88, 0x00]
+        );
+        // 00101 0111 (22.05 kHz core) 0001 0100 (44.1 kHz) 00010 000.
+        assert_eq!(
+            audio_specific_config(AacProfile::HighEfficiency, 44_100, 1).unwrap(),
+            [0x2b, 0x8a, 0x08, 0x00]
+        );
+    }
+
+    /// What zvidlib's own demuxer makes of each HE-AAC configuration: the
+    /// output rate, and stereo from v2's mono core.
+    #[test]
+    fn he_aac_configurations_resolve_to_the_output_format() {
+        for (profile, sample_rate, channels, object_type) in [
+            (AacProfile::HighEfficiency, 48_000, 2, 5),
+            (AacProfile::HighEfficiency, 44_100, 1, 5),
+            (AacProfile::HighEfficiency, 16_000, 2, 5),
+            (AacProfile::HighEfficiencyV2, 48_000, 2, 29),
+            (AacProfile::HighEfficiencyV2, 32_000, 2, 29),
+        ] {
+            let asc = audio_specific_config(profile, sample_rate, channels).unwrap();
+            let parsed = AudioSpecificConfig::parse(&asc).unwrap();
+            assert_eq!(parsed.core_sample_rate * 2, sample_rate, "{profile:?}");
+            let track = parsed.resolve(&asc, sample_rate, channels).unwrap();
+            assert_eq!(track.sample_rate, sample_rate, "{profile:?}");
+            assert_eq!(track.channels, channels, "{profile:?}");
+            assert_eq!(track.audio_object_type, object_type, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn audio_specific_config_refuses_what_a_profile_cannot_signal() {
+        for (profile, sample_rate, channels) in [
+            (AacProfile::HighEfficiencyV2, 48_000, 1),
+            (AacProfile::HighEfficiencyV2, 48_000, 6),
+            (AacProfile::HighEfficiency, 96_000, 2),
+            (AacProfile::HighEfficiency, 8_000, 1),
+            (AacProfile::LowComplexity, 44_101, 2),
+            (AacProfile::LowComplexity, 48_000, 7),
+        ] {
+            assert_eq!(
+                audio_specific_config(profile, sample_rate, channels),
+                None,
+                "{profile:?} {sample_rate} {channels}"
+            );
+        }
+    }
+
+    #[test]
+    fn profiles_map_codec_profiles_and_codec_strings() {
+        use zvidlib_core::CodecProfile;
+        assert_eq!(
+            AacProfile::from_codec_profile(CodecProfile::AacHighEfficiencyV2),
+            Some(AacProfile::HighEfficiencyV2)
+        );
+        assert_eq!(AacProfile::from_codec_profile(CodecProfile::Opus), None);
+        assert_eq!(AacProfile::HighEfficiency.codec_string(), "mp4a.40.5");
+        assert_eq!(AacProfile::HighEfficiencyV2.frame_length(), 2048);
+        assert_eq!(AacProfile::LowComplexity.frame_length(), 1024);
+    }
 
     #[test]
     fn esds_box_round_trips_descriptor_lengths() {

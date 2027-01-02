@@ -22,7 +22,7 @@ use crate::{
     ErrorKind, FrameIndex, Limits, Result, SampleDependency,
 };
 
-use super::{AacProfile, esds_box, gapless_padding};
+use super::{AacProfile, SBR_DECODER_DELAY, esds_box, gapless_padding};
 
 /// The average output rates, in bytes a second, the encoder MFT accepts for
 /// `MF_MT_AUDIO_AVG_BYTES_PER_SECOND`: 96, 128, 160 and 192 kb/s.
@@ -63,6 +63,18 @@ const fn profile_level_indication(profile: AacProfile) -> u32 {
 /// this with an impulse through a full mux and demux.
 const PRIMING_FRAMES: u32 = 0;
 
+/// The delay a standard decoder's output shows ahead of the input, in output
+/// frames. The MFT trims its own core priming for HE-AAC as it does for
+/// AAC-LC, but the SBR decoder's delay is the decoder's, not the encoder's,
+/// so an HE-AAC track has [`SBR_DECODER_DELAY`] to trim.
+const fn priming_frames(profile: AacProfile) -> u32 {
+    if profile.is_high_efficiency() {
+        PRIMING_FRAMES + SBR_DECODER_DELAY
+    } else {
+        PRIMING_FRAMES
+    }
+}
+
 pub fn capability(
     configuration: &AudioEncoderConfig,
     profile: AacProfile,
@@ -95,6 +107,7 @@ pub fn create(
             sample_rate: configuration.sample_rate,
             channels: configuration.channels,
         },
+        profile,
         frame_length: profile.frame_length(),
         encoded_position: 0,
         finished: false,
@@ -186,6 +199,7 @@ pub struct AacEncoder {
     transform: AudioEncoderTransform,
     config: EncoderConfig,
     format: AudioEncoderFormat,
+    profile: AacProfile,
     /// Output PCM frames per access unit: 1024 for AAC-LC, 2048 for HE-AAC.
     frame_length: u32,
     /// Total PCM frames covered by the access units emitted so far, in
@@ -266,19 +280,33 @@ impl AudioEncoder for AacEncoder {
             // filling out the final partial frame, so the emitted access units
             // are the whole stream and the padding is measured from them.
             let mut samples = Vec::new();
-            self.transform
-                .drain(&mut Self::emit(self.frame_length, &mut self.encoded_position, &mut samples))?;
+            // The SBR decoder's delay is not the encoder's, so the MFT does
+            // not flush it: silence covering it goes in ahead of the end, or
+            // a decoder would never reach the input's last frames.
+            let mut tail_frames = 0;
+            if self.profile.is_high_efficiency() {
+                tail_frames = SBR_DECODER_DELAY;
+                let silence =
+                    vec![0.0; SBR_DECODER_DELAY as usize * usize::from(self.format.channels)];
+                self.transform.submit(
+                    &silence,
+                    &mut Self::emit(self.frame_length, &mut self.encoded_position, &mut samples),
+                )?;
+            }
+            self.transform.drain(&mut Self::emit(
+                self.frame_length,
+                &mut self.encoded_position,
+                &mut samples,
+            ))?;
+            let priming = priming_frames(self.profile);
             let padding = gapless_padding(
                 self.encoded_position,
-                PRIMING_FRAMES,
-                self.transform.input_frames(),
+                priming,
+                self.transform.input_frames() - u64::from(tail_frames),
             )?;
             Ok(AudioDrain {
                 samples,
-                gapless: AudioGapless {
-                    priming: PRIMING_FRAMES,
-                    padding,
-                },
+                gapless: AudioGapless { priming, padding },
             })
         })
     }

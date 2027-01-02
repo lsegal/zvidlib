@@ -207,18 +207,16 @@ fn native_aac_output_decodes_with_independent_ffmpeg() {
 }
 
 /// Encodes `total_frames` of silence with a single full-scale-ish impulse at
-/// `impulse_frame` through the native AAC-LC encoder, muxes the access units
-/// and the encoder's own gapless metadata into an MP4, then demuxes and decodes
-/// it back through the MP4 edit list. Returns the decoded presentation length
-/// and the frame holding the loudest decoded sample.
-fn encode_impulse_and_find_it(
+/// `impulse_frame` through the native AAC encoder at `profile`, and muxes the
+/// access units and the encoder's own gapless metadata into an MP4.
+fn encode_impulse_mp4(
     profile: CodecProfile,
     sample_rate: u32,
     channels: u16,
     total_frames: u64,
     impulse_frame: u64,
     configuration: Vec<u8>,
-) -> (u64, u64) {
+) -> Vec<u8> {
     let limits = Limits::default();
     let audio_configuration = AudioEncoderConfig {
         codec: Codec::Aac,
@@ -277,7 +275,29 @@ fn encode_impulse_and_find_it(
     muxer.set_audio_gapless(0, drain.gapless).unwrap();
     let bytes = block_on(muxer.finish()).unwrap().into_inner();
 
-    if let Ok(path) = std::env::var("DUMP_MP4") { std::fs::write(format!("{path}-{profile:?}-{sample_rate}-{channels}.mp4"), &bytes).unwrap(); }
+    bytes
+}
+
+/// Encodes an impulse as [`encode_impulse_mp4`] does, then demuxes and
+/// decodes it back through the MP4 edit list. Returns the decoded
+/// presentation length and the frame holding the loudest decoded sample.
+fn encode_impulse_and_find_it(
+    profile: CodecProfile,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    impulse_frame: u64,
+    configuration: Vec<u8>,
+) -> (u64, u64) {
+    let limits = Limits::default();
+    let bytes = encode_impulse_mp4(
+        profile,
+        sample_rate,
+        channels,
+        total_frames,
+        impulse_frame,
+        configuration,
+    );
     let source = MemorySource::new(bytes);
     let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
     let track = movie
@@ -327,8 +347,25 @@ fn assert_profile_impulse_round_trips(
 ) {
     // Two seconds with the impulse at one: well clear of both ends, so neither
     // the encoder's priming nor its end padding can hide or clip it.
-    let total_frames = u64::from(sample_rate) * 2;
-    let impulse_frame = u64::from(sample_rate);
+    assert_impulse_round_trips_over(
+        profile,
+        sample_rate,
+        channels,
+        u64::from(sample_rate) * 2,
+        configuration,
+    );
+}
+
+/// An impulse halfway through `total_frames` decodes back in place, and the
+/// presentation is exactly `total_frames` long.
+fn assert_impulse_round_trips_over(
+    profile: CodecProfile,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    configuration: Vec<u8>,
+) {
+    let impulse_frame = total_frames / 2;
     let (length, loudest) = encode_impulse_and_find_it(
         profile,
         sample_rate,
@@ -382,7 +419,10 @@ fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: 
     };
     let support = native_aac_audio_encoder_factory().capability(&configuration);
     if cfg!(target_os = "macos") {
-        assert!(support.is_supported(), "AudioToolbox encodes {profile:?}: {support:?}");
+        assert!(
+            support.is_supported(),
+            "AudioToolbox encodes {profile:?}: {support:?}"
+        );
     }
     if !support.is_supported() {
         let error = native_aac_audio_encoder_factory()
@@ -419,6 +459,100 @@ fn native_he_aac_v2_impulse_survives_mux_and_demux_at_48k_stereo() {
             48_000,
             2,
             Vec::new(),
+        );
+    }
+}
+
+/// Issue #1000: however the input ends against HE-AAC's 2048-frame access
+/// units, the stream holds every input frame past the encoder's and the SBR
+/// decoder's delay, and trims back to exactly the input.
+#[test]
+fn native_he_aac_trims_sample_exact_at_any_length() {
+    for profile in [
+        CodecProfile::AacHighEfficiency,
+        CodecProfile::AacHighEfficiencyV2,
+    ] {
+        if !high_efficiency_available(profile, 48_000, 2) {
+            continue;
+        }
+        for total_frames in [1_000, 2_047, 2_048, 4_095, 5_185, 9_999] {
+            assert_impulse_round_trips_over(profile, 48_000, 2, total_frames, Vec::new());
+        }
+    }
+}
+
+/// Issue #1000: an independent FFmpeg reads an HE-AAC track zvidlib wrote as
+/// HE-AAC at the output rate, and its edit list trims FFmpeg's decode to the
+/// input sample for sample.
+#[test]
+fn native_he_aac_decodes_sample_exact_with_independent_ffmpeg() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("skipping independent HE-AAC decode because ffmpeg/ffprobe is unavailable");
+        return;
+    }
+    for (profile, ffprobe_profile) in [
+        (CodecProfile::AacHighEfficiency, "profile=HE-AAC\n"),
+        (CodecProfile::AacHighEfficiencyV2, "profile=HE-AACv2\n"),
+    ] {
+        if !high_efficiency_available(profile, 48_000, 2) {
+            continue;
+        }
+        let bytes = encode_impulse_mp4(profile, 48_000, 2, 96_000, 48_000, Vec::new());
+        let path = std::env::temp_dir().join(format!(
+            "zvidlib-he-aac-{profile:?}-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
+            .arg("stream=codec_name,profile,sample_rate,channels")
+            .args(["-of", "default=noprint_wrappers=1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let probe = String::from_utf8_lossy(&probe.stdout).into_owned();
+        for expected in [
+            "codec_name=aac\n",
+            ffprobe_profile,
+            "sample_rate=48000\n",
+            "channels=2\n",
+        ] {
+            assert!(
+                probe.contains(expected),
+                "{profile:?}: ffprobe reported {probe}"
+            );
+        }
+        assert!(
+            decode.status.success(),
+            "{profile:?}: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        let samples: Vec<f32> = decode
+            .stdout
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            samples.len(),
+            96_000 * 2,
+            "{profile:?}: FFmpeg's trimmed length"
+        );
+        let loudest = samples
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .map(|(index, _)| index / 2)
+            .unwrap();
+        assert!(
+            loudest.abs_diff(48_000) <= 16,
+            "{profile:?}: FFmpeg decoded the impulse at frame {loudest}"
         );
     }
 }

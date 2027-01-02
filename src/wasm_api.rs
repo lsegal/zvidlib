@@ -690,6 +690,9 @@ pub struct WasmCreateOptions {
     /// (`"hevc"` is Main, `"hevc-main10"` Main 10).
     video_profile: CodecProfile,
     audio_codec: Codec,
+    /// The profile `audio_codec` is encoded at; only AAC offers a choice
+    /// (`"aac"` is AAC-LC, `"he-aac"` HE-AAC v1, `"he-aac-v2"` HE-AAC v2).
+    audio_profile: CodecProfile,
     cover_source: CoverSource,
 }
 
@@ -720,6 +723,7 @@ impl WasmCreateOptions {
                 Container::WebM => Codec::Opus,
                 _ => Codec::Aac,
             },
+            audio_profile: CodecProfile::AacLowComplexity,
             cover_source: CoverSource::default(),
         })
     }
@@ -843,7 +847,11 @@ impl WasmCreateOptions {
     }
 
     /// The browser audio codec for [`WasmAudioStream::put`]: `"aac"` (AAC-LC),
-    /// `"opus"`, `"vorbis"`, `"flac"` or `"pcm"`. An `"mp4"` output defaults to
+    /// `"he-aac"` (HE-AAC v1), `"he-aac-v2"` (HE-AAC v2), `"opus"`, `"vorbis"`,
+    /// `"flac"` or `"pcm"`. HE-AAC encodes through `WebCodecs` (`mp4a.40.5`,
+    /// `mp4a.40.29`) only where the browser's `isConfigSupported()` accepts
+    /// it, from mono or stereo audio at 16 to 48 kHz (v2 stereo only); zvidlib
+    /// has no HE-AAC encoder of its own to fall back to. An `"mp4"` output defaults to
     /// AAC and takes AAC, Opus, FLAC or PCM; MP4 has no widely supported
     /// mapping for Vorbis. A `"webm"` output defaults to Opus and takes Opus
     /// or Vorbis; WebM permits no AAC and lists neither FLAC nor PCM. AAC and
@@ -860,18 +868,24 @@ impl WasmCreateOptions {
             Codec::Vorbis => "vorbis".to_owned(),
             Codec::Flac => "flac".to_owned(),
             Codec::Pcm => "pcm".to_owned(),
-            _ => "aac".to_owned(),
+            _ => match self.audio_profile {
+                CodecProfile::AacHighEfficiency => "he-aac".to_owned(),
+                CodecProfile::AacHighEfficiencyV2 => "he-aac-v2".to_owned(),
+                _ => "aac".to_owned(),
+            },
         }
     }
 
     #[wasm_bindgen(setter, js_name = audioCodec)]
     pub fn set_audio_codec(&mut self, value: String) -> Result<(), JsValue> {
-        let codec = match value.as_str() {
-            "aac" => Codec::Aac,
-            "opus" => Codec::Opus,
-            "vorbis" => Codec::Vorbis,
-            "flac" => Codec::Flac,
-            "pcm" => Codec::Pcm,
+        let (codec, profile) = match value.as_str() {
+            "aac" => (Codec::Aac, CodecProfile::AacLowComplexity),
+            "he-aac" => (Codec::Aac, CodecProfile::AacHighEfficiency),
+            "he-aac-v2" => (Codec::Aac, CodecProfile::AacHighEfficiencyV2),
+            "opus" => (Codec::Opus, CodecProfile::Opus),
+            "vorbis" => (Codec::Vorbis, CodecProfile::Vorbis),
+            "flac" => (Codec::Flac, CodecProfile::Flac),
+            "pcm" => (Codec::Pcm, CodecProfile::Pcm),
             other => {
                 return Err(js_error(
                     ErrorKind::Unsupported,
@@ -904,6 +918,7 @@ impl WasmCreateOptions {
             _ => {}
         }
         self.audio_codec = codec;
+        self.audio_profile = profile;
         Ok(())
     }
 
@@ -1354,6 +1369,8 @@ pub fn audio_encode_support(
     };
     let (codec, profile) = match codec.as_deref() {
         None | Some("aac") => (Codec::Aac, CodecProfile::AacLowComplexity),
+        Some("he-aac") => (Codec::Aac, CodecProfile::AacHighEfficiency),
+        Some("he-aac-v2") => (Codec::Aac, CodecProfile::AacHighEfficiencyV2),
         Some("opus") => (Codec::Opus, CodecProfile::Opus),
         Some("vorbis") => (Codec::Vorbis, CodecProfile::Vorbis),
         Some("flac") => (Codec::Flac, CodecProfile::Flac),
@@ -2296,6 +2313,8 @@ async fn encode_software_video_frame(
 /// the MP4 sample entry the same way.
 struct BrowserAudioTrack {
     codec: Codec,
+    /// The AAC profile, for an AAC track.
+    profile: CodecProfile,
     session: Option<WebAudioEncodeSession>,
     /// zvidlib's own encoder, for Vorbis, which no browser encodes, and for
     /// Opus in a browser without a `WebCodecs` `AudioEncoder`.
@@ -2313,9 +2332,15 @@ struct BrowserAudioTrack {
 }
 
 impl BrowserAudioTrack {
+    #[cfg(test)]
     fn new(codec: Codec) -> Self {
+        Self::with_profile(codec, CodecProfile::AacLowComplexity)
+    }
+
+    fn with_profile(codec: Codec, profile: CodecProfile) -> Self {
         Self {
             codec,
+            profile,
             session: None,
             software: None,
             software_gapless: None,
@@ -2397,17 +2422,20 @@ async fn encode_browser_audio_frame(
         )
         .await;
     }
-    let mut session = {
-        let mut state = track.borrow_mut();
-        match state.session.take() {
-            Some(session) => session,
-            None => {
-                let session =
-                    WebAudioEncodeSession::open(state.codec, sample_rate, channels, None)?;
-                state.sample_rate = Some(sample_rate);
-                state.channels = Some(channels);
-                session
-            }
+    let existing = track.borrow_mut().session.take();
+    let mut session = match existing {
+        Some(session) => session,
+        None => {
+            let (codec, profile) = {
+                let state = track.borrow();
+                (state.codec, state.profile)
+            };
+            let session =
+                WebAudioEncodeSession::open(codec, profile, sample_rate, channels, None).await?;
+            let mut state = track.borrow_mut();
+            state.sample_rate = Some(sample_rate);
+            state.channels = Some(channels);
+            session
         }
     };
 
@@ -2907,6 +2935,7 @@ impl WasmMediaOutput {
         let video_codec = options.video_codec;
         let video_profile = options.video_profile;
         let audio_codec = options.audio_codec;
+        let audio_profile = options.audio_profile;
         let cover_source = options.cover_source;
         let timeline = match (options.frame_rate, options.audio_sample_rate) {
             (Some(frame_rate), Some(sample_rate)) => Timeline::new(frame_rate, sample_rate).ok(),
@@ -2939,7 +2968,10 @@ impl WasmMediaOutput {
                 video_codec,
                 video_profile,
                 browser_video_tracks: Rc::new(RefCell::new(BTreeMap::new())),
-                browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(audio_codec))),
+                browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::with_profile(
+                    audio_codec,
+                    audio_profile,
+                ))),
                 cover_art: None,
                 cover_source,
             }))
@@ -4858,6 +4890,99 @@ mod tests {
         assert_eq!(options.audio_codec(), "opus");
         options.set_audio_codec("flac".into()).unwrap();
         assert_eq!(options.audio_codec(), "flac");
+    }
+
+    #[wasm_bindgen_test]
+    fn create_options_select_an_he_aac_profile() {
+        let mut options = WasmCreateOptions::new(None).unwrap();
+        options.set_audio_codec("he-aac".into()).unwrap();
+        assert_eq!(options.audio_codec(), "he-aac");
+        assert_eq!(options.audio_profile, CodecProfile::AacHighEfficiency);
+        options.set_audio_codec("he-aac-v2".into()).unwrap();
+        assert_eq!(options.audio_codec(), "he-aac-v2");
+        options.set_audio_codec("aac".into()).unwrap();
+        assert_eq!(options.audio_profile, CodecProfile::AacLowComplexity);
+        let mut webm = WasmCreateOptions::new(Some("webm".into())).unwrap();
+        assert_error_code(
+            &webm.set_audio_codec("he-aac".into()).unwrap_err(),
+            "UNSUPPORTED",
+        );
+    }
+
+    /// Issue #1000: HE-AAC v2's parametric stereo needs stereo input, so a
+    /// session for anything else is refused before the browser is asked.
+    #[wasm_bindgen_test(async)]
+    async fn he_aac_v2_refuses_anything_but_stereo() {
+        for channels in [1, 3, 6] {
+            let error = WebAudioEncodeSession::open(
+                Codec::Aac,
+                CodecProfile::AacHighEfficiencyV2,
+                48_000,
+                channels,
+                None,
+            )
+            .await
+            .err()
+            .expect("HE-AAC v2 takes stereo only");
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        }
+    }
+
+    /// Issue #1000: where the browser encodes HE-AAC, the MP4 carries an
+    /// explicit hierarchical `AudioSpecificConfig`, so zvidlib reads the
+    /// output rate and channels back from it.
+    #[wasm_bindgen_test(async)]
+    async fn put_encodes_he_aac_through_webcodecs_with_explicit_sbr_signaling() {
+        for (name, profile, object_type) in [
+            ("he-aac", CodecProfile::AacHighEfficiency, 5),
+            ("he-aac-v2", CodecProfile::AacHighEfficiencyV2, 29),
+        ] {
+            let probe = WebAudioEncodeSession::open(Codec::Aac, profile, 48_000, 2, None).await;
+            if probe.is_err() {
+                continue;
+            }
+            drop(probe);
+            let mut options = WasmCreateOptions::new(None).unwrap();
+            options.set_audio_codec(name.into()).unwrap();
+            let mut output = WasmMediaOutput {
+                browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::with_profile(
+                    Codec::Aac,
+                    profile,
+                ))),
+                ..browser_output(&options)
+            };
+            const FRAMES_PER_BUFFER: u64 = 4_800;
+            let audio = output.audio(0).unwrap();
+            for buffer_index in 0..5_u64 {
+                let start = buffer_index * FRAMES_PER_BUFFER;
+                let range = WasmSampleRange(
+                    CoreSampleRange::new(start, start + FRAMES_PER_BUFFER).unwrap(),
+                );
+                let samples: Vec<f32> = (0..FRAMES_PER_BUFFER * 2)
+                    .map(|i| 0.3 * (i as f32 * 0.05).sin())
+                    .collect();
+                let buffer =
+                    WasmAudioBuffer::new(&range, 48_000, 2, Float32Array::from(&samples[..]))
+                        .unwrap();
+                JsFuture::from(audio.put(BigInt::from(buffer_index).into(), &buffer, None))
+                    .await
+                    .expect("encoding HE-AAC through WebCodecs must succeed");
+            }
+            let blob: Blob = JsFuture::from(output.finish())
+                .await
+                .expect("the HE-AAC output must finish")
+                .unchecked_into();
+            let bytes =
+                Uint8Array::new(&JsFuture::from(blob.array_buffer()).await.unwrap()).to_vec();
+            let source = MemorySource::new(bytes);
+            let movie = crate::Mp4Demuxer::open(&source, crate::Mp4DemuxerOptions::default())
+                .await
+                .unwrap();
+            let config = movie.tracks[0].aac_config().unwrap();
+            assert_eq!(config.audio_object_type, object_type, "{name}");
+            assert_eq!(config.sample_rate, 48_000, "{name}");
+            assert_eq!(config.channels, 2, "{name}");
+        }
     }
 
     /// Issue #524: an Opus track written through the browser's `WebCodecs`

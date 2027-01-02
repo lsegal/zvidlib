@@ -33,12 +33,13 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AudioData as JsAudioData, AudioDataInit, AudioEncoder as JsAudioEncoder,
-    AudioEncoderConfig as JsAudioEncoderConfig, AudioEncoderInit, AudioSampleFormat,
-    EncodedAudioChunk, EncodedAudioChunkMetadata, EncodedAudioChunkType, EncodedVideoChunk,
-    EncodedVideoChunkMetadata, PlaneLayout, VideoEncoder as JsVideoEncoder,
+    AudioEncoderConfig as JsAudioEncoderConfig, AudioEncoderInit, AudioEncoderSupport,
+    AudioSampleFormat, EncodedAudioChunk, EncodedAudioChunkMetadata, EncodedAudioChunkType,
+    EncodedVideoChunk, EncodedVideoChunkMetadata, PlaneLayout, VideoEncoder as JsVideoEncoder,
     VideoEncoderConfig as JsVideoEncoderConfig, VideoEncoderEncodeOptions, VideoEncoderInit,
     VideoEncoderSupport, VideoFrame as JsVideoFrame, VideoFrameBufferInit, VideoPixelFormat,
 };
+use zvidlib_container::esds::{AacProfile, audio_specific_config};
 
 /// One encoded output from a [`WebVideoEncodeSession`].
 pub struct WebEncodedVideoChunk {
@@ -551,7 +552,12 @@ pub fn audio_encode_capability(
     hardware: HardwarePreference,
 ) -> CodecSupport {
     match (codec, profile) {
-        (Codec::Aac, CodecProfile::AacLowComplexity)
+        (
+            Codec::Aac,
+            CodecProfile::AacLowComplexity
+            | CodecProfile::AacHighEfficiency
+            | CodecProfile::AacHighEfficiencyV2,
+        )
         | (Codec::Opus, CodecProfile::Opus)
         | (Codec::Vorbis, CodecProfile::Vorbis)
         | (Codec::Flac, CodecProfile::Flac)
@@ -579,8 +585,8 @@ pub fn audio_encode_capability(
     }
 }
 
-/// A lazily-driven `WebCodecs` encode session producing AAC-LC or Opus chunks
-/// from interleaved `f32` PCM.
+/// A lazily-driven `WebCodecs` encode session producing AAC (LC, HE-AAC or
+/// HE-AAC v2) or Opus chunks from interleaved `f32` PCM.
 ///
 /// Unlike [`WebVideoEncodeSession`], `encode()` here does not wait for an
 /// output chunk before returning: an `AudioEncoder` buffers encoder
@@ -595,6 +601,8 @@ pub fn audio_encode_capability(
 /// rest.
 pub struct WebAudioEncodeSession {
     codec: Codec,
+    /// The AAC profile, when `codec` is AAC.
+    aac_profile: Option<AacProfile>,
     encoder: JsAudioEncoder,
     sample_rate: u32,
     channels: u16,
@@ -608,14 +616,70 @@ pub struct WebAudioEncodeSession {
 }
 
 impl WebAudioEncodeSession {
-    /// Opens a session targeting AAC-LC or Opus at `sample_rate`/`channels`,
-    /// timestamps and durations given in microseconds.
-    pub fn open(
+    /// Opens a session targeting AAC or Opus at `sample_rate`/`channels`,
+    /// timestamps and durations given in microseconds. `profile` picks AAC-LC,
+    /// HE-AAC or HE-AAC v2 for AAC and is ignored for Opus.
+    ///
+    /// HE-AAC (`mp4a.40.5`) and HE-AAC v2 (`mp4a.40.29`) are opened only
+    /// when the browser's `isConfigSupported()` accepts the configuration,
+    /// so a browser without an HE-AAC encoder fails here with `Unsupported`
+    /// rather than on its first `encode()`.
+    pub async fn open(
         codec: Codec,
+        profile: CodecProfile,
         sample_rate: u32,
         channels: u16,
         bitrate_bits_per_second: Option<u32>,
     ) -> Result<Self> {
+        let aac_profile = match codec {
+            Codec::Aac => Some(AacProfile::from_codec_profile(profile).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unsupported,
+                    "the WebCodecs AAC encoder takes AAC-LC, HE-AAC or HE-AAC v2",
+                )
+            })?),
+            _ => None,
+        };
+        if let Some(aac) = aac_profile
+            && aac.is_high_efficiency()
+        {
+            if audio_specific_config(aac, sample_rate, channels).is_none() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "{} cannot be encoded from {channels}-channel audio at {sample_rate} Hz: \
+                         it takes 16 to 48 kHz, mono or stereo (HE-AAC v2 stereo only)",
+                        aac.name()
+                    ),
+                ));
+            }
+            let config =
+                JsAudioEncoderConfig::new(aac.codec_string(), u32::from(channels), sample_rate);
+            if let Some(bitrate) = bitrate_bits_per_second {
+                config.set_bitrate(bitrate);
+            }
+            let supported =
+                js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("AudioEncoder"))
+                    .unwrap_or(false)
+                    && JsFuture::from(js_to_promise(JsAudioEncoder::is_config_supported(&config)))
+                        .await
+                        .map_err(|error| {
+                            normalize_js_error(error, "querying WebCodecs encoder support")
+                        })?
+                        .unchecked_into::<AudioEncoderSupport>()
+                        .get_supported()
+                        .unwrap_or(false);
+            if !supported {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "this browser cannot encode {} ({}) via WebCodecs",
+                        aac.name(),
+                        aac.codec_string()
+                    ),
+                ));
+            }
+        }
         let pending_chunks: Rc<RefCell<VecDeque<(EncodedAudioChunk, EncodedAudioChunkMetadata)>>> =
             Rc::new(RefCell::new(VecDeque::new()));
         let encode_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -642,13 +706,13 @@ impl WebAudioEncodeSession {
         let encoder = JsAudioEncoder::new(&init)
             .map_err(|error| normalize_js_error(error, "constructing a WebCodecs AudioEncoder"))?;
 
-        let codec_string = match codec {
-            Codec::Aac => "mp4a.40.2",
-            Codec::Opus => "opus",
+        let codec_string = match (codec, aac_profile) {
+            (Codec::Aac, Some(aac)) => aac.codec_string(),
+            (Codec::Opus, _) => "opus",
             _ => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
-                    "the WebCodecs audio encoder bridge supports AAC-LC and Opus",
+                    "the WebCodecs audio encoder bridge supports AAC and Opus",
                 ));
             }
         };
@@ -662,6 +726,7 @@ impl WebAudioEncodeSession {
 
         Ok(Self {
             codec,
+            aac_profile,
             encoder,
             sample_rate,
             channels,
@@ -768,8 +833,17 @@ impl WebAudioEncodeSession {
                     .get_decoder_config()
                     .and_then(|config| config.get_description())
                     .map(|description| js_sys::Uint8Array::new(&description).to_vec());
-                match self.codec {
-                    Codec::Opus => Some(opus_dops(description.as_deref(), self.channels)?),
+                match (self.codec, self.aac_profile) {
+                    (Codec::Opus, _) => Some(opus_dops(description.as_deref(), self.channels)?),
+                    // A browser may signal HE-AAC implicitly, as a plain
+                    // AAC-LC configuration, or with the backward-compatible
+                    // extension; zvidlib writes its own explicit,
+                    // hierarchical `AudioSpecificConfig` instead, so every
+                    // decoder learns the SBR output rate (and PS) up front.
+                    (Codec::Aac, Some(aac)) if aac.is_high_efficiency() => {
+                        audio_specific_config(aac, self.sample_rate, self.channels)
+                            .map(|config| zvidlib_container::esds::esds_box(&config))
+                    }
                     // AAC's `AudioSpecificConfig` is genuinely out-of-band
                     // (unlike AV1's, see `av1c_from_bitstream`), so the
                     // `esds` trusts `WebCodecs`' own report of it.
