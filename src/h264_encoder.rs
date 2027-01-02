@@ -1,19 +1,30 @@
 //! H.264/AVC encoding through the platform encoders (#716), VideoToolbox on
 //! macOS and Media Foundation on Windows, in the same order the HEVC factory
-//! tries them, and then the pure-Rust Baseline, Main, High and High 10
-//! encoder (#718, #747, #959, #1012) as the last fallback, as the HEVC
-//! factory falls back to its software encoder.
+//! tries them, and then the pure-Rust Baseline, Main, High, High 10 and High
+//! 4:2:2 encoder (#718, #747, #959, #1012, #1013) as the last fallback, as the
+//! HEVC factory falls back to its software encoder.
+//!
+//! High 10 and High 4:2:2 reach a platform encoder only when a capability
+//! probe, cached for the life of the process, says the host's hardware
+//! encodes the profile from the input format asked for (#1014), and only when
+//! the stream it writes declares the same profile, chroma format and bit depth
+//! in its `avcC` as the pure-Rust encoder's would. Anything else goes to the
+//! pure-Rust encoder, so no encode it takes fails for want of hardware.
+
+use std::sync::Mutex;
 
 use crate::{
-    Codec, CodecProfile, CodecSupport, Error, ErrorKind, Limits, Result, VideoEncoder,
-    VideoEncoderConfig, VideoEncoderFactory,
+    Codec, CodecImplementation, CodecProfile, CodecSupport, ColorRange, Error, ErrorKind, Limits,
+    PixelFormat, Result, VideoEncoder, VideoEncoderConfig, VideoEncoderFactory,
 };
 
 /// Returns the H.264 encoder factory.
 ///
 /// Takes [`CodecProfile::H264Baseline`], [`CodecProfile::H264Main`] or
 /// [`CodecProfile::H264High`], and [`CodecProfile::H264High10`] and
-/// [`CodecProfile::H264High422`], which only the pure-Rust encoder writes.
+/// [`CodecProfile::H264High422`], which the pure-Rust encoder writes and a
+/// hardware encoder writes only where the host reports it can, described
+/// below.
 /// [`VideoEncoderConfig::configuration`] is four
 /// big-endian bytes of target bitrate in bits a second, optionally followed by
 /// four big-endian bytes of keyframe interval in frames (zero meaning one
@@ -54,6 +65,22 @@ use crate::{
 /// configuration, `Require` reports [`CodecSupport::HardwareUnavailable`] and
 /// the other preferences [`CodecSupport::UnsupportedCodec`] or why the
 /// configuration is invalid.
+///
+/// High 10 and High 4:2:2 use a hardware encoder for `Prefer` and `Require`
+/// target-bitrate configurations only where the host's encoder reports the
+/// profile: High 10 from `Yuv420p10` input, and 8-bit High 4:2:2 from
+/// limited-range `Rgba8` or `Bgra8`, which the hardware converts to 4:2:2
+/// itself. On macOS that is VideoToolbox, where the hardware encoder lists the
+/// profile level (`kVTProfileLevel_H264_High422_AutoLevel` on current Macs;
+/// no macOS has a High 10 one yet); on Windows a hardware Media Foundation
+/// encoder that accepts `eAVEncH264VProfile_High10` with P010 input or
+/// `eAVEncH264VProfile_422` with ARGB32. What the host reports is probed once
+/// a profile, input format, size and frame rate and kept for the life of the
+/// process. A hardware stream whose `avcC` does not declare the profile,
+/// chroma format and bit depth the pure-Rust encoder would is not used.
+/// Without a hardware encoder, and always for 10-bit 4:2:2 and on Linux,
+/// `Prefer` takes the pure-Rust encoder, and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`].
 /// [`VideoEncoder::implementation`] and [`VideoEncoder::backend_name`] report
 /// which encoder a created one is.
 pub fn native_h264_video_encoder_factory() -> impl VideoEncoderFactory {
@@ -73,10 +100,10 @@ impl H264EncoderFactory {
     /// platform encoders first, except under `Avoid`, then the pure-Rust one.
     fn choose(c: &VideoEncoderConfig) -> (Choice, CodecSupport) {
         let software = zvidlib_h264_encoder::native_h264_video_encoder_factory().capability(c);
-        // No platform encoder is asked for High 10 yet: only the pure-Rust
-        // encoder writes it.
-        if c.codec == Codec::H264 && c.profile == CodecProfile::H264High10 {
-            return (Choice::Software, software);
+        if c.codec == Codec::H264 && is_probed_profile(c.profile) {
+            return route_probed(c, HOST, software, |c| {
+                PROBES.get_or_probe(c, platform::probe_profile)
+            });
         }
         if c.hardware == crate::HardwarePreference::Avoid && software.is_supported() {
             return (Choice::Software, software);
@@ -141,12 +168,234 @@ impl VideoEncoderFactory for H264EncoderFactory {
     }
 
     fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
-        match Self::choose(c).0 {
-            Choice::Platform => Self::create_platform(c, limits),
-            Choice::Software => {
-                zvidlib_h264_encoder::native_h264_video_encoder_factory().create(c, limits)
+        let software =
+            || zvidlib_h264_encoder::native_h264_video_encoder_factory().create(c, limits);
+        match Self::choose(c) {
+            (Choice::Platform, support)
+                if c.codec == Codec::H264 && is_probed_profile(c.profile) =>
+            {
+                if !support.is_supported() {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "hardware H.264 {} encoding is unavailable (no hardware encoder on \
+                             this host reports the profile for this input)",
+                            probed_profile_name(c.profile)
+                        ),
+                    ));
+                }
+                match create_probed(c, limits) {
+                    Ok(encoder) => Ok(encoder),
+                    Err(error) if c.hardware == crate::HardwarePreference::Require => Err(error),
+                    // The probe said yes but the encoder did not deliver: the
+                    // pure-Rust encoder takes every configuration the probe
+                    // is asked about.
+                    Err(_) => software(),
+                }
             }
+            (Choice::Platform, _) => Self::create_platform(c, limits),
+            (Choice::Software, _) => software(),
         }
+    }
+}
+
+/// The platform whose encoders the factory routes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    /// VideoToolbox.
+    MacOs,
+    /// Media Foundation.
+    Windows,
+    /// No platform encoder: Linux, and any build without `hardware`.
+    Other,
+}
+
+/// The platform this build routes to.
+const HOST: Host = if cfg!(all(feature = "hardware", target_os = "macos")) {
+    Host::MacOs
+} else if cfg!(all(feature = "hardware", windows)) {
+    Host::Windows
+} else {
+    Host::Other
+};
+
+/// The profiles only a capability probe sends to a platform encoder.
+fn is_probed_profile(profile: CodecProfile) -> bool {
+    matches!(
+        profile,
+        CodecProfile::H264High10 | CodecProfile::H264High422
+    )
+}
+
+fn probed_profile_name(profile: CodecProfile) -> &'static str {
+    match profile {
+        CodecProfile::H264High10 => "High 10",
+        _ => "High 4:2:2",
+    }
+}
+
+/// Whether a hardware encoder could ever be asked for `c`, before any probe:
+/// a target bitrate, limited range, and the input the hardware takes for the
+/// profile - `Yuv420p10` for High 10, whose ten bits RGB would not carry, and
+/// `Rgba8` or `Bgra8` for High 4:2:2, which the hardware converts to 8-bit
+/// 4:2:2 itself. 10-bit 4:2:2 is never asked of hardware.
+fn hardware_may_take(c: &VideoEncoderConfig) -> bool {
+    let input = match c.profile {
+        CodecProfile::H264High10 => c.input_format == PixelFormat::Yuv420p10,
+        CodecProfile::H264High422 => {
+            matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
+        }
+        _ => false,
+    };
+    input && c.color_range == ColorRange::Limited && parse_target_bitrate(&c.configuration).is_ok()
+}
+
+/// Routes a High 10 or High 4:2:2 configuration on `host`: to its platform
+/// encoder when the preference allows hardware, the configuration is one a
+/// hardware encoder could take and `probe` says the host's does, and to the
+/// pure-Rust encoder (whose verdict is `software`) otherwise. `Require`
+/// without hardware is [`CodecSupport::HardwareUnavailable`]. `probe` is never
+/// asked on a host without platform encoders.
+fn route_probed(
+    c: &VideoEncoderConfig,
+    host: Host,
+    software: CodecSupport,
+    probe: impl FnOnce(&VideoEncoderConfig) -> bool,
+) -> (Choice, CodecSupport) {
+    let hardware = host != Host::Other
+        && c.hardware != crate::HardwarePreference::Avoid
+        && hardware_may_take(c)
+        && probe(c);
+    if hardware {
+        return (
+            Choice::Platform,
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Hardware,
+            },
+        );
+    }
+    if c.hardware == crate::HardwarePreference::Require {
+        return (Choice::Platform, CodecSupport::HardwareUnavailable);
+    }
+    (Choice::Software, software)
+}
+
+/// What a probe result is kept under: everything about a configuration a
+/// platform encoder's answer depends on, but not its bitrate or keyframe
+/// interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeKey {
+    profile: CodecProfile,
+    input_format: PixelFormat,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    frame_duration: u32,
+}
+
+impl ProbeKey {
+    fn of(c: &VideoEncoderConfig) -> Self {
+        Self {
+            profile: c.profile,
+            input_format: c.input_format,
+            width: c.coded_dimensions.width,
+            height: c.coded_dimensions.height,
+            timescale: c.timescale,
+            frame_duration: c.frame_duration,
+        }
+    }
+}
+
+/// Probe results, kept so a host is asked about each configuration once: a
+/// Media Foundation probe opens and configures every hardware encoder, and a
+/// VideoToolbox one queries the media engine.
+struct ProbeCache(Mutex<Vec<(ProbeKey, bool)>>);
+
+impl ProbeCache {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// The cached answer for `c`, or `probe`'s, which is kept.
+    fn get_or_probe(
+        &self,
+        c: &VideoEncoderConfig,
+        probe: impl FnOnce(&VideoEncoderConfig) -> bool,
+    ) -> bool {
+        let key = ProbeKey::of(c);
+        let cached = |results: &[(ProbeKey, bool)]| {
+            results
+                .iter()
+                .find(|(seen, _)| *seen == key)
+                .map(|&(_, supported)| supported)
+        };
+        if let Some(supported) = cached(&self.0.lock().unwrap_or_else(|e| e.into_inner())) {
+            return supported;
+        }
+        // Probed without the lock held, so a slow probe never blocks one for
+        // another configuration; two threads racing on the same one both ask
+        // and agree.
+        let supported = probe(c);
+        let mut results = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cached(&results).is_none() {
+            results.push((key, supported));
+        }
+        supported
+    }
+}
+
+static PROBES: ProbeCache = ProbeCache::new();
+
+/// The `avcC` fields the pure-Rust encoder declares for a High 10 or High
+/// 4:2:2 configuration: `profile_idc`, the constraint flags, the chroma
+/// format and the bit depth.
+fn expected_record(c: &VideoEncoderConfig) -> (u8, u8, u8, u8) {
+    match c.profile {
+        CodecProfile::H264High10 => (110, 0, 1, 10),
+        _ if c.input_format == PixelFormat::Yuv422p10 => (122, 0, 2, 10),
+        _ => (122, 0, 2, 8),
+    }
+}
+
+/// Why a hardware High 10 or High 4:2:2 stream's `avcC` is not the one the
+/// pure-Rust encoder would declare, if it is not: a different profile or
+/// constraint flags (and so codec string profile), chroma format or depth.
+fn record_mismatch(c: &VideoEncoderConfig, decoder_config: &[u8]) -> Option<String> {
+    let record = match crate::AvcConfigurationRecord::parse(decoder_config) {
+        Ok(record) => record,
+        Err(error) => return Some(error.message().to_owned()),
+    };
+    let found = (
+        record.profile_idc,
+        record.constraint_flags,
+        record.chroma_format_idc,
+        record.bit_depth_luma,
+    );
+    let expected = expected_record(c);
+    (found != expected || record.bit_depth_chroma != record.bit_depth_luma).then(|| {
+        format!(
+            "the hardware encoder declared profile_idc {}, constraint flags {:#04x}, \
+             chroma_format_idc {} and {}-bit samples where {} {:#04x} {} and {}-bit were asked for",
+            found.0, found.1, found.2, found.3, expected.0, expected.1, expected.2, expected.3
+        )
+    })
+}
+
+/// A hardware High 10 or High 4:2:2 encoder for `c`, held to the `avcC` the
+/// pure-Rust encoder would declare.
+fn create_probed(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+    parse_target_bitrate(&c.configuration)
+        .map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
+    let encoder = platform::create(c, limits)?;
+    match record_mismatch(c, &encoder.config().decoder_config) {
+        None => Ok(encoder),
+        Some(reason) => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "hardware H.264 {} encoding is unavailable ({reason})",
+                probed_profile_name(c.profile)
+            ),
+        )),
     }
 }
 
@@ -194,16 +443,21 @@ fn keyframe_interval(c: &VideoEncoderConfig, frames: u32) -> u32 {
 mod platform {
     use super::{keyframe_interval, parse_target_bitrate};
     use crate::{
-        Codec, CodecImplementation, ColorRange, Error, ErrorKind, HardwarePreference, Limits,
-        PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
+        Codec, CodecImplementation, CodecProfile, ColorRange, Error, ErrorKind, HardwarePreference,
+        Limits, PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
     };
     use zvidlib_hardware::videotoolbox_encoder::{self, Settings};
 
     /// The VideoToolbox request `c` resolves to, or why it cannot be one.
     fn settings(c: &VideoEncoderConfig) -> std::result::Result<Settings, &'static str> {
         let (bits_per_second, frames) = parse_target_bitrate(&c.configuration)?;
-        if !matches!(c.input_format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
-            return Err("VideoToolbox H.264 encoding requires Rgba8 or Bgra8 input");
+        match (c.profile, c.input_format) {
+            (CodecProfile::H264High10, PixelFormat::Yuv420p10) => {}
+            (CodecProfile::H264High10, _) => {
+                return Err("VideoToolbox H.264 High 10 encoding requires Yuv420p10 input");
+            }
+            (_, PixelFormat::Rgba8 | PixelFormat::Bgra8) => {}
+            _ => return Err("VideoToolbox H.264 encoding requires Rgba8 or Bgra8 input"),
         }
         if c.color_range != ColorRange::Limited {
             return Err("VideoToolbox H.264 encoding requires limited-range input");
@@ -233,8 +487,19 @@ mod platform {
             return None;
         }
         settings(c).ok()?;
-        videotoolbox_encoder::is_available(Codec::H264, c.coded_dimensions)
+        videotoolbox_encoder::is_profile_available(Codec::H264, c.profile, c.coded_dimensions)
             .then_some(CodecImplementation::Hardware)
+    }
+
+    /// Whether VideoToolbox's hardware encoder lists the High 10 or High
+    /// 4:2:2 profile level `c` asks for at its size.
+    pub(super) fn probe_profile(c: &VideoEncoderConfig) -> bool {
+        settings(c).is_ok()
+            && videotoolbox_encoder::is_profile_available(
+                Codec::H264,
+                c.profile,
+                c.coded_dimensions,
+            )
     }
 
     /// Why VideoToolbox could never take `c`, when that is why it is not
@@ -254,11 +519,11 @@ mod platform {
             ));
         }
         let settings = settings(c).map_err(|reason| Error::new(ErrorKind::InvalidInput, reason))?;
-        if !videotoolbox_encoder::is_available(Codec::H264, c.coded_dimensions) {
+        if !videotoolbox_encoder::is_profile_available(Codec::H264, c.profile, c.coded_dimensions) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "hardware H.264 encoding is unavailable (VideoToolbox has no hardware H.264 \
-                 encoder for this size)",
+                 encoder for this profile and size)",
             ));
         }
         videotoolbox_encoder::create(c, limits, settings)
@@ -298,8 +563,13 @@ mod platform {
         }
     }
 
-    /// The Media Foundation encoders a preference allows, in order.
+    /// The Media Foundation encoders a preference allows, in order. High 10
+    /// and High 4:2:2 are only asked of the hardware ones, which the probe
+    /// found, as Windows' software encoder writes neither.
     fn classes(c: &VideoEncoderConfig) -> &'static [MftClass] {
+        if super::is_probed_profile(c.profile) {
+            return &[MftClass::Hardware];
+        }
         match c.hardware {
             HardwarePreference::Require => &[MftClass::Hardware],
             HardwarePreference::Avoid => &[MftClass::Software],
@@ -314,6 +584,13 @@ mod platform {
 
     pub(super) fn reason(c: &VideoEncoderConfig) -> Option<String> {
         settings(c).err()
+    }
+
+    /// Whether a hardware Media Foundation encoder accepts the High 10 or
+    /// High 4:2:2 profile and input `c` asks for, by configuring one.
+    pub(super) fn probe_profile(c: &VideoEncoderConfig) -> bool {
+        settings(c)
+            .is_ok_and(|settings| windows_mf_encoder::probe(settings, MftClass::Hardware).is_ok())
     }
 
     pub(super) fn create(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
@@ -334,6 +611,10 @@ mod platform {
 
     pub(super) fn reason(_: &VideoEncoderConfig) -> Option<String> {
         None
+    }
+
+    pub(super) fn probe_profile(_: &VideoEncoderConfig) -> bool {
+        false
     }
 
     pub(super) fn create(_: &VideoEncoderConfig, _: &Limits) -> Result<Box<dyn VideoEncoder>> {
@@ -482,14 +763,20 @@ mod tests {
                 "profile_idc"
             );
         }
-        // High 4:2:2, which no platform encoder takes, reaches it under
-        // `Prefer` with a target bit rate too.
+        // High 4:2:2 under `Prefer` with a target bit rate reaches it where
+        // no hardware encoder reports the profile, and otherwise the hardware
+        // writes the same profile.
         let mut high_422 = config(
             HardwarePreference::Prefer,
             1_000_000_u32.to_be_bytes().to_vec(),
         );
         high_422.profile = CodecProfile::H264High422;
-        assert_eq!(factory.capability(&high_422), software);
+        assert!(factory.capability(&high_422).is_supported());
+        let encoder = factory.create(&high_422, &Limits::default()).unwrap();
+        assert_eq!(
+            record_mismatch(&high_422, &encoder.config().decoder_config),
+            None
+        );
         // A fixed QP, which no platform encoder takes, reaches it for High
         // under `Prefer` too.
         let high = config(HardwarePreference::Prefer, vec![30]);
@@ -500,7 +787,8 @@ mod tests {
         let mut hevc = config(HardwarePreference::Prefer, vec![30]);
         hevc.profile = CodecProfile::HevcMain;
         assert!(!factory.capability(&hevc).is_supported());
-        // 10-bit High 4:2:2 takes `Yuv422p10`, and never under `Require`.
+        // 10-bit High 4:2:2 takes `Yuv422p10`, never from hardware, and so
+        // never under `Require`.
         let mut high_422_10 = config(HardwarePreference::Prefer, vec![30]);
         high_422_10.profile = CodecProfile::H264High422;
         high_422_10.input_format = PixelFormat::Yuv422p10;
@@ -511,9 +799,9 @@ mod tests {
         assert!(!factory.capability(&high_422_10).is_supported());
     }
 
-    /// High 10 goes to the pure-Rust encoder under every preference but
-    /// `Require`, fixed QP or target bitrate, and only with `Yuv420p10`
-    /// input.
+    /// High 10 goes to the pure-Rust encoder under `Avoid` and for fixed QP,
+    /// and under `Prefer` with a target bitrate unless the host's hardware
+    /// reports the profile, only with `Yuv420p10` input.
     #[test]
     fn the_h264_factory_encodes_high_10_in_pure_rust() {
         let factory = native_h264_video_encoder_factory();
@@ -530,7 +818,7 @@ mod tests {
             high10(HardwarePreference::Avoid, vec![30]),
             high10(HardwarePreference::Prefer, vec![30]),
             high10(
-                HardwarePreference::Prefer,
+                HardwarePreference::Avoid,
                 1_000_000_u32.to_be_bytes().to_vec(),
             ),
         ] {
@@ -539,6 +827,18 @@ mod tests {
             assert_eq!(encoder.backend_name(), "zvidlib");
             assert_eq!(encoder.config().decoder_config[9], 110, "profile_idc");
         }
+        // Whichever encoder `Prefer` picks for a target bitrate declares
+        // High 10.
+        let bitrate = high10(
+            HardwarePreference::Prefer,
+            1_000_000_u32.to_be_bytes().to_vec(),
+        );
+        let encoder = factory.create(&bitrate, &Limits::default()).unwrap();
+        assert_eq!(
+            record_mismatch(&bitrate, &encoder.config().decoder_config),
+            None
+        );
+        // A fixed QP is never asked of hardware.
         let require = high10(HardwarePreference::Require, vec![30]);
         assert_eq!(
             factory.capability(&require),
@@ -595,5 +895,223 @@ mod tests {
             ),
             "{support:?}"
         );
+    }
+
+    fn probed(
+        profile: CodecProfile,
+        input_format: PixelFormat,
+        hardware: HardwarePreference,
+    ) -> VideoEncoderConfig {
+        let mut c = config(hardware, 1_000_000_u32.to_be_bytes().to_vec());
+        c.profile = profile;
+        c.input_format = input_format;
+        c
+    }
+
+    /// The configurations a hardware encoder is asked about: High 10 from
+    /// `Yuv420p10` and 8-bit High 4:2:2 from RGB.
+    fn probed_configs(hardware: HardwarePreference) -> [VideoEncoderConfig; 3] {
+        [
+            probed(CodecProfile::H264High10, PixelFormat::Yuv420p10, hardware),
+            probed(CodecProfile::H264High422, PixelFormat::Rgba8, hardware),
+            probed(CodecProfile::H264High422, PixelFormat::Bgra8, hardware),
+        ]
+    }
+
+    const SOFTWARE: CodecSupport = CodecSupport::Supported {
+        implementation: CodecImplementation::Software,
+    };
+    const HARDWARE: CodecSupport = CodecSupport::Supported {
+        implementation: CodecImplementation::Hardware,
+    };
+
+    fn route(c: &VideoEncoderConfig, host: Host, probe: bool) -> (bool, CodecSupport, bool) {
+        let mut asked = false;
+        let (choice, support) = route_probed(c, host, SOFTWARE, |_| {
+            asked = true;
+            probe
+        });
+        (matches!(choice, Choice::Platform), support, asked)
+    }
+
+    /// On macOS and Windows, a probe that finds the profile sends `Prefer`
+    /// and `Require` to the platform encoder, and one that does not sends
+    /// `Prefer` to the pure-Rust encoder and leaves `Require` unavailable.
+    /// `Avoid` never asks.
+    #[test]
+    fn high_10_and_422_route_by_the_probe_on_macos_and_windows() {
+        for host in [Host::MacOs, Host::Windows] {
+            for hardware in [HardwarePreference::Prefer, HardwarePreference::Require] {
+                for c in probed_configs(hardware) {
+                    let what =
+                        format!("{host:?} {hardware:?} {:?} {:?}", c.profile, c.input_format);
+                    assert_eq!(route(&c, host, true), (true, HARDWARE, true), "{what}");
+                    let expected = match hardware {
+                        HardwarePreference::Require => {
+                            (true, CodecSupport::HardwareUnavailable, true)
+                        }
+                        _ => (false, SOFTWARE, true),
+                    };
+                    assert_eq!(route(&c, host, false), expected, "{what}");
+                }
+            }
+            for c in probed_configs(HardwarePreference::Avoid) {
+                assert_eq!(route(&c, host, true), (false, SOFTWARE, false), "{host:?}");
+            }
+        }
+    }
+
+    /// Linux, and any build without platform encoders, always uses the
+    /// pure-Rust encoder for these profiles without probing anything.
+    #[test]
+    fn high_10_and_422_never_probe_on_linux() {
+        for hardware in [HardwarePreference::Prefer, HardwarePreference::Avoid] {
+            for c in probed_configs(hardware) {
+                assert_eq!(route(&c, Host::Other, true), (false, SOFTWARE, false));
+            }
+        }
+        for c in probed_configs(HardwarePreference::Require) {
+            assert_eq!(
+                route(&c, Host::Other, true),
+                (true, CodecSupport::HardwareUnavailable, false)
+            );
+        }
+    }
+
+    /// What no hardware encoder is asked for is never probed, on any host:
+    /// 10-bit 4:2:2, High 10 from RGB, full range and a fixed QP.
+    #[test]
+    fn high_10_and_422_probe_only_what_hardware_takes() {
+        let mut full_range = probed(
+            CodecProfile::H264High422,
+            PixelFormat::Rgba8,
+            HardwarePreference::Prefer,
+        );
+        full_range.color_range = ColorRange::Full;
+        let mut fixed_qp = probed(
+            CodecProfile::H264High10,
+            PixelFormat::Yuv420p10,
+            HardwarePreference::Prefer,
+        );
+        fixed_qp.configuration = vec![26];
+        for c in [
+            probed(
+                CodecProfile::H264High422,
+                PixelFormat::Yuv422p10,
+                HardwarePreference::Prefer,
+            ),
+            probed(
+                CodecProfile::H264High10,
+                PixelFormat::Rgba8,
+                HardwarePreference::Prefer,
+            ),
+            full_range,
+            fixed_qp,
+        ] {
+            for host in [Host::MacOs, Host::Windows, Host::Other] {
+                assert_eq!(route(&c, host, true), (false, SOFTWARE, false), "{host:?}");
+            }
+        }
+    }
+
+    /// A probe runs once a profile, input format, size and frame rate; a
+    /// different bitrate reuses its answer.
+    #[test]
+    fn probe_results_are_cached_per_configuration() {
+        let cache = ProbeCache::new();
+        let mut probes = 0;
+        let mut ask = |c: &VideoEncoderConfig, answer| {
+            cache.get_or_probe(c, |_| {
+                probes += 1;
+                answer
+            })
+        };
+        let high10 = probed(
+            CodecProfile::H264High10,
+            PixelFormat::Yuv420p10,
+            HardwarePreference::Prefer,
+        );
+        assert!(ask(&high10, true));
+        let mut other_bitrate = high10.clone();
+        other_bitrate.configuration = 5_000_000_u32.to_be_bytes().to_vec();
+        assert!(ask(&other_bitrate, false), "the first answer is kept");
+        let mut bigger = high10.clone();
+        bigger.coded_dimensions = VideoDimensions::new(640, 480, &Limits::default()).unwrap();
+        assert!(!ask(&bigger, false));
+        let high422 = probed(
+            CodecProfile::H264High422,
+            PixelFormat::Rgba8,
+            HardwarePreference::Prefer,
+        );
+        assert!(!ask(&high422, false));
+        assert!(!ask(&high422, true));
+        assert_eq!(probes, 3);
+    }
+
+    /// The `avcC` a hardware stream is held to is exactly the pure-Rust
+    /// encoder's profile, constraint flags, chroma format and depth, so the
+    /// profile part of the codec string matches whichever encoder runs.
+    #[test]
+    fn hardware_streams_are_held_to_the_pure_rust_avcc() {
+        let software = zvidlib_h264_encoder::native_h264_video_encoder_factory();
+        let mut high_422_10 = probed(
+            CodecProfile::H264High422,
+            PixelFormat::Yuv422p10,
+            HardwarePreference::Avoid,
+        );
+        high_422_10.configuration = vec![26];
+        let mut configs = probed_configs(HardwarePreference::Avoid).to_vec();
+        configs.push(high_422_10);
+        for c in &configs {
+            let encoder = software.create(c, &Limits::default()).unwrap();
+            let avcc = &encoder.config().decoder_config;
+            assert_eq!(
+                record_mismatch(c, avcc),
+                None,
+                "{:?} {:?}",
+                c.profile,
+                c.input_format
+            );
+            let record = crate::AvcConfigurationRecord::parse(avcc).unwrap();
+            assert_eq!(record.codec_profile().unwrap(), c.profile);
+        }
+        // A High (100) stream, as hardware without the profile might write,
+        // is not taken for High 10 or High 4:2:2, nor 4:2:0 for 4:2:2.
+        let high = software
+            .create(
+                &config(HardwarePreference::Avoid, vec![26]),
+                &Limits::default(),
+            )
+            .unwrap();
+        let high = &high.config().decoder_config;
+        for c in &configs {
+            let reason = record_mismatch(c, high).unwrap();
+            assert!(reason.contains("profile_idc 100"), "{reason}");
+        }
+        let high10 = software.create(&configs[0], &Limits::default()).unwrap();
+        let reason = record_mismatch(&configs[1], &high10.config().decoder_config).unwrap();
+        assert!(reason.contains("chroma_format_idc 1"), "{reason}");
+        assert!(record_mismatch(&configs[0], b"not an avcC").is_some());
+    }
+
+    /// `Require` without a hardware encoder for the profile fails to create,
+    /// and `Prefer` creates whichever encoder capability reports.
+    #[test]
+    fn high_10_and_422_create_what_capability_reports() {
+        let factory = native_h264_video_encoder_factory();
+        for c in probed_configs(HardwarePreference::Require) {
+            match factory.capability(&c) {
+                CodecSupport::HardwareUnavailable => {
+                    let error = factory.create(&c, &Limits::default()).err().unwrap();
+                    assert_eq!(error.kind(), ErrorKind::Unsupported);
+                }
+                support => assert_eq!(support, HARDWARE),
+            }
+        }
+        for c in probed_configs(HardwarePreference::Prefer) {
+            assert!(factory.capability(&c).is_supported());
+            let encoder = factory.create(&c, &Limits::default()).unwrap();
+            assert_eq!(record_mismatch(&c, &encoder.config().decoder_config), None);
+        }
     }
 }

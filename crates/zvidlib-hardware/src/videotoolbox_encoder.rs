@@ -395,7 +395,10 @@ pub fn is_profile_available(
         // SAFETY: a framework constant.
         (Codec::Hevc, CodecProfile::HevcMain10) => supports(
             codec,
-            Some((unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel }, Listing::Optional)),
+            Some((
+                unsafe { kVTProfileLevel_HEVC_Main10_AutoLevel },
+                Listing::Optional,
+            )),
             dimensions,
         ),
         (Codec::H264, CodecProfile::H264High10 | CodecProfile::H264High422) => {
