@@ -56,6 +56,8 @@ mod dm;
 #[cfg(feature = "hevc-decoder")]
 mod profile7;
 mod rpu;
+#[cfg(test)]
+mod tests;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};

@@ -33,6 +33,8 @@
 mod alloc;
 #[path = "resource_bounds/decoders.rs"]
 mod decoders;
+#[path = "resource_bounds/dolby_vision.rs"]
+mod dolby_vision;
 #[path = "resource_bounds/mp3.rs"]
 mod mp3;
 #[path = "resource_bounds/mp4.rs"]
@@ -164,6 +166,7 @@ fn cases() -> Vec<Case> {
     cases.extend(mp3::cases());
     cases.extend(mutate::cases());
     cases.extend(decoders::cases());
+    cases.extend(dolby_vision::cases());
     cases
 }
 

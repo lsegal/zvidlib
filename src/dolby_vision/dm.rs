@@ -328,7 +328,7 @@ impl DmLevel {
                 if bits >= 104 {
                     l.clip_trim = Some(u12(&mut r)?);
                 }
-                let mut vector = |r: &mut BitReader<'_>| -> Result<[u8; 6]> {
+                let vector = |r: &mut BitReader<'_>| -> Result<[u8; 6]> {
                     let mut v = [0u8; 6];
                     for x in &mut v {
                         *x = r.u(8)? as u8;
@@ -349,7 +349,7 @@ impl DmLevel {
 
     fn encode(&self) -> Result<Vec<u8>> {
         let mut w = BitWriter::new();
-        let mut u12 = |w: &mut BitWriter, v: u16, field: &str| -> Result<()> {
+        let u12 = |w: &mut BitWriter, v: u16, field: &str| -> Result<()> {
             fits(u32::from(v), 12, field)?;
             w.u(12, u32::from(v));
             Ok(())
