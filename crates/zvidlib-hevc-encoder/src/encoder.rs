@@ -10,7 +10,7 @@ use super::engine::{
         ratecontrol::{PictureKind, RateController},
         rdo::{DecisionConfig, decide_picture},
         recon::{ReconConfig, ReconstructedPicture, SourcePlanes, reconstruct_picture},
-        sample::Sample,
+        sample::{RextSample, Sample},
     },
     nal::collect_nal_units,
     sps::SeqParameterSet,
@@ -88,6 +88,9 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         if c.codec != Codec::Hevc {
             return CodecSupport::UnsupportedCodec;
         }
+        if c.profile == CodecProfile::HevcRext {
+            return rext_capability(c);
+        }
         if !matches!(c.profile, CodecProfile::HevcMain | CodecProfile::HevcMain10) {
             return CodecSupport::UnsupportedProfile;
         }
@@ -102,6 +105,9 @@ impl VideoEncoderFactory for HevcEncoderFactory {
         native_capability(c)
     }
     fn create(&self, c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+        if c.codec == Codec::Hevc && c.profile == CodecProfile::HevcRext {
+            return create_rext(c, limits);
+        }
         if c.codec != Codec::Hevc
             || !matches!(c.profile, CodecProfile::HevcMain | CodecProfile::HevcMain10)
         {
@@ -121,9 +127,91 @@ impl VideoEncoderFactory for HevcEncoderFactory {
     }
 }
 
+/// The Format Range Extensions sample type a [`CodecProfile::HevcRext`]
+/// configuration's input format is coded as, by its bit depth and chroma
+/// format: Main 12, Main 4:2:2 10 and 12, and Main 4:4:4 10 and 12 from the
+/// planar 16-bit YUV formats, and Main 4:4:4 from 8-bit `Rgba8` or `Bgra8`,
+/// converted at full chroma resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RextFormat {
+    Main12,
+    Main422_10,
+    Main422_12,
+    Main444,
+    Main444_10,
+    Main444_12,
+}
+
+impl RextFormat {
+    fn of(format: PixelFormat) -> Option<Self> {
+        Some(match format {
+            PixelFormat::Yuv420p12 => Self::Main12,
+            PixelFormat::Yuv422p10 => Self::Main422_10,
+            PixelFormat::Yuv422p12 => Self::Main422_12,
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => Self::Main444,
+            PixelFormat::Yuv444p10 => Self::Main444_10,
+            PixelFormat::Yuv444p12 => Self::Main444_12,
+            _ => return None,
+        })
+    }
+}
+
+type Main12 = RextSample<12, 1>;
+type Main422_10 = RextSample<10, 2>;
+type Main422_12 = RextSample<12, 2>;
+type Main444 = RextSample<8, 3>;
+type Main444_10 = RextSample<10, 3>;
+type Main444_12 = RextSample<12, 3>;
+
+/// What the factory can do with a [`CodecProfile::HevcRext`] configuration.
+///
+/// No platform encoder zvidlib drives offers a Range Extensions profile, so
+/// only the software encoder codes one: `Avoid` and `Prefer` select it, and
+/// `Require` reports [`CodecSupport::HardwareUnavailable`]. An input format
+/// that is no Range Extensions profile's - 8-bit or 10-bit 4:2:0, which are
+/// Main and Main 10, or any other - is [`CodecSupport::UnsupportedProfile`].
+fn rext_capability(c: &VideoEncoderConfig) -> CodecSupport {
+    if RextFormat::of(c.input_format).is_none() {
+        return CodecSupport::UnsupportedProfile;
+    }
+    if c.hardware == HardwarePreference::Require {
+        return CodecSupport::HardwareUnavailable;
+    }
+    native_capability(c)
+}
+
+fn create_rext(c: &VideoEncoderConfig, limits: &Limits) -> Result<Box<dyn VideoEncoder>> {
+    let support = rext_capability(c);
+    if !support.is_supported() {
+        return Err(match support {
+            CodecSupport::UnsupportedProfile => Error::new(
+                ErrorKind::Unsupported,
+                "native HEVC Range Extensions encoding takes Yuv420p12, Yuv422p10,                  Yuv422p12, Yuv444p10, Yuv444p12, RGBA8 or BGRA8 input",
+            ),
+            CodecSupport::HardwareUnavailable => Error::new(
+                ErrorKind::Unsupported,
+                "hardware HEVC Range Extensions encoding is unavailable (no platform                  encoder offers it)",
+            ),
+            other => support_error(other),
+        });
+    }
+    match RextFormat::of(c.input_format).expect("rext_capability checked the input format") {
+        RextFormat::Main12 => create_native::<Main12>(c, limits),
+        RextFormat::Main422_10 => create_native::<Main422_10>(c, limits),
+        RextFormat::Main422_12 => create_native::<Main422_12>(c, limits),
+        RextFormat::Main444 => create_native::<Main444>(c, limits),
+        RextFormat::Main444_10 => create_native::<Main444_10>(c, limits),
+        RextFormat::Main444_12 => create_native::<Main444_12>(c, limits),
+    }
+}
+
 /// What the dependency-free software encoder can do with `c`.
 fn native_capability(c: &VideoEncoderConfig) -> CodecSupport {
-    if c.profile == CodecProfile::HevcMain10 {
+    if c.profile == CodecProfile::HevcRext {
+        if c.color_range != ColorRange::Limited {
+            return invalid("native HEVC Range Extensions encoding requires limited-range input");
+        }
+    } else if c.profile == CodecProfile::HevcMain10 {
         if !matches!(
             c.input_format,
             PixelFormat::Yuv420p10 | PixelFormat::Rgba8 | PixelFormat::Bgra8
@@ -177,10 +265,13 @@ fn create_native<S: EncoderSample>(
     let pixels = u64::from(d.width)
         .checked_mul(u64::from(d.height))
         .ok_or_else(|| limit("HEVC frame dimensions overflow"))?;
+    // Four pictures' worth of samples: luma and the two chroma planes, 1.5
+    // samples a pixel at 4:2:0, 2 at 4:2:2 and 3 at 4:4:4.
+    let samples_per_4_pixels = 4 + (8u64 >> (S::CHROMA_SHIFT_X + S::CHROMA_SHIFT_Y));
     if d.width > limits.max_width
         || d.height > limits.max_height
         || pixels
-            .checked_mul(6 * size_of::<S>() as u64)
+            .checked_mul(samples_per_4_pixels * size_of::<S>() as u64)
             .ok_or_else(|| limit("HEVC frame allocation overflows"))?
             > limits.max_allocation_bytes
     {
@@ -1138,6 +1229,144 @@ impl EncoderSample for u16 {
     }
 }
 
+impl<const D: u8, const C: u8> EncoderSample for RextSample<D, C> {
+    fn blank_planes(w: usize, h: usize) -> Planes<Self> {
+        let (cw, ch) = Self::chroma_dims(w, h);
+        let shift = D - 8;
+        (
+            vec![RextSample(16 << shift); w * h],
+            vec![RextSample(128 << shift); cw * ch],
+            vec![RextSample(128 << shift); cw * ch],
+        )
+    }
+
+    fn planes(
+        frame: &crate::VideoFrame,
+        orientation: crate::Orientation,
+        weights: Option<(f32, f32)>,
+    ) -> Result<Planes<Self>> {
+        let format = frame.pixel_format;
+        if let Some((depth, sub_x, sub_y)) = format.high_bit_depth_yuv()
+            && depth == D
+            && (u32::from(sub_x), u32::from(sub_y)) == (Self::CHROMA_SHIFT_X, Self::CHROMA_SHIFT_Y)
+        {
+            return yuv_le16_planes(frame, orientation);
+        }
+        match format {
+            PixelFormat::Rgba8 if D == 8 && C == 3 => {
+                Ok(rgba_to_yuv444(frame, orientation, [0, 1, 2], weights))
+            }
+            PixelFormat::Bgra8 if D == 8 && C == 3 => {
+                Ok(rgba_to_yuv444(frame, orientation, [2, 1, 0], weights))
+            }
+            _ => Err(invalid_input(
+                "HEVC input frame does not match the configured Range Extensions format",
+            )),
+        }
+    }
+
+    fn pcm_reconstruction(
+        src: SourcePlanes<'_, Self>,
+        _previous: Option<&ReconstructedPicture<Self>>,
+    ) -> ReconstructedPicture<Self> {
+        // Every coding unit is a PCM block at the full depth with the loop
+        // filters off for it, so what a decoder holds is the source exactly.
+        ReconstructedPicture {
+            y: src.y.to_vec(),
+            cb: src.cb.to_vec(),
+            cr: src.cr.to_vec(),
+            width: src.width,
+            height: src.height,
+        }
+    }
+}
+
+/// The rows of a planar 16-bit-word YUV frame's planes (`Yuv422p10`,
+/// `Yuv444p12` and the like) in coding order, at `S`'s depth and chroma
+/// format, with anything above `S::MAX_VALUE` clipped to it.
+fn yuv_le16_planes<S: Sample>(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+) -> Result<Planes<S>> {
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let [y, cb, cr] = &frame.planes[..] else {
+        return Err(invalid_input("planar YUV frames carry three planes"));
+    };
+    let read = |plane: &crate::Plane, pw: usize, ph: usize| -> Vec<S> {
+        let mut out = Vec::with_capacity(pw * ph);
+        for row in 0..ph {
+            let row = match orientation {
+                crate::Orientation::TopLeft => row,
+                crate::Orientation::BottomLeft => ph - 1 - row,
+            };
+            out.extend(
+                plane.data[row * plane.stride..][..pw * 2]
+                    .chunks_exact(2)
+                    .map(|b| S::clip(i32::from(u16::from_le_bytes([b[0], b[1]])))),
+            );
+        }
+        out
+    };
+    let (cw, ch) = S::chroma_dims(w, h);
+    Ok((read(y, w, h), read(cb, cw, ch), read(cr, cw, ch)))
+}
+
+/// Converts an interleaved 8-bit RGBA or BGRA frame to planar 8-bit 4:4:4,
+/// chroma at full resolution, with `order` the byte offsets of R, G and B in
+/// a pixel: the BT.601 studio-swing integer coefficients of
+/// [`rgba_to_yuv420`] without its 2x2 chroma average, or with a configured
+/// matrix's luma weights `kr` and `kb`, luma on 16 through 235 and chroma on
+/// 16 through 240 around 128.
+fn rgba_to_yuv444<S: Sample>(
+    frame: &crate::VideoFrame,
+    orientation: crate::Orientation,
+    order: [usize; 3],
+    weights: Option<(f32, f32)>,
+) -> Planes<S> {
+    debug_assert_eq!((S::BIT_DEPTH, S::CHROMA_FORMAT_IDC), (8, 3));
+    let w = frame.dimensions.width as usize;
+    let h = frame.dimensions.height as usize;
+    let p = &frame.planes[0];
+    let mut y = Vec::with_capacity(w * h);
+    let mut cb = Vec::with_capacity(w * h);
+    let mut cr = Vec::with_capacity(w * h);
+    let sample = |v: i32, hi: i32| S::clip(v.clamp(16, hi));
+    for row in 0..h {
+        let row = match orientation {
+            crate::Orientation::TopLeft => row,
+            crate::Orientation::BottomLeft => h - 1 - row,
+        };
+        for px in p.data[row * p.stride..][..w * 4].chunks_exact(4) {
+            let (r, g, b) = (px[order[0]], px[order[1]], px[order[2]]);
+            let (luma, u, v) = match weights {
+                None => {
+                    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+                    (
+                        ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16,
+                        ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128,
+                        ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128,
+                    )
+                }
+                Some((kr, kb)) => {
+                    let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+                    let value = kr * r + (1.0 - kr - kb) * g + kb * b;
+                    let chroma = 224.0 / 255.0;
+                    (
+                        (16.0 + value * 219.0 / 255.0).round() as i32,
+                        (128.0 + (b - value) / (2.0 * (1.0 - kb)) * chroma).round() as i32,
+                        (128.0 + (r - value) / (2.0 * (1.0 - kr)) * chroma).round() as i32,
+                    )
+                }
+            };
+            y.push(sample(luma, 235));
+            cb.push(sample(u, 240));
+            cr.push(sample(v, 240));
+        }
+    }
+    (y, cb, cr)
+}
+
 /// The rows of a `Yuv420p10` frame's planes in coding order: 10-bit samples
 /// in the low bits of little-endian 16-bit words, with anything above 1023
 /// clipped to it.
@@ -1360,12 +1589,16 @@ fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<
         .map_err(|e| invalid_input(format!("invalid generated HEVC parameter sets: {e}")))?;
     // The SPS's own depth: Main at 8 bits, Main 10 at 10, as the parameter
     // sets' `profile_tier_level( )` declares.
-    let depth_minus8 = units
-        .iter()
-        .find(|u| u.header.nal_unit_type == 33)
-        .and_then(|u| SeqParameterSet::parse(&u.rbsp).ok())
-        .map_or(0, |sps| sps.bit_depth_luma_minus8);
-    let (profile_idc, compatibility) = if depth_minus8 == 0 {
+    let sps_unit = units.iter().find(|u| u.header.nal_unit_type == 33);
+    let sps = sps_unit.and_then(|u| SeqParameterSet::parse(&u.rbsp).ok());
+    let depth_minus8 = sps.as_ref().map_or(0, |sps| sps.bit_depth_luma_minus8);
+    let chroma_format_idc = sps.as_ref().map_or(1, |sps| sps.chroma_format_idc);
+    let rext = sps
+        .as_ref()
+        .is_some_and(|sps| sps.ptl.general_profile_idc == 4);
+    let (profile_idc, compatibility) = if rext {
+        (4, 0x08) // Format Range Extensions only
+    } else if depth_minus8 == 0 {
         (1, 0x60) // Main, also decodable as Main 10
     } else {
         (2, 0x20) // Main 10 only
@@ -1387,7 +1620,7 @@ fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<
         0xf0,
         0,
         0xfc,
-        0xfd,
+        0xfc | chroma_format_idc,
         0xf8 | depth_minus8,
         0xf8 | depth_minus8,
         0,
@@ -1395,6 +1628,12 @@ fn hvcc_box_signaling(annexb: &[u8], signal: Option<VideoSignal>) -> Result<Vec<
         3,
         3,
     ];
+    if rext && let Some(sps) = sps_unit {
+        // A Range Extensions profile is told apart by its Table A.2
+        // constraint flags, which are the 48 bits after the compatibility
+        // flags in the SPS's `profile_tier_level( )`, byte-aligned in both.
+        p[6..12].copy_from_slice(&sps.rbsp[6..12]);
+    }
     for kind in [32_u8, 33, 34] {
         let u = units
             .iter()
