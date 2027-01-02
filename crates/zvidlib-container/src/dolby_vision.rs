@@ -58,7 +58,52 @@ pub struct DolbyVisionConfig {
     pub bl_signal_compatibility_id: u8,
 }
 
+pub(crate) fn track_mappings(
+    configs: &[crate::mp4::Mp4TrackConfig],
+    mappings: &[(usize, DolbyVisionConfig)],
+) -> Result<Vec<Option<DolbyVisionConfig>>> {
+    use crate::Codec;
+    let invalid = |msg: &'static str| Error::new(ErrorKind::InvalidInput, msg);
+    let mut vision = vec![None; configs.len()];
+    for &(index, record) in mappings {
+        let config = configs
+            .get(index)
+            .ok_or_else(|| invalid("unknown Dolby Vision track"))?;
+        if !matches!(
+            (config.encoder.codec, record.profile),
+            (Codec::Hevc, 4 | 5 | 7 | 8) | (Codec::Av1, 10)
+        ) || vision[index].replace(record).is_some()
+        {
+            return Err(invalid(
+                "incompatible or duplicate Dolby Vision configuration",
+            ));
+        }
+        record.to_record()?;
+    }
+    Ok(vision)
+}
+
 impl DolbyVisionConfig {
+    /// Serialize the configuration record with zeroed reserved bits.
+    pub fn to_record(&self) -> Result<[u8; 24]> {
+        if self.profile > 127 || self.level > 63 || self.bl_signal_compatibility_id > 15 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Dolby Vision field exceeds record width",
+            ));
+        }
+        let mut record = [0; 24];
+        record[0] = self.version_major;
+        record[1] = self.version_minor;
+        record[2] = self.profile << 1 | self.level >> 5;
+        record[3] = self.level << 3
+            | u8::from(self.rpu_present) << 2
+            | u8::from(self.el_present) << 1
+            | u8::from(self.bl_present);
+        record[4] = self.bl_signal_compatibility_id << 4;
+        Ok(record)
+    }
+
     /// Reads a configuration record: the payload of a `dvcC`, `dvvC` or
     /// `dvwC` box, or a Matroska `BlockAddIDExtraData`. Only its first five
     /// bytes carry fields, so a record shorter than the specification's 24
@@ -111,6 +156,16 @@ impl DolbyVisionConfig {
     /// sub-profile taken from the compatibility ID.
     pub fn profile_kind(&self) -> DolbyVisionProfile {
         DolbyVisionProfile::new(self.profile, self.bl_signal_compatibility_id)
+    }
+
+    /// The type of the box an MP4 sample entry carries this record in:
+    /// `dvcC` for profiles up to 7, `dvvC` for 8 to 10 and `dvwC` above.
+    pub fn box_type(&self) -> [u8; 4] {
+        match self.profile {
+            0..=7 => *b"dvcC",
+            8..=10 => *b"dvvC",
+            _ => *b"dvwC",
+        }
     }
 }
 
@@ -352,6 +407,31 @@ mod tests {
                 ErrorKind::MalformedMedia
             );
         }
+    }
+
+    #[test]
+    fn configuration_records_write_back_what_they_read() {
+        for (profile, level, flags, compatibility) in [
+            (5, 3, [true, false, true], 0),
+            (7, 9, [true, true, true], 6),
+            (8, 6, [true, false, true], 1),
+            (10, 5, [true, false, true], 4),
+            (127, 63, [true, true, true], 15),
+        ] {
+            let bytes = record(profile, level, flags, compatibility);
+            let config = DolbyVisionConfig::parse(&bytes).unwrap();
+            assert_eq!(config.to_record().unwrap().as_slice(), bytes.as_slice());
+        }
+        let box_type = |profile| {
+            DolbyVisionConfig::parse(&record(profile, 1, [true, false, true], 0))
+                .unwrap()
+                .box_type()
+        };
+        assert_eq!(box_type(5), *b"dvcC");
+        assert_eq!(box_type(7), *b"dvcC");
+        assert_eq!(box_type(8), *b"dvvC");
+        assert_eq!(box_type(10), *b"dvvC");
+        assert_eq!(box_type(11), *b"dvwC");
     }
 
     #[test]

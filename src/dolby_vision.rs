@@ -49,6 +49,14 @@
 //! single- or dual-track profile 7 stream with the native HEVC decoder and
 //! composes them.
 //!
+//! With the `hevc-decoder` feature, `dolby_vision_video_decoder_factory`
+//! decodes a Dolby Vision track on the platform's own Dolby Vision decoder
+//! where the platform reports one (VideoToolbox on macOS, a Media Foundation
+//! decoder MFT on Windows) and on the pure-Rust decoder otherwise;
+//! [`DolbyVisionDecodePath`] lists the paths and which profiles each takes,
+//! and [`webcodecs_codec_string`] gives the codec string a browser's
+//! `WebCodecs` Dolby Vision decoder is asked for.
+//!
 //! This is an implementation of the public Dolby Vision bitstream syntax.
 //! [`DmData::tone_map_metadata`] hands a frame's levels 1, 2, 6 and 8 to
 //! [`crate::tone_map`], which tone maps the reconstructed or composed picture
@@ -65,6 +73,9 @@ mod compose;
 #[cfg(feature = "hevc-decoder")]
 pub(crate) mod decoder;
 mod dm;
+mod platform;
+#[cfg(all(feature = "hevc-decoder", not(target_arch = "wasm32")))]
+mod platform_decoder;
 #[cfg(feature = "hevc-decoder")]
 mod profile7;
 mod reshape;
@@ -79,9 +90,18 @@ pub use zvidlib_container::dolby_vision::{
     MATROSKA_BLOCK_ADD_ID_TYPE_DVWC,
 };
 
-pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
+pub use carriage::{
+    HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, base_layer_sample, hevc_annex_b_rpu, hevc_sample_rpu,
+};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
+#[allow(unused_imports)]
+pub(crate) use platform::{Candidate, Selected, select};
+pub use platform::{DolbyVisionDecodePath, webcodecs_codec_string};
+#[cfg(all(feature = "hevc-decoder", not(target_arch = "wasm32")))]
+pub use platform_decoder::{
+    DolbyVisionDecoder, DolbyVisionDecoderFactory, dolby_vision_video_decoder_factory,
+};
 #[cfg(feature = "hevc-decoder")]
 pub use profile7::{
     ComposedVideoFrame, HEVC_EL_NAL_TYPE, Profile7AccessUnit, Profile7Decoder,

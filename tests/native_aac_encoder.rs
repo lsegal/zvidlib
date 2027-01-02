@@ -579,6 +579,24 @@ fn assert_ffmpeg_decodes_he_aac(
         .chunks_exact(4)
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
+    // Older FFmpeg builds apply the leading edit but emit the entire
+    // last AAC frame. Account only for padding declared by the MP4.
+    let source = MemorySource::new(bytes);
+    let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let track = movie
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .unwrap();
+    let timing = track.audio_timing(movie.movie_timescale).unwrap();
+    let expected = total as usize * usize::from(channels);
+    let samples = if samples.len() > expected {
+        let padding = timing.padding as usize * usize::from(channels);
+        assert_eq!(samples.len(), expected + padding);
+        &samples[..samples.len() - padding]
+    } else {
+        &samples[..]
+    };
     assert_eq!(
         samples.len() as u64,
         total * u64::from(channels),

@@ -94,6 +94,22 @@ impl HeAac {
                 format!("malformed AAC access unit: {error}"),
             )
         })?;
+        // A mono SBR core can carry implicit PS, so rusty_aac expands it
+        // to stereo even when the track explicitly requests mono.
+        if self.channels == 1
+            && self.stream.channel_config == 1
+            && !self.stream.ps
+            && decoded.channels == 2
+            && decoded.sample_rate == self.sample_rate
+        {
+            out.extend(
+                decoded
+                    .samples
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0] + pair[1]) * 0.5),
+            );
+            return Ok(());
+        }
         if decoded.sample_rate != self.sample_rate || decoded.channels != self.channels {
             return Err(Error::new(
                 ErrorKind::Codec,
