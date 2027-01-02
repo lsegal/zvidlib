@@ -128,6 +128,40 @@ pub struct Track {
 }
 
 impl Track {
+    /// The color a video track's samples are coded in, which a reader of
+    /// the track tags its decoded frames with (see
+    /// [`crate::codec::ExactFrameReader::with_color_description`]), or
+    /// `None` when nothing says.
+    ///
+    /// A Dolby Vision track whose base layer is cross-compatible (profile
+    /// 8.1, 8.2 or 8.4 over HEVC, or 10.1, 10.2 or 10.4 over AV1) is coded
+    /// in the color its compatibility ID names, whatever the bitstream
+    /// signals (see [`ColorDescription::dolby_vision_base_layer`]). One
+    /// whose base layer is in Dolby's own IPT-PQ-c2 signal (profile 5, and
+    /// 10.0) is coded in no color the ITU-T H.273 code points can name, so
+    /// its is `None`. Any other track's is the container's `colr` box, when
+    /// it has one, and otherwise what the codec configuration signals: an
+    /// HEVC `hvcC`'s SPS VUI, an AV1 `av1C`'s sequence header or a VP9
+    /// `vpcC`.
+    pub fn coded_color_description(&self) -> Option<ColorDescription> {
+        if self.kind != TrackKind::Video {
+            return None;
+        }
+        if let Some(config) = &self.dolby_vision {
+            match (config.profile, config.bl_signal_compatibility_id) {
+                (5, _) | (10, 0) => return None,
+                (profile, id) => {
+                    if let Some(color) = ColorDescription::dolby_vision_base_layer(profile, id) {
+                        return Some(color);
+                    }
+                }
+            }
+        }
+        self.color_description.or_else(|| {
+            crate::colr::signaled_color(self.codec, &self.decoder_config).map(|(color, _)| color)
+        })
+    }
+
     /// Returns a sample by its zero-based presentation index.
     pub fn presentation_sample(&self, index: usize) -> Option<&TrackSample> {
         self.presentation_order
