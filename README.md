@@ -341,7 +341,7 @@ What each backend accepts, how it is verified, and the full browser API surface 
 
 ### Dolby Vision
 
-`zvidlib::dolby_vision` detects Dolby Vision streams and reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. It does not tone map Dolby Vision pictures: a Dolby Vision track decodes as its base layer's codec, the way any other HEVC, AV1 or H.264 track does, with profile 5 reshaped as [Platform expectations](#platform-expectations) describes.
+`zvidlib::dolby_vision` detects Dolby Vision streams and reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet: any other Dolby Vision track decodes as its base layer's codec, the way any other HEVC, AV1 or H.264 track does.
 
 | | Supported |
 | --- | --- |
@@ -355,7 +355,15 @@ What each backend accepts, how it is verified, and the full browser API surface 
 | Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
 | Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
 
-Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Profile 7's enhancement layer, tone mapping, and keeping the configuration record and RPUs on remux are separate work (#978, #980, #981); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
+
+#### Profile 7 composition
+
+With the `hevc-decoder` feature, `zvidlib::dolby_vision` also decodes **profile 7** (dual layer, base layer plus enhancement layer) in pure Rust on every platform: `Profile7Decoder` decodes both layers with the native HEVC decoder and `Profile7Composer` composes them. The base layer is reshaped through the RPU's polynomial and MMR mapping curves, the enhancement layer's residual is dequantized through its linear dead-zone NLQ parameters, and the sum comes out as full-range `Yuv420p12` (the RPU's 12-bit VDR signal), tagged PQ and BT.2020. Both carriages work: single-track, with the enhancement layer in type 63 NAL units of the base layer's samples (`split_profile7_sample` splits them), and dual-track, with the enhancement layer in a second track. The RPU may travel in either.
+
+- **FEL and MEL.** A full enhancement layer (FEL) adds its residual (`Enhancement::Full`). A minimal enhancement layer (MEL), or an RPU with `disable_residual_flag` set, composes to the reshaped base layer alone (`Enhancement::Minimal`) and needs no enhancement-layer picture.
+- **Fallback.** When a picture cannot be composed, the base layer comes back unchanged, tagged HDR10 (PQ and BT.2020, which profile 7's base layer is), with `CompositionOutcome::BaseLayerOnly` and a `FallbackReason`: no RPU, no enhancement layer where the RPU needs one, an RPU that reuses mapping data not seen yet (such as after a seek), mismatched layers, or unsupported RPU syntax.
+- **Limits.** Only YCbCr 4:2:0 mapping with a single partition and a 10- or 12-bit VDR signal is composed. An enhancement layer must be the base layer's size or half of it, and a half-size one is upsampled by sample replication rather than the RPU's explicit resampling filters. Chroma-site MMR uses the mean of four luma samples. Composition is checked against a floating-point reference on synthetic, losslessly coded streams, not against Dolby's reference decoder. Profiles 5, 8 and tone mapping are not part of this path, and hardware decoders never compose.
 
 ### Using a release
 
