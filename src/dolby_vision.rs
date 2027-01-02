@@ -38,8 +38,11 @@
 //! # }
 //! ```
 //!
-//! This is an implementation of the public Dolby Vision bitstream syntax; it
-//! does not decode, reshape or tone map pictures.
+//! This is an implementation of the public Dolby Vision bitstream syntax.
+//! [`Profile5Reshaper`] and [`Profile5Reshaping`] reconstruct a profile 5
+//! base layer with it: they reshape the IPT-PQ-c2 picture by its RPU and
+//! convert it to PQ BT.2020, which the native HEVC decoder does by default.
+//! Nothing here tone maps pictures.
 
 mod bits;
 mod carriage;

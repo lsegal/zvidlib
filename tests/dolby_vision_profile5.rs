@@ -111,7 +111,8 @@ fn errors(frame: &VideoFrame) -> [(i32, f64); 3] {
             .map(|(a, b)| (a - b).abs())
             .collect();
         let max = differences.iter().copied().max().unwrap();
-        let mean = differences.iter().map(|d| f64::from(*d)).sum::<f64>() / differences.len() as f64;
+        let mean =
+            differences.iter().map(|d| f64::from(*d)).sum::<f64>() / differences.len() as f64;
         (max, mean)
     })
 }
@@ -159,9 +160,18 @@ fn a_profile_5_frame_reconstructs_to_the_pq_bt2020_reference() {
         let errors = errors(frame);
         eprintln!("frame {index}: (max, mean) absolute error per plane {errors:?}");
         let [(y_max, y_mean), (cb_max, cb_mean), (cr_max, cr_mean)] = errors;
-        assert!(y_max <= 2 && y_mean < 0.5, "frame {index} Y' error {errors:?}");
-        assert!(cb_max <= 3 && cb_mean < 0.5, "frame {index} Cb error {errors:?}");
-        assert!(cr_max <= 3 && cr_mean < 0.5, "frame {index} Cr error {errors:?}");
+        assert!(
+            y_max <= 2 && y_mean < 0.5,
+            "frame {index} Y' error {errors:?}"
+        );
+        assert!(
+            cb_max <= 3 && cb_mean < 0.5,
+            "frame {index} Cb error {errors:?}"
+        );
+        assert!(
+            cr_max <= 3 && cr_mean < 0.5,
+            "frame {index} Cr error {errors:?}"
+        );
     }
     // The second frame reuses the first one's RPU, and the pictures are the same.
     assert_eq!(frames[0], frames[1]);
@@ -174,7 +184,10 @@ fn without_its_rpus_the_base_layer_is_far_from_the_reference() {
     let frames = decode(&configuration, &samples);
     let [_, (cb_max, _), (cr_max, _)] = errors(&frames[0]);
     // The IPTPQc2 signal read as if it were Y'CbCr: the green and purple cast.
-    assert!(cb_max > 50 || cr_max > 50, "the base layer is too close to the reference");
+    assert!(
+        cb_max > 50 || cr_max > 50,
+        "the base layer is too close to the reference"
+    );
 }
 
 #[test]
@@ -204,4 +217,33 @@ fn rgba_output_is_pq_coded_bt2020() {
         }
         assert_eq!(plane.data[at + 3], 255);
     }
+}
+
+/// A decoder that skipped producing a frame, or was reset for a seek, still reshapes the
+/// frames after it.
+#[test]
+fn reconstruction_survives_suppressed_output_and_reset() {
+    let (configuration, samples) = track();
+    let expected = decode(&configuration, &samples);
+    let cancellation = CancellationToken::new();
+    let mut decoder = native_hevc_video_decoder_factory()
+        .create(&configuration, &Limits::default())
+        .unwrap();
+    decoder.set_output_wanted(false);
+    let skipped = decoder.submit(&samples[0], &cancellation).unwrap();
+    assert!(skipped.is_empty());
+    decoder.set_output_wanted(true);
+    let mut frames = decoder.submit(&samples[1], &cancellation).unwrap();
+    frames.extend(decoder.drain(&cancellation).unwrap());
+    let last = frames.last().expect("the second frame");
+    assert_eq!(last.frame, expected[1]);
+
+    decoder.reset().unwrap();
+    let mut frames = Vec::new();
+    for sample in &samples {
+        frames.extend(decoder.submit(sample, &cancellation).unwrap());
+    }
+    frames.extend(decoder.drain(&cancellation).unwrap());
+    let frames: Vec<VideoFrame> = frames.into_iter().map(|frame| frame.frame).collect();
+    assert_eq!(frames, expected);
 }

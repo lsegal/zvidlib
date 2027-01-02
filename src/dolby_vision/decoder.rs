@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use super::reshape::{Profile5Reshaper, Profile5Reshaping, is_profile5_rpu};
 use super::hevc_sample_rpu;
+use super::reshape::{Profile5Reshaper, Profile5Reshaping, is_profile5_rpu};
 use crate::codec::{
     CancellationToken, CodecSupport, DecodedVideoFrame, EncodedVideoSample, VideoDecoder,
     VideoDecoderConfig, VideoDecoderFactory,
@@ -50,8 +50,8 @@ impl VideoDecoderFactory for DolbyVisionHevcDecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        let inner =
-            zvidlib_hevc_decoder::native_hevc_video_decoder_factory().create(configuration, limits)?;
+        let inner = zvidlib_hevc_decoder::native_hevc_video_decoder_factory()
+            .create(configuration, limits)?;
         let Some(nal_length_size) = nal_length_size(&configuration.configuration) else {
             // The native decoder accepted a configuration this cannot read, so leave its
             // output alone.
@@ -73,12 +73,9 @@ impl VideoDecoderFactory for DolbyVisionHevcDecoderFactory {
 
 /// `lengthSizeMinusOne` + 1 from an `hvcC` record.
 fn nal_length_size(configuration: &[u8]) -> Option<usize> {
-    let payload = zvidlib_core::avc_config::configuration_record_payload(
-        configuration,
-        "hvcC",
-        "HEVC",
-    )
-    .ok()?;
+    let payload =
+        zvidlib_core::avc_config::configuration_record_payload(configuration, "hvcC", "HEVC")
+            .ok()?;
     payload.get(21).map(|byte| usize::from(byte & 3) + 1)
 }
 
