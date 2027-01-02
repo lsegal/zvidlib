@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - In the browser, `WasmOnDemandPlayback` frames decoded by `WebCodecs` now carry `VideoFrame::color_description` from `Track::coded_color_description()`, just as frames from the software decoder and from native readers do (issue #1022).
+
+## 0.5.1035 - 2027-01-02
 - The pure-Rust H.264 encoder writes High 10: `native_h264_video_encoder_factory()` takes `CodecProfile::H264High10` with limited-range `Yuv420p10` input and codes it like High (CABAC, B-frames, 8x8 transforms) with 10-bit samples, fixed QP or target bitrate, on every target. Its `avcC` record declares High 10 4:2:0 at 10 bits, so the WebCodecs codec string is `avc1.6E00xx`, and zvidlib's and FFmpeg's decoders reproduce its reconstruction bit for bit. A target bitrate can steer it to quantizers below QP 0, down to -12. No platform encoder takes High 10 yet, so `Require` reports `HardwareUnavailable`. Baseline, Main and High output is unchanged (issue #1012).
 
 ## 0.5.1034 - 2027-01-02
