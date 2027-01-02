@@ -22,11 +22,19 @@
 //! The encoder delay is exactly one frame, 1024 samples, reported as
 //! [`AudioGapless::priming`]; the padding is whatever the last frame holds
 //! past the input.
+//!
+//! HE-AAC v1 and v2 (issue #1034) run this same encoder as their core, at
+//! half the output rate and band-limited to the SBR crossover, with [`sbr`]
+//! adding each frame's SBR data (and, for v2, parametric stereo) in a fill
+//! element. Their access units are 2048 output frames, and the priming is
+//! the core's frame at the output rate, the decimator's delay, and the SBR
+//! decoder's own [`SBR_DECODER_DELAY`](super::SBR_DECODER_DELAY).
 
 mod bits;
 mod filterbank;
 mod psy;
 mod quantize;
+mod sbr;
 mod tables;
 
 use std::collections::VecDeque;
@@ -42,7 +50,7 @@ use crate::{
     SampleDependency,
 };
 
-use super::{AacProfile, FRAME_LENGTH, esds_box, gapless_padding};
+use super::{AacProfile, FRAME_LENGTH, SBR_DECODER_DELAY, esds_box, gapless_padding};
 
 /// The input scale the AAC bit stream's quantizer and the decoders' output
 /// assume: 16-bit PCM, where a decoder's output of 32768 is full scale.
@@ -64,6 +72,12 @@ const MAX_QUALITY_DB: f32 = 60.0;
 const DEFAULT_BITS_PER_CHANNEL: u32 = 64_000;
 /// The lowest bit rate accepted for one channel.
 const MIN_BITS_PER_CHANNEL: u32 = 8_000;
+/// The default HE-AAC bit rate for each channel the core codes (the mono
+/// downmix alone for v2), SBR included.
+const DEFAULT_HIGH_EFFICIENCY_BITS_PER_CHANNEL: u32 = 32_000;
+
+/// `ID_FIL`, the fill element that carries SBR data.
+const ID_FIL: u32 = 6;
 
 /// One scalefactor band layout: a window sequence, how many bands it codes,
 /// and where each band's coefficients sit in the 1024-coefficient spectrum.
@@ -217,11 +231,20 @@ struct ElementFrame {
     mid_side: Vec<bool>,
 }
 
-/// zvidlib's pure-Rust AAC-LC encoder.
+/// zvidlib's pure-Rust AAC encoder: AAC-LC, or HE-AAC v1 and v2 on an
+/// AAC-LC core.
 pub struct SoftwareAacEncoder {
     config: EncoderConfig,
     format: AudioEncoderFormat,
-    channels: usize,
+    /// Channels in the caller's interleaved input.
+    input_channels: usize,
+    /// The SBR and PS stage for HE-AAC, which decimates the input for the
+    /// core.
+    sbr: Option<sbr::SbrEncoder>,
+    /// Output frames per access unit: 1024, or 2048 for HE-AAC.
+    frame_length: u32,
+    /// The encoder delay at the output rate.
+    priming: u32,
     input_map: &'static [usize],
     filter_bank: FilterBank,
     bands: Bands,
@@ -257,9 +280,26 @@ pub(super) fn create(
 
 impl SoftwareAacEncoder {
     fn new(configuration: &AudioEncoderConfig, bit_rate: Option<u32>) -> Self {
-        let sample_rate = configuration.sample_rate;
-        let channels = usize::from(configuration.channels);
-        let (kinds, input_map) = channel_layout(configuration.channels);
+        let profile = AacProfile::from_codec_profile(configuration.profile)
+            .expect("caller already validated the profile");
+        let mode = match (profile, configuration.channels) {
+            (AacProfile::LowComplexity, _) => None,
+            (AacProfile::HighEfficiencyV2, _) => Some(sbr::Mode::ParametricStereo),
+            (_, 1) => Some(sbr::Mode::Mono),
+            _ => Some(sbr::Mode::Stereo),
+        };
+        // The core's rate and channels: half the rate for HE-AAC, and one
+        // channel for v2's downmix.
+        let sample_rate = if mode.is_some() {
+            configuration.sample_rate / 2
+        } else {
+            configuration.sample_rate
+        };
+        let core_channels = mode.map_or(configuration.channels, |mode| {
+            mode.core_channels() as u16
+        });
+        let channels = usize::from(core_channels);
+        let (kinds, input_map) = channel_layout(core_channels);
         let full_channels = kinds
             .iter()
             .map(|kind| match kind {
@@ -271,16 +311,38 @@ impl SoftwareAacEncoder {
 
         let max_frame_bits = MAX_BITS_PER_CHANNEL * channels;
         let max_rate = (max_frame_bits as u64 * u64::from(sample_rate) / 1024) as u32;
+        let default_per_channel = if mode.is_some() {
+            DEFAULT_HIGH_EFFICIENCY_BITS_PER_CHANNEL
+        } else {
+            DEFAULT_BITS_PER_CHANNEL
+        };
         let rate = bit_rate
-            .unwrap_or(DEFAULT_BITS_PER_CHANNEL * full_channels)
+            .unwrap_or(default_per_channel * full_channels)
             .clamp(MIN_BITS_PER_CHANNEL * channels as u32, max_rate);
         let frame_bits = (u64::from(rate) * 1024 / u64::from(sample_rate)) as usize;
 
         // The coded bandwidth grows with the bit rate each full channel gets.
+        // With SBR the core stops at the crossover, which grows the same way
+        // but SBR regenerates everything above it.
         let per_channel = rate as f32 / full_channels as f32;
-        let cutoff = (4_000.0 + per_channel * 0.18)
-            .min(20_000.0)
-            .min(sample_rate as f32 / 2.0);
+        let sbr = mode.map(|mode| {
+            let crossover = (3_000.0 + per_channel * 0.12).clamp(4_500.0, 9_000.0);
+            sbr::SbrEncoder::new(mode, configuration.sample_rate, crossover)
+        });
+        let cutoff = match &sbr {
+            Some(sbr) => sbr.crossover_hz(configuration.sample_rate),
+            None => (4_000.0 + per_channel * 0.18)
+                .min(20_000.0)
+                .min(sample_rate as f32 / 2.0),
+        };
+        let (frame_length, priming) = if sbr.is_some() {
+            (
+                profile.frame_length(),
+                2 * FRAME_LENGTH + sbr::downsample::DELAY + SBR_DECODER_DELAY,
+            )
+        } else {
+            (FRAME_LENGTH, FRAME_LENGTH)
+        };
 
         let filter_bank = FilterBank::new();
         let (long, short) = band_offsets(sample_rate);
@@ -325,18 +387,21 @@ impl SoftwareAacEncoder {
         Self {
             config: EncoderConfig {
                 codec: Codec::Aac,
-                timescale: sample_rate,
+                timescale: configuration.sample_rate,
                 decoder_config: esds_box(
-                    AacProfile::LowComplexity,
-                    sample_rate,
+                    profile,
+                    configuration.sample_rate,
                     configuration.channels,
                 ),
             },
             format: AudioEncoderFormat {
-                sample_rate,
+                sample_rate: configuration.sample_rate,
                 channels: configuration.channels,
             },
-            channels,
+            input_channels: usize::from(configuration.channels),
+            sbr,
+            frame_length,
+            priming,
             input_map,
             filter_bank,
             bands,
@@ -424,10 +489,15 @@ impl SoftwareAacEncoder {
             frames.push(self.analyze_element(index, block, sequence));
         }
 
+        let extension = self.sbr.as_mut().map(|sbr| {
+            let mut extension = BitWriter::new();
+            sbr.write_frame(block, &mut extension);
+            extension
+        });
         let budget = (self.frame_bits + self.reservoir).min(self.max_frame_bits);
-        let (quantized, used) = self.rate_loop(&frames, budget);
+        let (quantized, used) = self.rate_loop(&frames, extension.as_ref(), budget);
         let mut writer = BitWriter::new();
-        write_frame(&frames, &quantized, &mut writer);
+        write_frame(&frames, &quantized, extension.as_ref(), &mut writer);
         debug_assert_eq!(writer.bit_len(), used);
         let data = writer.into_bytes();
         let used = data.len() * 8;
@@ -443,13 +513,13 @@ impl SoftwareAacEncoder {
 
         self.next_encode += 1;
         self.discard_consumed();
-        let dts = i64::try_from(block * u64::from(FRAME_LENGTH))
+        let dts = i64::try_from(block * u64::from(self.frame_length))
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "AAC sample position overflowed"))?;
         Ok(EncodedSample {
             data,
             dts,
             pts: dts,
-            duration: FRAME_LENGTH,
+            duration: self.frame_length,
             is_sync: true,
             dependency: SampleDependency::INDEPENDENT,
         })
@@ -541,6 +611,7 @@ impl SoftwareAacEncoder {
     fn rate_loop(
         &mut self,
         frames: &[ElementFrame],
+        extension: Option<&BitWriter>,
         budget: usize,
     ) -> (Vec<Vec<Quantized>>, usize) {
         const STEP_DB: f32 = 0.5;
@@ -548,7 +619,7 @@ impl SoftwareAacEncoder {
         let attempt = |scale_db: f32, writer: &mut BitWriter| {
             let quantized = quantize_frame(frames, scale_db);
             writer.clear();
-            write_frame(frames, &quantized, writer);
+            write_frame(frames, &quantized, extension, writer);
             let bits = writer.bit_len();
             (quantized, bits)
         };
@@ -662,8 +733,14 @@ fn quantize_frame(frames: &[ElementFrame], scale_db: f32) -> Vec<Vec<Quantized>>
         .collect()
 }
 
-/// Writes one `raw_data_block()`: every element, `ID_END`, byte alignment.
-fn write_frame(frames: &[ElementFrame], quantized: &[Vec<Quantized>], writer: &mut BitWriter) {
+/// Writes one `raw_data_block()`: every element, the SBR fill element
+/// after the one element an HE-AAC frame has, `ID_END`, byte alignment.
+fn write_frame(
+    frames: &[ElementFrame],
+    quantized: &[Vec<Quantized>],
+    extension: Option<&BitWriter>,
+    writer: &mut BitWriter,
+) {
     for (frame, channels) in frames.iter().zip(quantized) {
         writer.write(frame.kind.id(), 3);
         writer.write(frame.instance_tag, 4);
@@ -687,8 +764,28 @@ fn write_frame(frames: &[ElementFrame], quantized: &[Vec<Quantized>], writer: &m
             quantize::write_ics(&frame.layout, &channels[0], false, writer);
         }
     }
+    if let Some(extension) = extension {
+        write_sbr_fill(extension, writer);
+    }
     writer.write(7, 3); // ID_END
     writer.byte_align();
+}
+
+/// Writes a fill element whose `extension_payload()` is `EXT_SBR_DATA`
+/// holding `extension`, padded to whole bytes.
+fn write_sbr_fill(extension: &BitWriter, writer: &mut BitWriter) {
+    let bytes = (4 + extension.bit_len()).div_ceil(8);
+    writer.write(ID_FIL, 3);
+    if bytes >= 15 {
+        // count 15 escapes to 15 + esc_count - 1 bytes.
+        writer.write(15, 4);
+        writer.write((bytes - 14) as u32, 8);
+    } else {
+        writer.write(bytes as u32, 4);
+    }
+    writer.write(sbr::EXT_SBR_DATA, 4);
+    writer.append(extension);
+    writer.write(0, (bytes * 8 - 4 - extension.bit_len()) as u32);
 }
 
 impl AudioEncoder for SoftwareAacEncoder {
@@ -720,19 +817,8 @@ impl AudioEncoder for SoftwareAacEncoder {
                     "audio buffer format does not match the AAC encoder",
                 ));
             }
-            let frames = buffer.samples.len() / self.channels;
-            for (channel, &input) in self.input_map.iter().enumerate() {
-                let target = &mut self.buffers[channel];
-                target.reserve(frames);
-                target.extend(
-                    buffer
-                        .samples
-                        .iter()
-                        .skip(input)
-                        .step_by(self.channels)
-                        .map(|sample| sample * PCM_SCALE),
-                );
-            }
+            let frames = buffer.samples.len() / self.input_channels;
+            self.push_input(&buffer.samples);
             self.total_input_frames += frames as u64;
             self.encode_ready(false)
         })
@@ -747,10 +833,21 @@ impl AudioEncoder for SoftwareAacEncoder {
                 });
             }
             self.finished = true;
-            // Frame k decodes input frames (k - 1) * 1024 up to k * 1024, so
-            // the input needs one frame past its own length, and the last
-            // block reads one frame beyond that, which is silence.
-            let frames = self.total_input_frames.div_ceil(u64::from(FRAME_LENGTH)) + 1;
+            // Access unit k presents output frames k * frame_length onward,
+            // the first `priming` of them ahead of the input, so the stream
+            // needs enough of them to present every input frame past that.
+            let frames = (u64::from(self.priming) + self.total_input_frames)
+                .div_ceil(u64::from(self.frame_length));
+            if self.sbr.is_some() {
+                // Silence through the decimator and SBR analysis up to the
+                // last frame's end; block k reads core frames up to (k + 1) *
+                // 1024, which is input frame (k + 1) * 2048.
+                let missing = frames * u64::from(self.frame_length) - self.total_input_frames;
+                let silence = vec![0.0; missing as usize * self.input_channels];
+                self.push_input(&silence);
+            }
+            // Frame k decodes core frames (k - 1) * 1024 up to k * 1024, and
+            // the last block reads one frame beyond that, which is silence.
             let end = (frames * u64::from(FRAME_LENGTH)) as i64;
             let missing = (end - self.buffered_end()).max(0) as usize;
             for buffer in &mut self.buffers {
@@ -758,18 +855,46 @@ impl AudioEncoder for SoftwareAacEncoder {
             }
             let samples = self.encode_ready(true)?;
             let padding = gapless_padding(
-                self.next_encode * u64::from(FRAME_LENGTH),
-                FRAME_LENGTH,
+                self.next_encode * u64::from(self.frame_length),
+                self.priming,
                 self.total_input_frames,
             )?;
             Ok(AudioDrain {
                 samples,
                 gapless: AudioGapless {
-                    priming: FRAME_LENGTH,
+                    priming: self.priming,
                     padding,
                 },
             })
         })
+    }
+}
+
+impl SoftwareAacEncoder {
+    /// Appends interleaved input to the core's buffers: deinterleaved and
+    /// reordered for AAC-LC, or through SBR's decimator for HE-AAC.
+    fn push_input(&mut self, samples: &[f32]) {
+        if let Some(sbr) = &mut self.sbr {
+            let scaled: Vec<f32> = samples.iter().map(|sample| sample * PCM_SCALE).collect();
+            let mut core = vec![Vec::new(); self.buffers.len()];
+            sbr.push(&scaled, &mut core);
+            for (buffer, core) in self.buffers.iter_mut().zip(core) {
+                buffer.extend(core);
+            }
+            return;
+        }
+        let frames = samples.len() / self.input_channels;
+        for (channel, &input) in self.input_map.iter().enumerate() {
+            let target = &mut self.buffers[channel];
+            target.reserve(frames);
+            target.extend(
+                samples
+                    .iter()
+                    .skip(input)
+                    .step_by(self.input_channels)
+                    .map(|sample| sample * PCM_SCALE),
+            );
+        }
     }
 }
 

@@ -9,12 +9,12 @@
 //! loop over scalefactors and Huffman codebooks. It handles mono through 5.1.
 //!
 //! HE-AAC v1 ([`CodecProfile::AacHighEfficiency`]) and v2
-//! ([`CodecProfile::AacHighEfficiencyV2`]) encode only on a platform encoder
-//! that accepts them: the pure-Rust encoder has no spectral band replication
-//! or parametric stereo yet, so it reports them unsupported. Their
-//! `AudioSpecificConfig` signals SBR and PS hierarchically, naming object type
-//! 5 or 29 ahead of the AAC-LC core and giving the output sample rate, twice
-//! the core's, as the extension rate.
+//! ([`CodecProfile::AacHighEfficiencyV2`]) encode on the platform encoder
+//! where it accepts them, and otherwise on the pure-Rust encoder, which adds
+//! spectral band replication and, for v2, parametric stereo to its AAC-LC
+//! core. Their `AudioSpecificConfig` signals SBR and PS hierarchically,
+//! naming object type 5 or 29 ahead of the AAC-LC core and giving the output
+//! sample rate, twice the core's, as the extension rate.
 //!
 //! Every backend reports its own encoder delay as
 //! [`crate::AudioGapless::priming`] and measures
@@ -51,7 +51,6 @@ pub use zvidlib_container::esds::AacProfile;
 /// same 961 frames through FFmpeg and `rusty_aac` at 44.1 and 48 kHz. A
 /// backend whose encoder reports only its core's priming adds this to it, so
 /// an edit list trims exactly what those decoders output ahead of the input.
-#[cfg(any(target_os = "macos", windows))]
 const SBR_DECODER_DELAY: u32 = 961;
 
 /// AAC-LC always encodes 1024 samples per frame.
@@ -103,12 +102,11 @@ pub fn native_aac_audio_encoder_factory() -> impl AudioEncoderFactory {
 /// HE-AAC v1 ([`CodecProfile::AacHighEfficiency`]) and v2
 /// ([`CodecProfile::AacHighEfficiencyV2`]) take mono or stereo input (v2
 /// stereo only) at 16, 22.05, 24, 32, 44.1 or 48 kHz, the output rate; the
-/// AAC-LC core runs at half of it. Only a platform encoder produces them:
-/// AudioToolbox on macOS, and Media Foundation on Windows only where its AAC
-/// encoder accepts HE-AAC, which the stock one does not. So
-/// [`HardwarePreference::Avoid`], and any target or configuration without
-/// one, reports [`CodecSupport::UnsupportedProfile`] or
-/// [`CodecSupport::HardwareUnavailable`] rather than falling back.
+/// AAC-LC core runs at half of it. AudioToolbox on macOS encodes them, and
+/// Media Foundation on Windows only where its AAC encoder accepts HE-AAC,
+/// which the stock one does not; every other target, configuration and
+/// [`HardwarePreference::Avoid`] use the pure-Rust encoder's SBR and PS,
+/// which defaults to 32 kb/s for each channel its core codes (one for v2).
 pub fn aac_audio_encoder_factory(hardware: HardwarePreference) -> impl AudioEncoderFactory {
     AacEncoderFactory { hardware }
 }
@@ -174,43 +172,6 @@ impl AacEncoderFactory {
     }
 }
 
-impl AacEncoderFactory {
-    /// HE-AAC has no software fallback: it encodes on the platform encoder or
-    /// not at all.
-    fn create_high_efficiency(
-        &self,
-        configuration: &AudioEncoderConfig,
-        profile: AacProfile,
-        limits: &Limits,
-    ) -> Result<Box<dyn AudioEncoder>> {
-        if self.hardware == HardwarePreference::Avoid {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "zvidlib's pure-Rust AAC encoder does not encode {} yet; \
-                     it needs a platform encoder",
-                    profile.name()
-                ),
-            ));
-        }
-        match Self::platform_capability(configuration) {
-            CodecSupport::Supported { .. } => Self::create_platform(configuration, limits),
-            CodecSupport::InvalidConfiguration { reason } => Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("{} cannot be encoded here: {reason}", profile.name()),
-            )),
-            _ => Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "no platform encoder on this target encodes {} for this configuration, \
-                     and zvidlib's pure-Rust AAC encoder does not encode it yet",
-                    profile.name()
-                ),
-            )),
-        }
-    }
-}
-
 fn unsupported_profile_message(configuration: &AudioEncoderConfig) -> String {
     match AacProfile::from_codec_profile(configuration.profile) {
         Some(AacProfile::HighEfficiencyV2) => format!(
@@ -228,15 +189,6 @@ const SOFTWARE: CodecSupport = CodecSupport::Supported {
 
 impl AudioEncoderFactory for AacEncoderFactory {
     fn capability(&self, configuration: &AudioEncoderConfig) -> CodecSupport {
-        let without_backend = capability_without_backend(configuration);
-        if without_backend.is_supported() && profile_of(configuration).is_high_efficiency() {
-            // The pure-Rust encoder has no SBR or PS, so only a platform
-            // encoder can take HE-AAC, whatever the preference.
-            return match self.hardware {
-                HardwarePreference::Avoid => CodecSupport::UnsupportedProfile,
-                _ => Self::platform_capability(configuration),
-            };
-        }
         software_or_platform_capability(
             self.hardware,
             capability_without_backend(configuration),
@@ -272,10 +224,6 @@ impl AudioEncoderFactory for AacEncoderFactory {
                     "the AAC encoder does not support this configuration",
                 ));
             }
-        }
-        let profile = profile_of(configuration);
-        if profile.is_high_efficiency() {
-            return self.create_high_efficiency(configuration, profile, limits);
         }
         match self.hardware {
             HardwarePreference::Avoid => Ok(Self::create_software(configuration)),
@@ -509,25 +457,23 @@ mod tests {
         }
     }
 
-    /// The pure-Rust encoder has no SBR or PS, so `Avoid` reports HE-AAC
-    /// unsupported instead of quietly encoding AAC-LC.
+    /// Issue #1034: `Avoid` encodes both HE-AAC profiles with the pure-Rust
+    /// encoder's SBR and PS, under the same hierarchical `esds` the platform
+    /// encoders write.
     #[test]
-    fn the_pure_rust_encoder_reports_he_aac_unsupported() {
+    fn the_pure_rust_encoder_encodes_he_aac() {
         let factory = aac_audio_encoder_factory(HardwarePreference::Avoid);
-        for profile in [
-            CodecProfile::AacHighEfficiency,
-            CodecProfile::AacHighEfficiencyV2,
+        for (profile, channels, first_byte) in [
+            (CodecProfile::AacHighEfficiency, 1, 0x2b),
+            (CodecProfile::AacHighEfficiency, 2, 0x2b),
+            (CodecProfile::AacHighEfficiencyV2, 2, 0xeb),
         ] {
-            let configuration = he_aac(profile, 48_000, 2);
-            assert_eq!(
-                factory.capability(&configuration),
-                CodecSupport::UnsupportedProfile
-            );
-            let error = factory
-                .create(&configuration, &Limits::default())
-                .err()
-                .unwrap();
-            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            let configuration = he_aac(profile, 48_000, channels);
+            assert_eq!(factory.capability(&configuration), SOFTWARE);
+            let encoder = factory.create(&configuration, &Limits::default()).unwrap();
+            let esds = &encoder.config().decoder_config;
+            assert_eq!(esds[esds.len() - 7], first_byte, "{profile:?}");
+            assert_eq!(encoder.config().timescale, 48_000);
         }
     }
 
@@ -542,20 +488,25 @@ mod tests {
         }
     }
 
-    /// Without a platform encoder, HE-AAC is unsupported rather than AAC-LC.
+    /// Without a platform encoder, HE-AAC falls back to the pure-Rust
+    /// encoder, as AAC-LC does.
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
-    fn he_aac_needs_a_platform_encoder() {
+    fn he_aac_falls_back_to_the_pure_rust_encoder() {
         let configuration = he_aac(CodecProfile::AacHighEfficiency, 48_000, 2);
         assert_eq!(
             native_aac_audio_encoder_factory().capability(&configuration),
+            SOFTWARE
+        );
+        assert!(
+            native_aac_audio_encoder_factory()
+                .create(&configuration, &Limits::default())
+                .is_ok()
+        );
+        assert_eq!(
+            aac_audio_encoder_factory(HardwarePreference::Require).capability(&configuration),
             CodecSupport::HardwareUnavailable
         );
-        let error = native_aac_audio_encoder_factory()
-            .create(&configuration, &Limits::default())
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
     }
 
     /// AudioToolbox encodes both HE-AAC profiles, in 2048-frame access units

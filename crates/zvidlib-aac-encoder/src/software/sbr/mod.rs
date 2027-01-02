@@ -1,0 +1,438 @@
+//! Spectral band replication (SBR) and parametric stereo (PS) for HE-AAC v1
+//! and v2 (ISO/IEC 14496-3 subclauses 4.6.18 and 8.6.4), issue #1034.
+//!
+//! The AAC-LC core runs at half the output rate on a decimated copy of the
+//! input, coding only the band below the SBR crossover. A 64-band QMF
+//! analysis of the original input, delayed to line up with the decoder's own
+//! QMF domain, gives each frame's high-band envelope: one, two or four
+//! envelopes on a fixed grid depending on how much the high band's energy
+//! moves within the frame, with a noise floor and an inverse-filtering level
+//! per noise band from how much less tonal the original is than the low band
+//! the decoder transposes. For HE-AAC v2 the core and SBR code a mono
+//! downmix, and PS adds 20 bands of inter-channel intensity and coherence.
+//!
+//! Each frame's SBR data is an `EXT_SBR_DATA` fill element after the core's
+//! channel element, with the header repeated in every frame so a decoder can
+//! start anywhere.
+
+mod bands;
+pub(super) mod downsample;
+mod ps;
+mod qmf;
+mod tables;
+
+use std::collections::VecDeque;
+
+use super::bits::BitWriter;
+use bands::FrequencyBands;
+use downsample::Downsampler;
+use qmf::{BANDS, QmfAnalysis, Slot, power};
+
+/// QMF time slots in one frame (2048 output samples).
+const FRAME_SLOTS: usize = 32;
+/// How many QMF slots a decoder's envelope adjustment trails the analysis of
+/// the same frame's core output: `t_HFGen` (8) less `t_HFAdj` (2).
+const DECODER_LAG_SLOTS: i64 = 6;
+/// The AAC-LC core's own delay, one frame, at the output rate.
+const CORE_DELAY: u32 = 2048;
+/// `NOISE_FLOOR_OFFSET`: a noise-floor value of 6 means equal noise and
+/// transposed signal.
+const NOISE_FLOOR_OFFSET: i32 = 6;
+/// The largest noise-floor value, which means almost no added noise.
+const MAX_NOISE_FLOOR: i32 = 30;
+/// Tonality (tonal to noise energy) is capped here; anything above is a
+/// pure tone for every decision made from it.
+const MAX_TONALITY: f32 = 1_000.0;
+
+/// The `extension_type` of a fill element carrying SBR data.
+pub(super) const EXT_SBR_DATA: u32 = 13;
+
+/// How an HE-AAC stream's channels are coded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+    /// HE-AAC v1 on one channel.
+    Mono,
+    /// HE-AAC v1 on a channel pair.
+    Stereo,
+    /// HE-AAC v2: a mono core and SBR, plus parametric stereo.
+    ParametricStereo,
+}
+
+impl Mode {
+    /// Channels the core and SBR code.
+    pub(super) fn core_channels(self) -> usize {
+        if self == Self::Stereo { 2 } else { 1 }
+    }
+
+    fn input_channels(self) -> usize {
+        if self == Self::Mono { 1 } else { 2 }
+    }
+}
+
+/// The SBR (and PS) half of an HE-AAC encoder.
+pub(super) struct SbrEncoder {
+    mode: Mode,
+    bands: FrequencyBands,
+    /// Analysis banks: one per core channel, then left and right for PS.
+    analyses: Vec<QmfAnalysis>,
+    /// Input not yet a whole time slot, per analysis bank.
+    partial: Vec<Vec<f32>>,
+    /// Analyzed time slots per bank; index 0 is slot `first_slot`.
+    slots: Vec<VecDeque<Slot>>,
+    first_slot: i64,
+    downsamplers: Vec<Downsampler>,
+}
+
+/// One channel's parameters for a frame.
+struct ChannelData {
+    /// Envelopes on the fixed grid: 1, 2 or 4.
+    envelopes: usize,
+    /// Quantized envelope energies, per envelope and band.
+    energies: Vec<Vec<i32>>,
+    /// Quantized noise floors, per noise envelope and noise band.
+    noise: Vec<Vec<i32>>,
+    /// `bs_invf_mode` per noise band.
+    inverse_filtering: Vec<u32>,
+}
+
+impl SbrEncoder {
+    /// An encoder for output rate `sample_rate` with its crossover near
+    /// `crossover_hz`.
+    pub(super) fn new(mode: Mode, sample_rate: u32, crossover_hz: f32) -> Self {
+        let bands = FrequencyBands::choose(
+            sample_rate,
+            crossover_hz,
+            16_000.0_f32.min(sample_rate as f32 / 2.0),
+        );
+        let banks = mode.core_channels() + if mode == Mode::ParametricStereo { 2 } else { 0 };
+        let mut encoder = Self {
+            mode,
+            bands,
+            analyses: vec![QmfAnalysis::new(); banks],
+            partial: vec![Vec::with_capacity(BANDS); banks],
+            slots: vec![VecDeque::new(); banks],
+            first_slot: 0,
+            downsamplers: vec![Downsampler::new(); mode.core_channels()],
+        };
+        // The analysis sees the input as the decoder's QMF sees the core's
+        // output: behind by the core's delay and the decimator's.
+        let delay = (CORE_DELAY + downsample::DELAY) as usize;
+        for bank in 0..banks {
+            encoder.analyze(bank, std::iter::repeat_n(0.0, delay));
+        }
+        encoder
+    }
+
+    /// The crossover the core codes up to, in hertz at the output rate.
+    pub(super) fn crossover_hz(&self, sample_rate: u32) -> f32 {
+        self.bands.low as f32 * sample_rate as f32 / 128.0
+    }
+
+    /// Takes interleaved output-rate input, already at PCM scale, and
+    /// appends the decimated core signal to `core`, one buffer per core
+    /// channel.
+    pub(super) fn push(&mut self, input: &[f32], core: &mut [Vec<f32>]) {
+        let channels = self.mode.input_channels();
+        match self.mode {
+            Mode::Mono | Mode::Stereo => {
+                for channel in 0..channels {
+                    let samples = input.iter().skip(channel).step_by(channels).copied();
+                    self.analyze(channel, samples.clone());
+                    self.downsamplers[channel].push(samples, &mut core[channel]);
+                }
+            }
+            Mode::ParametricStereo => {
+                let downmix = input.chunks_exact(2).map(|pair| (pair[0] + pair[1]) / 2.0);
+                self.analyze(0, downmix.clone());
+                self.downsamplers[0].push(downmix, &mut core[0]);
+                for channel in 0..2 {
+                    let samples = input.iter().skip(channel).step_by(2).copied();
+                    self.analyze(1 + channel, samples);
+                }
+            }
+        }
+    }
+
+    fn analyze(&mut self, bank: usize, samples: impl Iterator<Item = f32>) {
+        for sample in samples {
+            let partial = &mut self.partial[bank];
+            partial.push(sample);
+            if partial.len() == BANDS {
+                let slot = self.analyses[bank].analyze(partial);
+                partial.clear();
+                self.slots[bank].push_back(slot);
+            }
+        }
+    }
+
+    /// Slot `index` of analysis bank `bank`; silence before the input.
+    fn slot(&self, bank: usize, index: i64) -> &Slot {
+        static SILENCE: Slot = [[0.0; 2]; BANDS];
+        if index < self.first_slot {
+            return &SILENCE;
+        }
+        &self.slots[bank][(index - self.first_slot) as usize]
+    }
+
+    /// Writes frame `frame`'s `sbr_extension_data()` and drops the analysis
+    /// no later frame needs.
+    pub(super) fn write_frame(&mut self, frame: u64, writer: &mut BitWriter) {
+        let start = frame as i64 * FRAME_SLOTS as i64 - DECODER_LAG_SLOTS;
+        for bank in 0..self.slots.len() {
+            assert!(
+                start + FRAME_SLOTS as i64 <= self.first_slot + self.slots[bank].len() as i64,
+                "SBR frame {frame} needs input the encoder has not analyzed"
+            );
+        }
+        let envelopes = (0..self.mode.core_channels())
+            .map(|bank| self.envelope_count(bank, start))
+            .max()
+            .unwrap_or(1);
+        let data: Vec<ChannelData> = (0..self.mode.core_channels())
+            .map(|bank| self.channel_data(bank, start, envelopes))
+            .collect();
+        self.write_extension(&data, start, writer);
+
+        let keep_from = start + FRAME_SLOTS as i64;
+        let drop = (keep_from - self.first_slot).max(0) as usize;
+        for slots in &mut self.slots {
+            slots.drain(..drop.min(slots.len()));
+        }
+        self.first_slot += drop as i64;
+    }
+
+    /// How many envelopes the fixed grid needs for how much the high band's
+    /// energy moves across the frame starting at slot `start`.
+    fn envelope_count(&self, bank: usize, start: i64) -> usize {
+        let (low, high) = (self.bands.low, self.bands.high);
+        let quarters: Vec<f32> = (0..4)
+            .map(|quarter| {
+                (0..FRAME_SLOTS / 4)
+                    .map(|l| {
+                        let slot = self.slot(bank, start + (quarter * FRAME_SLOTS / 4 + l) as i64);
+                        slot[low..high].iter().map(|x| power(*x)).sum::<f32>()
+                    })
+                    .sum()
+            })
+            .collect();
+        // A floor well under any audible high band keeps silence and noise
+        // in it from switching the grid.
+        let floor = 1e4 * (FRAME_SLOTS / 4 * (high - low)) as f32;
+        let ratio = |a: f32, b: f32| (a.max(floor) / b.max(floor)).max(b.max(floor) / a.max(floor));
+        let quarter_swing = quarters
+            .windows(2)
+            .map(|pair| ratio(pair[0], pair[1]))
+            .fold(1.0, f32::max);
+        if quarter_swing > 8.0 {
+            4
+        } else if ratio(quarters[0] + quarters[1], quarters[2] + quarters[3]) > 3.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Estimates and quantizes one channel's envelopes, noise floors and
+    /// inverse filtering.
+    fn channel_data(&self, bank: usize, start: i64, envelopes: usize) -> ChannelData {
+        // A single envelope always codes at 1.5 dB; more at the header's
+        // 3 dB.
+        let fine = envelopes == 1;
+        let slots_per_envelope = FRAME_SLOTS / envelopes;
+        let borders = self.bands.envelope(fine);
+        let energies = (0..envelopes)
+            .map(|envelope| {
+                let first = start + (envelope * slots_per_envelope) as i64;
+                let values = borders.windows(2).map(|band| {
+                    let mut sum = 0.0_f64;
+                    for l in 0..slots_per_envelope {
+                        let slot = self.slot(bank, first + l as i64);
+                        sum += slot[band[0]..band[1]]
+                            .iter()
+                            .map(|x| f64::from(power(*x)))
+                            .sum::<f64>();
+                    }
+                    sum / (slots_per_envelope * (band[1] - band[0])) as f64
+                });
+                quantize_envelope(values, fine)
+            })
+            .collect();
+
+        let tonality = |k: usize| self.tonality(bank, start, k);
+        let width = (self.bands.low - 1).min(self.bands.high - self.bands.low).max(1);
+        let source = |k: usize| self.bands.low - width + (k - self.bands.low) % width;
+        let mut floors = Vec::new();
+        let mut inverse_filtering = Vec::new();
+        for band in self.bands.noise.windows(2) {
+            let count = (band[1] - band[0]) as f32;
+            let original = (band[0]..band[1]).map(tonality).sum::<f32>() / count;
+            let transposed = (band[0]..band[1]).map(|k| tonality(source(k))).sum::<f32>() / count;
+            // The noise the decoder has to add is the original's noise share
+            // less what the transposed band already brings.
+            let added = (1.0 / (1.0 + original) - 1.0 / (1.0 + transposed)).max(0.0);
+            let ratio = added / (1.0 - added).max(1e-6);
+            let value = if ratio <= 0.0 {
+                MAX_NOISE_FLOOR
+            } else {
+                (NOISE_FLOOR_OFFSET as f32 - ratio.log2()).round() as i32
+            };
+            floors.push(value.clamp(0, MAX_NOISE_FLOOR));
+            inverse_filtering.push(if transposed < 4.0 || original * 2.0 > transposed {
+                0
+            } else if original * 8.0 > transposed {
+                1
+            } else {
+                2
+            });
+        }
+        let noise_envelopes = if envelopes == 1 { 1 } else { 2 };
+        ChannelData {
+            envelopes,
+            energies,
+            noise: vec![floors; noise_envelopes],
+            inverse_filtering,
+        }
+    }
+
+    /// Subband `k`'s tonality over the frame starting at slot `start`: the
+    /// ratio of its predictable to unpredictable energy from one slot to the
+    /// next.
+    fn tonality(&self, bank: usize, start: i64, k: usize) -> f32 {
+        let (mut energy, mut previous_energy) = (0.0_f64, 0.0_f64);
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for l in 1..FRAME_SLOTS as i64 {
+            let [a_re, a_im] = self.slot(bank, start + l)[k].map(f64::from);
+            let [b_re, b_im] = self.slot(bank, start + l - 1)[k].map(f64::from);
+            energy += a_re * a_re + a_im * a_im;
+            previous_energy += b_re * b_re + b_im * b_im;
+            re += a_re * b_re + a_im * b_im;
+            im += a_im * b_re - a_re * b_im;
+        }
+        if energy <= 0.0 || previous_energy <= 0.0 {
+            return 0.0;
+        }
+        let correlation = ((re * re + im * im) / (energy * previous_energy)).min(1.0) as f32;
+        (correlation / (1.0 - correlation).max(1.0 / MAX_TONALITY)).min(MAX_TONALITY)
+    }
+
+    fn write_extension(&self, data: &[ChannelData], start: i64, writer: &mut BitWriter) {
+        // sbr_header(), in every frame.
+        writer.write_bool(true); // bs_header_flag
+        writer.write(1, 1); // bs_amp_res: 3 dB where the grid allows it
+        writer.write(u32::from(self.bands.start_freq), 4);
+        writer.write(u32::from(self.bands.stop_freq), 4);
+        writer.write(0, 3); // bs_xover_band
+        writer.write(0, 2); // bs_reserved
+        writer.write(0, 1); // bs_header_extra_1
+        writer.write(0, 1); // bs_header_extra_2
+
+        writer.write(0, 1); // bs_data_extra
+        if data.len() == 2 {
+            writer.write(0, 1); // bs_coupling
+        }
+        for channel in data {
+            write_grid(channel.envelopes, writer);
+        }
+        for channel in data {
+            // bs_df_env and bs_df_noise: every value is coded across
+            // frequency.
+            writer.write(0, (channel.envelopes + channel.noise.len()) as u32);
+        }
+        for channel in data {
+            for &mode in &channel.inverse_filtering {
+                writer.write(mode, 2);
+            }
+        }
+        for channel in data {
+            write_envelopes(channel, writer);
+        }
+        for channel in data {
+            write_noise(channel, writer);
+        }
+        for _ in data {
+            writer.write(0, 1); // bs_add_harmonic_flag
+        }
+        if self.mode == Mode::ParametricStereo {
+            let mut payload = BitWriter::new();
+            payload.write(ps::EXTENSION_ID, 2);
+            let slot = |bank: usize, l: i64| self.slot(bank, start + l);
+            ps::write(
+                |l| (slot(1, l), slot(2, l)),
+                FRAME_SLOTS as i64,
+                &mut payload,
+            );
+            writer.write(1, 1); // bs_extended_data
+            let bytes = payload.bit_len().div_ceil(8);
+            if bytes >= 15 {
+                writer.write(15, 4);
+                writer.write((bytes - 15) as u32, 8);
+            } else {
+                writer.write(bytes as u32, 4);
+            }
+            payload.byte_align();
+            writer.append(&payload);
+        } else {
+            writer.write(0, 1); // bs_extended_data
+        }
+    }
+}
+
+/// Quantizes mean subband energies to `bs_amp_res` steps (1.5 dB when
+/// `fine`, else 3 dB) of `64 * 2^(value / steps)`, keeping every delta
+/// across frequency within what its Huffman code can carry.
+fn quantize_envelope(values: impl Iterator<Item = f64>, fine: bool) -> Vec<i32> {
+    let (steps, first_max, delta_max) = if fine { (2.0, 127, 60) } else { (1.0, 63, 31) };
+    let mut out: Vec<i32> = Vec::new();
+    for value in values {
+        let wanted = (steps * (value.max(64.0) / 64.0).log2()).round() as i32;
+        let quantized = match out.last() {
+            None => wanted.clamp(0, first_max),
+            Some(&previous) => wanted.clamp(previous - delta_max, previous + delta_max),
+        };
+        out.push(quantized.clamp(0, 127));
+    }
+    out
+}
+
+/// A `FIXFIX` grid of `envelopes` equal envelopes, at high frequency
+/// resolution for a single envelope and low for more.
+fn write_grid(envelopes: usize, writer: &mut BitWriter) {
+    writer.write(0, 2); // bs_frame_class: FIXFIX
+    writer.write(envelopes.trailing_zeros(), 2);
+    writer.write_bool(envelopes == 1); // bs_freq_res
+}
+
+fn write_envelopes(channel: &ChannelData, writer: &mut BitWriter) {
+    let fine = channel.envelopes == 1;
+    for values in &channel.energies {
+        writer.write(values[0] as u32, if fine { 7 } else { 6 });
+        for pair in values.windows(2) {
+            let delta = pair[1] - pair[0];
+            if fine {
+                write_code(&tables::ENVELOPE_1_5_DB_FREQUENCY, delta, writer);
+            } else {
+                write_code(&tables::ENVELOPE_3_0_DB_FREQUENCY, delta, writer);
+            }
+        }
+    }
+}
+
+fn write_noise(channel: &ChannelData, writer: &mut BitWriter) {
+    for values in &channel.noise {
+        writer.write(values[0] as u32, 5);
+        for pair in values.windows(2) {
+            write_code(&tables::ENVELOPE_3_0_DB_FREQUENCY, pair[1] - pair[0], writer);
+        }
+    }
+}
+
+/// Writes `delta`'s codeword from a Huffman table of `(offset, codes)`.
+pub(super) fn write_code<const N: usize>(
+    (offset, codes): &(i32, [(u32, u8); N]),
+    delta: i32,
+    writer: &mut BitWriter,
+) {
+    let (code, length) = codes[(delta - offset) as usize];
+    writer.write(code, u32::from(length));
+}
+
