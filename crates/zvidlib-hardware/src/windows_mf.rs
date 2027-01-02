@@ -18,10 +18,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
     D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
-    D3D11_DECODER_PROFILE_VP8_VLD, D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2,
-    D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP8_VLD,
+    D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
@@ -52,6 +53,7 @@ use super::decode_worker::{
     LengthPrefixed, WorkerCore, WorkerDecoder, WorkerNames, probe_on_thread,
 };
 use super::engine::hvcc::HvccRecord;
+use super::h264::H264Picture;
 use super::nv12::nv12_row_to_rgba;
 use super::p016::p016_to_planar;
 use super::planar::{
@@ -117,6 +119,32 @@ pub fn create(
         configuration,
         limits,
         Bitstream::Hevc(LengthPrefixed::hevc(record)),
+    )
+}
+
+/// Whether Media Foundation can decode Dolby Vision HEVC in hardware at `dimensions` on this
+/// host: the adapter exposes the D3D11 HEVC Main 10 decoder profile with P010 output, and a
+/// synchronous, D3D11-aware decoder transform is registered for the `dvhe` input subtype, as a
+/// Dolby Vision decoder extension registers. Windows' own HEVC decoder takes no Dolby Vision
+/// subtype, so without one the track is left to the pure-Rust path.
+pub fn is_dolby_vision_available(dimensions: VideoDimensions) -> bool {
+    probe(Format::DolbyVisionHevc, dimensions)
+}
+
+/// Creates a Media Foundation Dolby Vision HEVC decoder: the decoder transform registered for
+/// the `dvhe` input subtype, fed the length-prefixed access units as Annex B like the HEVC
+/// decoder, with its 10-bit 4:2:0 pictures read back from P010 surfaces and converted as
+/// [`crate::dolby_vision::convert_picture`] describes.
+pub fn create_dolby_vision(
+    configuration: &VideoDecoderConfig,
+    limits: &Limits,
+    record: &HvccRecord,
+) -> Result<Box<dyn VideoDecoder>> {
+    crate::dolby_vision::takes(configuration, record)?;
+    spawn(
+        configuration,
+        limits,
+        Bitstream::DolbyVisionHevc(LengthPrefixed::hevc(record)),
     )
 }
 
@@ -226,7 +254,19 @@ enum Format {
     Av1,
     /// 10-bit AV1 Main, output to P010 surfaces.
     Av1TenBit,
+    /// Dolby Vision over HEVC Main 10 (the `dvhe` subtype), output to P010 surfaces.
+    DolbyVisionHevc,
 }
+
+/// The Media Foundation subtype of Dolby Vision HEVC: the `dvhe` FourCC in the standard
+/// FourCC-based video subtype GUID. (`MFVideoFormat_DVH1` is the DVCPRO HD subtype, not Dolby
+/// Vision, so the `dvh1` FourCC is not used.)
+const SUBTYPE_DOLBY_VISION_HEVC: GUID = GUID::from_values(
+    u32::from_le_bytes(*b"dvhe"),
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
 
 impl Format {
     /// The format that decodes `bit_depth`-bit VP9, if D3D11 has a decoder profile for it.
@@ -254,6 +294,7 @@ impl Format {
             Self::Vp8 => "VP8",
             Self::Vp9 | Self::Vp9Profile2 => "VP9",
             Self::Av1 | Self::Av1TenBit => "AV1",
+            Self::DolbyVisionHevc => "Dolby Vision HEVC",
         }
     }
 
@@ -264,6 +305,7 @@ impl Format {
             Self::Vp8 => MFVideoFormat_VP80,
             Self::Vp9 | Self::Vp9Profile2 => MFVideoFormat_VP90,
             Self::Av1 | Self::Av1TenBit => MFVideoFormat_AV1,
+            Self::DolbyVisionHevc => SUBTYPE_DOLBY_VISION_HEVC,
         }
     }
 
@@ -280,13 +322,16 @@ impl Format {
             ),
             // AV1 profile 0 is the Main profile, at 8 and 10 bits alike.
             Self::Av1 | Self::Av1TenBit => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1 Main"),
+            Self::DolbyVisionHevc => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, "HEVC Main 10"),
         }
     }
 
     /// The surface the decoder outputs: its DXGI format, Media Foundation subtype and name.
     fn output(self) -> (DXGI_FORMAT, GUID, &'static str) {
         match self {
-            Self::Vp9Profile2 | Self::Av1TenBit => (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010"),
+            Self::Vp9Profile2 | Self::Av1TenBit | Self::DolbyVisionHevc => {
+                (DXGI_FORMAT_P010, MFVideoFormat_P010, "P010")
+            }
             Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 | Self::Av1 => {
                 (DXGI_FORMAT_NV12, MFVideoFormat_NV12, "NV12")
             }
@@ -300,6 +345,9 @@ enum Bitstream {
     H264(LengthPrefixed),
     /// Length-prefixed HEVC access units. Pictures are converted with [`copy_nv12_to_rgba`].
     Hevc(LengthPrefixed),
+    /// Length-prefixed Dolby Vision HEVC access units. Pictures are read back from P010 and
+    /// converted with [`crate::dolby_vision::convert_picture`].
+    DolbyVisionHevc(LengthPrefixed),
     /// One VP8 frame per sample, passed through unchanged. Pictures are cropped from the whole
     /// decoded surface, which keeps odd dimensions exact, and converted by `convert`.
     Vp8 { convert: PlanarConverter },
@@ -325,6 +373,7 @@ impl Bitstream {
         match self {
             Self::H264(_) => Format::H264,
             Self::Hevc(_) => Format::Hevc,
+            Self::DolbyVisionHevc(_) => Format::DolbyVisionHevc,
             Self::Vp8 { .. } => Format::Vp8,
             Self::Vp9 { bit_depth, .. } => {
                 Format::vp9(*bit_depth).expect("created for a bit depth D3D11 decodes")
@@ -369,7 +418,10 @@ impl DecoderCore {
         let (device, context) = create_d3d_device()?;
         require_hardware(&device, format, configuration.coded_dimensions)?;
         let transform = create_transform(format)?;
-        if !matches!(format, Format::H264 | Format::Hevc) {
+        if !matches!(
+            format,
+            Format::H264 | Format::Hevc | Format::DolbyVisionHevc
+        ) {
             // VP8, VP9 and AV1 samples show their frame at once, so a decoder that held frames
             // back would return a shown frame from a later sample than the one that coded it. A decoder that does not know the
             // attribute ignores it.
@@ -555,6 +607,24 @@ impl DecoderCore {
                 &self.configuration,
                 &self.limits,
             ),
+            Bitstream::DolbyVisionHevc(_) => {
+                let dimensions = self.configuration.coded_dimensions;
+                let planes = copy_to_planar(
+                    &self._device,
+                    &self.context,
+                    &source,
+                    source_subresource,
+                    dimensions,
+                    10,
+                )?;
+                let picture = H264Picture {
+                    width: dimensions.width as usize,
+                    height: dimensions.height as usize,
+                    format: crate::dolby_vision::FORMAT,
+                    planes,
+                };
+                crate::dolby_vision::convert_picture(picture, &self.configuration, &self.limits)
+            }
             Bitstream::Vp8 { convert } => convert(
                 copy_to_planar(
                     &self._device,
@@ -616,7 +686,7 @@ impl WorkerCore for DecoderCore {
                 Cow::Owned(source.h264_sample(sample, self.limits.max_allocation_bytes)?),
                 true,
             ),
-            Bitstream::Hevc(source) => {
+            Bitstream::Hevc(source) | Bitstream::DolbyVisionHevc(source) => {
                 if sample.data.len() as u64 > self.limits.max_allocation_bytes {
                     return Err(Error::new(
                         ErrorKind::ResourceLimit,
@@ -882,9 +952,12 @@ fn create_transform(format: Format) -> Result<IMFTransform> {
             require_d3d_aware(&transform, format)?;
             Ok(transform)
         }
-        Format::Vp8 | Format::Vp9 | Format::Vp9Profile2 | Format::Av1 | Format::Av1TenBit => {
-            find_transform(format)
-        }
+        Format::Vp8
+        | Format::Vp9
+        | Format::Vp9Profile2
+        | Format::Av1
+        | Format::Av1TenBit
+        | Format::DolbyVisionHevc => find_transform(format),
     }
 }
 
