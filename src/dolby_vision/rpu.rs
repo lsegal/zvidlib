@@ -681,3 +681,257 @@ fn write_piece(w: &mut BitWriter, c: &Coding, piece: &MappingPiece) -> Result<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header with fixed-point coefficients, 10-bit layers and no
+    /// residual, whose mapping data follows it.
+    fn header() -> RpuHeader {
+        RpuHeader {
+            rpu_type: 2,
+            rpu_format: 18,
+            vdr_rpu_profile: 1,
+            vdr_rpu_level: 0,
+            sequence_info: Some(SequenceInfo {
+                chroma_resampling_explicit_filter_flag: false,
+                coefficient_data_type: 0,
+                coefficient_log2_denom: 23,
+                vdr_rpu_normalized_idc: 1,
+                bl_video_full_range_flag: false,
+                bit_depths: Some(BitDepths {
+                    bl_bit_depth_minus8: 2,
+                    el_bit_depth_minus8: 2,
+                    vdr_bit_depth_minus8: 4,
+                    spatial_resampling_filter_flag: false,
+                    reserved_zero_3bits: 0,
+                    el_spatial_resampling_filter_flag: false,
+                    disable_residual_flag: true,
+                }),
+            }),
+            vdr_dm_metadata_present: false,
+            prev_vdr_rpu_id: None,
+        }
+    }
+
+    /// An RPU with one two-coefficient polynomial piece per component.
+    fn rpu() -> Rpu {
+        let component = MappingComponent {
+            pivot_deltas: vec![0, 1023],
+            pieces: vec![MappingPiece::Polynomial {
+                coefficients: vec![Coefficient::default(); 2],
+            }],
+        };
+        Rpu {
+            header: header(),
+            mapping: Some(RpuMapping {
+                vdr_rpu_id: 0,
+                mapping_color_space: 0,
+                mapping_chroma_format_idc: 0,
+                components: [component.clone(), component.clone(), component],
+                nlq_method_idc: None,
+                num_x_partitions_minus1: 0,
+                num_y_partitions_minus1: 0,
+                nlq: None,
+            }),
+            dm: None,
+            trailing_bits: RawBits::default(),
+        }
+    }
+
+    /// Aligns what `w` holds and appends its CRC, as `Rpu::to_bytes` does.
+    fn finish(mut w: BitWriter) -> Vec<u8> {
+        w.align();
+        let mut bytes = w.into_bytes();
+        let crc = crc32(&bytes);
+        bytes.extend_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    /// The header of [`header`] followed by `pivots_minus2`, then (when it
+    /// is 0) two pivots per component and the partition counts, so the
+    /// caller writes the first mapping piece next.
+    fn mapping_prefix(pivots_minus2: u32) -> BitWriter {
+        let mut w = BitWriter::new();
+        write_header(&mut w, &header()).unwrap();
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(pivots_minus2);
+        if pivots_minus2 == 0 {
+            w.u(10, 0);
+            w.u(10, 1023);
+            for _ in 0..2 {
+                w.ue(0);
+                w.u(10, 0);
+                w.u(10, 1023);
+            }
+            w.ue(0);
+            w.ue(0);
+        }
+        w
+    }
+
+    fn parse_error(bytes: &[u8]) -> ErrorKind {
+        Rpu::parse(bytes).unwrap_err().kind()
+    }
+
+    fn write_error(rpu: &Rpu) -> ErrorKind {
+        rpu.to_bytes().unwrap_err().kind()
+    }
+
+    #[test]
+    fn bit_depths_add_eight() {
+        let depths = header().sequence_info.unwrap().bit_depths.unwrap();
+        assert_eq!(depths.bl_bit_depth(), 10);
+        assert_eq!(depths.el_bit_depth(), 10);
+        assert_eq!(depths.vdr_bit_depth(), 12);
+        let bytes = rpu().to_bytes().unwrap();
+        assert_eq!(Rpu::parse(&bytes).unwrap(), rpu());
+    }
+
+    #[test]
+    fn headers_without_bit_depths_or_sequence_info_round_trip() {
+        let mut no_depths = rpu();
+        no_depths.header.rpu_format = 0x100;
+        no_depths.header.sequence_info.as_mut().unwrap().bit_depths = None;
+        no_depths.header.prev_vdr_rpu_id = Some(1);
+        no_depths.mapping = None;
+        let mut no_info = no_depths.clone();
+        no_info.header.sequence_info = None;
+        for rpu in [no_depths, no_info] {
+            assert_eq!(Rpu::parse(&rpu.to_bytes().unwrap()).unwrap(), rpu);
+        }
+    }
+
+    #[test]
+    fn bad_header_fields_are_refused_on_parse() {
+        let sequence = |edit: fn(&mut SequenceInfo)| {
+            let mut rpu = rpu();
+            edit(rpu.header.sequence_info.as_mut().unwrap());
+            rpu.header.prev_vdr_rpu_id = Some(0);
+            rpu.mapping = None;
+            rpu.to_bytes().unwrap()
+        };
+        let denom = sequence(|s| s.coefficient_log2_denom = 33);
+        assert_eq!(parse_error(&denom), ErrorKind::MalformedMedia);
+        let data_type = sequence(|s| s.coefficient_data_type = 2);
+        assert_eq!(parse_error(&data_type), ErrorKind::Unsupported);
+        let depth = sequence(|s| s.bit_depths.as_mut().unwrap().vdr_bit_depth_minus8 = 9);
+        assert_eq!(parse_error(&depth), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn mapping_data_needs_sequence_information_and_bit_depths() {
+        let mut no_info = header();
+        no_info.sequence_info = None;
+        let mut no_depths = header();
+        no_depths.rpu_format = 0x100;
+        no_depths.sequence_info.as_mut().unwrap().bit_depths = None;
+        for h in [no_info, no_depths] {
+            let mut w = BitWriter::new();
+            write_header(&mut w, &h).unwrap();
+            assert_eq!(parse_error(&finish(w)), ErrorKind::Unsupported);
+            let mut rpu = rpu();
+            rpu.header = h;
+            assert_eq!(write_error(&rpu), ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn bad_mapping_syntax_is_refused_on_parse() {
+        assert_eq!(parse_error(&finish(mapping_prefix(8))), ErrorKind::MalformedMedia);
+        let piece = |write: fn(&mut BitWriter)| {
+            let mut w = mapping_prefix(0);
+            write(&mut w);
+            parse_error(&finish(w))
+        };
+        // A polynomial of order 3.
+        assert_eq!(
+            piece(|w| {
+                w.ue(0);
+                w.ue(2);
+            }),
+            ErrorKind::MalformedMedia
+        );
+        // A linear-interpolation piece.
+        assert_eq!(
+            piece(|w| {
+                w.ue(0);
+                w.ue(0);
+                w.flag(true);
+            }),
+            ErrorKind::Unsupported
+        );
+        // MMR of order 4.
+        assert_eq!(
+            piece(|w| {
+                w.ue(1);
+                w.u(2, 3);
+            }),
+            ErrorKind::MalformedMedia
+        );
+        assert_eq!(piece(|w| w.ue(2)), ErrorKind::MalformedMedia);
+    }
+
+    #[test]
+    fn inconsistent_structures_are_refused_on_write() {
+        let mut missing = rpu();
+        missing.mapping = None;
+        assert_eq!(write_error(&missing), ErrorKind::InvalidInput);
+
+        let mut stray_dm = rpu();
+        stray_dm.dm = Some(DmData::read(&mut BitReader::new(&[0; 64], 512)).unwrap());
+        assert_eq!(write_error(&stray_dm), ErrorKind::InvalidInput);
+
+        let mut short = rpu();
+        short.trailing_bits = RawBits {
+            bytes: vec![0xFF],
+            bit_len: 9,
+        };
+        assert_eq!(write_error(&short), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn invalid_pieces_and_coefficients_are_refused_on_write() {
+        let with_piece = |piece: MappingPiece| {
+            let mut rpu = rpu();
+            rpu.mapping.as_mut().unwrap().components[0].pieces = vec![piece];
+            write_error(&rpu)
+        };
+        let one = MappingPiece::Polynomial {
+            coefficients: vec![Coefficient::default()],
+        };
+        assert_eq!(with_piece(one), ErrorKind::InvalidInput);
+        let mmr = MappingPiece::Mmr {
+            order_minus1: 3,
+            constant: Coefficient::default(),
+            coefficients: vec![[Coefficient::default(); 7]; 4],
+        };
+        assert_eq!(with_piece(mmr), ErrorKind::InvalidInput);
+
+        let mut float = rpu();
+        let s = float.header.sequence_info.as_mut().unwrap();
+        s.coefficient_data_type = 1;
+        s.coefficient_log2_denom = 0;
+        let integer_part = MappingPiece::Polynomial {
+            coefficients: vec![Coefficient { int: 1, frac: 0 }; 2],
+        };
+        let mut signed = float.clone();
+        signed.mapping.as_mut().unwrap().components[0].pieces = vec![integer_part];
+        assert_eq!(write_error(&signed), ErrorKind::InvalidInput);
+
+        let depths = s.bit_depths.as_mut().unwrap();
+        depths.disable_residual_flag = false;
+        let mapping = float.mapping.as_mut().unwrap();
+        mapping.nlq_method_idc = Some(0);
+        mapping.nlq = Some(
+            [NlqParams {
+                vdr_in_max: UnsignedCoefficient { int: 1, frac: 0 },
+                ..NlqParams::default()
+            }; 3],
+        );
+        assert_eq!(write_error(&float), ErrorKind::InvalidInput);
+    }
+}
