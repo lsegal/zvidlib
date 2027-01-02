@@ -4970,7 +4970,14 @@ mod tests {
             browser_audio: Rc::new(RefCell::new(BrowserAudioTrack::new(Codec::Opus))),
             ..browser_output(&options)
         };
-        let frequency = |channel: usize| 220.0 * 1.5_f32.powi(channel as i32);
+        // The last channel is the LFE, which carries only low frequencies.
+        let frequency = |channel: usize| {
+            if channel == CHANNELS - 1 {
+                50.0
+            } else {
+                220.0 * 1.5_f32.powi(channel as i32)
+            }
+        };
         let input: Vec<f32> = (0..FRAMES_PER_BUFFER * BUFFERS)
             .flat_map(|i| {
                 let t = i as f32 / 48_000.0;
