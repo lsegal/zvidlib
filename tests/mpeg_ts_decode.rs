@@ -190,7 +190,6 @@ fn check((mut reader, frames): (ExactFrameReader, usize), expected: &[u64]) {
     }
 }
 
-#[cfg(feature = "h264-decoder")]
 #[test]
 fn h264_from_a_transport_stream_decodes_frame_accurately() {
     let factory = zvidlib::native_h264_video_decoder_factory();
@@ -200,7 +199,6 @@ fn h264_from_a_transport_stream_decodes_frame_accurately() {
     );
 }
 
-#[cfg(feature = "hevc-decoder")]
 #[test]
 fn hevc_from_a_blu_ray_m2ts_decodes_frame_accurately() {
     let factory = zvidlib::native_hevc_video_decoder_factory();
@@ -210,7 +208,6 @@ fn hevc_from_a_blu_ray_m2ts_decodes_frame_accurately() {
     );
 }
 
-#[cfg(feature = "h264-decoder")]
 #[test]
 fn h264_whose_timestamps_wrap_decodes_frame_accurately() {
     let factory = zvidlib::native_h264_video_decoder_factory();
@@ -220,7 +217,6 @@ fn h264_whose_timestamps_wrap_decodes_frame_accurately() {
     );
 }
 
-#[cfg(feature = "h264-decoder")]
 #[test]
 fn h264_cut_part_of_the_way_through_decodes_from_its_next_key_frame() {
     let factory = zvidlib::native_h264_video_decoder_factory();
