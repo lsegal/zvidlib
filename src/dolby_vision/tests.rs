@@ -498,3 +498,215 @@ fn truncations_and_bad_counts_fail_without_panicking() {
         .collect();
     assert_eq!(rpu.to_bytes().unwrap_err().kind(), ErrorKind::InvalidInput);
 }
+
+/// EMDF `variable_bits(n)`, written the way the specification codes it.
+fn write_variable_bits(w: &mut bits::BitWriter, n: u32, value: u32) {
+    let mut groups = vec![value & ((1 << n) - 1)];
+    let mut v = value >> n;
+    while v > 0 {
+        v -= 1;
+        groups.push(v & ((1 << n) - 1));
+        v >>= n;
+    }
+    for (i, group) in groups.iter().rev().enumerate() {
+        w.u(n, *group);
+        w.flag(i + 1 < groups.len());
+    }
+}
+
+/// A Dolby Vision T.35 payload whose EMDF container codes
+/// `emdf_payload_config()` with `config` and the payload size with `size`.
+fn emdf_t35(
+    config: impl FnOnce(&mut bits::BitWriter),
+    size: impl FnOnce(&mut bits::BitWriter),
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut w = bits::BitWriter::new();
+    w.u(2, 0); // emdf_version
+    w.u(3, 6); // key_id
+    w.u(5, 0x1F);
+    write_variable_bits(&mut w, 5, 256 - 0x1F);
+    config(&mut w);
+    size(&mut w);
+    w.bytes_bits(payload, payload.len() * 8);
+    w.align();
+    let mut t35 = vec![0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
+    t35.extend(w.into_bytes());
+    t35
+}
+
+fn payload_size(len: usize) -> impl FnOnce(&mut bits::BitWriter) {
+    move |w: &mut bits::BitWriter| write_variable_bits(w, 8, len as u32)
+}
+
+#[test]
+fn emdf_payload_config_optional_fields_are_skipped() {
+    let rpu = profile7_rpu(0);
+    let mut payload = rpu.to_bytes().unwrap();
+    payload.push(0x80);
+
+    // smploffste with its offset, duration, group ID and codec data, and
+    // a payload that is not discarded: priority and proc_allowed follow.
+    let t35 = emdf_t35(
+        |w| {
+            w.flag(true); // smploffste
+            w.u(11, 0x5A5);
+            w.flag(false);
+            w.flag(true); // duratione
+            write_variable_bits(w, 11, 3000);
+            w.flag(true); // groupide
+            write_variable_bits(w, 2, 6);
+            w.flag(true); // codecdatae
+            w.u(8, 0xC3);
+            w.flag(false); // discard_unknown_payload
+            w.u(7, 0x55);
+        },
+        payload_size(payload.len()),
+        &payload,
+    );
+    assert_eq!(Rpu::from_av1_t35(&t35).unwrap(), rpu);
+
+    // A frame-aligned payload without smploffste.
+    let t35 = emdf_t35(
+        |w| {
+            w.u(4, 0);
+            w.flag(false); // discard_unknown_payload
+            w.flag(true); // payload_frame_aligned
+            w.u(2, 0b11); // create_duplicate, remove_duplicate
+            w.u(7, 0x2A);
+        },
+        payload_size(payload.len()),
+        &payload,
+    );
+    assert_eq!(Rpu::from_av1_t35(&t35).unwrap(), rpu);
+
+    // Neither: nothing follows payload_frame_aligned.
+    let t35 = emdf_t35(
+        |w| {
+            w.u(4, 0);
+            w.flag(false); // discard_unknown_payload
+            w.flag(false); // payload_frame_aligned
+        },
+        payload_size(payload.len()),
+        &payload,
+    );
+    assert_eq!(Rpu::from_av1_t35(&t35).unwrap(), rpu);
+}
+
+#[test]
+fn emdf_payload_without_the_nal_trailing_byte_parses() {
+    let rpu = profile7_rpu(0);
+    let payload = rpu.to_bytes().unwrap();
+    let config = |w: &mut bits::BitWriter| {
+        w.u(4, 0);
+        w.flag(true);
+    };
+    if payload.last() != Some(&0x80) {
+        let t35 = emdf_t35(config, payload_size(payload.len()), &payload);
+        assert_eq!(Rpu::from_av1_t35(&t35).unwrap(), rpu);
+    }
+    // A short payload, and one that ends in 0x80 but is no RPU either way.
+    for junk in [&[0x80][..], &[1, 2, 3, 4, 5, 0x80]] {
+        let t35 = emdf_t35(config, payload_size(junk.len()), junk);
+        assert_eq!(
+            Rpu::from_av1_t35(&t35).unwrap_err().kind(),
+            ErrorKind::MalformedMedia
+        );
+    }
+}
+
+#[test]
+fn malformed_emdf_sizes_are_refused() {
+    let config = |w: &mut bits::BitWriter| {
+        w.u(4, 0);
+        w.flag(true);
+    };
+    let payload = [0u8; 8];
+    let cases: [(&str, Box<dyn FnOnce(&mut bits::BitWriter)>); 3] = [
+        (
+            "longer than the T.35 payload",
+            Box::new(payload_size(payload.len() + 1)),
+        ),
+        (
+            "more variable_bits groups than zvidlib reads",
+            Box::new(|w: &mut bits::BitWriter| {
+                for _ in 0..4 {
+                    w.u(8, 0);
+                    w.flag(true);
+                }
+            }),
+        ),
+        (
+            "a value past u32",
+            Box::new(|w: &mut bits::BitWriter| {
+                for _ in 0..3 {
+                    w.u(8, 0xFF);
+                    w.flag(true);
+                }
+                w.u(8, 0);
+                w.flag(false);
+            }),
+        ),
+    ];
+    for (what, size) in cases {
+        let t35 = emdf_t35(config, size, &payload);
+        assert_eq!(
+            Rpu::from_av1_t35(&t35).unwrap_err().kind(),
+            ErrorKind::MalformedMedia,
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn hevc_carriage_framing_errors() {
+    // Type 62 units whose payload is not 0x19, RPU, 0x80.
+    for nal in [&[0x7C, 0x01][..], &[0x7C, 0x01, 0x00, 0x80], &[0x7C, 0x01, 0x19, 0x7F]] {
+        assert_eq!(
+            Rpu::from_hevc_nal(nal).unwrap_err().kind(),
+            ErrorKind::MalformedMedia
+        );
+    }
+    // A sample that ends inside a four-byte NAL length.
+    assert_eq!(
+        hevc_sample_rpu(&[0, 0, 0], 4).unwrap_err().kind(),
+        ErrorKind::MalformedMedia
+    );
+    assert_eq!(hevc_sample_rpu(&[1, 0x26], 1).unwrap(), None);
+    // Annex B access units without a type 62 unit.
+    assert_eq!(hevc_annex_b_rpu(&[]).unwrap(), None);
+    assert_eq!(
+        hevc_annex_b_rpu(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 1, 0x26, 0x01]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn av1_obu_walking() {
+    let rpu = profile7_rpu(0);
+    // A metadata OBU without a size field runs to the end of the unit.
+    let mut unsized_obu = vec![5 << 3, 4];
+    unsized_obu.extend(rpu.to_av1_t35().unwrap());
+    unsized_obu.push(0x80);
+    assert_eq!(av1_temporal_unit_rpu(&unsized_obu).unwrap(), Some(rpu));
+
+    // Metadata OBUs that are not Dolby Vision T.35 payloads are skipped,
+    // including one with an extension header.
+    let others = [
+        0x2A, 0x02, 0x01, 0x00, // HDR CLL metadata
+        0x2E, 0x00, 0x03, 0x04, 0xB5, 0x00, // another T.35 provider
+    ];
+    assert_eq!(av1_temporal_unit_rpu(&others).unwrap(), None);
+
+    for malformed in [
+        &[0x2A, 0x10, 0x04][..], // size past the end of the unit
+        &[0x2A, 0x80],           // size ends mid-leb128
+        &[0x2A, 0x00],           // metadata OBU without a metadata_type
+    ] {
+        assert_eq!(
+            av1_temporal_unit_rpu(malformed).unwrap_err().kind(),
+            ErrorKind::MalformedMedia,
+            "{malformed:02X?}"
+        );
+    }
+}
