@@ -1,5 +1,7 @@
 //! Native H.264/AVC encoding: a dependency-free, pure-Rust software encoder
-//! of Constrained Baseline (CAVLC) and of Main (CABAC, with B pictures).
+//! of Constrained Baseline (CAVLC), of Main (CABAC, with B pictures), and of
+//! High and High 10 (Main with 8x8 transforms, at 8 or 10 bits).
+
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib),
 //! which re-exports `native_h264_video_encoder_factory`. Depend on `zvidlib`

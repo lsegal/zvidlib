@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- The pure-Rust H.264 encoder writes High 10: `native_h264_video_encoder_factory()` takes `CodecProfile::H264High10` with limited-range `Yuv420p10` input and codes it like High (CABAC, B-frames, 8x8 transforms) with 10-bit samples, fixed QP or target bitrate, on every target. Its `avcC` record declares High 10 4:2:0 at 10 bits, so the WebCodecs codec string is `avc1.6E00xx`, and zvidlib's and FFmpeg's decoders reproduce its reconstruction bit for bit. A target bitrate can steer it to quantizers below QP 0, down to -12. No platform encoder takes High 10 yet, so `Require` reports `HardwareUnavailable`. Baseline, Main and High output is unchanged (issue #1012).
 
 ## 0.5.1030 - 2027-01-02
 - Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).
