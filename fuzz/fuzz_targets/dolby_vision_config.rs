@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zvidlib::dolby_vision::DolbyVisionConfig;
+use zvidlib_container::DolbyVisionConfig;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(config) = DolbyVisionConfig::parse(data) {
