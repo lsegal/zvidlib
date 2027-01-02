@@ -212,6 +212,7 @@ fn native_aac_output_decodes_with_independent_ffmpeg() {
 /// it back through the MP4 edit list. Returns the decoded presentation length
 /// and the frame holding the loudest decoded sample.
 fn encode_impulse_and_find_it(
+    profile: CodecProfile,
     sample_rate: u32,
     channels: u16,
     total_frames: u64,
@@ -221,7 +222,7 @@ fn encode_impulse_and_find_it(
     let limits = Limits::default();
     let audio_configuration = AudioEncoderConfig {
         codec: Codec::Aac,
-        profile: CodecProfile::AacLowComplexity,
+        profile,
         sample_rate,
         channels,
         timescale: sample_rate,
@@ -276,6 +277,7 @@ fn encode_impulse_and_find_it(
     muxer.set_audio_gapless(0, drain.gapless).unwrap();
     let bytes = block_on(muxer.finish()).unwrap().into_inner();
 
+    if let Ok(path) = std::env::var("DUMP_MP4") { std::fs::write(format!("{path}-{profile:?}-{sample_rate}-{channels}.mp4"), &bytes).unwrap(); }
     let source = MemorySource::new(bytes);
     let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
     let track = movie
@@ -309,11 +311,26 @@ fn encode_impulse_and_find_it(
 }
 
 fn assert_impulse_round_trips(sample_rate: u32, channels: u16, configuration: Vec<u8>) {
+    assert_profile_impulse_round_trips(
+        CodecProfile::AacLowComplexity,
+        sample_rate,
+        channels,
+        configuration,
+    );
+}
+
+fn assert_profile_impulse_round_trips(
+    profile: CodecProfile,
+    sample_rate: u32,
+    channels: u16,
+    configuration: Vec<u8>,
+) {
     // Two seconds with the impulse at one: well clear of both ends, so neither
     // the encoder's priming nor its end padding can hide or clip it.
     let total_frames = u64::from(sample_rate) * 2;
     let impulse_frame = u64::from(sample_rate);
     let (length, loudest) = encode_impulse_and_find_it(
+        profile,
         sample_rate,
         channels,
         total_frames,
@@ -327,7 +344,7 @@ fn assert_impulse_round_trips(sample_rate: u32, channels: u16, configuration: Ve
     assert!(
         loudest.abs_diff(impulse_frame) <= 16,
         "an impulse at frame {impulse_frame} decoded at frame {loudest} \
-         ({sample_rate} Hz, {channels} channels)"
+         ({profile:?}, {sample_rate} Hz, {channels} channels)"
     );
 }
 
@@ -348,4 +365,60 @@ fn native_aac_impulse_survives_mux_and_demux_at_44_1k_mono() {
 #[test]
 fn native_aac_impulse_survives_mux_and_demux_at_a_requested_bit_rate() {
     assert_impulse_round_trips(48_000, 2, 128_000_u32.to_be_bytes().to_vec());
+}
+
+/// Whether this target has a platform encoder for HE-AAC `profile` at
+/// `sample_rate`/`channels`. Only macOS and Windows do; every other target
+/// must report the profile unsupported rather than fall back to the
+/// pure-Rust AAC-LC encoder.
+fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: u16) -> bool {
+    let configuration = AudioEncoderConfig {
+        codec: Codec::Aac,
+        profile,
+        sample_rate,
+        channels,
+        timescale: sample_rate,
+        configuration: Vec::new(),
+    };
+    let support = native_aac_audio_encoder_factory().capability(&configuration);
+    if cfg!(target_os = "macos") {
+        assert!(support.is_supported(), "AudioToolbox encodes {profile:?}: {support:?}");
+    }
+    if !support.is_supported() {
+        let error = native_aac_audio_encoder_factory()
+            .create(&configuration, &Limits::default())
+            .err()
+            .expect("an unsupported HE-AAC configuration must not create an encoder");
+        assert_eq!(error.kind(), zvidlib::ErrorKind::Unsupported, "{error}");
+        eprintln!("skipping {profile:?}: no platform encoder here ({support:?})");
+    }
+    support.is_supported()
+}
+
+/// Issue #1000: HE-AAC v1's reported priming, which includes the SBR
+/// decoder's extra delay, keeps an impulse in place after a round trip.
+#[test]
+fn native_he_aac_impulse_survives_mux_and_demux_at_48k_stereo() {
+    if high_efficiency_available(CodecProfile::AacHighEfficiency, 48_000, 2) {
+        assert_profile_impulse_round_trips(CodecProfile::AacHighEfficiency, 48_000, 2, Vec::new());
+    }
+}
+
+#[test]
+fn native_he_aac_impulse_survives_mux_and_demux_at_44_1k_mono() {
+    if high_efficiency_available(CodecProfile::AacHighEfficiency, 44_100, 1) {
+        assert_profile_impulse_round_trips(CodecProfile::AacHighEfficiency, 44_100, 1, Vec::new());
+    }
+}
+
+#[test]
+fn native_he_aac_v2_impulse_survives_mux_and_demux_at_48k_stereo() {
+    if high_efficiency_available(CodecProfile::AacHighEfficiencyV2, 48_000, 2) {
+        assert_profile_impulse_round_trips(
+            CodecProfile::AacHighEfficiencyV2,
+            48_000,
+            2,
+            Vec::new(),
+        );
+    }
 }

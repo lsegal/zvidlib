@@ -69,6 +69,176 @@ pub fn esds_box(audio_specific_config: &[u8]) -> Vec<u8> {
     output
 }
 
+/// Which AAC profile an encoder produces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum AacProfile {
+    /// AAC-LC.
+    LowComplexity,
+    /// HE-AAC v1: AAC-LC plus spectral band replication.
+    HighEfficiency,
+    /// HE-AAC v2: HE-AAC v1 over a mono core plus parametric stereo.
+    HighEfficiencyV2,
+}
+
+impl AacProfile {
+    /// The profile `profile` names, or `None` when it is not an AAC one.
+    #[must_use]
+    pub const fn from_codec_profile(profile: zvidlib_core::CodecProfile) -> Option<Self> {
+        use zvidlib_core::CodecProfile;
+        match profile {
+            CodecProfile::AacLowComplexity => Some(Self::LowComplexity),
+            CodecProfile::AacHighEfficiency => Some(Self::HighEfficiency),
+            CodecProfile::AacHighEfficiencyV2 => Some(Self::HighEfficiencyV2),
+            _ => None,
+        }
+    }
+
+    /// The PCM frames, at the output sample rate, each access unit decodes
+    /// to: 1024 for AAC-LC, and twice that for HE-AAC, whose 1024-sample core
+    /// runs at half the output rate.
+    #[must_use]
+    pub const fn frame_length(self) -> u32 {
+        match self {
+            Self::LowComplexity => 1024,
+            Self::HighEfficiency | Self::HighEfficiencyV2 => 2048,
+        }
+    }
+
+    /// Whether this is HE-AAC v1 or v2, which carry SBR.
+    #[must_use]
+    pub const fn is_high_efficiency(self) -> bool {
+        !matches!(self, Self::LowComplexity)
+    }
+
+    /// The `WebCodecs` / RFC 6381 codec string: `mp4a.40.` and the audio
+    /// object type the stream is identified by.
+    #[must_use]
+    pub const fn codec_string(self) -> &'static str {
+        match self {
+            Self::LowComplexity => "mp4a.40.2",
+            Self::HighEfficiency => "mp4a.40.5",
+            Self::HighEfficiencyV2 => "mp4a.40.29",
+        }
+    }
+
+    /// The profile's name in messages.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LowComplexity => "AAC-LC",
+            Self::HighEfficiency => "HE-AAC",
+            Self::HighEfficiencyV2 => "HE-AAC v2",
+        }
+    }
+}
+
+/// The MPEG-4 Audio `samplingFrequencyIndex` for one of the fixed rates the
+/// `AudioSpecificConfig` short form can name; `None` for anything else,
+/// including the "escape" rates that need the long form this crate does not
+/// build.
+#[doc(hidden)]
+#[must_use]
+pub fn sampling_frequency_index(sample_rate: u32) -> Option<u8> {
+    match sample_rate {
+        96_000 => Some(0),
+        88_200 => Some(1),
+        64_000 => Some(2),
+        48_000 => Some(3),
+        44_100 => Some(4),
+        32_000 => Some(5),
+        24_000 => Some(6),
+        22_050 => Some(7),
+        16_000 => Some(8),
+        12_000 => Some(9),
+        11_025 => Some(10),
+        8_000 => Some(11),
+        7_350 => Some(12),
+        _ => None,
+    }
+}
+
+/// The AAC-LC core's sample rate under HE-AAC at output rate `sample_rate`:
+/// half of it, for the output rates from 16 to 48 kHz whose half is itself an
+/// MPEG-4 audio sampling rate.
+#[doc(hidden)]
+#[must_use]
+pub fn high_efficiency_core_rate(sample_rate: u32) -> Option<u32> {
+    matches!(
+        sample_rate,
+        16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
+    )
+    .then_some(sample_rate / 2)
+}
+
+/// Builds the `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1) for `profile` at
+/// output rate `sample_rate` with `channels` input channels.
+///
+/// AAC-LC is 2 bytes: `audioObjectType(5)=2`, `samplingFrequencyIndex(4)`,
+/// `channelConfiguration(4)`, then `frameLengthFlag`, `dependsOnCoreCoder`,
+/// and `extensionFlag` all zero (1024-sample frames, no dependency, no
+/// extension).
+///
+/// HE-AAC signals SBR (and PS) explicitly and hierarchically, so a decoder
+/// that does not look inside the access units still learns the output format:
+/// `audioObjectType` 5 (or 29 for v2), the core's `samplingFrequencyIndex`
+/// and `channelConfiguration` (1 for v2, whose core is mono), the output
+/// rate's `extensionSamplingFrequencyIndex`, then the core's
+/// `audioObjectType` 2 and its `GASpecificConfig`: 25 bits, zero-padded to 4
+/// bytes.
+///
+/// `None` when `sample_rate` or `channels` is not one the profile can
+/// signal: a rate outside the fixed MPEG-4 table (or, for HE-AAC, outside 16
+/// to 48 kHz), or anything but one to six channels (exactly two for v2).
+#[doc(hidden)]
+#[must_use]
+pub fn audio_specific_config(profile: AacProfile, sample_rate: u32, channels: u16) -> Option<Vec<u8>> {
+    if !(1..=6).contains(&channels)
+        || (profile == AacProfile::HighEfficiencyV2 && channels != 2)
+    {
+        return None;
+    }
+    const AAC_LC: u32 = 2;
+    const SBR: u32 = 5;
+    const PS: u32 = 29;
+    let output_index = u32::from(sampling_frequency_index(sample_rate)?);
+    // Channel configurations 1 through 6 are exactly 1 through 6 channels.
+    let channel_configuration = u32::from(channels);
+    let mut bits = 0_u32;
+    let mut length = 0_u32;
+    let mut write = |value: u32, width: u32| {
+        bits = (bits << width) | value;
+        length += width;
+    };
+    match profile {
+        AacProfile::LowComplexity => {
+            write(AAC_LC, 5);
+            write(output_index, 4);
+            write(channel_configuration, 4);
+            write(0, 3);
+        }
+        AacProfile::HighEfficiency | AacProfile::HighEfficiencyV2 => {
+            let core_index = u32::from(sampling_frequency_index(
+                high_efficiency_core_rate(sample_rate)?,
+            )?);
+            let (object_type, core_channels) = if profile == AacProfile::HighEfficiencyV2 {
+                (PS, 1)
+            } else {
+                (SBR, channel_configuration)
+            };
+            write(object_type, 5);
+            write(core_index, 4);
+            write(core_channels, 4);
+            write(output_index, 4);
+            write(AAC_LC, 5);
+            write(0, 3);
+        }
+    }
+    let bytes = length.div_ceil(8);
+    let aligned = bits << (bytes * 8 - length);
+    Some(aligned.to_be_bytes()[(4 - bytes as usize)..].to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
