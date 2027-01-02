@@ -78,6 +78,7 @@ struct SampleRecord {
 
 #[derive(Clone, Debug)]
 struct TrackState {
+    vision: Option<crate::DolbyVisionConfig>,
     id: u32,
     config: Mp4TrackConfig,
     samples: Vec<SampleRecord>,
@@ -99,9 +100,21 @@ pub struct Mp4Muxer<S> {
 
 impl<S: ByteSink> Mp4Muxer<S> {
     pub async fn new(
+        sink: S,
+        configs: Vec<Mp4TrackConfig>,
+        max_samples_per_track: usize,
+    ) -> Result<Self> {
+        Self::new_for_remux(sink, configs, max_samples_per_track, &[]).await
+    }
+
+    /// Supply the Dolby Vision configuration of each copied video track by
+    /// zero-based output index. Write whole samples to retain their RPUs.
+    /// Omit the mapping for base-layer samples and fresh encodes.
+    pub async fn new_for_remux(
         mut sink: S,
         configs: Vec<Mp4TrackConfig>,
         max_samples_per_track: usize,
+        mappings: &[(usize, crate::DolbyVisionConfig)],
     ) -> Result<Self> {
         if !sink.is_seekable() {
             return Err(Error::new(
@@ -115,6 +128,7 @@ impl<S: ByteSink> Mp4Muxer<S> {
         if max_samples_per_track == 0 {
             return Err(invalid("the MP4 sample limit must be nonzero"));
         }
+        let vision = crate::dolby_vision::track_mappings(&configs, mappings)?;
         for config in &configs {
             validate_track_config(config)?;
         }
@@ -132,6 +146,7 @@ impl<S: ByteSink> Mp4Muxer<S> {
             .enumerate()
             .map(|(index, config)| {
                 Ok(TrackState {
+                    vision: vision[index],
                     id: u32::try_from(index + 1).map_err(|_| limit("too many MP4 tracks"))?,
                     config,
                     samples: Vec::new(),
@@ -805,6 +820,15 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
         &track.config.encoder.decoder_config,
     ) {
         body.extend_from_slice(&crate::colr::nclx_box(color, range));
+    }
+    if let Some(dv) = track.vision {
+        body.extend(make_box(dv.box_type(), dv.to_record().to_vec())?);
+        match dv.profile {
+            4 | 5 => return make_box(*b"dvh1", body),
+            7 => return make_box(*b"dvhe", body),
+            10 if dv.bl_signal_compatibility_id == 0 => return make_box(*b"dav1", body),
+            _ => {}
+        }
     }
     make_box(
         match track.config.encoder.codec {

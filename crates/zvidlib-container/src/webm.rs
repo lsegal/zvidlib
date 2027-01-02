@@ -124,9 +124,30 @@ pub struct WebmMuxer<S> {
 
 impl<S: ByteSink> WebmMuxer<S> {
     pub async fn new(
+        sink: S,
+        configs: Vec<Mp4TrackConfig>,
+        max_samples_per_track: usize,
+    ) -> Result<Self> {
+        if configs
+            .iter()
+            .any(|config| config.encoder.codec == Codec::Hevc)
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "HEVC requires Matroska; use new_for_remux",
+            ));
+        }
+        Self::new_for_remux(sink, configs, max_samples_per_track, &[]).await
+    }
+
+    /// Supply the Dolby Vision configuration of each copied video track by
+    /// zero-based output index. Write whole samples to retain their RPUs.
+    /// Omit the mapping for base-layer samples and fresh encodes.
+    pub async fn new_for_remux(
         mut sink: S,
         configs: Vec<Mp4TrackConfig>,
         max_samples_per_track: usize,
+        mappings: &[(usize, crate::DolbyVisionConfig)],
     ) -> Result<Self> {
         if !sink.is_seekable() {
             return Err(Error::new(
@@ -143,16 +164,18 @@ impl<S: ByteSink> WebmMuxer<S> {
         if max_samples_per_track == 0 {
             return Err(invalid("the WebM sample limit must be nonzero"));
         }
+        let vision = crate::dolby_vision::track_mappings(&configs, mappings)?;
         for config in &configs {
             validate_track_config(config)?;
         }
 
-        let matroska = configs.iter().any(|config| {
-            matches!(
-                config.encoder.codec,
-                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Eac3 | Codec::Mp3
-            )
-        });
+        let matroska = !mappings.is_empty()
+            || configs.iter().any(|config| {
+                matches!(
+                    config.encoder.codec,
+                    Codec::Hevc | Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Eac3 | Codec::Mp3
+                )
+            });
         sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
             .await?;
         let mut segment = Vec::new();
@@ -168,7 +191,7 @@ impl<S: ByteSink> WebmMuxer<S> {
         sink.write(&placeholder.bytes).await?;
         let info_position = header_position + info_offset as u64;
         let tracks_position = sink.position();
-        sink.write(&tracks_element(&configs)?).await?;
+        sink.write(&tracks_element(&configs, &vision)?).await?;
 
         let tracks: Vec<TrackState> = configs
             .iter()
@@ -514,7 +537,7 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
         return Err(invalid("a WebM track timescale must be nonzero"));
     }
     match (config.encoder.codec, config.format) {
-        (Codec::Av1 | Codec::Vp8 | Codec::Vp9, Mp4TrackFormat::Video(_)) => {}
+        (Codec::Hevc | Codec::Av1 | Codec::Vp8 | Codec::Vp9, Mp4TrackFormat::Video(_)) => {}
         (Codec::Opus | Codec::Vorbis, Mp4TrackFormat::Audio { channels }) => {
             let declared = match config.encoder.codec {
                 Codec::Opus => {
@@ -599,10 +622,10 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 "WebM permits only Vorbis or Opus audio; write AAC to MP4",
             ));
         }
-        (Codec::Hevc | Codec::H264, _) => {
+        (Codec::H264, _) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "WebM permits only VP8, VP9 or AV1 video; write HEVC or H.264 to MP4",
+                "WebM permits only VP8, VP9 or AV1 video; write H.264 to MP4",
             ));
         }
         _ => {
@@ -632,6 +655,15 @@ fn codec_delay(config: &Mp4TrackConfig) -> Result<u32> {
 /// The track's `CodecID` and `CodecPrivate`.
 fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
     match config.encoder.codec {
+        Codec::Hevc => {
+            let whole = &config.encoder.decoder_config;
+            if whole.get(4..8) != Some(b"hvcC") || whole[..4] != (whole.len() as u32).to_be_bytes()
+            {
+                return Err(invalid("expected a complete hvcC box"));
+            }
+            crate::webm_demux::validate_hevc_record(&whole[8..])?;
+            Ok(("V_MPEGH/ISO/HEVC", whole[8..].to_vec()))
+        }
         Codec::Av1 => {
             let whole = &config.encoder.decoder_config;
             let declared = whole
@@ -842,7 +874,10 @@ fn header_region(positions: [u64; 3], duration: f64, with_cues: bool) -> HeaderR
     HeaderRegion { bytes, info_offset }
 }
 
-fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
+fn tracks_element(
+    configs: &[Mp4TrackConfig],
+    vision: &[Option<crate::DolbyVisionConfig>],
+) -> Result<Vec<u8>> {
     let mut tracks = Vec::new();
     for (index, config) in configs.iter().enumerate() {
         let number = index as u64 + 1;
@@ -857,6 +892,16 @@ fn tracks_element(configs: &[Mp4TrackConfig]) -> Result<Vec<u8>> {
                 write_string(&mut entry, ebml::CODEC_ID, codec_id);
                 if !private.is_empty() {
                     write_element(&mut entry, ebml::CODEC_PRIVATE, &private);
+                }
+                if let Some(dv) = vision[index] {
+                    let mut mapping = Vec::new();
+                    write_uint(
+                        &mut mapping,
+                        ebml::BLOCK_ADD_ID_TYPE,
+                        u64::from(u32::from_be_bytes(dv.box_type())),
+                    );
+                    write_element(&mut mapping, ebml::BLOCK_ADD_ID_EXTRA_DATA, &dv.to_record());
+                    write_element(&mut entry, ebml::BLOCK_ADDITION_MAPPING, &mapping);
                 }
                 let mut video = Vec::new();
                 write_uint(&mut video, ebml::PIXEL_WIDTH, u64::from(dimensions.width));

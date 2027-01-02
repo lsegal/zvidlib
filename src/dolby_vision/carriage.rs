@@ -225,11 +225,20 @@ fn write_variable_bits(w: &mut BitWriter, n: u32, value: u32) {
 /// [`ErrorKind::MalformedMedia`](crate::ErrorKind::MalformedMedia) when the
 /// sample's framing or its RPU is malformed.
 pub fn hevc_sample_rpu(sample: &[u8], nal_length_size: usize) -> Result<Option<Rpu>> {
+    scan_hevc_sample_rpu(sample, nal_length_size, None)
+}
+
+fn scan_hevc_sample_rpu(
+    sample: &[u8],
+    nal_length_size: usize,
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<Option<Rpu>> {
     if !matches!(nal_length_size, 1 | 2 | 4) {
         return Err(malformed("NAL length size must be 1, 2 or 4"));
     }
     let mut pos = 0;
     while pos < sample.len() {
+        let start = pos;
         let prefix = sample
             .get(pos..pos + nal_length_size)
             .ok_or_else(|| malformed("sample ends inside a NAL length"))?;
@@ -245,7 +254,18 @@ pub fn hevc_sample_rpu(sample: &[u8], nal_length_size: usize) -> Result<Option<R
             .first()
             .is_some_and(|b| (b >> 1) & 0x3F == HEVC_RPU_NAL_TYPE)
         {
-            return Rpu::from_hevc_nal(nal).map(Some);
+            if output.is_none() {
+                return Rpu::from_hevc_nal(nal).map(Some);
+            }
+            continue;
+        }
+        // nuh_layer_id spans the low bit of the first byte and the high
+        // five of the second. Only layer zero belongs to the base stream.
+        if output.is_some() && nal.len() >= 2 && (nal[0] & 1 != 0 || nal[1] >> 3 != 0) {
+            continue;
+        }
+        if let Some(bytes) = &mut output {
+            bytes.extend_from_slice(&sample[start..pos]);
         }
     }
     Ok(None)
@@ -290,8 +310,16 @@ pub fn hevc_annex_b_rpu(access_unit: &[u8]) -> Result<Option<Rpu>> {
 /// [`ErrorKind::MalformedMedia`](crate::ErrorKind::MalformedMedia) when the
 /// OBU framing or the RPU is malformed.
 pub fn av1_temporal_unit_rpu(temporal_unit: &[u8]) -> Result<Option<Rpu>> {
+    scan_av1_temporal_unit_rpu(temporal_unit, None)
+}
+
+fn scan_av1_temporal_unit_rpu(
+    temporal_unit: &[u8],
+    mut output: Option<&mut Vec<u8>>,
+) -> Result<Option<Rpu>> {
     let mut pos = 0;
     while pos < temporal_unit.len() {
+        let start = pos;
         let header = temporal_unit[pos];
         let obu_type = (header >> 3) & 0x0F;
         let has_extension = header & 0x04 != 0;
@@ -313,11 +341,37 @@ pub fn av1_temporal_unit_rpu(temporal_unit: &[u8]) -> Result<Option<Rpu>> {
             if metadata_type == usize::from(AV1_METADATA_TYPE_ITUT_T35)
                 && payload[used..].starts_with(&T35_DOLBY_HEADER)
             {
-                return Rpu::from_av1_t35(&payload[used..]).map(Some);
+                if output.is_none() {
+                    return Rpu::from_av1_t35(&payload[used..]).map(Some);
+                }
+                continue;
             }
+        }
+        if let Some(bytes) = &mut output {
+            bytes.extend_from_slice(&temporal_unit[start..pos]);
         }
     }
     Ok(None)
+}
+
+/// Copy a container sample without HEVC RPU and enhancement NALs or
+/// Dolby T.35 metadata OBUs. This does not convert profile 5 colors.
+pub fn base_layer_sample(track: &crate::Track, sample: &[u8]) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(sample.len());
+    match track.codec {
+        crate::Codec::Hevc => {
+            let size = track
+                .decoder_config
+                .get(29)
+                .ok_or_else(|| malformed("missing hvcC NAL length size"))?;
+            scan_hevc_sample_rpu(sample, usize::from(size & 3) + 1, Some(&mut data))?;
+        }
+        crate::Codec::Av1 => {
+            scan_av1_temporal_unit_rpu(sample, Some(&mut data))?;
+        }
+        _ => return Err(malformed("expected HEVC or AV1")),
+    }
+    Ok(data)
 }
 
 fn leb128(bytes: &[u8]) -> Result<(usize, usize)> {
