@@ -19,13 +19,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use zvidlib::codec::{
-    CancellationToken, CodecProfile, CodecSupport, ExactFrameReader, HardwarePreference,
-    VideoDecoderConfig, VideoDecoderFactory,
+    CancellationToken, CodecImplementation, CodecProfile, CodecSupport, HardwarePreference,
+    VideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
 };
 use zvidlib::dolby_vision::{DolbyVisionDecodePath, dolby_vision_video_decoder_factory};
 use zvidlib::io::MemorySource;
 use zvidlib::media::{ColorRange, PixelFormat, VideoFrame};
-use zvidlib::timeline::FrameIndex;
+
 use zvidlib::{ErrorKind, Limits, Mp4Demuxer, Mp4DemuxerOptions, Track};
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -47,14 +47,24 @@ fn track(bytes: &'static [u8]) -> (MemorySource, Track) {
     (source, track)
 }
 
-const PROFILE_8: [(&str, &[u8]); 2] = [
+/// The profile 8 fixtures, and whether their samples carry RPUs. A platform
+/// Dolby Vision decoder may refuse the signaling-only fixtures, which carry
+/// none, and the decoder then falls back to pure Rust.
+const PROFILE_8: [(&str, &[u8], bool); 3] = [
+    (
+        "dv_p81_hevc",
+        include_bytes!("fixtures/dolby_vision/dv_p81_hevc.mp4"),
+        true,
+    ),
     (
         "dv_p8_1_hvc1",
         include_bytes!("fixtures/dolby_vision/dv_p8_1_hvc1.mp4"),
+        false,
     ),
     (
         "dv_p8_4_dvh1",
         include_bytes!("fixtures/dolby_vision/dv_p8_4_dvh1.mp4"),
+        false,
     ),
 ];
 
@@ -81,23 +91,29 @@ fn decode(
 ) -> (DolbyVisionDecodePath, Vec<VideoFrame>) {
     let limits = Limits::default();
     let factory = dolby_vision_video_decoder_factory(track.dolby_vision.unwrap());
-    let (path, _) = factory.open(&configuration, &limits).unwrap();
+    
     let samples = block_on(track.to_encoded_video_samples(source, &limits)).unwrap();
     let count = track.presentation_order.len();
-    let mut reader = ExactFrameReader::new(&factory, configuration, samples, limits).unwrap();
-    let frames = (0..count)
-        .map(|index| {
-            reader
-                .get(FrameIndex(index as u64), &CancellationToken::new())
-                .unwrap()
-        })
-        .collect();
-    (path, frames)
+    // Submitted directly, in decode order, so the decoder whose path is read
+    // is the one that produced the pictures.
+    let mut decoder = factory.open(&configuration, &limits).unwrap();
+    let cancellation = CancellationToken::new();
+    let mut frames = Vec::new();
+    for sample in &samples {
+        frames.extend(decoder.submit(sample, &cancellation).unwrap());
+    }
+    frames.extend(decoder.drain(&cancellation).unwrap());
+    frames.sort_by_key(|decoded| decoded.presentation_index);
+    assert_eq!(frames.len(), count);
+    (
+        decoder.path(),
+        frames.into_iter().map(|decoded| decoded.frame).collect(),
+    )
 }
 
 #[test]
 fn profile_8_takes_the_platform_path_where_reported_and_matches_pure_rust() {
-    for (name, bytes) in PROFILE_8 {
+    for (name, bytes, has_rpus) in PROFILE_8 {
         let (source, track) = track(bytes);
         let factory = dolby_vision_video_decoder_factory(track.dolby_vision.unwrap());
         for output_format in [PixelFormat::Yuv420p10, PixelFormat::Rgba8] {
@@ -110,11 +126,16 @@ fn profile_8_takes_the_platform_path_where_reported_and_matches_pure_rust() {
                 configuration(&track, output_format, HardwarePreference::Avoid),
             );
             assert_eq!(software_path, DolbyVisionDecodePath::PureRust, "{name}");
-            // A platform path that reports support opens; one that fails falls back.
-            assert!(
-                path == expected_path || path == DolbyVisionDecodePath::PureRust,
-                "{name}: opened {path}, reported {expected_path}"
-            );
+            // A platform path that reports support decodes a stream with RPUs; one that
+            // fails on a stream without them falls back.
+            if has_rpus {
+                assert_eq!(path, expected_path, "{name}");
+            } else {
+                assert!(
+                    path == expected_path || path == DolbyVisionDecodePath::PureRust,
+                    "{name}: decoded through {path}, reported {expected_path}"
+                );
+            }
             eprintln!("{name} {output_format:?}: decoded through {path}");
             assert_eq!(frames.len(), software.len(), "{name}");
             for (index, (frame, reference)) in frames.iter().zip(&software).enumerate() {
@@ -142,7 +163,17 @@ fn profile_8_takes_the_platform_path_where_reported_and_matches_pure_rust() {
             let require = configuration(&track, output_format, HardwarePreference::Require);
             let required = factory.open(&require, &Limits::default());
             if expected_path.is_platform() {
-                assert!(matches!(support, CodecSupport::Supported { .. }), "{name}");
+                assert_eq!(
+                    support,
+                    CodecSupport::Supported {
+                        implementation: CodecImplementation::Hardware
+                    },
+                    "{name}"
+                );
+                if has_rpus {
+                    let (required_path, _) = decode(&source, &track, require);
+                    assert_eq!(required_path, expected_path, "{name}");
+                }
             } else {
                 assert!(matches!(support, CodecSupport::Supported { .. }), "{name}");
                 assert_eq!(
@@ -171,8 +202,8 @@ fn profiles_5_and_7_always_decode_in_pure_rust() {
         let factory = dolby_vision_video_decoder_factory(config);
         let prefer = configuration(&track, PixelFormat::Yuv420p10, HardwarePreference::Prefer);
         assert_eq!(factory.decode_path(&prefer), DolbyVisionDecodePath::PureRust);
-        let (path, _) = factory.open(&prefer, &Limits::default()).unwrap();
-        assert_eq!(path, DolbyVisionDecodePath::PureRust);
+        let decoder = factory.open(&prefer, &Limits::default()).unwrap();
+        assert_eq!(decoder.path(), DolbyVisionDecodePath::PureRust);
         let require = configuration(&track, PixelFormat::Yuv420p10, HardwarePreference::Require);
         let error = factory.open(&require, &Limits::default()).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Unsupported);

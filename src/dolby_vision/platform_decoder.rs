@@ -4,7 +4,8 @@
 
 use super::platform::{Candidate, DolbyVisionDecodePath, select};
 use crate::codec::{
-    CodecImplementation, CodecSupport, VideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
+    CancellationToken, CodecImplementation, CodecSupport, DecodedVideoFrame, EncodedVideoSample,
+    VideoDecoder, VideoDecoderConfig, VideoDecoderFactory,
 };
 use crate::{Codec, DolbyVisionConfig, Error, ErrorKind, HardwarePreference, Limits, Result};
 
@@ -20,7 +21,14 @@ use crate::{Codec, DolbyVisionConfig, Error, ErrorKind, HardwarePreference, Limi
 /// fails to open, falls back to the pure-Rust decoder for the base layer's
 /// codec, with profile 5 reconstruction for HEVC; `Require` refuses the track
 /// instead. `Avoid` always decodes in pure Rust.
-/// [`DolbyVisionDecoderFactory::open`] reports which path a decoder took.
+///
+/// A platform decoder can accept a track and still fail on its first samples:
+/// VideoToolbox's Dolby Vision decoder, for one, fails a stream whose samples
+/// carry no RPU. Until a platform decoder has returned its first picture, the
+/// [`DolbyVisionDecoder`] keeps the samples submitted to it, and on such a
+/// failure switches to the pure-Rust decoder and replays them, so the caller
+/// sees no error (except under `Require`, which reports it).
+/// [`DolbyVisionDecoder::path`] reports the path the pictures come from.
 pub fn dolby_vision_video_decoder_factory(config: DolbyVisionConfig) -> DolbyVisionDecoderFactory {
     DolbyVisionDecoderFactory { config }
 }
@@ -37,12 +45,13 @@ impl DolbyVisionDecoderFactory {
         self.config
     }
 
-    /// Opens a decoder for `configuration` and reports the path it took.
+    /// Opens a decoder for `configuration`, on the path
+    /// [`DolbyVisionDecoder::path`] reports.
     pub fn open(
         &self,
         configuration: &VideoDecoderConfig,
         limits: &Limits,
-    ) -> Result<(DolbyVisionDecodePath, Box<dyn VideoDecoder>)> {
+    ) -> Result<DolbyVisionDecoder> {
         let selected = select(
             &self.config,
             configuration.codec,
@@ -50,7 +59,15 @@ impl DolbyVisionDecoderFactory {
             platform_candidates(&self.config, configuration, limits),
             || pure_rust(configuration, limits),
         )?;
-        Ok((selected.path, selected.decoder))
+        let platform = selected.path.is_platform();
+        Ok(DolbyVisionDecoder {
+            inner: selected.decoder,
+            path: selected.path,
+            configuration: configuration.clone(),
+            limits: *limits,
+            replay: platform.then(Replay::default),
+            output_wanted: true,
+        })
     }
 
     /// The path [`Self::open`] would try first for `configuration`: the
@@ -101,7 +118,126 @@ impl VideoDecoderFactory for DolbyVisionDecoderFactory {
         configuration: &VideoDecoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn VideoDecoder>> {
-        self.open(configuration, limits).map(|(_, decoder)| decoder)
+        self.open(configuration, limits)
+            .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
+    }
+}
+
+/// The most samples a platform decoder that has not returned a picture yet
+/// is followed by, for a replay through the pure-Rust decoder: past it, or
+/// past the allocation limit, the platform decoder is committed to.
+const MAX_REPLAY_SAMPLES: usize = 64;
+
+/// The samples submitted to a platform decoder since it was opened or reset,
+/// kept until it returns its first picture.
+#[derive(Default)]
+struct Replay {
+    samples: Vec<EncodedVideoSample>,
+    bytes: u64,
+}
+
+/// A decoder [`DolbyVisionDecoderFactory::open`] opens: a platform Dolby
+/// Vision decoder, or the pure-Rust decoder it falls back to.
+pub struct DolbyVisionDecoder {
+    inner: Box<dyn VideoDecoder>,
+    path: DolbyVisionDecodePath,
+    configuration: VideoDecoderConfig,
+    limits: Limits,
+    /// While a platform decoder has returned no picture: what to replay on
+    /// the pure-Rust decoder should it fail. `None` once committed.
+    replay: Option<Replay>,
+    output_wanted: bool,
+}
+
+impl DolbyVisionDecoder {
+    /// The path this decoder's pictures come from. It changes from a
+    /// platform path to [`DolbyVisionDecodePath::PureRust`] if the platform
+    /// decoder fails before its first picture.
+    pub fn path(&self) -> DolbyVisionDecodePath {
+        self.path
+    }
+
+    fn remember(&mut self, sample: &EncodedVideoSample) {
+        let Some(replay) = &mut self.replay else {
+            return;
+        };
+        let bytes = replay.bytes + sample.data.len() as u64;
+        if replay.samples.len() >= MAX_REPLAY_SAMPLES || bytes > self.limits.max_allocation_bytes
+        {
+            self.replay = None;
+            return;
+        }
+        replay.bytes = bytes;
+        replay.samples.push(sample.clone());
+    }
+
+    /// What a platform decoder's call returned: its frames, committing to it
+    /// once it returns one; or, for a failure before that, the frames of the
+    /// pure-Rust decoder it switches to, with the kept samples replayed.
+    fn settle(
+        &mut self,
+        result: Result<Vec<DecodedVideoFrame>>,
+        cancellation: &CancellationToken,
+        drain: bool,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        match result {
+            Ok(frames) => {
+                if !frames.is_empty() {
+                    self.replay = None;
+                }
+                Ok(frames)
+            }
+            Err(error)
+                if self.replay.is_some()
+                    && error.kind() != ErrorKind::Canceled
+                    && self.configuration.hardware != HardwarePreference::Require =>
+            {
+                let replay = self.replay.take().expect("checked above");
+                let mut inner = pure_rust(&self.configuration, &self.limits)?;
+                inner.set_output_wanted(self.output_wanted);
+                self.inner = inner;
+                self.path = DolbyVisionDecodePath::PureRust;
+                let mut frames = Vec::new();
+                for sample in &replay.samples {
+                    frames.extend(self.inner.submit(sample, cancellation)?);
+                }
+                if drain {
+                    frames.extend(self.inner.drain(cancellation)?);
+                }
+                Ok(frames)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl VideoDecoder for DolbyVisionDecoder {
+    fn submit(
+        &mut self,
+        sample: &EncodedVideoSample,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        self.remember(sample);
+        let result = self.inner.submit(sample, cancellation);
+        self.settle(result, cancellation, false)
+    }
+
+    fn drain(&mut self, cancellation: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
+        let result = self.inner.drain(cancellation);
+        self.settle(result, cancellation, true)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()?;
+        if let Some(replay) = &mut self.replay {
+            *replay = Replay::default();
+        }
+        Ok(())
+    }
+
+    fn set_output_wanted(&mut self, wanted: bool) {
+        self.output_wanted = wanted;
+        self.inner.set_output_wanted(wanted);
     }
 }
 

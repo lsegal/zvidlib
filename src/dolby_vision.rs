@@ -83,7 +83,9 @@ pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, h
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
 pub use platform::{DolbyVisionDecodePath, webcodecs_codec_string};
 #[cfg(all(feature = "hevc-decoder", not(target_arch = "wasm32")))]
-pub use platform_decoder::{DolbyVisionDecoderFactory, dolby_vision_video_decoder_factory};
+pub use platform_decoder::{
+    DolbyVisionDecoder, DolbyVisionDecoderFactory, dolby_vision_video_decoder_factory,
+};
 #[allow(unused_imports)]
 pub(crate) use platform::{Candidate, Selected, select};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
