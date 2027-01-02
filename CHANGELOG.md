@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust H.264 encoder writes High 4:2:2 streams: configure `native_h264_video_encoder_factory()` with `CodecProfile::H264High422` and it codes 4:2:2 chroma, keeping every row that 4:2:0 halves, with High's tools, at a fixed QP or a target bit rate: 8-bit from `Rgba8` or `Bgra8` frames, which it converts to 4:2:2, or 10-bit from `Yuv422p10` frames. The `avcC` record declares High 4:2:2 (`profile_idc` 122, codec string `avc1.7A00xx`), and FFmpeg and zvidlib's own decoder reproduce the encoder's pictures exactly (issue #1013).
+
+## 0.5.1039 - 2027-01-02
 - The HEVC encoder uses hardware for the Range Extensions profiles where the host has it. For target-bitrate Main 4:2:2 10 (`Yuv422p10`), Main 4:4:4 10 (`Yuv444p10`) and 8-bit Main 4:4:4 (`Rgba8` or `Bgra8`), `Prefer` and `Require` pick VideoToolbox on Macs whose media engine encodes the profile, such as an Apple M1, and the hardware Media Foundation encoders that offer it. A hardware stream whose `hvcC` does not declare the requested profile is refused rather than passed off as Main. Without such hardware, and for the 12-bit profiles, `Prefer` still encodes in pure Rust and `Require` still reports `HardwareUnavailable` (issue #1019).
 
 ## 0.5.1038 - 2027-01-02
