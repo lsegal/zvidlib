@@ -1256,12 +1256,14 @@ async fn parse_audio_track(
 }
 
 /// The containers `CreateOptions` accepts and `MediaInput.open` detects, by
-/// the name `CreateOptions.container` takes: `["mp4", "webm"]`.
+/// the name `CreateOptions.container` takes: `["mp4", "webm"]`. MPEG-TS,
+/// which zvidlib reads but does not write, is not one of them.
 #[wasm_bindgen(js_name = supportedContainers)]
 pub fn supported_containers() -> Array {
     crate::container_capabilities()
         .into_iter()
         .filter(|capability| capability.support.is_available())
+        .filter(|capability| capability.name != Container::MpegTs.name())
         .map(|capability| JsValue::from(capability.name))
         .collect()
 }
@@ -4513,6 +4515,12 @@ mod tests {
             .map(|name| name.as_string().unwrap())
             .collect();
         assert_eq!(names, ["mp4", "webm"]);
+        assert_error_code(
+            &WasmCreateOptions::new(Some("mpegts".to_owned()))
+                .err()
+                .unwrap(),
+            "UNSUPPORTED",
+        );
     }
 
     /// A browser-encoding output with the container, codecs, size limit and

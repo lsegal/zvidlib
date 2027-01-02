@@ -7,9 +7,11 @@
 //!
 //! - `h264_aac.ts`: `-f lavfi -i testsrc2=size=96x64:rate=25 -f lavfi -i
 //!   sine=frequency=440:sample_rate=48000 -t 1.2 -c:v libx264 -preset
-//!   veryfast -g 12 -bf 2 -pix_fmt yuv420p -c:a aac -b:a 48k -ac 2 -f mpegts`
+//!   veryfast -g 12 -bf 2 -pix_fmt yuv420p10le -profile:v high10 -c:a aac
+//!   -b:a 48k -ac 2 -f mpegts`
 //! - `hevc_ac3.m2ts`: 96x64 at 24 fps, `-c:v libx265 -x265-params
-//!   keyint=12:bframes=2 -c:a ac3 -b:a 96k -f mpegts -mpegts_m2ts_mode 1`
+//!   keyint=12:bframes=2 -pix_fmt yuv420p10le -c:a ac3 -b:a 96k -f mpegts
+//!   -mpegts_m2ts_mode 1`
 //! - `h264_mp3_wrap.ts`: 64x48 at 25 fps, `-c:v libx264 -g 10 -bf 0 -c:a
 //!   libmp3lame -b:a 64k -f mpegts -output_ts_offset 95441.8`, whose
 //!   timestamps wrap past 2^33 half way through
