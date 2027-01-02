@@ -386,16 +386,8 @@ fn write_header(w: &mut BitWriter, h: &RpuHeader) -> Result<()> {
     w.u(4, u32::from(h.vdr_rpu_level));
     w.flag(h.sequence_info.is_some());
     if let Some(s) = &h.sequence_info {
-        fits(
-            u32::from(s.coefficient_data_type),
-            2,
-            "coefficient_data_type",
-        )?;
-        fits(
-            u32::from(s.vdr_rpu_normalized_idc),
-            2,
-            "vdr_rpu_normalized_idc",
-        )?;
+        fits(u32::from(s.coefficient_data_type), 2, "coefficient_data_type")?;
+        fits(u32::from(s.vdr_rpu_normalized_idc), 2, "vdr_rpu_normalized_idc")?;
         w.flag(s.chroma_resampling_explicit_filter_flag);
         w.u(2, u32::from(s.coefficient_data_type));
         if s.coefficient_data_type == 0 {
