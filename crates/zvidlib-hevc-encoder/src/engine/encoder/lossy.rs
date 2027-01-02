@@ -172,6 +172,8 @@
 mod inter;
 #[cfg(test)]
 mod main10_tests;
+#[cfg(test)]
+mod rext_tests;
 
 use inter::{InterCu, InterPicture, PuSyntax};
 pub(crate) use inter::{InterReference, References};

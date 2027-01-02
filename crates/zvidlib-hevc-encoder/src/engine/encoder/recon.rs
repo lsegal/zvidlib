@@ -2180,7 +2180,7 @@ mod tests {
 
     #[test]
     fn every_ctb_gets_a_deblocking_descriptor_with_picture_edges_excluded() {
-        let cus = deblock_descriptors(W, H, 26, BIT_DEPTH);
+        let cus = deblock_descriptors(W, H, 26, BIT_DEPTH, CHROMA_ARRAY_TYPE);
         assert_eq!(cus.len(), (W / CTB) * (H / CTB));
         assert!(!cus[0].filter_left && !cus[0].filter_top);
         assert!(cus[1].filter_left && !cus[1].filter_top);
