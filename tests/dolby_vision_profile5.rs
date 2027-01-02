@@ -21,9 +21,10 @@ use std::task::{Context, Poll, Waker};
 use zvidlib::dolby_vision::{Rpu, hevc_sample_rpu, is_profile5_rpu};
 use zvidlib::io::MemorySource;
 use zvidlib::{
-    CancellationToken, CodecProfile, ColorRange, DecodedVideoFrame, EncodedVideoSample,
-    HardwarePreference, Limits, Mp4Demuxer, Mp4DemuxerOptions, PixelFormat, TrackKind,
-    VideoDecoderConfig, VideoDecoderFactory, VideoFrame, native_hevc_video_decoder_factory,
+    CancellationToken, CodecProfile, ColorDescription, ColorRange, DecodedVideoFrame,
+    EncodedVideoSample, HardwarePreference, Limits, Mp4Demuxer, Mp4DemuxerOptions, PixelFormat,
+    TrackKind, VideoDecoderConfig, VideoDecoderFactory, VideoFrame,
+    native_hevc_video_decoder_factory,
 };
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/dolby_vision/dv_p5_iptpqc2.mp4");
@@ -37,6 +38,18 @@ fn block_on<F: Future>(future: F) -> F::Output {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("unexpected pending future"),
     }
+}
+
+/// The fixture track's `Track::coded_color_description`.
+fn coded_color() -> Option<ColorDescription> {
+    let source = MemorySource::new(FIXTURE.to_vec());
+    let demuxer = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+    let video = demuxer
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Video)
+        .unwrap();
+    video.coded_color_description()
 }
 
 fn track() -> (VideoDecoderConfig, Vec<EncodedVideoSample>) {
@@ -157,6 +170,7 @@ fn a_profile_5_frame_reconstructs_to_the_pq_bt2020_reference() {
     for (index, frame) in frames.iter().enumerate() {
         assert_eq!(frame.pixel_format, PixelFormat::Yuv420p10);
         assert_eq!(frame.color_range, ColorRange::Limited);
+        assert_eq!(frame.color_description, Some(ColorDescription::HDR10));
         let errors = errors(frame);
         eprintln!("frame {index}: (max, mean) absolute error per plane {errors:?}");
         let [(y_max, y_mean), (cb_max, cb_mean), (cr_max, cr_mean)] = errors;
@@ -182,6 +196,8 @@ fn without_its_rpus_the_base_layer_is_far_from_the_reference() {
     let (configuration, samples) = track();
     let samples: Vec<EncodedVideoSample> = samples.iter().map(without_rpu).collect();
     let frames = decode(&configuration, &samples);
+    // Not reconstructed, so not tagged HDR10 either (#979).
+    assert_eq!(frames[0].color_description, None);
     let [_, (cb_max, _), (cr_max, _)] = errors(&frames[0]);
     // The IPTPQc2 signal read as if it were Y'CbCr: the green and purple cast.
     assert!(
@@ -197,6 +213,7 @@ fn rgba_output_is_pq_coded_bt2020() {
     let frames = decode(&configuration, &samples);
     let frame = &frames[0];
     assert_eq!(frame.pixel_format, PixelFormat::Rgba8);
+    assert_eq!(frame.color_description, Some(ColorDescription::HDR10));
     // The patches along the top row, as the fixture tool draws them in PQ R'G'B'.
     let patches = [
         [0.58, 0.58, 0.58],
@@ -263,10 +280,15 @@ fn an_exact_frame_reader_returns_reconstructed_frames() {
             samples.clone(),
             Limits::default(),
         )
-        .unwrap();
+        .unwrap()
+        .with_color_description(coded_color());
         let cancellation = CancellationToken::new();
         let frame = reader.get(zvidlib::FrameIndex(1), &cancellation).unwrap();
         assert_eq!(frame.pixel_format, output_format);
+        // A reader tagging with the track's coded color, which profile 5's
+        // IPT-PQ-c2 base layer has none of, keeps the decoder's HDR10 (#979).
+        assert_eq!(reader.color_description(), None);
+        assert_eq!(frame.color_description, Some(ColorDescription::HDR10));
         assert_eq!(frame.color_range, ColorRange::Limited);
         if output_format == PixelFormat::Yuv420p10 {
             assert_eq!(frame, expected[1]);
