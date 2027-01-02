@@ -513,7 +513,7 @@ pub(crate) enum ChromaMode {
 impl ChromaMode {
     pub(crate) const ALL: [Self; 4] = [Self::Dc, Self::Horizontal, Self::Vertical, Self::Plane];
 
-    pub(crate) fn available(self, n: &Neighbors<8>) -> bool {
+    pub(crate) fn available(self, n: &ChromaNeighbors) -> bool {
         match self {
             Self::Dc => true,
             Self::Horizontal => n.left.is_some(),
@@ -523,32 +523,67 @@ impl ChromaMode {
     }
 }
 
-/// Forms one 8x8 4:2:0 chroma prediction for `mode`, which must be available.
-pub(crate) fn intra_chroma(mode: ChromaMode, n: &Neighbors<8>, out: &mut [u8; 64]) {
+/// The neighboring samples a macroblock's chroma is intra predicted from:
+/// it is 8 samples wide and `rows` high, 8 for 4:2:0 and 16 for 4:2:2.
+pub(crate) struct ChromaNeighbors {
+    pub(crate) top: Option<[u8; 8]>,
+    /// The left column, of which the first `rows` samples are used.
+    pub(crate) left: Option<[u8; 16]>,
+    pub(crate) top_left: Option<u8>,
+    pub(crate) rows: usize,
+}
+
+impl ChromaNeighbors {
+    /// The neighbors of the 8-wide, `rows`-high block at `(x, y)` of
+    /// `plane`, with the picture's top and left edges unavailable.
+    pub(crate) fn gather(plane: &Plane, x: usize, y: usize, rows: usize) -> Self {
+        let top = (y > 0).then(|| std::array::from_fn(|i| plane.at(x + i, y - 1)));
+        let left = (x > 0).then(|| {
+            std::array::from_fn(|i| if i < rows { plane.at(x - 1, y + i) } else { 0 })
+        });
+        let top_left = (x > 0 && y > 0).then(|| plane.at(x - 1, y - 1));
+        Self {
+            top,
+            left,
+            top_left,
+            rows,
+        }
+    }
+}
+
+/// Forms one macroblock's chroma prediction for `mode`, which must be
+/// available, into the first `8 * n.rows` samples of `out` (sections
+/// 8.3.4.1 to 8.3.4.4).
+pub(crate) fn intra_chroma(mode: ChromaMode, n: &ChromaNeighbors, out: &mut [u8; 128]) {
+    let rows = n.rows;
+    let out = &mut out[..8 * rows];
     match mode {
         ChromaMode::Dc => {
-            let sum = |samples: &[u8; 8], from: usize| {
+            let sum = |samples: &[u8], from: usize| {
                 samples[from..from + 4]
                     .iter()
                     .map(|&s| u32::from(s))
                     .sum::<u32>()
             };
-            for by in 0..2 {
+            for by in 0..rows / 4 {
                 for bx in 0..2 {
                     let top = n.top.as_ref().map(|t| sum(t, bx * 4));
                     let left = n.left.as_ref().map(|l| sum(l, by * 4));
-                    // The top-right block prefers its top neighbors and the
-                    // bottom-left block its left ones (equations 8-138 to
-                    // 8-143).
+                    let both = match (top, left) {
+                        (Some(t), Some(l)) => (t + l + 4) >> 3,
+                        (None, Some(l)) => (l + 2) >> 2,
+                        (Some(t), None) => (t + 2) >> 2,
+                        (None, None) => 128,
+                    };
+                    // The blocks on the top row right of the first prefer
+                    // their top neighbors, those down the left column below
+                    // the first their left ones, and the others use both
+                    // (equations 8-138 to 8-143).
                     let value = match (bx, by, top, left) {
+                        (0, 0, ..) | (1, 1.., ..) => both,
                         (1, 0, Some(t), _) => (t + 2) >> 2,
-                        (1, 0, None, Some(l)) => (l + 2) >> 2,
-                        (0, 1, _, Some(l)) => (l + 2) >> 2,
-                        (0, 1, Some(t), None) => (t + 2) >> 2,
-                        (_, _, Some(t), Some(l)) if bx == by => (t + l + 4) >> 3,
-                        (_, _, None, Some(l)) if bx == by => (l + 2) >> 2,
-                        (_, _, Some(t), None) if bx == by => (t + 2) >> 2,
-                        _ => 128,
+                        (0, _, _, Some(l)) => (l + 2) >> 2,
+                        _ => both,
                     };
                     for y in 0..4 {
                         let start = (by * 4 + y) * 8 + bx * 4;
@@ -572,8 +607,32 @@ pub(crate) fn intra_chroma(mode: ChromaMode, n: &Neighbors<8>, out: &mut [u8; 64
         ChromaMode::Plane => {
             let top = n.top.expect("plane prediction needs the top row");
             let left = n.left.expect("plane prediction needs the left column");
-            let corner = n.top_left.expect("plane prediction needs the corner");
-            plane_prediction(&top, &left, corner, 34, out);
+            let corner = i32::from(n.top_left.expect("plane prediction needs the corner"));
+            let edge = |samples: &[u8], i: isize| {
+                if i < 0 {
+                    corner
+                } else {
+                    i32::from(samples[i as usize])
+                }
+            };
+            let gradient = |samples: &[u8], half: isize| {
+                (0..half)
+                    .map(|k| (k as i32 + 1) * (edge(samples, half + k) - edge(samples, half - 2 - k)))
+                    .sum::<i32>()
+            };
+            let half = rows as isize / 2;
+            // xCF is 0, and yCF is 4 for 4:2:2 (equations 8-145 to 8-147).
+            let a = 16 * (i32::from(left[rows - 1]) + i32::from(top[7]));
+            let b = (34 * gradient(&top, 4) + 32) >> 6;
+            let scale = if rows == 8 { 34 } else { 5 };
+            let c = (scale * gradient(&left, half) + 32) >> 6;
+            for (y, row) in out.chunks_exact_mut(8).enumerate() {
+                for (x, value) in row.iter_mut().enumerate() {
+                    *value = clip(
+                        (a + b * (x as i32 - 3) + c * (y as i32 - half as i32 + 1) + 16) >> 5,
+                    );
+                }
+            }
         }
     }
 }

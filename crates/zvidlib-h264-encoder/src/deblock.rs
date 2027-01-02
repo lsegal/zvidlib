@@ -288,12 +288,25 @@ pub(crate) fn deblock_picture(
                         );
                     }
                 }
-                // Chroma edges 0 and 1 lie on luma edges 0 and 2.
-                for (edge, edge_strengths) in [strengths[0], strengths[2]].iter().enumerate() {
+                // 4:2:0 chroma edges 0 and 1 lie on luma edges 0 and 2, and
+                // so do 4:2:2's vertical ones; 4:2:2 chroma is as tall as the
+                // luma, so each horizontal luma edge has a chroma edge 4
+                // chroma rows apart, filtered even inside an 8x8 luma
+                // transform block, with the luma edge's strengths.
+                let rows = picture.chroma_rows();
+                let (x, y) = (mbx * 8, mby * rows);
+                let lines = if vertical { rows } else { 8 };
+                for (edge, edge_strengths) in strengths.iter().enumerate() {
+                    let position = if rows == 16 && !vertical {
+                        edge * 4
+                    } else if edge % 2 == 0 {
+                        edge * 2
+                    } else {
+                        continue;
+                    };
                     if let Some(s) = edge_strengths {
-                        let (x, y) = (mbx * 8, mby * 8);
                         for plane in [&mut picture.cb, &mut picture.cr] {
-                            filter_edge(plane, x, y, 8, vertical, edge * 4, s, &chroma, true);
+                            filter_edge(plane, x, y, lines, vertical, position, s, &chroma, true);
                         }
                     }
                 }
