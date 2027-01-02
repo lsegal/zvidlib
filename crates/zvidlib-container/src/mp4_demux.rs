@@ -378,6 +378,7 @@ struct TrackBuilder {
     decoder_config: Vec<u8>,
     color_description: Option<ColorDescription>,
     color_range: Option<ColorRange>,
+    dolby_vision: Option<crate::DolbyVisionConfig>,
     edits: Vec<EditMapping>,
     stts: Vec<(u32, u32)>,
     ctts: Vec<(u32, i64)>,
@@ -815,9 +816,12 @@ fn parse_stsd(
         return parse_pcm_entry(&entry, track, budget, options);
     }
     let (codec, prefix, kind) = match &entry.kind {
-        b"avc1" | b"avc3" => (Codec::H264, 78, TrackKind::Video),
-        b"hvc1" | b"hev1" => (Codec::Hevc, 78, TrackKind::Video),
-        b"av01" => (Codec::Av1, 78, TrackKind::Video),
+        // The Dolby Vision entries (`dva1`, `dvav`, `dvh1`, `dvhe`, `dav1`)
+        // carry their base layer's configuration box, as the plain entries
+        // do, plus a Dolby Vision one.
+        b"avc1" | b"avc3" | b"dva1" | b"dvav" => (Codec::H264, 78, TrackKind::Video),
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => (Codec::Hevc, 78, TrackKind::Video),
+        b"av01" | b"dav1" => (Codec::Av1, 78, TrackKind::Video),
         b"vp09" => (Codec::Vp9, 78, TrackKind::Video),
         b"mp4a" => (Codec::Aac, 28, TrackKind::Audio),
         b"Opus" => (Codec::Opus, 28, TrackKind::Audio),
@@ -883,6 +887,7 @@ fn parse_stsd(
         track.color_description = Some(color);
         track.color_range = range;
     }
+    track.dolby_vision = dolby_vision_config(&nested);
     let config = nested
         .into_iter()
         .find(|child| &child.kind == config_kind)
@@ -926,6 +931,16 @@ fn parse_stsd(
         track.sample_rate = Some(sample_rate);
     }
     Ok(())
+}
+
+/// The Dolby Vision configuration a video sample entry's `dvcC`, `dvvC` or
+/// `dvwC` box declares. A record too short to read is ignored, so the track
+/// still plays as its base layer.
+fn dolby_vision_config(nested: &[Child<'_>]) -> Option<crate::DolbyVisionConfig> {
+    nested
+        .iter()
+        .filter(|child| crate::dolby_vision::is_config_box(&child.kind))
+        .find_map(|child| crate::DolbyVisionConfig::parse(child.payload).ok())
 }
 
 /// Reads an ISO/IEC 23003-5 `ipcm` or `fpcm` sample entry, or a QuickTime
@@ -1383,6 +1398,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         decoder_config: b.decoder_config,
         color_description: b.color_description,
         color_range: b.color_range,
+        dolby_vision: b.dolby_vision,
         edits: b.edits,
         samples: b.samples,
         presentation_order: Vec::new(),
@@ -2889,6 +2905,7 @@ mod tests {
             decoder_config: OpusHead::new(2, 312, 48_000).unwrap().to_dops(),
             color_description: None,
             color_range: None,
+            dolby_vision: None,
             edits: Vec::new(),
             presentation_order: (0..packets.len()).collect(),
             samples,

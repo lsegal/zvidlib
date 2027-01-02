@@ -343,17 +343,21 @@ What each backend accepts, how it is verified, and the full browser API surface 
 
 ### Dolby Vision
 
-`zvidlib::dolby_vision` reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet.
+`zvidlib::dolby_vision` detects Dolby Vision streams and reads, edits and writes the per-frame Dolby Vision metadata, the reference processing unit (RPU), on every target, WebAssembly included, in pure Rust. Apart from profile 5 reconstruction and profile 7 composition (below), it does not decode, reshape or tone map Dolby Vision pictures yet: any other Dolby Vision track decodes as its base layer's codec, the way any other HEVC, AV1 or H.264 track does.
 
 | | Supported |
 | --- | --- |
+| Detection in MP4 / MOV | A `dvcC`, `dvvC` or `dvwC` box in the sample entry: `dvh1` and `dvhe` (HEVC), `dav1` (AV1), `dva1` and `dvav` (H.264), and `hvc1`, `hev1`, `av01`, `avc1` and `avc3` entries that carry one |
+| Detection in Matroska / WebM | A track's `BlockAdditionMapping` whose `BlockAddIDType` is `dvcC`, `dvvC` or `dvwC` |
+| Detection in MPEG-TS | `DolbyVisionDescriptor::parse` reads a `DOVI_video_stream_descriptor` (tag `0xB0`). zvidlib has no transport stream demuxer yet, so the parser is there for one to call |
+| Stream info | `Track::dolby_vision` holds the configuration record as a `DolbyVisionConfig`: version, profile, level, RPU, enhancement-layer and base-layer flags, and base-layer signal compatibility ID. `DolbyVisionConfig::profile_kind` names the profile, taking profile 8's and 10's sub-profile from the compatibility ID: 5, 7, 8.1, 8.2, 8.4, 9, 10, 10.1, 10.2 and 10.4, and any other pair as `DolbyVisionProfile::Other`. Its `Display` form is the usual name, such as `8.1` |
 | Carriage | HEVC NAL units of type 62 (`hevc_sample_rpu` for MP4 and Matroska samples, `hevc_annex_b_rpu` for Annex B access units, `Rpu::from_hevc_nal` and `Rpu::to_hevc_nal`); AV1 ITU-T T.35 metadata OBUs with Dolby's EMDF wrapper (`av1_temporal_unit_rpu`, `Rpu::from_av1_t35`, `Rpu::to_av1_t35` and `Rpu::to_av1_metadata_obu`) |
 | RPU syntax | `rpu_type` 2: the header and sequence information, polynomial and MMR mapping curves, linear dead-zone NLQ parameters, and the display-management payload with its content mapping version 2.9 and 4.0 extension blocks. That covers the RPUs of profiles 5, 7, 8 and 10 |
 | Typed levels | L1 (frame min/max/avg PQ), L2 (trims per target peak), L5 (active area), L6 (MaxCLL, MaxFALL and mastering luminance) and L8 (content mapping version 4.0 trims per target display, with its optional mid-contrast, clip trim, saturation and hue fields) through `DmData::level1` and its siblings, edited with `DmData::set` |
 | Other levels | L3, L4, L9, L10, L11, L254, L255 and unknown ones are kept as raw `ExtBlock` payload bits and written back unchanged |
 | Round trip | An RPU parsed and written without edits is byte-identical; `Rpu::to_bytes` recomputes `rpu_data_crc32` after edits, and parsing rejects an RPU whose CRC does not match |
 
-Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Reading the `dvcC`/`dvvC` configuration records and keeping RPUs on remux are separate work (#976, #978).
+Known gaps: linear-interpolation mapping pieces and NLQ methods other than the linear dead zone, which no Dolby Vision profile uses, report `ErrorKind::Unsupported`. Tone mapping and keeping the configuration record and RPUs on remux are separate work (#978, #980); `Mp4Muxer` and `WebmMuxer` write a Dolby Vision track as a plain track of its codec.
 
 #### Profile 7 composition
 
