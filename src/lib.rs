@@ -23,8 +23,8 @@ pub use zvidlib_av1_syntax as av1;
 pub use zvidlib_color::tone_map;
 #[doc(inline)]
 pub use zvidlib_container::{
-    codec_config, conformance, container, cover, mp4, mp4_demux, prefetch, track, webm, webm_cues,
-    webm_demux,
+    codec_config, conformance, container, cover, mp4, mp4_demux, mpeg_ts, prefetch, track, webm,
+    webm_cues, webm_demux,
 };
 #[doc(inline)]
 pub use zvidlib_core::{api, audio, codec, io, media, timeline, transfer};
@@ -297,6 +297,10 @@ pub use mp3::{Mp3RateControl, mp3_audio_encoder_factory, native_mp3_audio_encode
 pub use mp4::{CoverArt, CoverArtFormat};
 #[doc(no_inline)]
 pub use mp4_demux::{AacTrackConfig, Mp4Demuxer, Mp4DemuxerOptions, probe_mp4};
+#[doc(no_inline)]
+pub use mpeg_ts::{
+    MpegTsDemuxer, MpegTsDemuxerOptions, MpegTsDescriptor, MpegTsStream, probe_mpeg_ts,
+};
 #[cfg(feature = "opus-decoder")]
 #[doc(no_inline)]
 pub use opus::NativeOpusDecoder;
@@ -336,7 +340,10 @@ pub use previews::{PreviewOptions, PreviewPass, PreviewStore};
 #[doc(no_inline)]
 pub use timeline::{FrameIndex, FrameRate, Rational, SampleRange, Timeline};
 #[doc(no_inline)]
-pub use track::{EditMapping, Track, TrackAudioPacketProvider, TrackSample, TrackSampleProvider};
+pub use track::{
+    EditMapping, SampleLayout, SamplePiece, Track, TrackAudioPacketProvider, TrackSample,
+    TrackSampleProvider,
+};
 #[doc(no_inline)]
 pub use transfer::{
     ColorConversion, ContextIdentity, CpuFrameDestination, CpuFrameSource, CpuPlaneDestination,

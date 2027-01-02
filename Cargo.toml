@@ -287,6 +287,11 @@ path = "tests/alac_encode.rs"
 required-features = ["alac-decoder", "alac-encoder"]
 
 [[test]]
+name = "mpeg_ts_decode"
+path = "tests/mpeg_ts_decode.rs"
+required-features = ["h264-decoder", "hevc-decoder"]
+
+[[test]]
 name = "dolby_vision_profile5"
 path = "tests/dolby_vision_profile5.rs"
 required-features = ["hevc-decoder"]

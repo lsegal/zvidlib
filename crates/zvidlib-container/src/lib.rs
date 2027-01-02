@@ -1,6 +1,6 @@
-//! zvidlib's containers: MP4 and WebM muxing and demuxing, container probing,
-//! codec string derivation from codec configuration records, and the decoder
-//! and encoder conformance harness built on them.
+//! zvidlib's containers: MP4 and WebM muxing and demuxing, MPEG-TS demuxing,
+//! container probing, codec string derivation from codec configuration
+//! records, and the decoder and encoder conformance harness built on them.
 //!
 //! This is an internal crate of [zvidlib](https://crates.io/crates/zvidlib),
 //! which re-exports its public items under the paths documented there. Depend
@@ -21,6 +21,7 @@ pub mod mp3;
 pub mod mp3_mux;
 pub mod mp4;
 pub mod mp4_demux;
+pub mod mpeg_ts;
 pub mod pcm;
 pub mod prefetch;
 pub mod track;
@@ -72,13 +73,19 @@ pub use mp3::{
 pub use mp3_mux::Mp3Muxer;
 pub use mp4::{CoverArt, CoverArtFormat};
 pub use mp4_demux::{AacTrackConfig, Mp4Demuxer, Mp4DemuxerOptions, probe_mp4};
+pub use mpeg_ts::{
+    MpegTsDemuxer, MpegTsDemuxerOptions, MpegTsDescriptor, MpegTsStream, probe_mpeg_ts,
+};
 pub use pcm::{
     MAX_PCM_CHANNELS, PCM_PACKET_FRAMES, PCM_PREROLL_PACKETS, PcmConfig, PcmSampleFormat,
 };
 pub use prefetch::{
     PrefetchedAudioPacketProvider, PrefetchedSampleProvider, SampleCache, TrackSampleLoader,
 };
-pub use track::{EditMapping, Track, TrackAudioPacketProvider, TrackSample, TrackSampleProvider};
+pub use track::{
+    EditMapping, SampleLayout, SamplePiece, Track, TrackAudioPacketProvider, TrackSample,
+    TrackSampleProvider,
+};
 pub use webm::WebmMuxer;
 pub use webm_cues::{WebmCueSpan, WebmCuedIndex};
 pub use webm_demux::{

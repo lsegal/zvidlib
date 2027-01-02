@@ -1408,6 +1408,7 @@ fn finalize_track(mut b: TrackBuilder, options: &Mp4DemuxerOptions) -> Result<Tr
         mp3_info_frame: None,
         mpeg_audio_layer: None,
         aac_frame_length: None,
+        sample_layout: None,
     })
 }
 
@@ -2781,6 +2782,7 @@ mod tests {
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
+            sample_layout: None,
             ..track
         };
         let error =
@@ -2915,6 +2917,7 @@ mod tests {
             mp3_info_frame: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
+            sample_layout: None,
         };
         (track, bytes)
     }

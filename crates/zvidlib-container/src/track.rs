@@ -22,6 +22,7 @@ use crate::vorbis::VorbisConfig;
 use crate::{Error, ErrorKind, Limits, Result};
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::Arc;
 
 /// A movie-to-media timeline edit. A media time of `-1` is an empty edit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +43,175 @@ pub struct TrackSample {
     pub duration: u32,
     pub dependency: SampleDependency,
     pub is_sync: bool,
+}
+
+/// One run of a sample's bytes in a [`SampleLayout`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SamplePiece {
+    /// `len` bytes of the source from `offset`.
+    Source { offset: u64, len: u32 },
+    /// `len` bytes the demuxer wrote itself, such as the length prefix of a
+    /// NAL unit a container frames with a start code, from `start` in the
+    /// layout's literal bytes.
+    Literal { start: u32, len: u32 },
+}
+
+/// Where every sample of a track is when its container does not store each
+/// one as a single run of the source, as an MPEG transport stream does: a
+/// sample is the pieces it is gathered from, in order, some of them bytes of
+/// the source and some of them bytes the demuxer writes, such as the length
+/// prefixes an H.264 or HEVC sample is reframed with.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SampleLayout {
+    pieces: Vec<SamplePiece>,
+    /// Sample `i`'s pieces are `pieces[starts[i]..starts[i + 1]]`.
+    starts: Vec<usize>,
+    literals: Vec<u8>,
+}
+
+impl SampleLayout {
+    pub(crate) fn new() -> Self {
+        Self {
+            pieces: Vec::new(),
+            starts: vec![0],
+            literals: Vec::new(),
+        }
+    }
+
+    /// How many samples the layout describes.
+    pub fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The pieces of the `decode_index`th sample, in order.
+    pub fn pieces(&self, decode_index: usize) -> Option<&[SamplePiece]> {
+        let start = *self.starts.get(decode_index)?;
+        let end = *self.starts.get(decode_index + 1)?;
+        self.pieces.get(start..end)
+    }
+
+    /// The bytes of a [`SamplePiece::Literal`].
+    pub fn literal(&self, start: u32, len: u32) -> Option<&[u8]> {
+        self.literals
+            .get(start as usize..(start as usize).checked_add(len as usize)?)
+    }
+
+    /// The bytes the layout holds, for allocation limits.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.pieces.capacity() * std::mem::size_of::<SamplePiece>()
+            + self.starts.capacity() * std::mem::size_of::<usize>()
+            + self.literals.capacity()
+    }
+
+    /// Appends a piece of the source to the sample being built, merging it
+    /// into the piece before it when the two are adjacent.
+    pub(crate) fn push_source(&mut self, offset: u64, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let current = *self.starts.last().expect("starts is never empty");
+        if self.pieces.len() > current
+            && let Some(SamplePiece::Source {
+                offset: previous,
+                len: previous_len,
+            }) = self.pieces.last_mut()
+            && *previous + u64::from(*previous_len) == offset
+            && let Some(merged) = previous_len.checked_add(len)
+        {
+            *previous_len = merged;
+            return;
+        }
+        self.pieces.push(SamplePiece::Source { offset, len });
+    }
+
+    /// Appends bytes of the demuxer's own to the sample being built.
+    pub(crate) fn push_literal(&mut self, bytes: &[u8]) -> Result<()> {
+        let start =
+            u32::try_from(self.literals.len()).map_err(|_| limit("sample layout overflow"))?;
+        let len = u32::try_from(bytes.len()).map_err(|_| limit("sample layout overflow"))?;
+        self.literals.extend_from_slice(bytes);
+        self.pieces.push(SamplePiece::Literal { start, len });
+        Ok(())
+    }
+
+    /// Ends the sample being built; the next pieces start the next sample.
+    pub(crate) fn finish_sample(&mut self) {
+        self.starts.push(self.pieces.len());
+    }
+
+    /// Drops the pieces of the sample being built.
+    pub(crate) fn discard_sample(&mut self) {
+        let current = *self.starts.last().expect("starts is never empty");
+        self.pieces.truncate(current);
+    }
+
+    /// Reads the first `destination.len()` bytes of sample `decode_index`,
+    /// which is `size` bytes long.
+    async fn read_into<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        decode_index: usize,
+        destination: &mut [u8],
+    ) -> Result<()> {
+        let pieces = self
+            .pieces(decode_index)
+            .ok_or_else(|| malformed("sample layout does not cover the sample"))?;
+        // A sample's pieces of the source lie close together, interleaved
+        // with other streams' packets, so they are read as one span when it
+        // is not much larger than the sample.
+        let mut first = u64::MAX;
+        let mut end = 0_u64;
+        for piece in pieces {
+            if let SamplePiece::Source { offset, len } = *piece {
+                first = first.min(offset);
+                end = end.max(offset + u64::from(len));
+            }
+        }
+        let span = end.saturating_sub(first);
+        let gathered = if first < end && span <= 2 * destination.len() as u64 + 256 * 1024 {
+            let mut bytes = vec![0_u8; span as usize];
+            read_exact(source, first, &mut bytes).await?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let mut at = 0;
+        for piece in pieces {
+            if at == destination.len() {
+                break;
+            }
+            match *piece {
+                SamplePiece::Source { offset, len } => {
+                    let take = (len as usize).min(destination.len() - at);
+                    let output = &mut destination[at..at + take];
+                    match &gathered {
+                        Some(bytes) => {
+                            let start = (offset - first) as usize;
+                            output.copy_from_slice(&bytes[start..start + take]);
+                        }
+                        None => read_exact(source, offset, output).await?,
+                    }
+                    at += take;
+                }
+                SamplePiece::Literal { start, len } => {
+                    let bytes = self
+                        .literal(start, len)
+                        .ok_or_else(|| malformed("sample layout literal is out of range"))?;
+                    let take = bytes.len().min(destination.len() - at);
+                    destination[at..at + take].copy_from_slice(&bytes[..take]);
+                    at += take;
+                }
+            }
+        }
+        if at != destination.len() {
+            return Err(malformed("sample layout is shorter than the sample"));
+        }
+        Ok(())
+    }
 }
 
 /// Read-only metadata and indexes for one demuxed track, from any container.
@@ -125,6 +295,13 @@ pub struct Track {
     /// from; `None` for every other track, an MP4 AAC track's sample
     /// durations being exact already.
     pub aac_frame_length: Option<u32>,
+    /// Where each sample's bytes are when the container does not store it
+    /// as one run of the source, as an MPEG transport stream, which splits
+    /// every sample across its packets, does not. `None` when each sample is
+    /// [`TrackSample::size`] bytes of the source from [`TrackSample::offset`],
+    /// as every MP4 and WebM sample is; a sample's `offset` is then still
+    /// where its first piece of the source starts.
+    pub sample_layout: Option<Arc<SampleLayout>>,
 }
 
 impl Track {
@@ -183,7 +360,29 @@ impl Track {
         if destination.len() != sample.size as usize {
             return Err(invalid("sample destination size does not match the index"));
         }
-        read_exact(source, sample.offset, destination).await
+        self.read_sample_head(source, decode_index, destination)
+            .await
+    }
+
+    /// Reads the first `destination.len()` bytes of one decode-order sample,
+    /// wherever the container stores them.
+    pub(crate) async fn read_sample_head<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        decode_index: usize,
+        destination: &mut [u8],
+    ) -> Result<()> {
+        let sample = self
+            .samples
+            .get(decode_index)
+            .ok_or_else(|| invalid("sample index is out of range"))?;
+        if destination.len() > sample.size as usize {
+            return Err(invalid("sample destination is larger than the sample"));
+        }
+        match &self.sample_layout {
+            Some(layout) => layout.read_into(source, decode_index, destination).await,
+            None => read_exact(source, sample.offset, destination).await,
+        }
     }
 
     /// The presentation identity, in [`FrameIndex`] terms, of every

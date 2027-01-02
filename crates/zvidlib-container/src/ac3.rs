@@ -427,6 +427,39 @@ fn sync_frames(packet: &[u8]) -> Result<Vec<SyncFrame>> {
     Ok(frames)
 }
 
+/// The size in bytes of the AC-3 or E-AC-3 sync frame whose first six bytes
+/// `header` holds, and whether it starts a packet: an AC-3 frame, or an
+/// E-AC-3 frame of independent substream 0, which the dependent substreams
+/// and other independent substreams of the same program follow. Reads only
+/// the header, so a container that carries the frames as a byte stream, as
+/// MPEG-TS does, can split them into packets before they are complete.
+pub(crate) fn sync_frame_layout(header: &[u8]) -> Result<(usize, bool)> {
+    let header = header
+        .get(..6)
+        .ok_or_else(|| malformed("AC-3 frame header is truncated"))?;
+    if header[..2] != SYNC_WORD {
+        return Err(malformed("AC-3 frame does not start with a sync word"));
+    }
+    let bsid = header[5] >> 3;
+    if bsid <= 10 {
+        let fscod = header[4] >> 6;
+        let frmsizecod = usize::from(header[4] & 0x3f);
+        if fscod == 3 || frmsizecod >= 2 * AC3_BIT_RATES.len() {
+            return Err(malformed("AC-3 frame has a reserved size code"));
+        }
+        return Ok((ac3_frame_words(fscod, frmsizecod) * 2, true));
+    }
+    if bsid > 16 {
+        return Err(unsupported(format!(
+            "AC-3 bitstream ID {bsid} is unsupported"
+        )));
+    }
+    let strmtyp = header[2] >> 6;
+    let substream_id = (header[2] >> 3) & 7;
+    let words = (usize::from(header[2] & 7) << 8 | usize::from(header[3])) + 1;
+    Ok((words * 2, strmtyp != 1 && substream_id == 0))
+}
+
 /// Reads the header of the sync frame `bytes` starts with, and its size in
 /// bytes.
 fn sync_frame(bytes: &[u8]) -> Result<(SyncFrame, usize)> {

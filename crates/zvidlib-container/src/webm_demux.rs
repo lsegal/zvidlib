@@ -1993,6 +1993,7 @@ pub(crate) fn build_track(
         mp3_info_frame: None,
         mpeg_audio_layer: track.mpeg_audio_layer,
         aac_frame_length: track.aac_frame_length,
+        sample_layout: None,
     };
     Ok((track, trim))
 }

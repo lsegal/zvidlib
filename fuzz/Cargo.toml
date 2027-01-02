@@ -1,4 +1,4 @@
-# cargo-fuzz targets (#976, #977). This package is its own workspace, so the
+# cargo-fuzz targets (#976, #977, #1005). This package is its own workspace, so the
 # library's workspace neither builds it nor resolves `libfuzzer-sys` for it;
 # run a target with `cargo +nightly fuzz run <target>` from this directory.
 [package]
@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 zvidlib-container = { path = "../crates/zvidlib-container" }
+zvidlib-core = { path = "../crates/zvidlib-core" }
 # The root crate links the platform audio output (ALSA on Linux), so only the
 # targets that need it enable it, through the `rpu` feature; the container
 # parsers' targets build from `zvidlib-container` alone.
@@ -42,6 +43,13 @@ bench = false
 [[bin]]
 name = "dovi_descriptor"
 path = "fuzz_targets/dovi_descriptor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpeg_ts_demuxer"
+path = "fuzz_targets/mpeg_ts_demuxer.rs"
 test = false
 doc = false
 bench = false

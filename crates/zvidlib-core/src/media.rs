@@ -8,17 +8,23 @@ pub enum Container {
     /// The WebM subset of Matroska, read by `crate::WebmDemuxer` and
     /// written by `crate::webm::WebmMuxer`.
     WebM,
+    /// An MPEG-2 transport stream (ISO/IEC 13818-1), as `.ts`, `.m2ts` and
+    /// HLS segments carry, read by `crate::MpegTsDemuxer`. zvidlib reads it
+    /// but does not write it.
+    MpegTs,
 }
 
 impl Container {
     /// Every container, in the order capability discovery reports them.
-    pub const ALL: [Self; 2] = [Self::Mp4, Self::WebM];
+    pub const ALL: [Self; 3] = [Self::Mp4, Self::WebM, Self::MpegTs];
 
-    /// The lowercase name the browser API uses: `"mp4"` or `"webm"`.
+    /// The lowercase name the browser API uses: `"mp4"`, `"webm"` or
+    /// `"mpegts"`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
             Self::WebM => "webm",
+            Self::MpegTs => "mpegts",
         }
     }
 
@@ -27,6 +33,7 @@ impl Container {
         match self {
             Self::Mp4 => "video/mp4",
             Self::WebM => "video/webm",
+            Self::MpegTs => "video/mp2t",
         }
     }
 
