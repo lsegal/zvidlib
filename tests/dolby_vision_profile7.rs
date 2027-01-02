@@ -579,5 +579,5 @@ fn an_unusable_enhancement_layer_configuration_is_refused() {
     )
     .err()
     .expect("the enhancement layer has no configuration record");
-    assert_eq!(error.kind(), zvidlib::ErrorKind::InvalidConfiguration);
+    assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
 }

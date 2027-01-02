@@ -6,8 +6,8 @@ use zvidlib_hevc_syntax::encoder::bitwriter::BitWriter;
 use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 
 use super::*;
-use crate::Plane;
 use crate::dolby_vision::{CompositionOutcome, FallbackReason};
+use crate::{Plane, VideoFrame};
 
 const VPS: [u8; 3] = [NAL_VPS << 1, 1, 0x0c];
 const PPS: [u8; 3] = [NAL_PPS << 1, 1, 0xc1];
