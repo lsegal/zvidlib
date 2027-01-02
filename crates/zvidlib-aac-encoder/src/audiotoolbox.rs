@@ -1,10 +1,12 @@
-//! macOS AudioToolbox AAC-LC backend for [`crate::AudioEncoder`].
+//! macOS AudioToolbox AAC backend for [`crate::AudioEncoder`]: AAC-LC, HE-AAC
+//! v1 (`kAudioFormatMPEG4AAC_HE`) and HE-AAC v2 (`kAudioFormatMPEG4AAC_HE_V2`).
 //!
-//! Encodes 32-bit float interleaved PCM to AAC-LC through `AudioConverter`'s
-//! pull model: [`AudioConverterFillComplexBuffer`] calls `input_proc` back
-//! for source frames as it needs them, one 1024-sample AAC-LC frame per call
-//! here since the source and destination sample rates always match (no
-//! resampling is asked of the converter).
+//! Encodes 32-bit float interleaved PCM through `AudioConverter`'s pull
+//! model: [`AudioConverterFillComplexBuffer`] calls `input_proc` back for
+//! source frames as it needs them, one access unit per call here (1024 output
+//! frames for AAC-LC, 2048 for HE-AAC), since the source and destination
+//! sample rates always match (no resampling is asked of the converter; HE-AAC
+//! halves the rate for its core internally).
 //!
 //! `finish` tells the converter the stream has ended rather than feeding it
 //! silence, so it flushes its look-ahead and final partial frame itself, and
@@ -19,7 +21,7 @@ use crate::{
     ErrorKind, FrameIndex, Limits, Result, SampleDependency,
 };
 
-use super::{FRAME_LENGTH, esds_box, gapless_padding};
+use super::{AacProfile, SBR_DECODER_DELAY, esds_box, gapless_padding};
 
 pub type OSStatus = i32;
 pub type AudioConverterRef = *mut c_void;
@@ -141,6 +143,8 @@ pub const fn fourcc(bytes: &[u8; 4]) -> u32 {
 
 pub const K_AUDIO_FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
 pub const K_AUDIO_FORMAT_MPEG4_AAC: u32 = fourcc(b"aac ");
+const K_AUDIO_FORMAT_MPEG4_AAC_HE: u32 = fourcc(b"aach");
+const K_AUDIO_FORMAT_MPEG4_AAC_HE_V2: u32 = fourcc(b"aacp");
 pub const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
 pub const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
 const K_AUDIO_CONVERTER_PROPERTY_MAXIMUM_OUTPUT_PACKET_SIZE: u32 = fourcc(b"xops");
@@ -153,8 +157,12 @@ const K_AUDIO_CONVERTER_APPLICABLE_ENCODE_BIT_RATES: u32 = fourcc(b"aebr");
 /// at any bit rate this encoder would plausibly be asked for.
 const FALLBACK_MAX_PACKET_SIZE: u32 = 8192;
 
-pub fn capability(configuration: &AudioEncoderConfig, bit_rate: Option<u32>) -> CodecSupport {
-    match new_converter(configuration, bit_rate) {
+pub fn capability(
+    configuration: &AudioEncoderConfig,
+    profile: AacProfile,
+    bit_rate: Option<u32>,
+) -> CodecSupport {
+    match new_converter(configuration, profile, bit_rate) {
         Ok(converter) => {
             unsafe {
                 AudioConverterDispose(converter);
@@ -169,11 +177,12 @@ pub fn capability(configuration: &AudioEncoderConfig, bit_rate: Option<u32>) -> 
 
 pub fn create(
     configuration: &AudioEncoderConfig,
+    profile: AacProfile,
     bit_rate: Option<u32>,
     limits: &Limits,
 ) -> Result<Box<dyn AudioEncoder>> {
     let _ = limits;
-    let converter = new_converter(configuration, bit_rate).map_err(|status| {
+    let converter = new_converter(configuration, profile, bit_rate).map_err(|status| {
         status_error(status, "AudioConverterNew could not create an AAC encoder")
     })?;
     let max_packet_size =
@@ -181,19 +190,21 @@ pub fn create(
     // Read once, before any real audio flows through it: this is the encoder's
     // fixed algorithmic look-ahead for this configuration, not a measurement
     // that changes run to run, and `finish` measures the end padding past it.
-    let priming_frames = query_priming_frames(converter);
+    let priming_frames = output_priming(profile, query_priming_frames(converter));
     Ok(Box::new(AacEncoder {
         converter,
         config: EncoderConfig {
             codec: Codec::Aac,
             timescale: configuration.sample_rate,
-            decoder_config: esds_box(configuration.sample_rate, configuration.channels),
+            decoder_config: esds_box(profile, configuration.sample_rate, configuration.channels),
         },
         format: AudioEncoderFormat {
             sample_rate: configuration.sample_rate,
             channels: configuration.channels,
         },
         channels: u32::from(configuration.channels),
+        profile,
+        frame_length: profile.frame_length(),
         max_packet_size,
         priming_frames,
         pending: Vec::new(),
@@ -205,8 +216,14 @@ pub fn create(
 
 fn new_converter(
     configuration: &AudioEncoderConfig,
+    profile: AacProfile,
     bit_rate: Option<u32>,
 ) -> std::result::Result<AudioConverterRef, OSStatus> {
+    let format_id = match profile {
+        AacProfile::LowComplexity => K_AUDIO_FORMAT_MPEG4_AAC,
+        AacProfile::HighEfficiency => K_AUDIO_FORMAT_MPEG4_AAC_HE,
+        AacProfile::HighEfficiencyV2 => K_AUDIO_FORMAT_MPEG4_AAC_HE_V2,
+    };
     let source_format = AudioStreamBasicDescription {
         sample_rate: f64::from(configuration.sample_rate),
         format_id: K_AUDIO_FORMAT_LINEAR_PCM,
@@ -220,10 +237,10 @@ fn new_converter(
     };
     let destination_format = AudioStreamBasicDescription {
         sample_rate: f64::from(configuration.sample_rate),
-        format_id: K_AUDIO_FORMAT_MPEG4_AAC,
+        format_id,
         format_flags: 0,
         bytes_per_packet: 0,
-        frames_per_packet: FRAME_LENGTH,
+        frames_per_packet: profile.frame_length(),
         bytes_per_frame: 0,
         channels_per_frame: u32::from(configuration.channels),
         bits_per_channel: 0,
@@ -310,6 +327,20 @@ fn query_max_output_packet_size(converter: AudioConverterRef) -> Option<u32> {
     (status == 0 && value > 0).then_some(value)
 }
 
+/// The delay a standard decoder's output shows ahead of the input, in output
+/// frames, from AudioToolbox's `leading_frames`. For AAC-LC they are the
+/// same. For HE-AAC, AudioToolbox counts its priming in core frames, at half
+/// the output rate, and the SBR decoder adds [`SBR_DECODER_DELAY`] on top:
+/// 2112 leading frames decode 5185 frames late through FFmpeg and `rusty_aac`
+/// alike. (AudioToolbox's own decoder hides that delay, trimming it itself.)
+fn output_priming(profile: AacProfile, leading_frames: u32) -> u32 {
+    if profile.is_high_efficiency() {
+        leading_frames * 2 + SBR_DECODER_DELAY
+    } else {
+        leading_frames
+    }
+}
+
 fn query_priming_frames(converter: AudioConverterRef) -> u32 {
     let mut value = AudioConverterPrimeInfo::default();
     let mut size = match u32::try_from(std::mem::size_of::<AudioConverterPrimeInfo>()) {
@@ -334,10 +365,10 @@ pub fn status_error(status: OSStatus, context: &str) -> Error {
 /// The PCM backlog offered to [`input_proc`] for one `AudioConverterFillComplexBuffer`
 /// call. Interleaved `f32`, matching [`AudioBuffer::samples`].
 ///
-/// AAC-LC's encoder look-ahead means one output packet does not correspond to
+/// AAC's encoder look-ahead means one output packet does not correspond to
 /// one fixed-size chunk of input: `AudioConverterFillComplexBuffer` may invoke
 /// this callback more than once per call, asking for more source frames than
-/// [`FRAME_LENGTH`] before it has enough to produce a packet. So the whole
+/// one access unit's frames before it has enough to produce a packet. So the whole
 /// backlog is handed over up front, and `consumed_frames` tracks how much of
 /// it the converter has actually taken; a second invocation within the same
 /// call reports whatever backlog remains, which is normally none.
@@ -405,12 +436,15 @@ pub struct AacEncoder {
     config: EncoderConfig,
     format: AudioEncoderFormat,
     channels: u32,
+    profile: AacProfile,
+    /// Output PCM frames per access unit: 1024 for AAC-LC, 2048 for HE-AAC.
+    frame_length: u32,
     max_packet_size: u32,
     /// The encoder's fixed algorithmic look-ahead, in frames, read once at
     /// creation via `kAudioConverterPropertyPrimeInfo`; reported back as
     /// [`AudioGapless::priming`].
     priming_frames: u32,
-    /// PCM handed to `AudioConverter` but not yet reported as an AAC-LC
+    /// PCM handed to `AudioConverter` but not yet reported as an AAC
     /// packet; every `try_encode_one_packet` call offers the whole backlog and
     /// the converter buffers whatever it does not immediately need
     /// internally, so this rarely holds more than one `encode` call's worth.
@@ -443,7 +477,7 @@ impl Drop for AacEncoder {
 
 impl AacEncoder {
     /// Offers the entire buffered backlog to the converter and asks for one
-    /// AAC-LC packet. Returns `Ok(None)` when the backlog (however large) is
+    /// AAC packet. Returns `Ok(None)` when the backlog (however large) is
     /// not yet enough to complete one - the ordinary case mid-stream, and also
     /// how the flush in `finish`, with `end_of_stream` set, learns the
     /// converter has nothing left buffered internally.
@@ -492,7 +526,7 @@ impl AacEncoder {
             } else {
                 Err(status_error(
                     status,
-                    "AudioConverterFillComplexBuffer failed to encode an AAC-LC frame",
+                    "AudioConverterFillComplexBuffer failed to encode an AAC frame",
                 ))
             };
         }
@@ -518,11 +552,11 @@ impl AacEncoder {
                 data,
                 dts,
                 pts: dts,
-                duration: FRAME_LENGTH,
+                duration: self.frame_length,
                 is_sync: true,
                 dependency: SampleDependency::INDEPENDENT,
             });
-            *running_position += u64::from(FRAME_LENGTH);
+            *running_position += u64::from(self.frame_length);
         }
         Ok(samples)
     }
@@ -577,6 +611,15 @@ impl AudioEncoder for AacEncoder {
             // did, never ended the stream: the converter kept its look-ahead
             // back, so the packets it emitted did not hold the padding
             // reported for them.
+            //
+            // The SBR decoder's delay is not the encoder's, so the encoder
+            // does not flush it: silence covering it goes in ahead of the end,
+            // or a decoder would never reach the input's last frames.
+            if self.profile.is_high_efficiency() {
+                let channels = usize::try_from(self.channels).unwrap_or(1);
+                let tail = SBR_DECODER_DELAY as usize * channels;
+                self.pending.resize(self.pending.len() + tail, 0.0);
+            }
             let mut position = self.encoded_position;
             let samples = self.drain_ready_packets(&mut position, true)?;
             self.encoded_position = position;
