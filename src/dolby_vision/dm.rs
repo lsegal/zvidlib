@@ -534,7 +534,11 @@ impl DmData {
         w.u(32, self.signal_eotf_param2);
         fits(u32::from(self.signal_bit_depth), 5, "signal_bit_depth")?;
         fits(u32::from(self.signal_color_space), 2, "signal_color_space")?;
-        fits(u32::from(self.signal_chroma_format), 2, "signal_chroma_format")?;
+        fits(
+            u32::from(self.signal_chroma_format),
+            2,
+            "signal_chroma_format",
+        )?;
         fits(
             u32::from(self.signal_full_range_flag),
             2,

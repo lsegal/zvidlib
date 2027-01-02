@@ -38,13 +38,17 @@
 //! # }
 //! ```
 //!
+//! [`DmData::tone_map_metadata`] hands a frame's levels 1, 2, 6 and 8 to
+//! [`crate::tone_map`], which tone maps the decoded picture to SDR or HDR10.
+//!
 //! This is an implementation of the public Dolby Vision bitstream syntax; it
-//! does not decode, reshape or tone map pictures.
+//! does not decode or reshape pictures.
 
 mod bits;
 mod carriage;
 mod dm;
 mod rpu;
+mod tone_map;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};

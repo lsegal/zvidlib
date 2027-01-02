@@ -17,6 +17,10 @@ pub use zvidlib_av1::{
 };
 #[doc(inline)]
 pub use zvidlib_av1_syntax as av1;
+/// HDR tone mapping: Dolby Vision metadata driven conversion to SDR and
+/// HDR10, and the static-metadata PQ/HLG fallback.
+#[doc(inline)]
+pub use zvidlib_color::tone_map;
 #[doc(inline)]
 pub use zvidlib_container::{
     codec_config, conformance, container, cover, mp4, mp4_demux, prefetch, track, webm, webm_cues,
@@ -24,10 +28,6 @@ pub use zvidlib_container::{
 };
 #[doc(inline)]
 pub use zvidlib_core::{api, audio, codec, io, media, timeline, transfer};
-/// HDR tone mapping: Dolby Vision metadata driven conversion to SDR and
-/// HDR10, and the static-metadata PQ/HLG fallback.
-#[doc(inline)]
-pub use zvidlib_color::tone_map;
 /// Opus configuration records, packet timing and, with the `opus-decoder` or
 /// `opus-encoder` feature, the native Opus codec.
 #[cfg(any(feature = "opus-decoder", feature = "opus-encoder"))]
@@ -37,8 +37,8 @@ pub use zvidlib_opus as opus;
 #[doc(inline)]
 pub use zvidlib_opus_syntax as opus;
 pub mod ac3;
-pub mod dolby_vision;
 pub mod alac;
+pub mod dolby_vision;
 pub mod flac;
 pub mod mp3;
 pub mod output;

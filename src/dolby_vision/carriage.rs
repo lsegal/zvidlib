@@ -233,13 +233,18 @@ pub fn hevc_sample_rpu(sample: &[u8], nal_length_size: usize) -> Result<Option<R
         let prefix = sample
             .get(pos..pos + nal_length_size)
             .ok_or_else(|| malformed("sample ends inside a NAL length"))?;
-        let len = prefix.iter().fold(0usize, |acc, b| (acc << 8) | *b as usize);
+        let len = prefix
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | *b as usize);
         pos += nal_length_size;
         let nal = sample
             .get(pos..pos.saturating_add(len))
             .ok_or_else(|| malformed("sample ends inside a NAL unit"))?;
         pos += len;
-        if nal.first().is_some_and(|b| (b >> 1) & 0x3F == HEVC_RPU_NAL_TYPE) {
+        if nal
+            .first()
+            .is_some_and(|b| (b >> 1) & 0x3F == HEVC_RPU_NAL_TYPE)
+        {
             return Rpu::from_hevc_nal(nal).map(Some);
         }
     }
@@ -267,7 +272,10 @@ pub fn hevc_annex_b_rpu(access_unit: &[u8]) -> Result<Option<Rpu>> {
     for (k, &start) in starts.iter().enumerate() {
         let end = starts.get(k + 1).map_or(access_unit.len(), |next| next - 3);
         let nal = &access_unit[start..end.max(start)];
-        if nal.first().is_some_and(|b| (b >> 1) & 0x3F == HEVC_RPU_NAL_TYPE) {
+        if nal
+            .first()
+            .is_some_and(|b| (b >> 1) & 0x3F == HEVC_RPU_NAL_TYPE)
+        {
             return Rpu::from_hevc_nal(nal).map(Some);
         }
     }
@@ -330,7 +338,15 @@ mod tests {
 
     #[test]
     fn variable_bits_round_trip() {
-        for (n, value) in [(5, 0u32), (5, 31), (5, 32), (5, 225), (8, 160), (8, 300), (8, 70_000)] {
+        for (n, value) in [
+            (5, 0u32),
+            (5, 31),
+            (5, 32),
+            (5, 225),
+            (8, 160),
+            (8, 300),
+            (8, 70_000),
+        ] {
             let mut w = BitWriter::new();
             write_variable_bits(&mut w, n, value);
             let bits = w.bit_len();
