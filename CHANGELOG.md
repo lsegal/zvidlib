@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - The pure-Rust HEVC decoder converts `Rgba8` output with the matrix the stream's SPS signals: BT.709 and BT.2020 non-constant luminance video, including HDR10, HLG and Dolby Vision 8.1 and 8.4 base layers, no longer comes back with BT.601 colors. Streams that signal BT.601, another matrix or none decode as before. **Breaking:** `zvidlib_color::color_convert`'s conversion functions take the new `StudioMatrix` as their first argument (issue #1021).
+
+## 0.5.1033 - 2027-01-02
 - Decoded video frames carry the color they are coded in: `VideoFrame` has a new `color_description` field, which readers opened on a container track fill from the new `Track::coded_color_description()` (the MP4 `colr` box, or else the `hvcC`, `av1C` or `vpcC` color signal), and `ExactFrameReader::with_color_description` sets for a reader of your own. Dolby Vision profiles 8.1, 8.4 and 10 decode through their cross-compatible base layer with frames tagged BT.2020 with PQ (8.1, 10.1) or HLG (8.4, 10.4), and 8.2 and 10.2 with BT.709, from the track's compatibility ID; `ColorDescription::dolby_vision_base_layer` gives the mapping. Profile 5 frames the pure-Rust HEVC decoder reconstructs, and `Profile5Reshaping::apply` output, are tagged `ColorDescription::HDR10`, as are `Profile7Composer::compose` frames. **Breaking:** `VideoFrame` has a new public field, so code that builds one with a struct literal must set it (issue #979).
 
 ## 0.5.1032 - 2027-01-02
