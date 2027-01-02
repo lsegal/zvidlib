@@ -102,7 +102,8 @@ pub enum CompositionOutcome {
 pub struct Composition {
     /// A composed picture is 4:2:0 at the RPU's VDR bit depth
     /// ([`PixelFormat::Yuv420p12`] for the usual 12 bits) and full range;
-    /// a fallback is the base-layer frame as given.
+    /// a fallback is the base-layer frame as given. Either is tagged with
+    /// [`Self::color`] in its `VideoFrame::color_description`.
     pub frame: VideoFrame,
     /// PQ and BT.2020 for both: profile 7's VDR signal and its
     /// HDR10-compatible base layer.
@@ -168,12 +169,16 @@ impl Profile7Composer {
         };
         match plan {
             Ok(plan) => Ok(Composition {
-                frame: plan.run(base, limits)?,
+                frame: plan
+                    .run(base, limits)?
+                    .with_color_description(Some(ColorDescription::HDR10)),
                 color: ColorDescription::HDR10,
                 outcome: CompositionOutcome::Composed(plan.enhancement()),
             }),
             Err(reason) => Ok(Composition {
-                frame: base.clone(),
+                frame: base
+                    .clone()
+                    .with_color_description(Some(ColorDescription::HDR10)),
                 color: ColorDescription::HDR10,
                 outcome: CompositionOutcome::BaseLayerOnly(reason),
             }),
@@ -756,6 +761,7 @@ mod tests {
         assert_eq!(out.frame.pixel_format, PixelFormat::Yuv420p12);
         assert_eq!(out.frame.color_range, ColorRange::Full);
         assert_eq!(out.color, ColorDescription::HDR10);
+        assert_eq!(out.frame.color_description, Some(ColorDescription::HDR10));
         let residual = |e: u16| {
             let d = f64::from(e) - 512.0;
             if d == 0.0 {
@@ -948,7 +954,12 @@ mod tests {
         );
         let mut composer = Profile7Composer::new();
         let fallback = |out: Composition| {
-            assert_eq!(out.frame, base);
+            // The base layer as given, tagged with its HDR10 color (#979).
+            assert_eq!(
+                out.frame,
+                base.clone()
+                    .with_color_description(Some(ColorDescription::HDR10))
+            );
             assert_eq!(out.color, ColorDescription::HDR10);
             match out.outcome {
                 CompositionOutcome::BaseLayerOnly(reason) => reason,

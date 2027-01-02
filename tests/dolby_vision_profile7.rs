@@ -555,7 +555,12 @@ fn a_stream_without_its_enhancement_layer_falls_back_to_the_base_layer() {
             CompositionOutcome::BaseLayerOnly(FallbackReason::MissingEnhancementLayer)
         );
         assert_eq!(composition.color, ColorDescription::HDR10);
-        // The base layer comes back as decoded: the lossless source.
-        assert_eq!(composition.frame, frame(BL.0, BL.1, &stream.bl_pictures[i]));
+        // The base layer comes back as decoded, the lossless source, tagged
+        // with its HDR10 color (#979).
+        assert_eq!(
+            composition.frame,
+            frame(BL.0, BL.1, &stream.bl_pictures[i])
+                .with_color_description(Some(ColorDescription::HDR10))
+        );
     }
 }
