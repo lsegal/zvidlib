@@ -259,7 +259,9 @@ fn scan_hevc_sample_rpu(
             }
             continue;
         }
-        if nal.len() >= 2 && (((nal[0] & 1) != 0) || nal[1] >> 3 != 0) {
+        // nuh_layer_id spans the low bit of the first byte and the high
+        // five of the second. Only layer zero belongs to the base stream.
+        if output.is_some() && nal.len() >= 2 && (nal[0] & 1 != 0 || nal[1] >> 3 != 0) {
             continue;
         }
         if let Some(bytes) = &mut output {

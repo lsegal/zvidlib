@@ -302,6 +302,10 @@ fn copy_video(input: &[u8], track: &Track, mkv: bool, start: usize, strip: bool)
     };
     assert_eq!(output.dolby_vision, mappings.first().map(|m| m.1));
     assert_eq!(output.samples.len(), expected.len());
+    #[cfg(all(feature = "hevc-decoder", feature = "av1-decoder"))]
+    if strip {
+        decode_base(&output, &bytes);
+    }
     for (sample, want) in output.samples.iter().zip(expected) {
         let data = &bytes[sample.offset as usize..][..sample.size as usize];
         assert_eq!(data, want.data);
@@ -339,4 +343,46 @@ fn copy_and_strip_vision() {
             }
         }
     }
+}
+
+#[cfg(all(feature = "hevc-decoder", feature = "av1-decoder"))]
+fn decode_base(track: &Track, bytes: &[u8]) {
+    use zvidlib::codec::{
+        CancellationToken, CodecProfile, HardwarePreference, VideoDecoderConfig,
+        VideoDecoderFactory,
+    };
+    use zvidlib::media::{ColorRange, PixelFormat};
+    use zvidlib::{native_av1_video_decoder_factory, native_hevc_video_decoder_factory};
+    let limits = Limits::default();
+    let source = MemorySource::new(bytes.to_vec());
+    fn factory(codec: Codec) -> Box<dyn VideoDecoderFactory> {
+        match codec {
+            Codec::Hevc => Box::new(native_hevc_video_decoder_factory()),
+            Codec::Av1 => Box::new(native_av1_video_decoder_factory()),
+            other => panic!("no base-layer decoder for {other:?}"),
+        }
+    }
+    let profile = match track.codec {
+        Codec::Hevc => CodecProfile::HevcMain10,
+        _ => CodecProfile::Av1Main,
+    };
+    let samples = block_on(track.to_encoded_video_samples(&source, &limits)).unwrap();
+
+    let config = VideoDecoderConfig {
+        codec: track.codec,
+        profile,
+        coded_dimensions: track.dimensions.unwrap(),
+        output_format: PixelFormat::Yuv420p10,
+        color_range: ColorRange::Limited,
+        hardware: HardwarePreference::Avoid,
+        configuration: track.decoder_config.clone(),
+    };
+    let mut decoder = factory(track.codec).create(&config, &limits).unwrap();
+    let cancel = CancellationToken::new();
+    let mut count = 0;
+    for sample in &samples {
+        count += decoder.submit(sample, &cancel).unwrap().len();
+    }
+    count += decoder.drain(&cancel).unwrap().len();
+    assert_eq!(count, track.samples.len());
 }
