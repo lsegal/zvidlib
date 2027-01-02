@@ -564,3 +564,20 @@ fn a_stream_without_its_enhancement_layer_falls_back_to_the_base_layer() {
         );
     }
 }
+
+#[test]
+fn an_unusable_enhancement_layer_configuration_is_refused() {
+    let stream = stream();
+    // A Main-profile track is decoded as Main 10, but this one has no
+    // `hvcC` record to decode it with.
+    let mut enhancement = config(EL.0, EL.1, &[]);
+    enhancement.profile = CodecProfile::HevcMain;
+    let error = Profile7Decoder::new(
+        &config(BL.0, BL.1, &stream.bl.hvcc),
+        Some(&enhancement),
+        &Limits::default(),
+    )
+    .err()
+    .expect("the enhancement layer has no configuration record");
+    assert_eq!(error.kind(), zvidlib::ErrorKind::MalformedMedia);
+}
