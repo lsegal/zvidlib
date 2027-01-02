@@ -667,10 +667,7 @@ fn hardware_range_extensions_round_trip_through_zvidlib_and_ffmpeg() {
         if let Some(sources) = &sources {
             for (index, (source, picture)) in sources.iter().zip(&decoded).enumerate() {
                 let quality = psnr(source, picture, depth);
-                assert!(
-                    quality > 30.0,
-                    "{format:?} frame {index}: {quality:.2} dB"
-                );
+                assert!(quality > 30.0, "{format:?} frame {index}: {quality:.2} dB");
             }
         }
         let sub = if idc == 2 { (2, 1) } else { (1, 1) };

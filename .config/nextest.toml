@@ -35,6 +35,7 @@ hardware = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = '''
     binary(vp9_hardware) | binary(native_hevc_encoder) | binary(native_hevc_hardware)
+    | binary(native_hevc_rext)
     | binary(native_h264_encoder) | binary(native_h264_software_encoder)
     | binary(vp9_conformance) | binary(preview_index) | binary(pcm)
     | binary(flac_decode) | binary(alac_decode) | binary(software_ac3_decoder)

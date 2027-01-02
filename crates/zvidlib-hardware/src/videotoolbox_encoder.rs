@@ -1,4 +1,5 @@
-//! macOS VideoToolbox hardware HEVC Main and Main 10, H.264, VP9 profile 0 and AV1 Main encoder.
+//! macOS VideoToolbox hardware HEVC Main, Main 10 and Range Extensions, H.264, VP9 profile 0 and
+//! AV1 Main encoder.
 //!
 //! A `VTCompressionSession` that is required to be hardware-backed, in real-time mode, with frame
 //! reordering off so decode order is presentation order and every sample's DTS equals its PTS.
@@ -10,6 +11,13 @@
 //! 10-bit YCbCr, or `Yuv420p10`, which is copied into 10-bit 4:2:0 biplanar pixel buffers
 //! (`x420`, the P010 layout: each sample in the high ten bits of a little-endian 16-bit word, with
 //! Cb and Cr interleaved) so it reaches the encoder without passing through 8 bits.
+//!
+//! The HEVC Format Range Extensions profiles the media engine lists are taken the same way, on
+//! hosts where a hardware session for them prepares: Main 4:2:2 10 from `Yuv422p10` and Main
+//! 4:4:4 10 from `Yuv444p10`, copied into `x422` and `x444` biplanar buffers, and 8-bit Main
+//! 4:4:4 from RGBA or BGRA, converted at full chroma resolution on the media engine. The `hvcC`
+//! built from the priming frame has to declare the profile, chroma format and depth asked for,
+//! so a session that accepted the profile but coded Main is an error.
 //!
 //! # The `hvcC` or `avcC` has to exist before the first frame
 //!
@@ -1772,4 +1780,82 @@ fn invalid_input(message: impl Into<String>) -> Error {
 
 fn limit(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::ResourceLimit, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dimensions(width: u32, height: u32) -> VideoDimensions {
+        VideoDimensions::new(width, height, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn range_extensions_availability_depends_on_the_input_format() {
+        let size = dimensions(256, 144);
+        // A Range Extensions profile is only ever answered by input format.
+        assert!(!is_profile_available(
+            Codec::Hevc,
+            CodecProfile::HevcRext,
+            size
+        ));
+        // VideoToolbox has no 12-bit profile, and 4:2:0 is Main or Main 10.
+        for format in [
+            PixelFormat::Yuv420p12,
+            PixelFormat::Yuv422p12,
+            PixelFormat::Yuv444p12,
+            PixelFormat::Yuv420p10,
+            PixelFormat::Yuv420p8,
+        ] {
+            assert_eq!(RextProfile::of(format), None, "{format:?}");
+            assert!(!is_rext_available(format, size), "{format:?}");
+        }
+        for (format, profile, chroma, depth, buffer) in [
+            (PixelFormat::Yuv422p10, RextProfile::Main422_10, 2, 10, X422),
+            (PixelFormat::Yuv444p10, RextProfile::Main444_10, 3, 10, X444),
+            (PixelFormat::Rgba8, RextProfile::Main444, 3, 8, BGRA),
+            (PixelFormat::Bgra8, RextProfile::Main444, 3, 8, BGRA),
+        ] {
+            assert_eq!(RextProfile::of(format), Some(profile));
+            assert_eq!(
+                (profile.chroma_format_idc(), profile.bit_depth()),
+                (chroma, depth)
+            );
+            assert_eq!(buffer_format(format), buffer);
+            assert!(!profile.profile_level().0.is_null());
+        }
+        assert_eq!(chroma_size(PixelFormat::Yuv420p10, 8, 4), (4, 2));
+        assert_eq!(chroma_size(PixelFormat::Yuv422p10, 8, 4), (4, 4));
+        assert_eq!(chroma_size(PixelFormat::Yuv444p10, 8, 4), (8, 4));
+    }
+
+    /// The Main 4:2:2 10 level built at runtime is the framework's own
+    /// constant, so a hardware encoder that lists it is matched.
+    #[test]
+    fn the_runtime_profile_level_equals_the_framework_constant() {
+        let level = RextProfile::Main422_10.profile_level();
+        // SAFETY: a framework constant and a live string.
+        assert_ne!(
+            unsafe { CFEqual(level.0, kVTProfileLevel_HEVC_Main10_AutoLevel) },
+            1
+        );
+        let main10 = {
+            let name = b"HEVC_Main10_AutoLevel";
+            // SAFETY: valid UTF-8 for the length given.
+            Owned(unsafe {
+                CFStringCreateWithBytes(
+                    ptr::null(),
+                    name.as_ptr(),
+                    name.len() as isize,
+                    CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            })
+        };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { CFEqual(main10.0, kVTProfileLevel_HEVC_Main10_AutoLevel) },
+            1
+        );
+    }
 }

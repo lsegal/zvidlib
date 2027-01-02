@@ -77,10 +77,17 @@ use zvidlib_hevc_syntax::encoder::nal::nal_unit;
 /// 8-bit Main 4:4:4 from limited-range `Rgba8` or `Bgra8`, converted to YCbCr
 /// with full-resolution chroma. Its streams declare `general_profile_idc` 4
 /// with the profile's constraint flags in their parameter sets and `hvcC`, and
-/// the lossless PCM point keeps every sample at the full depth. No platform
-/// encoder offers these profiles, so `Prefer` is the software encoder and
-/// `Require` reports [`CodecSupport::HardwareUnavailable`]; any other input
-/// format is [`CodecSupport::UnsupportedProfile`].
+/// the lossless PCM point keeps every sample at the full depth. `Prefer` and
+/// `Require` ask the hardware for target-bitrate Main 4:2:2 10 (from
+/// `Yuv422p10`), Main 4:4:4 10 (from `Yuv444p10`) and 8-bit Main 4:4:4 (from
+/// `Rgba8` or `Bgra8`): VideoToolbox on Macs whose media engine encodes the
+/// profile, and the hardware Media Foundation encoders that offer it. A
+/// platform stream whose `hvcC` does not declare the requested profile,
+/// chroma format and depth is refused, never handed out as Main. Without
+/// one, and for the 12-bit profiles and the other operating points, `Prefer`
+/// is the software encoder and `Require` reports
+/// [`CodecSupport::HardwareUnavailable`]; any other input format is
+/// [`CodecSupport::UnsupportedProfile`].
 ///
 /// [`VideoEncoderConfig::color_description`] is written into the SPS VUI
 /// with the configuration's range, and RGB input is converted with its
@@ -404,7 +411,7 @@ mod platform {
     use super::{OperatingPoint, parse_operating_point};
     use crate::{
         CodecImplementation, CodecProfile, CodecSupport, ColorRange, Error, ErrorKind,
-        HardwarePreference, Limits, Result, VideoEncoder, VideoEncoderConfig,
+        HardwarePreference, Limits, PixelFormat, Result, VideoEncoder, VideoEncoderConfig,
     };
 
     /// The Media Foundation request `c` resolves to, or why it cannot be one.
@@ -424,11 +431,24 @@ mod platform {
         if c.color_range != ColorRange::Limited {
             return Err("Media Foundation HEVC encoding requires limited-range input".into());
         }
+        let format = match (c.profile, c.input_format) {
+            (CodecProfile::HevcMain10, _) => OutputFormat::HevcMain10,
+            (CodecProfile::HevcRext, PixelFormat::Yuv422p10) => OutputFormat::HevcMain422_10,
+            (CodecProfile::HevcRext, PixelFormat::Yuv444p10) => OutputFormat::HevcMain444_10,
+            (CodecProfile::HevcRext, PixelFormat::Rgba8 | PixelFormat::Bgra8) => {
+                OutputFormat::HevcMain444
+            }
+            (CodecProfile::HevcRext, _) => {
+                return Err(
+                    "Media Foundation HEVC Range Extensions encoding requires Yuv422p10, \
+                     Yuv444p10, Rgba8 or Bgra8 input"
+                        .into(),
+                );
+            }
+            _ => OutputFormat::Hevc,
+        };
         let settings = Settings {
-            format: match c.profile {
-                CodecProfile::HevcMain10 => OutputFormat::HevcMain10,
-                _ => OutputFormat::Hevc,
-            },
+            format,
             width: c.coded_dimensions.width,
             height: c.coded_dimensions.height,
             input_format: c.input_format,
@@ -450,10 +470,10 @@ mod platform {
     }
 
     /// The Media Foundation encoders a preference allows, in order. Main 10
-    /// is only asked of the hardware ones; without one, `Prefer` falls back
-    /// to the native encoder.
+    /// and the Range Extensions profiles are only asked of the hardware ones;
+    /// without one, `Prefer` falls back to the native encoder.
     fn classes(c: &VideoEncoderConfig) -> &'static [MftClass] {
-        if c.hardware == HardwarePreference::Prefer && c.profile != CodecProfile::HevcMain10 {
+        if c.hardware == HardwarePreference::Prefer && c.profile == CodecProfile::HevcMain {
             &[MftClass::Hardware, MftClass::Software]
         } else {
             &[MftClass::Hardware]
