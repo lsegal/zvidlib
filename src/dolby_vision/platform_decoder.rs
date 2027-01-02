@@ -361,3 +361,203 @@ fn open_platform(
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::MemorySource;
+    use crate::{Mp4Demuxer, Mp4DemuxerOptions, PixelFormat, Track};
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut context = Context::from_waker(Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("an in-memory read suspended"),
+        }
+    }
+
+    fn fixture() -> (Track, Vec<EncodedVideoSample>, VideoDecoderConfig) {
+        let source = MemorySource::new(
+            include_bytes!("../../tests/fixtures/dolby_vision/dv_p81_hevc.mp4").to_vec(),
+        );
+        let demuxer = ready(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let track = demuxer.tracks[0].clone();
+        let samples = ready(track.to_encoded_video_samples(&source, &Limits::default())).unwrap();
+        let configuration = VideoDecoderConfig {
+            codec: track.codec,
+            profile: crate::CodecProfile::HevcMain10,
+            coded_dimensions: track.dimensions.unwrap(),
+            output_format: PixelFormat::Yuv420p10,
+            color_range: crate::ColorRange::Limited,
+            hardware: HardwarePreference::Prefer,
+            configuration: track.decoder_config.clone(),
+        };
+        (track, samples, configuration)
+    }
+
+    /// A platform decoder that accepts `accepted` samples, returning no
+    /// picture, and then fails every call.
+    struct FailingPlatform {
+        accepted: usize,
+    }
+
+    impl VideoDecoder for FailingPlatform {
+        fn submit(
+            &mut self,
+            _: &EncodedVideoSample,
+            _: &CancellationToken,
+        ) -> Result<Vec<DecodedVideoFrame>> {
+            if self.accepted == 0 {
+                return Err(Error::new(ErrorKind::Codec, "OSStatus -12704"));
+            }
+            self.accepted -= 1;
+            Ok(Vec::new())
+        }
+
+        fn drain(&mut self, _: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
+            Err(Error::new(ErrorKind::Codec, "drain failed"))
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn platform(configuration: &VideoDecoderConfig, accepted: usize) -> DolbyVisionDecoder {
+        DolbyVisionDecoder {
+            inner: Box::new(FailingPlatform { accepted }),
+            path: DolbyVisionDecodePath::VideoToolbox,
+            configuration: configuration.clone(),
+            limits: Limits::default(),
+            replay: Some(Replay::default()),
+            output_wanted: true,
+        }
+    }
+
+    fn decode_all(
+        decoder: &mut DolbyVisionDecoder,
+        samples: &[EncodedVideoSample],
+    ) -> Result<Vec<DecodedVideoFrame>> {
+        let cancellation = CancellationToken::new();
+        let mut frames = Vec::new();
+        for sample in samples {
+            frames.extend(decoder.submit(sample, &cancellation)?);
+        }
+        frames.extend(decoder.drain(&cancellation)?);
+        frames.sort_by_key(|decoded| decoded.presentation_index);
+        Ok(frames)
+    }
+
+    #[test]
+    fn a_platform_decoder_failing_before_its_first_picture_falls_back_to_pure_rust() {
+        let (_, samples, configuration) = fixture();
+        let reference = decode_all(
+            &mut DolbyVisionDecoder {
+                inner: pure_rust(&configuration, &Limits::default()).unwrap(),
+                path: DolbyVisionDecodePath::PureRust,
+                configuration: configuration.clone(),
+                limits: Limits::default(),
+                replay: None,
+                output_wanted: true,
+            },
+            &samples,
+        )
+        .unwrap();
+        assert_eq!(reference.len(), samples.len());
+        // Failing on the first sample, on a later one, and only at drain.
+        for accepted in [0, 2, samples.len()] {
+            let mut decoder = platform(&configuration, accepted);
+            let frames = decode_all(&mut decoder, &samples).unwrap();
+            assert_eq!(decoder.path(), DolbyVisionDecodePath::PureRust, "{accepted}");
+            assert_eq!(frames, reference, "{accepted}");
+        }
+    }
+
+    #[test]
+    fn require_and_committed_platform_decoders_report_the_failure() {
+        let (_, samples, mut configuration) = fixture();
+        configuration.hardware = HardwarePreference::Require;
+        let mut decoder = platform(&configuration, 0);
+        assert_eq!(
+            decode_all(&mut decoder, &samples).unwrap_err().kind(),
+            ErrorKind::Codec
+        );
+        assert_eq!(decoder.path(), DolbyVisionDecodePath::VideoToolbox);
+
+        // Past the replay budget the platform decoder is committed to.
+        configuration.hardware = HardwarePreference::Prefer;
+        let mut decoder = platform(&configuration, usize::MAX);
+        decoder.limits.max_allocation_bytes = 1;
+        assert_eq!(
+            decode_all(&mut decoder, &samples).unwrap_err().kind(),
+            ErrorKind::Codec
+        );
+        assert!(decoder.replay.is_none());
+    }
+
+    #[test]
+    fn a_cancellation_is_not_a_platform_failure() {
+        let (_, samples, configuration) = fixture();
+        let mut decoder = platform(&configuration, usize::MAX);
+        decoder.inner = Box::new(Canceling);
+        let error = decoder
+            .submit(&samples[0], &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Canceled);
+        assert_eq!(decoder.path(), DolbyVisionDecodePath::VideoToolbox);
+        decoder.reset().unwrap();
+        assert!(decoder.replay.as_ref().unwrap().samples.is_empty());
+        decoder.set_output_wanted(false);
+        assert!(!decoder.output_wanted);
+    }
+
+    struct Canceling;
+
+    impl VideoDecoder for Canceling {
+        fn submit(
+            &mut self,
+            _: &EncodedVideoSample,
+            _: &CancellationToken,
+        ) -> Result<Vec<DecodedVideoFrame>> {
+            Err(Error::new(ErrorKind::Canceled, "codec operation canceled"))
+        }
+
+        fn drain(&mut self, _: &CancellationToken) -> Result<Vec<DecodedVideoFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_factory_opens_the_pure_rust_path_under_avoid() {
+        let (track, samples, mut configuration) = fixture();
+        configuration.hardware = HardwarePreference::Avoid;
+        let factory = dolby_vision_video_decoder_factory(track.dolby_vision.unwrap());
+        assert_eq!(
+            factory.decode_path(&configuration),
+            DolbyVisionDecodePath::PureRust
+        );
+        assert_eq!(
+            factory.capability(&configuration),
+            CodecSupport::Supported {
+                implementation: CodecImplementation::Software
+            }
+        );
+        let mut decoder = factory.create(&configuration, &Limits::default()).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut count = 0;
+        for sample in &samples {
+            count += decoder.submit(sample, &cancellation).unwrap().len();
+        }
+        count += decoder.drain(&cancellation).unwrap().len();
+        assert_eq!(count, samples.len());
+
+        configuration.codec = Codec::Vp9;
+        assert_eq!(factory.capability(&configuration), CodecSupport::UnsupportedCodec);
+        assert!(factory.open(&configuration, &Limits::default()).is_err());
+    }
+}

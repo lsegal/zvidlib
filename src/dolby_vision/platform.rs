@@ -96,6 +96,10 @@ pub fn webcodecs_codec_string(config: &DolbyVisionConfig, codec: Codec) -> Optio
 
 /// A platform path to try: whether the platform reports Dolby Vision
 /// decoding for the track, and how to open it.
+#[cfg_attr(
+    not(all(feature = "hevc-decoder", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) struct Candidate<'a, D> {
     pub(crate) path: DolbyVisionDecodePath,
     pub(crate) reported: bool,
@@ -104,6 +108,10 @@ pub(crate) struct Candidate<'a, D> {
 
 /// What [`select`] opened, and why each platform path before it was passed
 /// over.
+#[cfg_attr(
+    not(all(feature = "hevc-decoder", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) struct Selected<D> {
     pub(crate) path: DolbyVisionDecodePath,
     pub(crate) decoder: D,
@@ -115,6 +123,10 @@ pub(crate) struct Selected<D> {
 /// opens, and otherwise falls back to `fallback`, the pure-Rust path.
 /// `Avoid` goes straight to the fallback; `Require` refuses the track when no
 /// platform path opens, naming why each was passed over.
+#[cfg_attr(
+    not(all(feature = "hevc-decoder", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn select<'a, D>(
     config: &DolbyVisionConfig,
     codec: Codec,

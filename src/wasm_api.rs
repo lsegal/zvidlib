@@ -1016,6 +1016,22 @@ impl WasmVideoStream {
         .to_owned()
     }
 
+    /// For an input Dolby Vision track that has decoded a frame, the path
+    /// its pictures come from: `"WebCodecs"` when the browser accepted the
+    /// track's Dolby Vision codec string (`dvh1.08.LL`, `dav1.10.LL` or
+    /// `dva1.09.LL`), or `"pure Rust"` when zvidlib's own decoder decodes it.
+    /// `undefined` before the first `get()`, for a track without Dolby
+    /// Vision, and for one whose base layer the browser decodes as a plain
+    /// track of its codec.
+    #[wasm_bindgen(getter, js_name = dolbyVisionDecodePath)]
+    pub fn dolby_vision_decode_path(&self) -> Option<String> {
+        self.decode_session
+            .borrow()
+            .as_ref()
+            .and_then(WebVideoDecodeSession::dolby_vision_path)
+            .map(|path| path.to_string())
+    }
+
     /// Returns the indexed frame's MP4 presentation duration in milliseconds.
     #[wasm_bindgen(js_name = frameDuration)]
     pub fn frame_duration(&self, frame_index: JsValue, signal: Option<AbortSignal>) -> Promise {

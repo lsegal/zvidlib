@@ -277,6 +277,31 @@ fn decoder_factory(codec: Codec) -> Result<Box<dyn VideoDecoderFactory>> {
     }
 }
 
+/// For a Dolby Vision profile 8 HEVC track opened with a platform decoder
+/// allowed, the Dolby Vision factory, which takes the platform's Dolby Vision
+/// decoder where it reports one and the pure-Rust one otherwise (#983). Every
+/// other track keeps its codec's own factory and hardware routing.
+#[allow(unused_variables)]
+fn dolby_vision_factory(
+    track: &Track,
+    hardware: HardwarePreference,
+) -> Option<Box<dyn VideoDecoderFactory>> {
+    #[cfg(all(feature = "hevc-decoder", not(target_arch = "wasm32")))]
+    if let Some(config) = track.dolby_vision {
+        if hardware != HardwarePreference::Avoid
+            && crate::dolby_vision::DolbyVisionDecodePath::PLATFORM
+                .iter()
+                .any(|path| path.takes(&config, track.codec))
+            && track.codec == Codec::Hevc
+        {
+            return Some(Box::new(
+                crate::dolby_vision::dolby_vision_video_decoder_factory(config),
+            ));
+        }
+    }
+    None
+}
+
 /// The crate's own decoder for `track` and the configuration it decodes
 /// the track with.
 ///
@@ -296,7 +321,10 @@ pub(crate) fn crate_video_decoder(
     hardware: HardwarePreference,
     limits: &Limits,
 ) -> Result<(Box<dyn VideoDecoderFactory>, VideoDecoderConfig)> {
-    let factory = decoder_factory(track.codec)?;
+    let factory = match dolby_vision_factory(track, hardware) {
+        Some(factory) => factory,
+        None => decoder_factory(track.codec)?,
+    };
     // The HEVC decoder only accepts limited-range input, while the AV1
     // and VP9 decoders report whatever range the stream signals and the
     // reader holds every frame to the configured one.
@@ -438,6 +466,72 @@ mod tests {
         assert_eq!(
             on_demand.reader().color_description(),
             Some(ColorDescription::HLG)
+        );
+    }
+
+    /// Issue #983: a Dolby Vision profile 8 track opened with a platform
+    /// decoder allowed takes the Dolby Vision factory, and its frames are the
+    /// pure-Rust ones whichever path decodes them; other tracks, and `Avoid`,
+    /// keep their codec's factory.
+    #[cfg(all(feature = "hevc-decoder", not(target_arch = "wasm32")))]
+    #[test]
+    fn dolby_vision_profile_8_tracks_open_on_the_dolby_vision_factory() {
+        let open = |bytes: &[u8], hardware| {
+            let source = MemorySource::new(bytes.to_vec());
+            let demuxer = ready(crate::Mp4Demuxer::open(
+                &source,
+                crate::Mp4DemuxerOptions::default(),
+            ))
+            .unwrap();
+            let video = demuxer.tracks[0].clone();
+            let on_demand = ready(crate_video_source(
+                &video,
+                source,
+                DEFAULT_VIDEO_BUDGET_BYTES,
+                hardware,
+                Limits::default(),
+            ))
+            .unwrap();
+            (video, on_demand)
+        };
+        let profile8 = include_bytes!("../tests/fixtures/dolby_vision/dv_p81_hevc.mp4");
+        let (video, _) = open(profile8, HardwarePreference::Prefer);
+        assert!(dolby_vision_factory(&video, HardwarePreference::Prefer).is_some());
+        assert!(dolby_vision_factory(&video, HardwarePreference::Avoid).is_none());
+        let profile5 = include_bytes!("../tests/fixtures/dolby_vision/dv_p5_dvh1.mp4");
+        let (video5, _) = open(profile5, HardwarePreference::Prefer);
+        assert!(dolby_vision_factory(&video5, HardwarePreference::Prefer).is_none());
+        let mut plain = video.clone();
+        plain.dolby_vision = None;
+        assert!(dolby_vision_factory(&plain, HardwarePreference::Prefer).is_none());
+
+        let frames = |hardware| {
+            let source = MemorySource::new(profile8.to_vec());
+            let decoding =
+                ready(VideoDecoding::open(&video, &source, hardware, Limits::default())).unwrap();
+            let samples =
+                ready(video.to_encoded_video_samples(&source, &Limits::default())).unwrap();
+            let mut reader = crate::ExactFrameReader::new(
+                decoding.factory.as_ref(),
+                decoding.configuration.clone(),
+                samples,
+                Limits::default(),
+            )
+            .unwrap();
+            (0..4)
+                .map(|index| {
+                    reader
+                        .get(crate::FrameIndex(index), &crate::CancellationToken::new())
+                        .unwrap()
+                        .planes[0]
+                        .data
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            frames(HardwarePreference::Prefer),
+            frames(HardwarePreference::Avoid)
         );
     }
 
