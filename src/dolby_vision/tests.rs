@@ -403,6 +403,17 @@ fn level8_blocks_are_rewritten_at_every_length() {
 
 #[test]
 fn other_levels_have_no_encoding() {
+    let typed = [
+        (DmLevel::Level1(Level1::default()), 1),
+        (DmLevel::Level2(Level2::default()), 2),
+        (DmLevel::Level5(Level5::default()), 5),
+        (DmLevel::Level6(Level6::default()), 6),
+        (DmLevel::Level8(Level8::default()), 8),
+    ];
+    for (metadata, level) in typed {
+        assert_eq!(metadata.level(), Some(level));
+        assert_eq!(ExtBlock::from_metadata(&metadata).unwrap().level(), level);
+    }
     assert_eq!(DmLevel::Other.level(), None);
     assert_eq!(
         ExtBlock::from_metadata(&DmLevel::Other).unwrap_err().kind(),
