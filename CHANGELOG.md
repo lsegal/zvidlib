@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1032 - 2027-01-02
 - The pure-Rust HEVC encoder encodes the Range Extensions profiles: `CodecProfile::HevcRext` codes Main 12 from `Yuv420p12`, Main 4:2:2 10 and 12 from `Yuv422p10` and `Yuv422p12`, Main 4:4:4 10 and 12 from `Yuv444p10` and `Yuv444p12`, and 8-bit Main 4:4:4 from `Rgba8` or `Bgra8` with full-resolution chroma. Every operating point works: lossless, fixed QP and target bitrate, with I, P and B pictures. Streams declare `general_profile_idc` 4 with the profile's constraint flags in their parameter sets and `hvcC`, and decode identically in zvidlib's decoder and FFmpeg. These profiles always encode in pure Rust, so `Require` reports `HardwareUnavailable`, and other input formats under `HevcRext` are `UnsupportedProfile` (issue #1004).
 
 ## 0.5.1031 - 2027-01-02
