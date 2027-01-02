@@ -20,6 +20,7 @@ use crate::codec::{
     SampleProvider,
 };
 use crate::codec_config::{DerivedCodecString, derive_codec_string};
+use crate::dolby_vision::DolbyVisionDecodePath;
 use crate::io::MemorySource;
 use crate::media::{Codec, VideoDimensions, VideoFrame};
 use crate::on_demand::crate_video_decoder;
@@ -171,6 +172,9 @@ pub struct WebVideoDecodeSession {
     dimensions: VideoDimensions,
     frame_count: u64,
     backend: DecodeBackend,
+    /// For a Dolby Vision track, the path its pictures come from, when that is
+    /// its Dolby Vision codec string on `WebCodecs` or the pure-Rust decoder.
+    dolby_vision_path: Option<DolbyVisionDecodePath>,
 }
 
 enum DecodeBackend {
@@ -206,9 +210,36 @@ impl WebVideoDecodeSession {
             Error::new(ErrorKind::MalformedMedia, "video track has no dimensions")
         })?;
         let derived = derive_codec_string(track.codec, &track.decoder_config)?;
-        let config = webcodecs_config(&track, &derived, dimensions)?;
+        // A Dolby Vision track goes to the browser's Dolby Vision decoder when
+        // `isConfigSupported` accepts its `dvh1`, `dav1` or `dva1` codec
+        // string, and otherwise to the plain codec's, as any other track does.
+        let dolby_vision_config = match (choice, track.dolby_vision) {
+            (BackendChoice::Automatic, Some(dolby_vision)) => {
+                match crate::dolby_vision::webcodecs_codec_string(&dolby_vision, track.codec) {
+                    Some(codec_string) => {
+                        let config = webcodecs_config(
+                            &track,
+                            &DerivedCodecString {
+                                codec_string,
+                                ..derived.clone()
+                            },
+                            dimensions,
+                        )?;
+                        webcodecs_supports(&config).await?.then_some(config)
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let dolby_vision_webcodecs = dolby_vision_config.is_some();
+        let config = match dolby_vision_config {
+            Some(config) => config,
+            None => webcodecs_config(&track, &derived, dimensions)?,
+        };
 
         let webcodecs_supported = match choice {
+            _ if dolby_vision_webcodecs => true,
             BackendChoice::Automatic => webcodecs_supports(&config).await?,
             #[cfg(all(test, feature = "all"))]
             BackendChoice::SoftwareOnly => false,
@@ -250,11 +281,31 @@ impl WebVideoDecodeSession {
                     })?;
             DecodeBackend::Software(decoder)
         };
+        let dolby_vision_path = track.dolby_vision.and_then(|_| match &backend {
+            DecodeBackend::WebCodecs(_) if dolby_vision_webcodecs => {
+                Some(DolbyVisionDecodePath::WebCodecs)
+            }
+            DecodeBackend::WebCodecs(_) => None,
+            DecodeBackend::Software(_) => Some(DolbyVisionDecodePath::PureRust),
+        });
         Ok(Self {
             dimensions,
             frame_count,
             backend,
+            dolby_vision_path,
         })
+    }
+
+    /// For a Dolby Vision track, the path its pictures come from:
+    /// [`DolbyVisionDecodePath::WebCodecs`] when the browser accepted the
+    /// track's Dolby Vision codec string (see
+    /// [`crate::dolby_vision::webcodecs_codec_string`]), or
+    /// [`DolbyVisionDecodePath::PureRust`] when the crate's decoder decodes it.
+    /// `None` for a track without Dolby Vision, and for one whose base layer
+    /// the browser decodes as a plain track of its codec because it refused
+    /// the Dolby Vision codec string.
+    pub fn dolby_vision_path(&self) -> Option<DolbyVisionDecodePath> {
+        self.dolby_vision_path
     }
 
     /// The track's coded size.

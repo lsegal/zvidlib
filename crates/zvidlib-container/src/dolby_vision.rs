@@ -112,6 +112,34 @@ impl DolbyVisionConfig {
     pub fn profile_kind(&self) -> DolbyVisionProfile {
         DolbyVisionProfile::new(self.profile, self.bl_signal_compatibility_id)
     }
+
+    /// The type of the box an MP4 sample entry carries this record in:
+    /// `dvcC` for profiles up to 7, `dvvC` for 8 to 10 and `dvwC` above.
+    pub fn box_type(&self) -> [u8; 4] {
+        match self.profile {
+            0..=7 => *b"dvcC",
+            8..=10 => *b"dvvC",
+            _ => *b"dvwC",
+        }
+    }
+
+    /// The 24-byte record [`Self::parse`] reads, with every reserved bit
+    /// zero: the payload of the box [`Self::box_type`] names. A platform
+    /// decoder that takes the configuration as a sample description
+    /// extension is handed these bytes.
+    pub fn to_record(&self) -> [u8; 24] {
+        let packed = (u32::from(self.profile & 0x7f) << 17)
+            | (u32::from(self.level & 0x3f) << 11)
+            | (u32::from(self.rpu_present) << 10)
+            | (u32::from(self.el_present) << 9)
+            | (u32::from(self.bl_present) << 8)
+            | (u32::from(self.bl_signal_compatibility_id & 0x0f) << 4);
+        let mut record = [0; 24];
+        record[0] = self.version_major;
+        record[1] = self.version_minor;
+        record[2..5].copy_from_slice(&packed.to_be_bytes()[1..]);
+        record
+    }
 }
 
 /// Whether `kind` is the fourcc of a Dolby Vision configuration box.
@@ -352,6 +380,31 @@ mod tests {
                 ErrorKind::MalformedMedia
             );
         }
+    }
+
+    #[test]
+    fn configuration_records_write_back_what_they_read() {
+        for (profile, level, flags, compatibility) in [
+            (5, 3, [true, false, true], 0),
+            (7, 9, [true, true, true], 6),
+            (8, 6, [true, false, true], 1),
+            (10, 5, [true, false, true], 4),
+            (127, 63, [true, true, true], 15),
+        ] {
+            let bytes = record(profile, level, flags, compatibility);
+            let config = DolbyVisionConfig::parse(&bytes).unwrap();
+            assert_eq!(config.to_record().as_slice(), bytes.as_slice());
+        }
+        let box_type = |profile| {
+            DolbyVisionConfig::parse(&record(profile, 1, [true, false, true], 0))
+                .unwrap()
+                .box_type()
+        };
+        assert_eq!(box_type(5), *b"dvcC");
+        assert_eq!(box_type(7), *b"dvcC");
+        assert_eq!(box_type(8), *b"dvvC");
+        assert_eq!(box_type(10), *b"dvvC");
+        assert_eq!(box_type(11), *b"dvwC");
     }
 
     #[test]
