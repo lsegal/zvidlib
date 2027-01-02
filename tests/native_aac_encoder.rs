@@ -273,9 +273,7 @@ fn encode_impulse_mp4(
         block_on(muxer.write_sample(0, packet)).unwrap();
     }
     muxer.set_audio_gapless(0, drain.gapless).unwrap();
-    let bytes = block_on(muxer.finish()).unwrap().into_inner();
-
-    bytes
+    block_on(muxer.finish()).unwrap().into_inner()
 }
 
 /// Encodes an impulse as [`encode_impulse_mp4`] does, then demuxes and
