@@ -79,9 +79,9 @@ impl fmt::Display for FallbackReason {
             Self::MissingEnhancementLayer => {
                 f.write_str("the RPU needs an enhancement layer and none was decoded")
             }
-            Self::MissingMapping => f.write_str(
-                "the RPU reuses mapping data or sequence information that was not seen",
-            ),
+            Self::MissingMapping => {
+                f.write_str("the RPU reuses mapping data or sequence information that was not seen")
+            }
             Self::LayerMismatch(detail) => write!(f, "layer mismatch: {detail}"),
             Self::UnsupportedRpu(detail) => write!(f, "unsupported RPU: {detail}"),
         }
@@ -203,7 +203,10 @@ impl Profile7Composer {
                 .ok_or(FallbackReason::MissingMapping)?,
             (None, None) => return Err(FallbackReason::MissingMapping),
         };
-        let sequence = self.sequence.as_ref().ok_or(FallbackReason::MissingMapping)?;
+        let sequence = self
+            .sequence
+            .as_ref()
+            .ok_or(FallbackReason::MissingMapping)?;
         let depths = sequence.bit_depths.as_ref().ok_or_else(|| {
             FallbackReason::UnsupportedRpu("the sequence information has no bit depths".into())
         })?;
@@ -237,9 +240,14 @@ impl Profile7Composer {
             float: sequence.coefficient_data_type != 0,
             denom: sequence.coefficient_log2_denom,
         };
-        let components = [0, 1, 2].map(|c| Curve::new(&mapping.components[c], bl_bits, coefficient));
+        let components =
+            [0, 1, 2].map(|c| Curve::new(&mapping.components[c], bl_bits, coefficient));
         let residual = match (&mapping.nlq, depths.disable_residual_flag) {
-            (Some(nlq), false) if nlq.iter().any(|p| p.vdr_in_max != UnsignedCoefficient::default()) => {
+            (Some(nlq), false)
+                if nlq
+                    .iter()
+                    .any(|p| p.vdr_in_max != UnsignedCoefficient::default()) =>
+            {
                 let enhancement = enhancement.ok_or(FallbackReason::MissingEnhancementLayer)?;
                 let el_bits = depths.el_bit_depth();
                 if layer_bits(enhancement) != Some(el_bits) {
@@ -247,15 +255,16 @@ impl Profile7Composer {
                         "the enhancement layer is not {el_bits}-bit 4:2:0"
                     )));
                 }
-                let scale = layer_scale(base.dimensions, enhancement.dimensions).ok_or_else(|| {
-                    FallbackReason::LayerMismatch(format!(
-                        "a {}x{} enhancement layer for a {}x{} base layer",
-                        enhancement.dimensions.width,
-                        enhancement.dimensions.height,
-                        base.dimensions.width,
-                        base.dimensions.height
-                    ))
-                })?;
+                let scale =
+                    layer_scale(base.dimensions, enhancement.dimensions).ok_or_else(|| {
+                        FallbackReason::LayerMismatch(format!(
+                            "a {}x{} enhancement layer for a {}x{} base layer",
+                            enhancement.dimensions.width,
+                            enhancement.dimensions.height,
+                            base.dimensions.width,
+                            base.dimensions.height
+                        ))
+                    })?;
                 Some(Residual {
                     frame: enhancement,
                     shift: scale,
@@ -330,7 +339,10 @@ impl CoefficientScale {
 #[derive(Clone, Debug)]
 enum Piece {
     Polynomial(Vec<f64>),
-    Mmr { constant: f64, orders: Vec<[f64; 7]> },
+    Mmr {
+        constant: f64,
+        orders: Vec<[f64; 7]>,
+    },
 }
 
 /// One component's mapping curve with its coefficients evaluated.
@@ -408,10 +420,9 @@ impl Curve {
     fn evaluate(&self, x: f64, yuv: [f64; 3]) -> f64 {
         let (piece, x) = self.piece(x);
         let value = match piece {
-            Piece::Polynomial(coefficients) => coefficients
-                .iter()
-                .rev()
-                .fold(0.0, |sum, c| sum * x + c),
+            Piece::Polynomial(coefficients) => {
+                coefficients.iter().rev().fold(0.0, |sum, c| sum * x + c)
+            }
             Piece::Mmr { constant, orders } => {
                 let [y, u, v] = yuv;
                 let terms = [y, u, v, y * u, y * v, u * v, y * u * v];
@@ -538,8 +549,7 @@ impl Plan<'_> {
                 for (c, plane) in chroma.iter_mut().enumerate() {
                     let component = c + 1;
                     let mapped = self.components[component].map(bl(component, x, y), bl_full, yuv);
-                    plane[y * chroma_width + x] =
-                        quantize(mapped + residual(component, x, y));
+                    plane[y * chroma_width + x] = quantize(mapped + residual(component, x, y));
                 }
             }
         }
@@ -632,7 +642,11 @@ mod tests {
         }
     }
 
-    fn mapping(id: u32, components: [MappingComponent; 3], residual: Option<NlqParams>) -> RpuMapping {
+    fn mapping(
+        id: u32,
+        components: [MappingComponent; 3],
+        residual: Option<NlqParams>,
+    ) -> RpuMapping {
         RpuMapping {
             vdr_rpu_id: id,
             mapping_color_space: 0,
@@ -722,10 +736,20 @@ mod tests {
 
     #[test]
     fn a_full_enhancement_layer_adds_its_dequantized_residual() {
-        let base = frame(4, 4, |plane, x, y| [400, 300, 700][plane] + (x + 4 * y) as u16);
+        let base = frame(4, 4, |plane, x, y| {
+            [400, 300, 700][plane] + (x + 4 * y) as u16
+        });
         let el = frame(4, 4, |plane, x, _| [612, 500, 512][plane] + x as u16);
         let params = nlq(512, 0.5, 1.0 / 64.0, 0.25);
-        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, false);
+        let rpu = rpu(
+            Some(mapping(
+                0,
+                [identity(), identity(), identity()],
+                Some(params),
+            )),
+            None,
+            false,
+        );
         let out = compose(&mut Profile7Composer::new(), &base, Some(&el), Some(&rpu));
 
         assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Full));
@@ -746,7 +770,11 @@ mod tests {
                 for x in 0..w {
                     let bl = f64::from(sample(&base.planes[plane], x, y)) / 1023.0;
                     let expected = vdr(bl + residual(sample(&el.planes[plane], x, y)));
-                    assert_eq!(sample(&out.frame.planes[plane], x, y), expected, "plane {plane} ({x}, {y})");
+                    assert_eq!(
+                        sample(&out.frame.planes[plane], x, y),
+                        expected,
+                        "plane {plane} ({x}, {y})"
+                    );
                 }
             }
         }
@@ -757,16 +785,33 @@ mod tests {
     #[test]
     fn a_half_size_enhancement_layer_is_upsampled_by_replication() {
         let base = frame(4, 4, |_, _, _| 512);
-        let el = frame(2, 2, |plane, x, y| if plane == 0 { 512 + 100 * (x + 2 * y) as u16 } else { 512 });
+        let el = frame(2, 2, |plane, x, y| {
+            if plane == 0 {
+                512 + 100 * (x + 2 * y) as u16
+            } else {
+                512
+            }
+        });
         let params = nlq(512, 1.0, 0.0, 1.0);
-        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, false);
+        let rpu = rpu(
+            Some(mapping(
+                0,
+                [identity(), identity(), identity()],
+                Some(params),
+            )),
+            None,
+            false,
+        );
         let out = compose(&mut Profile7Composer::new(), &base, Some(&el), Some(&rpu));
 
         assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Full));
         for y in 0..4 {
             for x in 0..4 {
                 let d = 100.0 * (x / 2 + 2 * (y / 2)) as f64;
-                assert_eq!(sample(&out.frame.planes[0], x, y), vdr((512.0 + d) / 1023.0));
+                assert_eq!(
+                    sample(&out.frame.planes[0], x, y),
+                    vdr((512.0 + d) / 1023.0)
+                );
             }
         }
     }
@@ -775,12 +820,28 @@ mod tests {
     fn polynomial_pieces_are_chosen_by_pivot() {
         // Below 512 the curve doubles the value; from 512 on it is a
         // quadratic.
-        let luma = component(&[512], vec![polynomial(&[0.0, 2.0]), polynomial(&[0.25, 0.0, 0.5])]);
-        let base = frame(4, 2, |plane, x, _| if plane == 0 { [100, 511, 512, 900][x] } else { 512 });
-        let rpu = rpu(Some(mapping(0, [luma, identity(), identity()], None)), None, false);
+        let luma = component(
+            &[512],
+            vec![polynomial(&[0.0, 2.0]), polynomial(&[0.25, 0.0, 0.5])],
+        );
+        let base = frame(4, 2, |plane, x, _| {
+            if plane == 0 {
+                [100, 511, 512, 900][x]
+            } else {
+                512
+            }
+        });
+        let rpu = rpu(
+            Some(mapping(0, [luma, identity(), identity()], None)),
+            None,
+            false,
+        );
         let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
 
-        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        assert_eq!(
+            out.outcome,
+            CompositionOutcome::Composed(Enhancement::Minimal)
+        );
         let quadratic = |v: f64| 0.25 + 0.5 * (v / 1023.0).powi(2);
         let expected = [
             vdr(2.0 * 100.0 / 1023.0),
@@ -812,7 +873,11 @@ mod tests {
             1 => 200,
             _ => 800,
         });
-        let rpu = rpu(Some(mapping(0, [identity(), cb, identity()], None)), None, false);
+        let rpu = rpu(
+            Some(mapping(0, [identity(), cb, identity()], None)),
+            None,
+            false,
+        );
         let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
 
         let (y, u, v) = (400.0 / 1023.0, 200.0 / 1023.0, 800.0 / 1023.0);
@@ -825,10 +890,21 @@ mod tests {
     fn a_disabled_residual_composes_without_an_enhancement_layer() {
         let base = frame(2, 2, |_, _, _| 600);
         let params = nlq(512, 1.0, 0.0, 1.0);
-        let rpu = rpu(Some(mapping(0, [identity(), identity(), identity()], Some(params))), None, true);
+        let rpu = rpu(
+            Some(mapping(
+                0,
+                [identity(), identity(), identity()],
+                Some(params),
+            )),
+            None,
+            true,
+        );
         let out = compose(&mut Profile7Composer::new(), &base, None, Some(&rpu));
 
-        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        assert_eq!(
+            out.outcome,
+            CompositionOutcome::Composed(Enhancement::Minimal)
+        );
         assert_eq!(sample(&out.frame.planes[0], 1, 1), vdr(600.0 / 1023.0));
     }
 
@@ -837,25 +913,39 @@ mod tests {
         let base = frame(2, 2, |_, _, _| 400);
         let doubling = component(&[], vec![polynomial(&[0.0, 2.0])]);
         let mut composer = Profile7Composer::new();
-        let first = rpu(Some(mapping(3, [doubling, identity(), identity()], None)), None, false);
+        let first = rpu(
+            Some(mapping(3, [doubling, identity(), identity()], None)),
+            None,
+            false,
+        );
         compose(&mut composer, &base, None, Some(&first));
 
         let mut reuse = rpu(None, Some(3), false);
         reuse.header.sequence_info = None;
         let out = compose(&mut composer, &base, None, Some(&reuse));
-        assert_eq!(out.outcome, CompositionOutcome::Composed(Enhancement::Minimal));
+        assert_eq!(
+            out.outcome,
+            CompositionOutcome::Composed(Enhancement::Minimal)
+        );
         assert_eq!(sample(&out.frame.planes[0], 0, 0), vdr(800.0 / 1023.0));
 
         composer.reset();
         let out = compose(&mut composer, &base, None, Some(&reuse));
-        assert_eq!(out.outcome, CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping));
+        assert_eq!(
+            out.outcome,
+            CompositionOutcome::BaseLayerOnly(FallbackReason::MissingMapping)
+        );
     }
 
     #[test]
     fn uncomposable_pictures_fall_back_to_the_base_layer() {
         let base = frame(4, 4, |plane, x, y| 100 + (plane * 50 + x + y) as u16);
         let residual = Some(nlq(512, 1.0, 0.0, 1.0));
-        let full = rpu(Some(mapping(0, [identity(), identity(), identity()], residual)), None, false);
+        let full = rpu(
+            Some(mapping(0, [identity(), identity(), identity()], residual)),
+            None,
+            false,
+        );
         let mut composer = Profile7Composer::new();
         let fallback = |out: Composition| {
             assert_eq!(out.frame, base);
@@ -866,7 +956,10 @@ mod tests {
             }
         };
 
-        assert_eq!(fallback(compose(&mut composer, &base, None, None)), FallbackReason::MissingRpu);
+        assert_eq!(
+            fallback(compose(&mut composer, &base, None, None)),
+            FallbackReason::MissingRpu
+        );
         assert_eq!(
             fallback(compose(&mut composer, &base, None, Some(&full))),
             FallbackReason::MissingEnhancementLayer
@@ -877,7 +970,11 @@ mod tests {
             FallbackReason::LayerMismatch(_)
         ));
         let mut partitioned = full.clone();
-        partitioned.mapping.as_mut().unwrap().num_x_partitions_minus1 = 1;
+        partitioned
+            .mapping
+            .as_mut()
+            .unwrap()
+            .num_x_partitions_minus1 = 1;
         assert!(matches!(
             fallback(compose(&mut composer, &base, None, Some(&partitioned))),
             FallbackReason::UnsupportedRpu(_)

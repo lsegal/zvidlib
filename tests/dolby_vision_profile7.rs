@@ -50,7 +50,11 @@ fn source(width: u32, height: u32, seed: usize) -> Planes {
     let sample = |x: usize, y: usize, center: f64, phase: f64| -> u16 {
         let (x, y) = (x as f64 + phase, y as f64 + seed as f64 * 3.0);
         let smooth = center + 150.0 * ((x / 7.0).sin() + (y / 5.0).cos());
-        let edge = if (x as usize + y as usize) % 20 < 10 { 40.0 } else { -40.0 };
+        let edge = if (x as usize + y as usize) % 20 < 10 {
+            40.0
+        } else {
+            -40.0
+        };
         (smooth + edge + ((x as usize * 3 + y as usize) % 4) as f64)
             .round()
             .clamp(64.0, 940.0) as u16
@@ -312,7 +316,12 @@ fn reference(bl: &Planes, el: &Planes) -> Planes {
         }
     };
     let out = |v: f64| (v.clamp(0.0, 1.0) * 4095.0).round() as u16;
-    let poly = |c: &[f64], x: f64| c.iter().enumerate().map(|(i, c)| c * x.powi(i as i32)).sum::<f64>();
+    let poly = |c: &[f64], x: f64| {
+        c.iter()
+            .enumerate()
+            .map(|(i, c)| c * x.powi(i as i32))
+            .sum::<f64>()
+    };
     let el_at = |plane: usize, x: usize, y: usize, width: usize| el[plane][(y / 2) * width + x / 2];
 
     let mut planes: Planes = [Vec::new(), Vec::new(), Vec::new()];
@@ -358,7 +367,10 @@ fn assert_matches_reference(frame: &VideoFrame, expected: &Planes) {
     assert_eq!(frame.pixel_format, PixelFormat::Yuv420p12);
     let (w, h) = (BL.0 as usize, BL.1 as usize);
     let mut worst = 0;
-    for (plane, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)].into_iter().enumerate() {
+    for (plane, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
+        .into_iter()
+        .enumerate()
+    {
         for y in 0..ph {
             for x in 0..pw {
                 let got = i32::from(read(&frame.planes[plane], x, y));
@@ -452,13 +464,22 @@ fn single_track_profile7_composes_to_the_reference() {
 
     let unit = split_profile7_sample(&samples[0].data, 4).unwrap();
     let rpu = unit.rpu.expect("the sample carries its RPU");
-    assert_eq!((rpu.header, rpu.mapping), (test_rpu().header, test_rpu().mapping));
-    assert_eq!(unit.enhancement_layer.len(), 3 + split(&stream.el.samples[0]).len());
+    assert_eq!(
+        (rpu.header, rpu.mapping),
+        (test_rpu().header, test_rpu().mapping)
+    );
+    assert_eq!(
+        unit.enhancement_layer.len(),
+        3 + split(&stream.el.samples[0]).len()
+    );
     assert_eq!(unit.base_layer, stream.bl.samples[0]);
 
-    let mut decoder =
-        Profile7Decoder::new(&config(BL.0, BL.1, &stream.bl.hvcc), None, &Limits::default())
-            .unwrap();
+    let mut decoder = Profile7Decoder::new(
+        &config(BL.0, BL.1, &stream.bl.hvcc),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
     for (i, composed) in decode(&mut decoder, &samples, None).into_iter().enumerate() {
         assert_eq!(composed.presentation_index, FrameIndex(i as u64));
         let composition = composed.composition;
@@ -521,9 +542,12 @@ fn dual_track_profile7_composes_to_the_reference() {
 fn a_stream_without_its_enhancement_layer_falls_back_to_the_base_layer() {
     let stream = stream();
     let samples = single_track(&stream, false);
-    let mut decoder =
-        Profile7Decoder::new(&config(BL.0, BL.1, &stream.bl.hvcc), None, &Limits::default())
-            .unwrap();
+    let mut decoder = Profile7Decoder::new(
+        &config(BL.0, BL.1, &stream.bl.hvcc),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
     for (i, composed) in decode(&mut decoder, &samples, None).into_iter().enumerate() {
         let composition = composed.composition;
         assert_eq!(

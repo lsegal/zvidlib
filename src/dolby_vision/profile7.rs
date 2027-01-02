@@ -57,8 +57,8 @@ pub fn split_profile7_sample(sample: &[u8], nal_length_size: usize) -> Result<Pr
                 unit.enhancement_layer.push(inner.to_vec());
             }
             _ => {
-                let length = u32::try_from(nal.len())
-                    .map_err(|_| malformed("a NAL unit is too long"))?;
+                let length =
+                    u32::try_from(nal.len()).map_err(|_| malformed("a NAL unit is too long"))?;
                 unit.base_layer
                     .extend_from_slice(&length.to_be_bytes()[4 - nal_length_size..]);
                 unit.base_layer.extend_from_slice(nal);
@@ -258,7 +258,7 @@ impl Profile7Decoder {
             data.extend_from_slice(&length.to_be_bytes());
             data.extend_from_slice(nal);
         }
-        Ok((!data.is_empty()).then(|| EncodedVideoSample {
+        Ok((!data.is_empty()).then_some(EncodedVideoSample {
             presentation_index: base_layer.presentation_index,
             random_access: base_layer.random_access,
             data,

@@ -337,6 +337,14 @@ Every native encoder, by operating system, and what does the encoding. A *hardwa
 
 What each backend accepts, how it is verified, and the full browser API surface are described in the [backend and API reference](ARCHITECTURE.md#appendix-backend-and-api-reference) at the end of `ARCHITECTURE.md`.
 
+#### Dolby Vision
+
+`zvidlib::dolby_vision` reads and writes Dolby Vision RPUs (see the module documentation). With the `hevc-decoder` feature it also decodes **profile 7** (dual layer, base layer plus enhancement layer) in pure Rust on every platform: `Profile7Decoder` decodes both layers with the native HEVC decoder and `Profile7Composer` composes them. The base layer is reshaped through the RPU's polynomial and MMR mapping curves, the enhancement layer's residual is dequantized through its linear dead-zone NLQ parameters, and the sum comes out as full-range `Yuv420p12` (the RPU's 12-bit VDR signal), tagged PQ and BT.2020. Both carriages work: single-track, with the enhancement layer in type 63 NAL units of the base layer's samples (`split_profile7_sample` splits them), and dual-track, with the enhancement layer in a second track. The RPU may travel in either.
+
+- **FEL and MEL.** A full enhancement layer (FEL) adds its residual (`Enhancement::Full`). A minimal enhancement layer (MEL), or an RPU with `disable_residual_flag` set, composes to the reshaped base layer alone (`Enhancement::Minimal`) and needs no enhancement-layer picture.
+- **Fallback.** When a picture cannot be composed, the base layer comes back unchanged, tagged HDR10 (PQ and BT.2020, which profile 7's base layer is), with `CompositionOutcome::BaseLayerOnly` and a `FallbackReason`: no RPU, no enhancement layer where the RPU needs one, an RPU that reuses mapping data not seen yet (such as after a seek), mismatched layers, or unsupported RPU syntax.
+- **Limits.** Only YCbCr 4:2:0 mapping with a single partition and a 10- or 12-bit VDR signal is composed. An enhancement layer must be the base layer's size or half of it, and a half-size one is upsampled by sample replication rather than the RPU's explicit resampling filters. Chroma-site MMR uses the mean of four luma samples. Composition is checked against a floating-point reference on synthetic, losslessly coded streams, not against Dolby's reference decoder. Profiles 5, 8 and tone mapping are not part of this path, and hardware decoders never compose.
+
 ### Using a release
 
 zvidlib is published to [crates.io](https://crates.io/crates/zvidlib), with API documentation on

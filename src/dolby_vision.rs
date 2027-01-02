@@ -38,8 +38,16 @@
 //! # }
 //! ```
 //!
+//! [`Profile7Composer`] composes profile 7 (dual layer) pictures: the base
+//! layer reshaped through the RPU's mapping curves plus the enhancement
+//! layer's residual through its NLQ parameters, or the base layer unchanged
+//! with a [`FallbackReason`] when that is not possible. With the
+//! `hevc-decoder` feature, `Profile7Decoder` decodes both layers of a
+//! single- or dual-track profile 7 stream with the native HEVC decoder and
+//! composes them.
+//!
 //! This is an implementation of the public Dolby Vision bitstream syntax; it
-//! does not decode, reshape or tone map pictures.
+//! does not tone map pictures.
 
 mod bits;
 mod carriage;
@@ -51,11 +59,12 @@ mod rpu;
 
 pub use carriage::{HEVC_RPU_NAL_TYPE, av1_temporal_unit_rpu, hevc_annex_b_rpu, hevc_sample_rpu};
 pub use compose::{Composition, CompositionOutcome, Enhancement, FallbackReason, Profile7Composer};
+pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 #[cfg(feature = "hevc-decoder")]
 pub use profile7::{
-    ComposedVideoFrame, HEVC_EL_NAL_TYPE, Profile7AccessUnit, Profile7Decoder, split_profile7_sample,
+    ComposedVideoFrame, HEVC_EL_NAL_TYPE, Profile7AccessUnit, Profile7Decoder,
+    split_profile7_sample,
 };
-pub use dm::{DmData, DmLevel, ExtBlock, Level1, Level2, Level5, Level6, Level8};
 pub use rpu::{
     BitDepths, Coefficient, MAX_PIVOTS, MappingComponent, MappingPiece, NlqParams, RawBits, Rpu,
     RpuHeader, RpuMapping, SequenceInfo, UnsignedCoefficient,

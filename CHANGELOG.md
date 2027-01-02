@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).
 
 ## 0.5.1026 - 2026-12-27
 - The AAC and AC-3 encoders' Media Foundation backends, the FLAC and ALAC encoders, the H.264 decoder and encoder's 8x8 inverse transform, and the AV1 and VP9 encoders' no-hardware fallbacks now share one implementation each instead of duplicated copies. Encoded output and error messages are unchanged (issue #972).
