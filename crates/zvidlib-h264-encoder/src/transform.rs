@@ -101,16 +101,19 @@ pub(crate) fn hadamard_2x4(block: &mut [i32; 8]) {
 
 /// Quantizes one coefficient: `(|w| * mf + offset) >> shift`, signed, with
 /// its magnitude at most `max_level`.
-fn quantize(value: i32, mf: i32, offset: i32, shift: u32, max_level: i32) -> i32 {
-    let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(mf) + i64::from(offset)) >> shift)
+fn quantize(value: i32, mf: i32, offset: i64, shift: u32, max_level: i32) -> i32 {
+    let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(mf) + offset) >> shift)
         .min(i64::from(max_level)) as i32;
     if value < 0 { -magnitude } else { magnitude }
 }
 
 /// The rounding offset as a fraction of the quantizer step: a third for intra
-/// blocks, a sixth for inter blocks, as the reference encoder uses.
-pub(crate) fn rounding(qbits: u32, intra: bool) -> i32 {
-    let step = 1i32 << qbits;
+/// blocks, a sixth for inter blocks, as the reference encoder uses. It is
+/// 64-bit because an 8x8 block's `qbits` reaches 32 at High 10's coarsest
+/// `QP'Y` of 63.
+pub(crate) fn rounding(qbits: u32, intra: bool) -> i64 {
+    let step = 1i64 << qbits;
+
     if intra { step / 3 } else { step / 6 }
 }
 
@@ -317,6 +320,53 @@ mod tests {
                     f64::from((a - b).abs()) <= step.max(1.0) * 1.5,
                     "qp {qp}: {a} vs {b}"
                 );
+            }
+        }
+    }
+
+    /// High 10's quantizers run from `QP'Y` 0 (`QPY` -12) to 63 (`QPY` 51),
+    /// past the 8-bit range, and its residuals span +-1023.
+    #[test]
+    fn high10_quantizers_round_trip_at_both_ends_of_their_range() {
+        let max = max_level(10);
+        for qp in [0u8, 1, 51, 57, 62, 63] {
+            let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+            for intra in [false, true] {
+                let residual: [i32; 16] = std::array::from_fn(|i| (i as i32 * 389 % 2047) - 1023);
+                let mut block = residual;
+                forward_4x4(&mut block);
+                quantize_4x4(&mut block, qp, intra, false, max);
+                dequantize_4x4(&mut block, qp, false);
+                inverse_4x4(&mut block);
+                for (a, b) in block.iter().zip(&residual) {
+                    assert!(
+                        f64::from((a - b).abs()) <= step.max(1.0) * 1.5,
+                        "4x4 qp {qp}: {a} vs {b}"
+                    );
+                }
+                let residual: [i32; 64] = std::array::from_fn(|i| (i as i32 * 733 % 2047) - 1023);
+                let mut block = residual;
+                forward_8x8(&mut block);
+                quantize_8x8(&mut block, qp, intra, max);
+                dequantize_8x8(&mut block, qp);
+                inverse_8x8(&mut block);
+                let error = block
+                    .iter()
+                    .zip(&residual)
+                    .map(|(a, b)| f64::from((a - b).pow(2)))
+                    .sum::<f64>()
+                    / 64.0;
+                assert!(
+                    error.sqrt() <= step.max(1.0),
+                    "8x8 qp {qp}: RMS error {:.2} against step {step:.2}",
+                    error.sqrt()
+                );
+                // The DC arrays' steps are twice the AC ones; their levels
+                // stay within the 10-bit limit at the finest quantizer.
+                let mut dc = [16 * 1023; 16];
+                hadamard_4x4(&mut dc);
+                quantize_dc(&mut dc, qp, intra, max);
+                assert!(dc.iter().all(|v| v.abs() <= max), "DC qp {qp}: {dc:?}");
             }
         }
     }
