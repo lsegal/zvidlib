@@ -2,21 +2,24 @@
 //! Vision path where the platform reports one, and the pure-Rust path
 //! otherwise.
 //!
-//! Each platform path takes the single-layer profiles whose Dolby Vision
-//! decoding it has a way to ask for:
+//! Each platform path takes the single-layer profiles with a cross-compatible
+//! base layer whose Dolby Vision decoding it has a way to ask for:
 //!
-//! - VideoToolbox: HEVC profiles 5 and 8, as the `dvh1` codec type with the
-//!   track's `hvcC` and Dolby Vision configuration records as sample
-//!   description extensions, where `VTIsHardwareDecodeSupported` reports it.
-//! - Media Foundation: HEVC profiles 5 and 8, through a decoder MFT
-//!   registered for the `dvhe` or `dvh1` input subtype.
-//! - WebCodecs: HEVC profiles 5 and 8 (`dvh1.PP.LL`), AV1 profile 10
-//!   (`dav1.PP.LL`) and H.264 profile 9 (`dva1.PP.LL`), where
+//! - VideoToolbox: HEVC profile 8, as the `dvh1` codec type with the track's
+//!   `hvcC` and Dolby Vision configuration records as sample description
+//!   extensions, where `VTIsHardwareDecodeSupported` reports it.
+//! - Media Foundation: HEVC profile 8, through a decoder MFT registered for
+//!   the `dvhe` input subtype.
+//! - WebCodecs: HEVC profile 8 (`dvh1.08.LL`), AV1 profile 10 (`dav1.10.LL`)
+//!   and H.264 profile 9 (`dva1.09.LL`), where
 //!   `VideoDecoder.isConfigSupported` accepts the codec string.
 //!
-//! Profile 7 is dual layer, which only the pure-Rust composition decodes, so
-//! it never goes to a platform path. Everything a platform path does not take,
-//! or fails to open, decodes in pure Rust.
+//! A platform decoder returns the base layer's pictures and leaves the RPU to
+//! the display, so profile 5, whose IPT-PQ-c2 base layer only the pure-Rust
+//! reconstruction turns into viewable pictures, stays on the pure-Rust path.
+//! So does profile 7, which is dual layer and only the pure-Rust composition
+//! decodes. Everything a platform path does not take, or fails to open,
+//! decodes in pure Rust.
 
 use std::fmt;
 
@@ -52,10 +55,10 @@ impl DolbyVisionDecodePath {
     /// given that the platform reports Dolby Vision decoding at all. The
     /// pure-Rust path takes every track.
     pub fn takes(self, config: &DolbyVisionConfig, codec: Codec) -> bool {
-        let hevc_single_layer = codec == Codec::Hevc && matches!(config.profile, 5 | 8);
+        let hevc_profile8 = codec == Codec::Hevc && config.profile == 8;
         match self {
             Self::PureRust => true,
-            Self::VideoToolbox | Self::MediaFoundation => hevc_single_layer,
+            Self::VideoToolbox | Self::MediaFoundation => hevc_profile8,
             Self::WebCodecs => webcodecs_codec_string(config, codec).is_some(),
         }
     }
@@ -74,13 +77,13 @@ impl fmt::Display for DolbyVisionDecodePath {
 
 /// The codec string a browser's `WebCodecs` decoder is asked for to decode
 /// a `codec` track that `config` describes through its Dolby Vision path:
-/// `dvh1.PP.LL` for HEVC profiles 5 and 8, `dav1.PP.LL` for AV1 profile 10
-/// and `dva1.PP.LL` for H.264 profile 9, with the profile and level as two
-/// decimal digits each. `None` for any other profile, which has no
-/// single-layer Dolby Vision decode path.
+/// `dvh1.PP.LL` for HEVC profile 8, `dav1.PP.LL` for AV1 profile 10 and
+/// `dva1.PP.LL` for H.264 profile 9, with the profile and level as two decimal
+/// digits each. `None` for any other profile: 5 and 7 decode in pure Rust,
+/// as the [module documentation](self) explains.
 pub fn webcodecs_codec_string(config: &DolbyVisionConfig, codec: Codec) -> Option<String> {
     let sample_entry = match (codec, config.profile) {
-        (Codec::Hevc, 5 | 8) => "dvh1",
+        (Codec::Hevc, 8) => "dvh1",
         (Codec::Av1, 10) => "dav1",
         (Codec::H264, 9) => "dva1",
         _ => return None,
@@ -104,6 +107,7 @@ pub(crate) struct Candidate<'a, D> {
 pub(crate) struct Selected<D> {
     pub(crate) path: DolbyVisionDecodePath,
     pub(crate) decoder: D,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) passed_over: Vec<String>,
 }
 
@@ -256,7 +260,7 @@ mod tests {
     #[test]
     fn a_platform_path_that_fails_to_open_falls_through_to_the_next() {
         let (selected, opened) = run(
-            &config(5, 0),
+            &config(8, 2),
             Codec::Hevc,
             HardwarePreference::Prefer,
             &[(MediaFoundation, true, false), (WebCodecs, true, true)],
@@ -267,7 +271,7 @@ mod tests {
         assert!(selected.passed_over[0].contains("session refused"));
 
         let (selected, _) = run(
-            &config(5, 0),
+            &config(8, 2),
             Codec::Hevc,
             HardwarePreference::Prefer,
             &[(VideoToolbox, true, false)],
@@ -318,20 +322,22 @@ mod tests {
     }
 
     #[test]
-    fn profile_7_and_other_codecs_stay_off_the_native_platform_paths() {
-        // Dual-layer profile 7 is composed in pure Rust only.
-        let (selected, opened) = run(
-            &config(7, 6),
-            Codec::Hevc,
-            HardwarePreference::Prefer,
-            &[
-                (VideoToolbox, true, true),
-                (MediaFoundation, true, true),
-                (WebCodecs, true, true),
-            ],
-        );
-        assert_eq!(selected.unwrap().path, PureRust);
-        assert!(opened.is_empty());
+    fn profiles_5_and_7_and_other_codecs_stay_off_the_native_platform_paths() {
+        // Profile 5 is reconstructed and dual-layer profile 7 composed in pure Rust only.
+        for profile in [(5, 0), (7, 6)] {
+            let (selected, opened) = run(
+                &config(profile.0, profile.1),
+                Codec::Hevc,
+                HardwarePreference::Prefer,
+                &[
+                    (VideoToolbox, true, true),
+                    (MediaFoundation, true, true),
+                    (WebCodecs, true, true),
+                ],
+            );
+            assert_eq!(selected.unwrap().path, PureRust);
+            assert!(opened.is_empty());
+        }
 
         // AV1 profile 10 has a WebCodecs path only.
         let (selected, opened) = run(
@@ -351,7 +357,7 @@ mod tests {
     #[test]
     fn paths_take_their_profiles() {
         for path in [VideoToolbox, MediaFoundation] {
-            assert!(path.takes(&config(5, 0), Codec::Hevc));
+            assert!(!path.takes(&config(5, 0), Codec::Hevc));
             assert!(path.takes(&config(8, 1), Codec::Hevc));
             assert!(path.takes(&config(8, 4), Codec::Hevc));
             assert!(!path.takes(&config(7, 6), Codec::Hevc));
@@ -374,7 +380,8 @@ mod tests {
             webcodecs_codec_string(&config, codec)
         };
         assert_eq!(string(8, 6, Codec::Hevc).as_deref(), Some("dvh1.08.06"));
-        assert_eq!(string(5, 13, Codec::Hevc).as_deref(), Some("dvh1.05.13"));
+        assert_eq!(string(8, 13, Codec::Hevc).as_deref(), Some("dvh1.08.13"));
+        assert_eq!(string(5, 6, Codec::Hevc), None);
         assert_eq!(string(10, 9, Codec::Av1).as_deref(), Some("dav1.10.09"));
         assert_eq!(string(9, 5, Codec::H264).as_deref(), Some("dva1.09.05"));
         assert_eq!(string(7, 6, Codec::Hevc), None);
