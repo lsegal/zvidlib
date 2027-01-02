@@ -887,14 +887,7 @@ fn parse_stsd(
         track.color_description = Some(color);
         track.color_range = range;
     }
-    // A record too short to read is ignored, so the track still plays as its
-    // base layer.
-    if kind == TrackKind::Video {
-        track.dolby_vision = nested
-            .iter()
-            .filter(|child| crate::dolby_vision::is_config_box(&child.kind))
-            .find_map(|child| crate::DolbyVisionConfig::parse(child.payload).ok());
-    }
+    track.dolby_vision = dolby_vision_config(&nested);
     let config = nested
         .into_iter()
         .find(|child| &child.kind == config_kind)
@@ -938,6 +931,16 @@ fn parse_stsd(
         track.sample_rate = Some(sample_rate);
     }
     Ok(())
+}
+
+/// The Dolby Vision configuration a video sample entry's `dvcC`, `dvvC` or
+/// `dvwC` box declares. A record too short to read is ignored, so the track
+/// still plays as its base layer.
+fn dolby_vision_config(nested: &[Child<'_>]) -> Option<crate::DolbyVisionConfig> {
+    nested
+        .iter()
+        .filter(|child| crate::dolby_vision::is_config_box(&child.kind))
+        .find_map(|child| crate::DolbyVisionConfig::parse(child.payload).ok())
 }
 
 /// Reads an ISO/IEC 23003-5 `ipcm` or `fpcm` sample entry, or a QuickTime

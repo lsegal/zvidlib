@@ -1079,9 +1079,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             }
             ebml::CONTENT_ENCODINGS => encoded = true,
             ebml::BLOCK_ADDITION_MAPPING => {
-                if dolby_vision.is_none() {
-                    dolby_vision = dolby_vision_mapping(value)?;
-                }
+                dolby_vision = dolby_vision.or(dolby_vision_mapping(value)?);
             }
             ebml::VIDEO => {
                 for child in children(value) {

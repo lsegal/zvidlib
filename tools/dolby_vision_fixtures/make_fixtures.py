@@ -33,9 +33,25 @@ import subprocess  # nosec B404 - runs the offline ffmpeg fixture tool
 import tempfile
 
 FIXTURES = "tests/fixtures/dolby_vision"
+# FFmpeg options that keep the output byte-for-byte reproducible.
+BITEXACT = ["-map_metadata", "-1", "-fflags", "+bitexact"]
 
-PQ = ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
-HLG = ["-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc"]
+PQ = [
+    "-color_primaries",
+    "bt2020",
+    "-color_trc",
+    "smpte2084",
+    "-colorspace",
+    "bt2020nc",
+]
+HLG = [
+    "-color_primaries",
+    "bt2020",
+    "-color_trc",
+    "arib-std-b67",
+    "-colorspace",
+    "bt2020nc",
+]
 
 # name, base codec, sample entry, config box, profile, level, (rpu, el, bl),
 # compatibility ID, color flags.
@@ -57,14 +73,35 @@ def run(*args):
 
 
 def encode(codec, color, path):
-    video = ["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=error:info=0"]
+    video = [
+        "-c:v",
+        "libx265",
+        "-tag:v",
+        "hvc1",
+        "-x265-params",
+        "log-level=error:info=0",
+    ]
     if codec == "av1":
         video = ["-c:v", "libsvtav1", "-preset", "12", "-svtav1-params", "tune=0"]
     run(
-        "ffmpeg", "-nostdin", "-y", "-v", "error",
-        "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=0.0834",
-        "-frames:v", "2", "-pix_fmt", "yuv420p10le", *video, *color,
-        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x64:rate=24:duration=0.0834",
+        "-frames:v",
+        "2",
+        "-pix_fmt",
+        "yuv420p10le",
+        *video,
+        *color,
+        *BITEXACT,
+        "-flags:v",
+        "+bitexact",
         path,
     )
 
@@ -102,7 +139,9 @@ def rewrite(data, entry_kind, config_box):
         start, end = found[0] + 8, found[0] + found[1]
         if kind == b"stsd":
             start += 8  # version, flags and entry count
-    if ancestors[0] < next(at for at, _, kind in boxes(data, 0, len(data)) if kind == b"mdat"):
+    if ancestors[0] < next(
+        at for at, _, kind in boxes(data, 0, len(data)) if kind == b"mdat"
+    ):
         raise ValueError("moov precedes mdat; chunk offsets would move")
     entry_at, entry_size, _ = next(boxes(data, start, end))
     data[entry_at + 4 : entry_at + 8] = entry_kind
@@ -130,7 +169,17 @@ def probe_record(path):
 def main():
     os.makedirs(FIXTURES, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch:
-        for name, codec, entry, box_kind, profile, level, flags, compatibility, color in FIXTURE_SPECS:
+        for (
+            name,
+            codec,
+            entry,
+            box_kind,
+            profile,
+            level,
+            flags,
+            compatibility,
+            color,
+        ) in FIXTURE_SPECS:
             plain = os.path.join(scratch, f"{name}.mp4")
             encode(codec, color, plain)
             with open(plain, "rb") as file:
@@ -148,8 +197,17 @@ def main():
                 file.write(rewrite(data, plain_entry, config))
             mkv = os.path.join(FIXTURES, f"{name}.mkv")
             run(
-                "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", source, "-c", "copy",
-                "-map_metadata", "-1", "-fflags", "+bitexact", mkv,
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                source,
+                "-c",
+                "copy",
+                *BITEXACT,
+                mkv,
             )
             expected = {
                 "dv_profile": profile,
