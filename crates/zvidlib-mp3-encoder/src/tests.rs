@@ -16,7 +16,11 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     }
 }
 
-fn configuration(sample_rate: u32, channels: u16, bits_per_second: Option<u32>) -> AudioEncoderConfig {
+fn configuration(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_second: Option<u32>,
+) -> AudioEncoderConfig {
     AudioEncoderConfig {
         codec: Codec::Mp3,
         profile: CodecProfile::Mp3,
@@ -106,7 +110,12 @@ pub(crate) fn decode(encoded: &Encoded, channels: usize) -> Vec<f32> {
     let mut output = Vec::new();
     for (index, frame) in encoded.frames.iter().enumerate() {
         let decoded = decoder
-            .decode(&Packet::new_from_slice(0, index as u64, u64::from(frame.duration), &frame.data))
+            .decode(&Packet::new_from_slice(
+                0,
+                index as u64,
+                u64::from(frame.duration),
+                &frame.data,
+            ))
             .unwrap_or_else(|error| panic!("frame {index}: {error}"));
         let mut buffer = SampleBuffer::<f32>::new(decoded.frames() as u64, *decoded.spec());
         buffer.copy_interleaved_ref(decoded);
@@ -120,7 +129,13 @@ pub(crate) fn decode(encoded: &Encoded, channels: usize) -> Vec<f32> {
 
 /// The signal-to-noise ratio of `decoded` against `reference`, in dB, with
 /// `decoded` shifted `shift` frames later.
-pub(crate) fn snr(reference: &[f32], decoded: &[f32], channels: usize, channel: usize, shift: isize) -> f64 {
+pub(crate) fn snr(
+    reference: &[f32],
+    decoded: &[f32],
+    channels: usize,
+    channel: usize,
+    shift: isize,
+) -> f64 {
     let frames = reference.len() / channels;
     let mut signal = 0.0;
     let mut noise = 0.0;
@@ -154,26 +169,48 @@ fn decodes_to_the_input_at_every_rate_and_layout() {
             let frame_samples = if sample_rate >= 32_000 { 1152 } else { 576 };
             for frame in &encoded.frames {
                 let header = Mp3FrameHeader::parse(&frame.data).unwrap();
-                assert_eq!((header.sample_rate, header.channels), (sample_rate, channels));
+                assert_eq!(
+                    (header.sample_rate, header.channels),
+                    (sample_rate, channels)
+                );
                 assert_eq!(header.samples(), frame_samples);
             }
             // Constant bit rate: the stream averages the rate asked for.
             let bytes: usize = encoded.frames.iter().map(|frame| frame.data.len()).sum();
-            let seconds = (encoded.frames.len() as f64 * f64::from(frame_samples)) / f64::from(sample_rate);
+            let seconds =
+                (encoded.frames.len() as f64 * f64::from(frame_samples)) / f64::from(sample_rate);
             let rate = bytes as f64 * 8.0 / seconds;
-            assert!((rate / f64::from(bits) - 1.0).abs() < 0.01, "{sample_rate} Hz: {rate}");
+            assert!(
+                (rate / f64::from(bits) - 1.0).abs() < 0.01,
+                "{sample_rate} Hz: {rate}"
+            );
             // The chords keep their waveform; the noise is coded only as
             // closely as it masks its own noise.
             let count = usize::from(channels);
             let chords = input.len() / 4;
             for channel in 0..count {
                 let whole = snr(&input, &decoded, count, channel, 0);
-                assert!(whole > 5.0, "{sample_rate} Hz x{channels} channel {channel}: {whole} dB");
+                assert!(
+                    whole > 5.0,
+                    "{sample_rate} Hz x{channels} channel {channel}: {whole} dB"
+                );
                 let aligned = snr(&input[..chords], &decoded[..chords], count, channel, 0);
-                assert!(aligned > 10.0, "{sample_rate} Hz x{channels} channel {channel}: {aligned} dB");
+                assert!(
+                    aligned > 10.0,
+                    "{sample_rate} Hz x{channels} channel {channel}: {aligned} dB"
+                );
                 for shift in [-1, 1] {
-                    let shifted = snr(&input[..chords], &decoded[..chords + 2 * count], count, channel, shift);
-                    assert!(aligned > shifted + 3.0, "{sample_rate} Hz x{channels}: misaligned");
+                    let shifted = snr(
+                        &input[..chords],
+                        &decoded[..chords + 2 * count],
+                        count,
+                        channel,
+                        shift,
+                    );
+                    assert!(
+                        aligned > shifted + 3.0,
+                        "{sample_rate} Hz x{channels}: misaligned"
+                    );
                 }
             }
         }
@@ -183,7 +220,11 @@ fn decodes_to_the_input_at_every_rate_and_layout() {
 /// The bit rate, in bits a second, of `encoded`.
 fn bit_rate(encoded: &Encoded, sample_rate: u32) -> f64 {
     let bytes: usize = encoded.frames.iter().map(|frame| frame.data.len()).sum();
-    let samples: u64 = encoded.frames.iter().map(|frame| u64::from(frame.duration)).sum();
+    let samples: u64 = encoded
+        .frames
+        .iter()
+        .map(|frame| u64::from(frame.duration))
+        .sum();
     bytes as f64 * 8.0 * f64::from(sample_rate) / samples as f64
 }
 
@@ -197,10 +238,16 @@ fn variable_bit_rate_follows_the_quality() {
         let decoded = decode(&encoded, 2);
         assert_eq!(decoded.len(), input.len());
         let chords = input.len() / 4;
-        assert!(snr(&input[..chords], &decoded[..chords], 2, 0, 0) > 12.0, "V{quality}");
+        assert!(
+            snr(&input[..chords], &decoded[..chords], 2, 0, 0) > 12.0,
+            "V{quality}"
+        );
         // Frames change rate with the signal: silence takes the smallest.
-        let indices: std::collections::BTreeSet<u8> =
-            encoded.frames.iter().map(|frame| frame.data[2] >> 4).collect();
+        let indices: std::collections::BTreeSet<u8> = encoded
+            .frames
+            .iter()
+            .map(|frame| frame.data[2] >> 4)
+            .collect();
         assert!(indices.len() > 2, "V{quality}: {indices:?}");
         assert!(indices.contains(&1), "V{quality}: {indices:?}");
         rates.push(bit_rate(&encoded, 44_100));
@@ -246,11 +293,20 @@ fn switches_to_short_blocks_around_attacks() {
     for (n, pair) in input.chunks_exact_mut(2).enumerate() {
         let t = n as f32 / 44_100.0;
         let tone = 0.05 * (2.0 * std::f32::consts::PI * 300.0 * t).sin();
-        let click = if n % 11_025 < 30 && n > 5_000 { 0.9 } else { 0.0 };
+        let click = if n % 11_025 < 30 && n > 5_000 {
+            0.9
+        } else {
+            0.0
+        };
         pair[0] = tone + click;
         pair[1] = tone - click;
     }
-    let encoded = encode_with(&native_mp3_audio_encoder_factory(), &configuration(44_100, 2, None), &input, 1_000);
+    let encoded = encode_with(
+        &native_mp3_audio_encoder_factory(),
+        &configuration(44_100, 2, None),
+        &input,
+        1_000,
+    );
     let (blocks, _) = side_info(&encoded);
     assert!(blocks.contains(&2));
     // Every short run is entered through a start block and left through a
@@ -270,18 +326,36 @@ fn switches_to_short_blocks_around_attacks() {
     assert_eq!(decoded.len(), input.len());
     // The clicks survive, with little pre-echo ahead of them.
     let click = 11_025 * 2;
-    let before: f32 = decoded[2 * (click - 400)..2 * (click - 100)].iter().map(|v| v * v).sum();
-    let tone: f32 = input[2 * (click - 400)..2 * (click - 100)].iter().map(|v| v * v).sum();
+    let before: f32 = decoded[2 * (click - 400)..2 * (click - 100)]
+        .iter()
+        .map(|v| v * v)
+        .sum();
+    let tone: f32 = input[2 * (click - 400)..2 * (click - 100)]
+        .iter()
+        .map(|v| v * v)
+        .sum();
     assert!(before < tone * 4.0, "{before} vs {tone}");
-    assert!(decoded[2 * click..2 * (click + 30)].iter().any(|v| v.abs() > 0.5));
+    assert!(
+        decoded[2 * click..2 * (click + 30)]
+            .iter()
+            .any(|v| v.abs() > 0.5)
+    );
 }
 
 #[test]
 fn codes_alike_channels_mid_side_and_unalike_ones_left_right() {
     let frames = 44_100 / 2;
     let mono = test_signal(44_100, 1, frames);
-    let same: Vec<f32> = mono.iter().flat_map(|&value| [value, value * 0.98]).collect();
-    let encoded = encode_with(&native_mp3_audio_encoder_factory(), &configuration(44_100, 2, None), &same, 1_000);
+    let same: Vec<f32> = mono
+        .iter()
+        .flat_map(|&value| [value, value * 0.98])
+        .collect();
+    let encoded = encode_with(
+        &native_mp3_audio_encoder_factory(),
+        &configuration(44_100, 2, None),
+        &same,
+        1_000,
+    );
     let (_, mid_side) = side_info(&encoded);
     assert!(mid_side.iter().filter(|&&flag| flag).count() * 2 > mid_side.len());
     assert!(snr(&same, &decode(&encoded, 2), 2, 1, 0) > 5.0);
@@ -294,7 +368,12 @@ fn codes_alike_channels_mid_side_and_unalike_ones_left_right() {
             [tone, (seed >> 8) as f32 / 16_777_216.0 * 0.2 - 0.1]
         })
         .collect();
-    let encoded = encode_with(&native_mp3_audio_encoder_factory(), &configuration(44_100, 2, None), &apart, 1_000);
+    let encoded = encode_with(
+        &native_mp3_audio_encoder_factory(),
+        &configuration(44_100, 2, None),
+        &apart,
+        1_000,
+    );
     let (_, mid_side) = side_info(&encoded);
     assert!(mid_side.iter().filter(|&&flag| !flag).count() * 2 > mid_side.len());
     assert!(snr(&apart, &decode(&encoded, 2), 2, 0, 0) > 20.0);
@@ -323,7 +402,9 @@ fn clamps_input_and_rejects_misuse() {
     )
     .unwrap();
     assert_eq!(
-        block_on(encoder.encode(FrameIndex(0), stereo)).unwrap_err().kind(),
+        block_on(encoder.encode(FrameIndex(0), stereo))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidInput
     );
     // No input: no frames.
@@ -340,7 +421,9 @@ fn clamps_input_and_rejects_misuse() {
     )
     .unwrap();
     assert_eq!(
-        block_on(encoder.encode(FrameIndex(0), mono)).unwrap_err().kind(),
+        block_on(encoder.encode(FrameIndex(0), mono))
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidState
     );
     assert_eq!(encoder.format().channels, 1);
@@ -350,7 +433,12 @@ fn clamps_input_and_rejects_misuse() {
 fn a_short_input_still_decodes_to_exactly_its_samples() {
     for frames in [1, 100, 575, 576, 1_152, 1_153] {
         let input = test_signal(44_100, 2, frames);
-        let encoded = encode_with(&native_mp3_audio_encoder_factory(), &configuration(44_100, 2, None), &input, 64);
+        let encoded = encode_with(
+            &native_mp3_audio_encoder_factory(),
+            &configuration(44_100, 2, None),
+            &input,
+            64,
+        );
         assert_eq!(encoded.gapless.priming, zvidlib_container::MP3_CODEC_DELAY);
         let decoded = decode(&encoded, 2);
         assert_eq!(decoded.len(), input.len(), "{frames}");
@@ -365,8 +453,14 @@ fn capability_rejects_what_mp3_cannot_carry() {
     };
     let constant = native_mp3_audio_encoder_factory();
     let variable = mp3_audio_encoder_factory(Mp3RateControl::Variable { quality: 4 });
-    assert_eq!(constant.capability(&configuration(44_100, 2, None)), supported);
-    assert_eq!(variable.capability(&configuration(16_000, 1, None)), supported);
+    assert_eq!(
+        constant.capability(&configuration(44_100, 2, None)),
+        supported
+    );
+    assert_eq!(
+        variable.capability(&configuration(16_000, 1, None)),
+        supported
+    );
     type Change = fn(&mut AudioEncoderConfig);
     let cases: [(Change, bool); 8] = [
         (|c| c.codec = Codec::Aac, false),
@@ -383,7 +477,11 @@ fn capability_rejects_what_mp3_cannot_carry() {
         change(&mut candidate);
         for factory in [&constant as &dyn AudioEncoderFactory, &variable] {
             let support = factory.capability(&candidate);
-            assert_eq!(matches!(support, CodecSupport::InvalidConfiguration { .. }), invalid, "{support:?}");
+            assert_eq!(
+                matches!(support, CodecSupport::InvalidConfiguration { .. }),
+                invalid,
+                "{support:?}"
+            );
             assert_ne!(support, supported);
             assert!(factory.create(&candidate, &Limits::default()).is_err());
         }
@@ -415,7 +513,15 @@ fn requested_bit_rates_round_to_layer_iii_rates() {
     assert_eq!(kbps(24_000, 2, Some(150_000)), 144);
     assert_eq!(kbps(24_000, 2, Some(500_000)), 160);
     // The encoder config names MPEG-1 or MPEG-2 audio in its esds.
-    let encoded = encode_with(&native_mp3_audio_encoder_factory(), &configuration(24_000, 1, None), &[0.1; 100], 100);
-    assert_eq!(encoded.config.decoder_config, zvidlib_container::esds::mpeg_audio_esds_box(false));
+    let encoded = encode_with(
+        &native_mp3_audio_encoder_factory(),
+        &configuration(24_000, 1, None),
+        &[0.1; 100],
+        100,
+    );
+    assert_eq!(
+        encoded.config.decoder_config,
+        zvidlib_container::esds::mpeg_audio_esds_box(false)
+    );
     assert_eq!(encoded.config.timescale, 24_000);
 }

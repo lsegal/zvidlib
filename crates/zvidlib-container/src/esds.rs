@@ -79,7 +79,7 @@ pub fn esds_box(audio_specific_config: &[u8]) -> Vec<u8> {
 pub fn mpeg_audio_esds_box(mpeg1: bool) -> Vec<u8> {
     let decoder_config_descriptor = [
         if mpeg1 { 0x6b } else { 0x69 }, // objectTypeIndication
-        0x15,                             // audio stream, as for AAC
+        0x15,                            // audio stream, as for AAC
         0,
         0,
         0, // bufferSizeDB

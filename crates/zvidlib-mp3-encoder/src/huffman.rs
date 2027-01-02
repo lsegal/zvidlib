@@ -144,7 +144,10 @@ pub(crate) fn choose_table(magnitudes: &[u32], thorough: bool) -> (u8, u32) {
         debug_assert!(largest <= MAX_QUANTIZED);
         let needed = largest - 15;
         for range in [16..24, 24..32] {
-            if let Some(number) = range.clone().find(|&number| needed < (1 << LINBITS[number])) {
+            if let Some(number) = range
+                .clone()
+                .find(|&number| needed < (1 << LINBITS[number]))
+            {
                 consider(number);
             }
         }
@@ -158,7 +161,7 @@ fn count1_bits(magnitudes: &[u32]) -> (u32, u32) {
     let mut b = 0;
     for quad in magnitudes.chunks_exact(4) {
         let index = (quad[0] << 3 | quad[1] << 2 | quad[2] << 1 | quad[3]) as usize;
-        let signs: u32 = quad.iter().map(|&value| value).sum();
+        let signs: u32 = quad.iter().sum();
         a += u32::from(QUAD_A_LENGTHS[index]) + signs;
         b += 4 + signs;
     }
@@ -298,7 +301,9 @@ pub(crate) fn layout(magnitudes: &[u32; 576], regions: Regions<'_>, effort: Effo
                     }
                 }
             } else {
-                let reached = bands.iter().position(|&start| usize::from(start) >= big_end);
+                let reached = bands
+                    .iter()
+                    .position(|&start| usize::from(start) >= big_end);
                 let (region0, region1) = SUBDIVISION[reached.unwrap_or(22).min(22)];
                 try_split(
                     boundary(usize::from(region0) + 1),
@@ -330,11 +335,15 @@ pub(crate) fn write(writer: &mut BitWriter, values: &[i32; 576], layout: &Layout
     }
     for quad in values[big_end..layout.count1_end].chunks_exact(4) {
         let magnitude = |index: usize| u32::from(quad[index] != 0);
-        let index = (magnitude(0) << 3 | magnitude(1) << 2 | magnitude(2) << 1 | magnitude(3)) as usize;
+        let index =
+            (magnitude(0) << 3 | magnitude(1) << 2 | magnitude(2) << 1 | magnitude(3)) as usize;
         if layout.count1_table_b {
             writer.put(15 - index as u32, 4);
         } else {
-            writer.put(u32::from(QUAD_A_CODES[index]), u32::from(QUAD_A_LENGTHS[index]));
+            writer.put(
+                u32::from(QUAD_A_CODES[index]),
+                u32::from(QUAD_A_LENGTHS[index]),
+            );
         }
         for &value in quad {
             if value != 0 {
@@ -388,7 +397,10 @@ mod tests {
         // 16 needs one linbit: table 16 or 24 (which has four).
         assert!(matches!(choose_table(&[16, 1], false).0, 16 | 24));
         // The largest value needs table 23 or 31's thirteen linbits.
-        assert!(matches!(choose_table(&[MAX_QUANTIZED, 0], false).0, 23 | 31));
+        assert!(matches!(
+            choose_table(&[MAX_QUANTIZED, 0], false).0,
+            23 | 31
+        ));
         // Thorough search never costs more.
         let values = [1, 0, 1, 1, 0, 0, 2, 1, 0, 1, 1, 0];
         assert!(choose_table(&values, true).1 <= choose_table(&values, false).1);
@@ -416,9 +428,19 @@ mod tests {
         let mut seed = 12_345_u32;
         for (index, value) in values.iter_mut().enumerate().take(500) {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let scale = if index < 20 { 400 } else if index < 200 { 12 } else { 2 };
+            let scale = if index < 20 {
+                400
+            } else if index < 200 {
+                12
+            } else {
+                2
+            };
             let magnitude = (seed >> 16) % scale;
-            *value = if seed & 1 == 0 { magnitude as i32 } else { -(magnitude as i32) };
+            *value = if seed & 1 == 0 {
+                magnitude as i32
+            } else {
+                -(magnitude as i32)
+            };
         }
         values[3] = 8000;
         let magnitudes = values.map(i32::unsigned_abs);
@@ -430,7 +452,11 @@ mod tests {
                 let layout = layout(&magnitudes, regions, effort);
                 let mut writer = BitWriter::new();
                 write(&mut writer, &values, &layout);
-                assert_eq!(writer.bit_len(), layout.bits as usize, "{effort:?} {regions:?}");
+                assert_eq!(
+                    writer.bit_len(),
+                    layout.bits as usize,
+                    "{effort:?} {regions:?}"
+                );
             }
         }
         let fast = layout(&magnitudes, Regions::Long { bands }, Effort::Fast);

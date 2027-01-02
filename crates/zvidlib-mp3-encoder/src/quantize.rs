@@ -168,7 +168,8 @@ pub(crate) fn scalefactor_coding(
             compress: compress as u16,
             lengths: [first, second, 0, 0],
             counts,
-            bits: u32::from(counts[0]) * u32::from(first) + u32::from(counts[1]) * u32::from(second),
+            bits: u32::from(counts[0]) * u32::from(first)
+                + u32::from(counts[1]) * u32::from(second),
         }
     } else {
         // ISO/IEC 13818-3 2.4.3.2, for channels without intensity stereo and
@@ -379,7 +380,12 @@ impl Quantizer {
 
     /// The granule whose bands each get the coarsest step within `allowed`,
     /// with whichever scalefactor scale codes it in fewer bits.
-    fn shaped(&self, spectrum: &Spectrum<'_>, finest: &[i32], allowed: &[f32; MAX_BANDS]) -> Granule {
+    fn shaped(
+        &self,
+        spectrum: &Spectrum<'_>,
+        finest: &[i32],
+        allowed: &[f32; MAX_BANDS],
+    ) -> Granule {
         let count = spectrum.bands.count;
         let targets: Vec<i32> = (0..count)
             .map(|band| {
@@ -430,7 +436,10 @@ impl Quantizer {
             else {
                 continue;
             };
-            if best.as_ref().is_none_or(|best| granule.bits() < best.bits()) {
+            if best
+                .as_ref()
+                .is_none_or(|best| granule.bits() < best.bits())
+            {
                 best = Some(granule);
             }
         }
@@ -454,7 +463,8 @@ impl Quantizer {
         }
         let layout = huffman::layout(&magnitudes, self.regions(spectrum.block), Effort::Fast);
         let mut values = [0_i32; 576];
-        for (value, (&magnitude, &line)) in values.iter_mut().zip(magnitudes.iter().zip(spectrum.signs))
+        for (value, (&magnitude, &line)) in
+            values.iter_mut().zip(magnitudes.iter().zip(spectrum.signs))
         {
             *value = if line < 0.0 {
                 -(magnitude as i32)
@@ -497,7 +507,8 @@ impl Quantizer {
 
     fn finish(&self, spectrum: &Spectrum<'_>, mut granule: Granule) -> Granule {
         let magnitudes = granule.values.map(i32::unsigned_abs);
-        granule.layout = huffman::layout(&magnitudes, self.regions(spectrum.block), Effort::Thorough);
+        granule.layout =
+            huffman::layout(&magnitudes, self.regions(spectrum.block), Effort::Thorough);
         granule
     }
 
@@ -553,7 +564,9 @@ mod tests {
         (0..bands.count)
             .map(|band| {
                 let (start, end) = bands.ranges[band];
-                (start..end).map(|line| (lines[line] - decoded[line]).powi(2)).sum()
+                (start..end)
+                    .map(|line| (lines[line] - decoded[line]).powi(2))
+                    .sum()
             })
             .collect()
     }
@@ -573,7 +586,12 @@ mod tests {
         assert!(granule.bits() <= MAX_GRANULE_BITS);
         let noise = band_noise(&lines, &granule, &bands);
         for band in 0..21 {
-            assert!(noise[band] <= allowed[band] * 1.6, "band {band}: {} > {}", noise[band], allowed[band]);
+            assert!(
+                noise[band] <= allowed[band] * 1.6,
+                "band {band}: {} > {}",
+                noise[band],
+                allowed[band]
+            );
         }
         // A tighter budget is met, with more noise.
         let tight = quantizer.quantize(&lines, BlockType::Long, &allowed, granule.bits() / 2);
@@ -615,7 +633,7 @@ mod tests {
         assert_eq!(coding.bits, 11 * 4 + 10 * 2);
         let coding = scalefactor_coding(&scalefactors, false, false);
         assert_eq!(coding.lengths, [4, 0, 2, 0]);
-        assert_eq!(coding.compress, (4 * 5 << 4) | (2 << 2));
+        assert_eq!(coding.compress, ((4 * 5) << 4) | (2 << 2));
         assert_eq!(coding.bits, 6 * 4 + 5 * 2);
         assert_eq!(scalefactor_coding(&[0; MAX_BANDS], true, true).bits, 0);
     }

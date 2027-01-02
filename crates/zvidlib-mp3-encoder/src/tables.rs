@@ -370,6 +370,7 @@ pub(crate) const SHORT_BANDS: [[u16; 14]; 6] = [
 /// The polyphase synthesis window D of ISO/IEC 11172-3 Table B.3, whose
 /// entries are 32 times the analysis window C of Table C.1.
 #[rustfmt::skip]
+#[allow(clippy::excessive_precision)]
 pub(crate) const SYNTHESIS_WINDOW: [f32; 512] = [
     0.000000000, -0.000015259, -0.000015259, -0.000015259, -0.000015259, -0.000015259,
     -0.000015259, -0.000030518, -0.000030518, -0.000030518, -0.000030518, -0.000045776,

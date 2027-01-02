@@ -147,14 +147,12 @@ impl<S: ByteSink> WebmMuxer<S> {
             validate_track_config(config)?;
         }
 
-        let matroska = configs
-            .iter()
-            .any(|config| {
-                matches!(
-                    config.encoder.codec,
-                    Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Mp3
-                )
-            });
+        let matroska = configs.iter().any(|config| {
+            matches!(
+                config.encoder.codec,
+                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Mp3
+            )
+        });
         sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
             .await?;
         let mut segment = Vec::new();

@@ -3,6 +3,7 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+- MP3 encodes in pure Rust on every target, `wasm32` included. `native_mp3_audio_encoder_factory()` and `mp3_audio_encoder_factory(Mp3RateControl)`, behind the new `mp3-encoder` feature (the `mp3` shorthand now includes it), write MPEG-1 Layer III at 32, 44.1 and 48 kHz and MPEG-2 at 16, 22.05 and 24 kHz, mono or joint stereo with mid/side, at a constant bit rate or a variable one by quality (0 to 9, as LAME's `-V`). MP4 output writes an `mp4a` sample entry naming MPEG-1 (`0x6B`) or MPEG-2 (`0x69`) audio, Matroska output an `A_MPEG/L3` track, and the new `Mp3Muxer` a plain `.mp3` stream behind a Xing or Info frame whose LAME tag carries the encoder delay and padding, so every container trims back to exactly the samples encoded (issue #1001).
 
 ## 0.5.1030 - 2027-01-02
 - Dolby Vision profile 7 (dual layer) decodes in pure Rust. `dolby_vision::Profile7Decoder`, behind the `hevc-decoder` feature, decodes a profile 7 stream's base and enhancement layers with the native HEVC decoder, from single-track samples (enhancement layer in type 63 NAL units) or a pair of tracks. `Profile7Composer` reshapes the base layer through the RPU's mapping curves, adds the enhancement layer's dequantized residual, and returns full-range 12-bit PQ BT.2020 pictures. Minimal enhancement layers compose to the reshaped base layer. A picture that cannot be composed, such as one whose enhancement layer is missing, comes back as the base layer tagged HDR10, with the reason reported (issue #981).

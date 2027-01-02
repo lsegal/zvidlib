@@ -10,6 +10,10 @@
 //! this crate cannot carry. Only the standard's code tables, in `tables`,
 //! come from elsewhere: Symphonia's MP3 decoder, under the MPL 2.0.
 
+// The transforms and band loops index several parallel arrays by the same
+// line, band or subband, which reads as the standard writes them.
+#![allow(clippy::needless_range_loop)]
+
 mod bits;
 mod filterbank;
 mod frame;
@@ -100,15 +104,13 @@ fn rates(sample_rate: u32) -> &'static [u32; 14] {
 fn bit_rate_index(sample_rate: u32, channels: u16, requested: Option<u32>) -> usize {
     let rates = rates(sample_rate);
     let mpeg1 = sample_rate >= 32_000;
-    let kbps = requested.map_or_else(
-        || match (mpeg1, channels) {
-            (true, 1) => 64,
-            (true, _) => 128,
-            (false, 1) => 32,
-            (false, _) => 64,
-        },
-        |bits| bits.div_ceil(500) / 2,
-    );
+    let default = match (mpeg1, channels) {
+        (true, 1) => 64,
+        (true, _) => 128,
+        (false, 1) => 32,
+        (false, _) => 64,
+    };
+    let kbps = requested.map_or(default, |bits| bits.div_ceil(500) / 2);
     rates
         .iter()
         .enumerate()
@@ -117,7 +119,10 @@ fn bit_rate_index(sample_rate: u32, channels: u16, requested: Option<u32>) -> us
 }
 
 impl Mp3EncoderFactory {
-    fn validate(&self, configuration: &AudioEncoderConfig) -> std::result::Result<RateControl, CodecSupport> {
+    fn validate(
+        &self,
+        configuration: &AudioEncoderConfig,
+    ) -> std::result::Result<RateControl, CodecSupport> {
         if configuration.codec != Codec::Mp3 {
             return Err(CodecSupport::UnsupportedCodec);
         }
@@ -141,14 +146,19 @@ impl Mp3EncoderFactory {
         }
         match self.rate_control {
             Mp3RateControl::Constant => {
-                let requested = parse_audio_bit_rate(&configuration.configuration).ok_or_else(|| {
-                    invalid(
-                        "MP3 encoder configuration is either empty or four big-endian bytes \
+                let requested =
+                    parse_audio_bit_rate(&configuration.configuration).ok_or_else(|| {
+                        invalid(
+                            "MP3 encoder configuration is either empty or four big-endian bytes \
                          giving a nonzero target bit rate in bits a second",
-                    )
-                })?;
+                        )
+                    })?;
                 Ok(RateControl::Constant {
-                    index: bit_rate_index(configuration.sample_rate, configuration.channels, requested),
+                    index: bit_rate_index(
+                        configuration.sample_rate,
+                        configuration.channels,
+                        requested,
+                    ),
                 })
             }
             Mp3RateControl::Variable { quality } => {
@@ -182,15 +192,17 @@ impl AudioEncoderFactory for Mp3EncoderFactory {
         configuration: &AudioEncoderConfig,
         limits: &Limits,
     ) -> Result<Box<dyn AudioEncoder>> {
-        let rate = self.validate(configuration).map_err(|support| match support {
-            CodecSupport::InvalidConfiguration { reason } => {
-                Error::new(ErrorKind::InvalidInput, reason)
-            }
-            _ => Error::new(
-                ErrorKind::Unsupported,
-                "the MP3 encoder requires the MP3 codec and profile",
-            ),
-        })?;
+        let rate = self
+            .validate(configuration)
+            .map_err(|support| match support {
+                CodecSupport::InvalidConfiguration { reason } => {
+                    Error::new(ErrorKind::InvalidInput, reason)
+                }
+                _ => Error::new(
+                    ErrorKind::Unsupported,
+                    "the MP3 encoder requires the MP3 codec and profile",
+                ),
+            })?;
         let channels = usize::from(configuration.channels);
         let encoder = FrameEncoder::new(configuration.sample_rate, channels, rate)
             .expect("the configuration was validated");

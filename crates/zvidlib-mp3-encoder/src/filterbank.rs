@@ -414,7 +414,10 @@ mod tests {
         let mut output = Vec::new();
         for (granule, &block) in blocks.iter().enumerate() {
             let mut subbands = [[0.0; 18]; 32];
-            analysis.granule(&input[GRANULE * granule..GRANULE * (granule + 1)], &mut subbands);
+            analysis.granule(
+                &input[GRANULE * granule..GRANULE * (granule + 1)],
+                &mut subbands,
+            );
             let mut lines = [0.0; 576];
             mdct.transform(&subbands, block, &mut lines);
             if !block.is_short() {
@@ -422,8 +425,11 @@ mod tests {
             }
             let mut reconstructed = [[0.0_f64; 18]; 32];
             for subband in 0..32 {
-                reconstructed[subband] =
-                    imdct(&lines[18 * subband..18 * subband + 18], block, &mut overlap[subband]);
+                reconstructed[subband] = imdct(
+                    &lines[18 * subband..18 * subband + 18],
+                    block,
+                    &mut overlap[subband],
+                );
                 if subband % 2 == 1 {
                     for slot in (1..18).step_by(2) {
                         reconstructed[subband][slot] = -reconstructed[subband][slot];

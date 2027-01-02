@@ -357,17 +357,16 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
             // ISO/IEC 14496-3 1.6.2.1: an `mp4a` entry whose `esds` names
             // MPEG-1 (0x6B) or MPEG-2 (0x69) audio, each frame one sample at
             // the stream's own rate.
-            let rates: &[u32] = match crate::esds::esds_object_type_indication(
-                &config.encoder.decoder_config,
-            ) {
-                Some(0x6b) => &[32_000, 44_100, 48_000],
-                Some(0x69) => &[16_000, 22_050, 24_000],
-                _ => {
-                    return Err(invalid(
-                        "an MP3 track's esds must name MPEG-1 (0x6B) or MPEG-2 (0x69) audio",
-                    ));
-                }
-            };
+            let rates: &[u32] =
+                match crate::esds::esds_object_type_indication(&config.encoder.decoder_config) {
+                    Some(0x6b) => &[32_000, 44_100, 48_000],
+                    Some(0x69) => &[16_000, 22_050, 24_000],
+                    _ => {
+                        return Err(invalid(
+                            "an MP3 track's esds must name MPEG-1 (0x6B) or MPEG-2 (0x69) audio",
+                        ));
+                    }
+                };
             if !rates.contains(&config.encoder.timescale) {
                 return Err(invalid(
                     "an MP3 track's timescale must be a sample rate of the MPEG audio version its esds names",

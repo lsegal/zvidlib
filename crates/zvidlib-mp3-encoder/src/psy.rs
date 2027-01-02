@@ -102,8 +102,10 @@ fn quiet_band(start: usize, end: usize, line_hz: f64, energy_scale: f64) -> f32 
     let quietest = (start..end)
         .map(|line| threshold_in_quiet((line as f64 + 0.5) * line_hz))
         .fold(f64::INFINITY, f64::min);
-    (energy_scale * FULL_SCALE_ENERGY * 10_f64.powf((quietest - 96.0) / 10.0) * (end - start) as f64)
-        as f32
+    (energy_scale
+        * FULL_SCALE_ENERGY
+        * 10_f64.powf((quietest - 96.0) / 10.0)
+        * (end - start) as f64) as f32
 }
 
 impl Model {
@@ -321,7 +323,10 @@ mod tests {
             *value = (seed >> 16) as f32 / 65_536.0 - 0.5;
         }
         let band = |lines: &[f32; 576]| -> f32 {
-            lines[usize::from(bands[10])..usize::from(bands[11])].iter().map(|v| v * v).sum()
+            lines[usize::from(bands[10])..usize::from(bands[11])]
+                .iter()
+                .map(|v| v * v)
+                .sum()
         };
         let scale = (band(&tone) / band(&noise)).sqrt();
         for value in &mut noise {

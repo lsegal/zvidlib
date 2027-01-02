@@ -35,9 +35,8 @@ use crate::quantize::{BandSet, Granule, MAX_GRANULE_BITS, Quantizer};
 pub(crate) const MPEG1_BIT_RATES: [u32; 14] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-pub(crate) const MPEG2_BIT_RATES: [u32; 14] = [
-    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+pub(crate) const MPEG2_BIT_RATES: [u32; 14] =
+    [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// The sample rates the encoder writes, in the order of the band tables.
 pub(crate) const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 32_000, 22_050, 24_000, 16_000];
@@ -184,7 +183,8 @@ impl FrameEncoder {
             RateControl::Variable { quality } => VBR_QUALITY[usize::from(quality.min(9))],
         };
         let lowpass = lowpass.min(f64::from(sample_rate) / 2.0);
-        let lowpass_line = ((lowpass / (f64::from(sample_rate) / 1152.0)).round() as usize).min(576);
+        let lowpass_line =
+            ((lowpass / (f64::from(sample_rate) / 1152.0)).round() as usize).min(576);
         Some(Self {
             mpeg1,
             sample_rate,
@@ -217,7 +217,11 @@ impl FrameEncoder {
     }
 
     fn rates(mpeg1: bool) -> &'static [u32; 14] {
-        if mpeg1 { &MPEG1_BIT_RATES } else { &MPEG2_BIT_RATES }
+        if mpeg1 {
+            &MPEG1_BIT_RATES
+        } else {
+            &MPEG2_BIT_RATES
+        }
     }
 
     /// Granules per frame.
@@ -341,7 +345,8 @@ impl FrameEncoder {
             for band in 0..bands.count {
                 let (start, end) = bands.ranges[band];
                 let width = (end - start) as f64;
-                let energy = |lines: &[f32; 576]| lines[start..end].iter().map(|v| v * v).sum::<f32>();
+                let energy =
+                    |lines: &[f32; 576]| lines[start..end].iter().map(|v| v * v).sum::<f32>();
                 let allowed = left.masking.allowed[band].min(right.masking.allowed[band]);
                 mid.masking.energy[band] = energy(&mid.lines);
                 side.masking.energy[band] = energy(&side.lines);
@@ -379,7 +384,10 @@ impl FrameEncoder {
                 let allowed: [f32; MAX_BANDS] =
                     std::array::from_fn(|band| channel.masking.allowed[band] * scale);
                 let budget = budgets.map_or(MAX_GRANULE_BITS, |budgets| budgets[granules.len()]);
-                granules.push(self.quantizer.quantize(&channel.lines, *block, &allowed, budget));
+                granules.push(
+                    self.quantizer
+                        .quantize(&channel.lines, *block, &allowed, budget),
+                );
             }
         }
         granules
@@ -438,7 +446,11 @@ impl FrameEncoder {
                 // until the bits cross into range, then bisect.
                 let too_many = needed > capacity;
                 let in_range = |bits: u32| bits <= capacity && bits >= floor;
-                let mut inside = if too_many { None } else { Some((offset, std::mem::take(&mut granules))) };
+                let mut inside = if too_many {
+                    None
+                } else {
+                    Some((offset, std::mem::take(&mut granules)))
+                };
                 let mut outside = offset;
                 let mut step = if too_many { 2.0 } else { -2.0 };
                 let mut found = None;
@@ -465,7 +477,8 @@ impl FrameEncoder {
                 }
                 if found.is_none() {
                     if let Some((edge, _)) = &inside {
-                        let (mut fit, mut miss) = (*edge, if too_many { outside } else { offset + step });
+                        let (mut fit, mut miss) =
+                            (*edge, if too_many { outside } else { offset + step });
                         for _ in 0..5 {
                             let middle = 0.5 * (fit + miss);
                             let candidate = self.quantize_all(&blocks, middle, None);
@@ -498,8 +511,8 @@ impl FrameEncoder {
                         let budgets: Vec<u32> = coarse
                             .iter()
                             .map(|granule| {
-                                (u64::from(granule.bits()) * u64::from(capacity) / u64::from(needed))
-                                    as u32
+                                (u64::from(granule.bits()) * u64::from(capacity)
+                                    / u64::from(needed)) as u32
                             })
                             .collect();
                         granules = self.quantize_all(&blocks, offset, Some(&budgets));
@@ -527,7 +540,10 @@ impl FrameEncoder {
         }
         debug_assert_eq!(
             main.bit_len(),
-            granules.iter().map(|granule| granule.bits() as usize).sum::<usize>()
+            granules
+                .iter()
+                .map(|granule| granule.bits() as usize)
+                .sum::<usize>()
         );
         let main = main.into_bytes();
         debug_assert!(main.len() <= reservoir + area_bytes);
@@ -608,7 +624,12 @@ impl FrameEncoder {
         writer.put(0, 2); // no emphasis
     }
 
-    fn write_side_info(&self, writer: &mut BitWriter, main_data_begin: usize, granules: &[Granule]) {
+    fn write_side_info(
+        &self,
+        writer: &mut BitWriter,
+        main_data_begin: usize,
+        granules: &[Granule],
+    ) {
         if self.mpeg1 {
             writer.put(main_data_begin as u32, 9);
             writer.put(0, if self.channels == 1 { 5 } else { 3 });
@@ -623,7 +644,10 @@ impl FrameEncoder {
             writer.put(granule.bits(), 12);
             writer.put(layout.big_values, 9);
             writer.put(u32::from(granule.global_gain), 8);
-            writer.put(u32::from(granule.coding.compress), if self.mpeg1 { 4 } else { 9 });
+            writer.put(
+                u32::from(granule.coding.compress),
+                if self.mpeg1 { 4 } else { 9 },
+            );
             if granule.block == BlockType::Long {
                 writer.put(0, 1);
                 for &table in &layout.table_select {

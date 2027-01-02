@@ -159,9 +159,8 @@ impl<S: ByteSink> Mp3Muxer<S> {
         }
         self.bit_rate_indices |= 1 << bitrate_index;
         self.music_crc = crc16(self.music_crc, &sample.data);
-        self.frame_sizes.push(
-            u32::try_from(sample.data.len()).map_err(|_| invalid("MP3 frame is too large"))?,
-        );
+        self.frame_sizes
+            .push(u32::try_from(sample.data.len()).map_err(|_| invalid("MP3 frame is too large"))?);
         self.samples += u64::from(header.samples());
         self.sink.write(&sample.data).await
     }
@@ -193,7 +192,9 @@ impl<S: ByteSink> Mp3Muxer<S> {
         if let Some(gapless) = self.gapless {
             let trim = u64::from(gapless.priming) + u64::from(gapless.padding);
             if trim >= self.samples {
-                return Err(invalid("MP3 priming and padding exceed the encoded samples"));
+                return Err(invalid(
+                    "MP3 priming and padding exceed the encoded samples",
+                ));
             }
         }
         let info = self.info_frame(header_bytes, &header)?;
@@ -208,8 +209,8 @@ impl<S: ByteSink> Mp3Muxer<S> {
     fn info_frame(&self, header_bytes: [u8; 4], header: &Mp3FrameHeader) -> Result<Vec<u8>> {
         let audio_bytes: u64 = self.frame_sizes.iter().map(|&size| u64::from(size)).sum();
         let total = self.info_bytes as u64 + audio_bytes;
-        let total_u32 =
-            u32::try_from(total).map_err(|_| Error::new(ErrorKind::ResourceLimit, "MP3 output exceeds 4 GiB"))?;
+        let total_u32 = u32::try_from(total)
+            .map_err(|_| Error::new(ErrorKind::ResourceLimit, "MP3 output exceeds 4 GiB"))?;
         let frames = u32::try_from(self.frame_sizes.len())
             .map_err(|_| Error::new(ErrorKind::ResourceLimit, "too many MP3 frames"))?;
         let variable = self.bit_rate_indices.count_ones() > 1;
@@ -244,8 +245,8 @@ impl<S: ByteSink> Mp3Muxer<S> {
             tag[..9].copy_from_slice(b"LAMEzvidl");
             tag[9] = if variable { 4 } else { 1 };
             if !variable {
-                let kbps = BIT_RATES[usize::from(header.version != 1)]
-                    [usize::from(header_bytes[2] >> 4)];
+                let kbps =
+                    BIT_RATES[usize::from(header.version != 1)][usize::from(header_bytes[2] >> 4)];
                 tag[20] = kbps.min(255) as u8;
             }
             let delay = gapless.priming - MP3_DECODER_DELAY;
@@ -280,7 +281,9 @@ mod tests {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         match std::pin::pin!(future).poll(&mut context) {
             std::task::Poll::Ready(value) => value,
-            std::task::Poll::Pending => panic!("MP3 muxer test unexpectedly returned a pending future"),
+            std::task::Poll::Pending => {
+                panic!("MP3 muxer test unexpectedly returned a pending future")
+            }
         }
     }
 
@@ -290,7 +293,12 @@ mod tests {
         let header = Mp3FrameHeader::parse(&[0xff, 0xfb, 0x90, 0x00]).unwrap();
         let bytes = frame_bytes(&header, usize::from(bitrate_index)) + 1;
         let mut data = vec![0; bytes];
-        data[..4].copy_from_slice(&[0xff, 0xfb, bitrate_index << 4 | 0x02, if mono { 0xc0 } else { 0x40 }]);
+        data[..4].copy_from_slice(&[
+            0xff,
+            0xfb,
+            bitrate_index << 4 | 0x02,
+            if mono { 0xc0 } else { 0x40 },
+        ]);
         EncodedSample {
             data,
             dts: 0,
@@ -327,7 +335,10 @@ mod tests {
         assert_eq!(info.padding(), 300);
         assert_eq!(&bytes[36..40], b"Info");
         assert_eq!(u32::from_be_bytes(bytes[44..48].try_into().unwrap()), 10);
-        assert_eq!(u32::from_be_bytes(bytes[48..52].try_into().unwrap()) as usize, bytes.len());
+        assert_eq!(
+            u32::from_be_bytes(bytes[48..52].try_into().unwrap()) as usize,
+            bytes.len()
+        );
         // The tag's checksums.
         let tag = 36 + 120;
         assert_eq!(

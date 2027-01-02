@@ -16,8 +16,8 @@ use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, AudioGapless, AudioSampleReader,
     CancellationToken, Codec, CodecProfile, EncodedSample, EncoderConfig, FrameIndex, Limits,
-    MP3_CODEC_DELAY, Mp3Muxer, Mp3RateControl, NativeMp3Decoder, SampleRange,
-    WebmMuxer, mp3_audio_encoder_factory, native_mp3_audio_encoder_factory,
+    MP3_CODEC_DELAY, Mp3Muxer, Mp3RateControl, NativeMp3Decoder, SampleRange, WebmMuxer,
+    mp3_audio_encoder_factory, native_mp3_audio_encoder_factory,
 };
 
 fn config(sample_rate: u32, channels: u16, kbps: Option<u32>) -> AudioEncoderConfig {
@@ -38,7 +38,12 @@ fn test_signal(frames: usize, channels: u16, sample_rate: u32) -> Vec<f32> {
     for frame in 0..frames {
         let time = frame as f64 / f64::from(sample_rate);
         for channel in 0..channels {
-            let pan = if channel == 0 { time * 2.0 } else { 1.0 - time * 2.0 }.rem_euclid(1.0);
+            let pan = if channel == 0 {
+                time * 2.0
+            } else {
+                1.0 - time * 2.0
+            }
+            .rem_euclid(1.0);
             let chord = [220.0, 277.2, 329.6]
                 .iter()
                 .map(|frequency| (std::f64::consts::TAU * frequency * time).sin())
@@ -46,7 +51,11 @@ fn test_signal(frames: usize, channels: u16, sample_rate: u32) -> Vec<f32> {
                 * 0.15
                 * (0.5 + pan)
                 + 0.1 * (std::f64::consts::TAU * 2_500.0 * time).sin();
-            let click = if frame % (sample_rate as usize / 4) < 8 { 0.4 } else { 0.0 };
+            let click = if frame % (sample_rate as usize / 4) < 8 {
+                0.4
+            } else {
+                0.0
+            };
             samples.push((chord + click) as f32);
         }
     }
@@ -74,7 +83,12 @@ fn encode(
             )
             .unwrap();
             start += frames;
-            samples.extend(encoder.encode(FrameIndex(index as u64), buffer).await.unwrap());
+            samples.extend(
+                encoder
+                    .encode(FrameIndex(index as u64), buffer)
+                    .await
+                    .unwrap(),
+            );
         }
         let drain = encoder.finish().await.unwrap();
         samples.extend(drain.samples);
@@ -166,7 +180,10 @@ fn decode(container: Container, bytes: Vec<u8>) -> Vec<f32> {
     )
     .unwrap();
     let range = SampleRange::new(0, reader.presentation_length()).unwrap();
-    reader.get_range(range, &CancellationToken::new()).unwrap().samples
+    reader
+        .get_range(range, &CancellationToken::new())
+        .unwrap()
+        .samples
 }
 
 /// SNR in dB of `decoded` against `reference`'s channel `channel`, with
@@ -207,18 +224,31 @@ const FORMATS: [(u32, u16, u32); 6] = [
 fn mp4_and_matroska_round_trips_trim_to_the_samples_encoded() {
     for (sample_rate, channels, kbps) in FORMATS {
         let pcm = test_signal(sample_rate as usize, channels, sample_rate);
-        let (config, samples, gapless) =
-            encode(&native_mp3_audio_encoder_factory(), &config(sample_rate, channels, Some(kbps)), &pcm);
+        let (config, samples, gapless) = encode(
+            &native_mp3_audio_encoder_factory(),
+            &config(sample_rate, channels, Some(kbps)),
+            &pcm,
+        );
         assert_eq!(gapless.priming, MP3_CODEC_DELAY);
         for container in [Container::Mp4, Container::Matroska] {
             let label = format!("{container:?} {sample_rate} Hz x{channels}");
-            let bytes = mux(container, config.clone(), channels, samples.clone(), gapless);
+            let bytes = mux(
+                container,
+                config.clone(),
+                channels,
+                samples.clone(),
+                gapless,
+            );
             let decoded = decode(container, bytes);
             assert_eq!(decoded.len(), pcm.len(), "{label}");
             for channel in 0..usize::from(channels) {
                 let aligned = snr(&pcm, &decoded, usize::from(channels), channel, 0);
                 assert!(aligned > 10.0, "{label}: {aligned} dB");
-                assert_eq!(best_shift(&pcm, &decoded, usize::from(channels), channel), 0, "{label}");
+                assert_eq!(
+                    best_shift(&pcm, &decoded, usize::from(channels), channel),
+                    0,
+                    "{label}"
+                );
             }
         }
     }
@@ -233,7 +263,10 @@ fn variable_bit_rate_streams_mux_and_trim_too() {
         samples.iter().map(|sample| sample.data.len()).collect();
     assert!(sizes.len() > 2, "{sizes:?}");
     for container in [Container::Mp4, Container::Matroska] {
-        let decoded = decode(container, mux(container, config.clone(), 2, samples.clone(), gapless));
+        let decoded = decode(
+            container,
+            mux(container, config.clone(), 2, samples.clone(), gapless),
+        );
         assert_eq!(decoded.len(), pcm.len());
         assert!(snr(&pcm, &decoded, 2, 0, 0) > 15.0);
     }
@@ -248,7 +281,11 @@ fn variable_bit_rate_streams_mux_and_trim_too() {
 
 #[test]
 fn the_muxers_refuse_an_mp3_track_they_cannot_describe() {
-    let (config, _, _) = encode(&native_mp3_audio_encoder_factory(), &config(44_100, 2, None), &[0.0; 2]);
+    let (config, _, _) = encode(
+        &native_mp3_audio_encoder_factory(),
+        &config(44_100, 2, None),
+        &[0.0; 2],
+    );
     let refuses = |encoder: EncoderConfig, channels: u16| {
         let track = Mp4TrackConfig {
             encoder,
@@ -263,7 +300,7 @@ fn the_muxers_refuse_an_mp3_track_they_cannot_describe() {
     // An MPEG-1 esds for an MPEG-2 rate.
     let mut wrong_rate = config.clone();
     wrong_rate.timescale = 22_050;
-    assert_eq!(refuses(wrong_rate, 2).0, true);
+    assert!(refuses(wrong_rate, 2).0);
     let mut unknown = config.clone();
     unknown.timescale = 11_025;
     assert_eq!(refuses(unknown, 2), (true, true));
@@ -271,10 +308,13 @@ fn the_muxers_refuse_an_mp3_track_they_cannot_describe() {
     let mut aac = config;
     assert_eq!(aac.decoder_config[19], 0x6b);
     aac.decoder_config[19] = 0x40;
-    assert_eq!(refuses(aac, 2).0, true);
+    assert!(refuses(aac, 2).0);
     // Matroska's CodecDelay is the encoder's delay, so no other priming fits.
-    let (encoder, samples, gapless) =
-        encode(&native_mp3_audio_encoder_factory(), &self::config(44_100, 2, None), &[0.1; 20_000]);
+    let (encoder, samples, gapless) = encode(
+        &native_mp3_audio_encoder_factory(),
+        &self::config(44_100, 2, None),
+        &[0.1; 20_000],
+    );
     let track = Mp4TrackConfig {
         encoder,
         format: Mp4TrackFormat::Audio { channels: 2 },
@@ -316,13 +356,29 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
             let (config, samples, gapless) = if vbr {
                 encode(&variable, &config(sample_rate, channels, None), &pcm)
             } else {
-                encode(&native_mp3_audio_encoder_factory(), &config(sample_rate, channels, Some(kbps)), &pcm)
+                encode(
+                    &native_mp3_audio_encoder_factory(),
+                    &config(sample_rate, channels, Some(kbps)),
+                    &pcm,
+                )
             };
             for container in [Container::Mp4, Container::Matroska, Container::Raw] {
                 let label = format!("{container:?} {sample_rate} Hz x{channels} vbr={vbr}");
-                let path = dir.join(format!("mp3-{sample_rate}-{channels}-{vbr}.{}", container.extension()));
-                std::fs::write(&path, mux(container, config.clone(), channels, samples.clone(), gapless))
-                    .unwrap();
+                let path = dir.join(format!(
+                    "mp3-{sample_rate}-{channels}-{vbr}.{}",
+                    container.extension()
+                ));
+                std::fs::write(
+                    &path,
+                    mux(
+                        container,
+                        config.clone(),
+                        channels,
+                        samples.clone(),
+                        gapless,
+                    ),
+                )
+                .unwrap();
                 let probe = Command::new("ffprobe")
                     .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
                     .arg("stream=codec_name,sample_rate,channels")
@@ -333,10 +389,23 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
                 let report = String::from_utf8_lossy(&probe.stdout);
                 assert!(probe.status.success(), "{label}: {report}");
                 assert!(report.contains("codec_name=mp3"), "{label}: {report}");
-                assert!(report.contains(&format!("sample_rate={sample_rate}")), "{label}: {report}");
-                assert!(report.contains(&format!("channels={channels}")), "{label}: {report}");
+                assert!(
+                    report.contains(&format!("sample_rate={sample_rate}")),
+                    "{label}: {report}"
+                );
+                assert!(
+                    report.contains(&format!("channels={channels}")),
+                    "{label}: {report}"
+                );
                 let decode = Command::new("ffmpeg")
-                    .args(["-v", "error", "-xerror", "-err_detect", "crccheck+bitstream+buffer", "-i"])
+                    .args([
+                        "-v",
+                        "error",
+                        "-xerror",
+                        "-err_detect",
+                        "crccheck+bitstream+buffer",
+                        "-i",
+                    ])
                     .arg(&path)
                     .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
                     .output()
@@ -354,7 +423,11 @@ fn ffmpeg_decodes_every_container_to_the_samples_encoded() {
                 assert_eq!(decoded.len(), pcm.len(), "{label}");
                 let aligned = snr(&pcm, &decoded, usize::from(channels), 0, 0);
                 assert!(aligned > 10.0, "{label}: {aligned} dB");
-                assert_eq!(best_shift(&pcm, &decoded, usize::from(channels), 0), 0, "{label}");
+                assert_eq!(
+                    best_shift(&pcm, &decoded, usize::from(channels), 0),
+                    0,
+                    "{label}"
+                );
             }
         }
     }
