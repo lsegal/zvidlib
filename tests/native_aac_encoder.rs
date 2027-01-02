@@ -18,6 +18,7 @@ use zvidlib::io::{MemorySink, MemorySource};
 use zvidlib::mp4::{Mp4Muxer, Mp4TrackConfig, Mp4TrackFormat};
 use zvidlib::{
     AacSampleReader, CancellationToken, Mp4Demuxer, Mp4DemuxerOptions, NativeAacDecoder, TrackKind,
+    WebmDemuxer, WebmDemuxerOptions, WebmMuxer,
 };
 use zvidlib::{
     AudioBuffer, AudioEncoderConfig, AudioEncoderFactory, Codec, CodecProfile, ColorRange,
@@ -206,10 +207,39 @@ fn native_aac_output_decodes_with_independent_ffmpeg() {
     );
 }
 
+/// The container an impulse test muxes into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Muxed {
+    Mp4,
+    /// Matroska, as `A_AAC` with its `CodecDelay` and `DiscardPadding` (#1035).
+    Matroska,
+}
+
 /// Encodes `total_frames` of silence with a single full-scale-ish impulse at
 /// `impulse_frame` through the native AAC encoder at `profile`, and muxes the
 /// access units and the encoder's own gapless metadata into an MP4.
 fn encode_impulse_mp4(
+    profile: CodecProfile,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    impulse_frame: u64,
+    configuration: Vec<u8>,
+) -> Vec<u8> {
+    encode_impulse(
+        Muxed::Mp4,
+        profile,
+        sample_rate,
+        channels,
+        total_frames,
+        impulse_frame,
+        configuration,
+    )
+}
+
+/// [`encode_impulse_mp4`], muxing into `container`.
+fn encode_impulse(
+    container: Muxed,
     profile: CodecProfile,
     sample_rate: u32,
     channels: u16,
@@ -260,15 +290,19 @@ fn encode_impulse_mp4(
         "the reported priming and padding must account for exactly the emitted access units"
     );
 
-    let mut muxer = block_on(Mp4Muxer::new(
-        MemorySink::new(),
-        vec![Mp4TrackConfig {
-            encoder: encoder.config().clone(),
-            format: Mp4TrackFormat::Audio { channels },
-        }],
-        packets.len(),
-    ))
-    .unwrap();
+    let tracks = vec![Mp4TrackConfig {
+        encoder: encoder.config().clone(),
+        format: Mp4TrackFormat::Audio { channels },
+    }];
+    if container == Muxed::Matroska {
+        let mut muxer = block_on(WebmMuxer::new(MemorySink::new(), tracks, packets.len())).unwrap();
+        for packet in packets {
+            block_on(muxer.write_sample(0, packet)).unwrap();
+        }
+        muxer.set_audio_gapless(0, drain.gapless).unwrap();
+        return block_on(muxer.finish()).unwrap().into_inner();
+    }
+    let mut muxer = block_on(Mp4Muxer::new(MemorySink::new(), tracks, packets.len())).unwrap();
     for packet in packets {
         block_on(muxer.write_sample(0, packet)).unwrap();
     }
@@ -276,10 +310,12 @@ fn encode_impulse_mp4(
     block_on(muxer.finish()).unwrap().into_inner()
 }
 
-/// Encodes an impulse as [`encode_impulse_mp4`] does, then demuxes and
-/// decodes it back through the MP4 edit list. Returns the decoded
-/// presentation length and the frame holding the loudest decoded sample.
-fn encode_impulse_and_find_it(
+/// Encodes an impulse as [`encode_impulse`] does into `container`, then
+/// demuxes and decodes it back: through the MP4 edit list, or a Matroska
+/// track's `CodecDelay` and `DiscardPadding`. Returns the decoded presentation
+/// length and the frame holding the loudest decoded sample.
+fn encode_impulse_and_find_it_in(
+    container: Muxed,
     profile: CodecProfile,
     sample_rate: u32,
     channels: u16,
@@ -288,7 +324,8 @@ fn encode_impulse_and_find_it(
     configuration: Vec<u8>,
 ) -> (u64, u64) {
     let limits = Limits::default();
-    let bytes = encode_impulse_mp4(
+    let bytes = encode_impulse(
+        container,
         profile,
         sample_rate,
         channels,
@@ -297,16 +334,33 @@ fn encode_impulse_and_find_it(
         configuration,
     );
     let source = MemorySource::new(bytes);
-    let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
-    let track = movie
-        .tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Audio)
-        .unwrap();
+    let (track, timing) = if container == Muxed::Matroska {
+        let demuxer =
+            block_on(WebmDemuxer::open(&source, WebmDemuxerOptions::default())).unwrap();
+        assert_eq!(demuxer.doc_type, "matroska");
+        let track = demuxer
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .unwrap()
+            .clone();
+        let timing = demuxer.audio_timing(track.id).unwrap();
+        (track, timing)
+    } else {
+        let movie = block_on(Mp4Demuxer::open(&source, Mp4DemuxerOptions::default())).unwrap();
+        let track = movie
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .unwrap()
+            .clone();
+        let timing = track.audio_timing(movie.movie_timescale).unwrap();
+        (track, timing)
+    };
+    let track = &track;
     let config = track.aac_config().unwrap();
     assert_eq!(config.sample_rate, sample_rate);
     assert_eq!(config.channels, channels);
-    let timing = track.audio_timing(movie.movie_timescale).unwrap();
     let encoded = block_on(track.to_encoded_audio_samples(&source, &limits)).unwrap();
     let decoder = NativeAacDecoder::new(&config, limits).unwrap();
     let mut reader =
@@ -363,8 +417,28 @@ fn assert_impulse_round_trips_over(
     total_frames: u64,
     configuration: Vec<u8>,
 ) {
+    assert_impulse_round_trips_through(
+        Muxed::Mp4,
+        profile,
+        sample_rate,
+        channels,
+        total_frames,
+        configuration,
+    );
+}
+
+/// [`assert_impulse_round_trips_over`] through `container`.
+fn assert_impulse_round_trips_through(
+    container: Muxed,
+    profile: CodecProfile,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    configuration: Vec<u8>,
+) {
     let impulse_frame = total_frames / 2;
-    let (length, loudest) = encode_impulse_and_find_it(
+    let (length, loudest) = encode_impulse_and_find_it_in(
+        container,
         profile,
         sample_rate,
         channels,
@@ -379,7 +453,7 @@ fn assert_impulse_round_trips_over(
     assert!(
         loudest.abs_diff(impulse_frame) <= 16,
         "an impulse at frame {impulse_frame} decoded at frame {loudest} \
-         ({profile:?}, {sample_rate} Hz, {channels} channels)"
+         ({container:?}, {profile:?}, {sample_rate} Hz, {channels} channels)"
     );
 }
 
@@ -546,6 +620,115 @@ fn native_he_aac_decodes_sample_exact_with_independent_ffmpeg() {
             samples.len(),
             96_000 * 2,
             "{profile:?}: FFmpeg's trimmed length"
+        );
+        let loudest = samples
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .map(|(index, _)| index / 2)
+            .unwrap();
+        assert!(
+            loudest.abs_diff(48_000) <= 16,
+            "{profile:?}: FFmpeg decoded the impulse at frame {loudest}"
+        );
+    }
+}
+
+/// Issue #1035: AAC-LC, HE-AAC and HE-AAC v2 written to Matroska keep an
+/// impulse in place and trim to exactly the input through zvidlib's own
+/// demuxer, from the track's `CodecDelay` and last block's `DiscardPadding`.
+#[test]
+fn native_aac_impulse_survives_matroska_mux_and_demux() {
+    for (profile, sample_rate, channels) in [
+        (CodecProfile::AacLowComplexity, 48_000, 2),
+        (CodecProfile::AacLowComplexity, 44_100, 1),
+        (CodecProfile::AacHighEfficiency, 48_000, 2),
+        (CodecProfile::AacHighEfficiency, 44_100, 1),
+        (CodecProfile::AacHighEfficiencyV2, 48_000, 2),
+    ] {
+        if profile != CodecProfile::AacLowComplexity
+            && !high_efficiency_available(profile, sample_rate, channels)
+        {
+            continue;
+        }
+        for total_frames in [u64::from(sample_rate) * 2, 9_999] {
+            assert_impulse_round_trips_through(
+                Muxed::Matroska,
+                profile,
+                sample_rate,
+                channels,
+                total_frames,
+                Vec::new(),
+            );
+        }
+    }
+}
+
+/// Issue #1035: an independent FFmpeg reads each AAC profile zvidlib wrote to
+/// Matroska with the right codec, profile, output sample rate and channel
+/// count, and trims its decode to the input sample for sample.
+#[test]
+fn native_aac_matroska_decodes_sample_exact_with_independent_ffmpeg() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("skipping independent Matroska AAC probe because ffmpeg/ffprobe is unavailable");
+        return;
+    }
+    for (profile, ffprobe_profile) in [
+        (CodecProfile::AacLowComplexity, "profile=LC\n"),
+        (CodecProfile::AacHighEfficiency, "profile=HE-AAC\n"),
+        (CodecProfile::AacHighEfficiencyV2, "profile=HE-AACv2\n"),
+    ] {
+        if profile != CodecProfile::AacLowComplexity
+            && !high_efficiency_available(profile, 48_000, 2)
+        {
+            continue;
+        }
+        let bytes = encode_impulse(Muxed::Matroska, profile, 48_000, 2, 96_000, 48_000, Vec::new());
+        let path = std::env::temp_dir().join(format!(
+            "zvidlib-matroska-aac-{profile:?}-{}.mkv",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
+            .arg("stream=codec_name,profile,sample_rate,channels")
+            .args(["-of", "default=noprint_wrappers=1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let probe = String::from_utf8_lossy(&probe.stdout).into_owned();
+        for expected in [
+            "codec_name=aac\n",
+            ffprobe_profile,
+            "sample_rate=48000\n",
+            "channels=2\n",
+        ] {
+            assert!(
+                probe.contains(expected),
+                "{profile:?}: ffprobe reported {probe}"
+            );
+        }
+        assert!(
+            decode.status.success(),
+            "{profile:?}: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        let samples: Vec<f32> = decode
+            .stdout
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            samples.len(),
+            96_000 * 2,
+            "{profile:?}: FFmpeg's length trimmed by CodecDelay and DiscardPadding"
         );
         let loudest = samples
             .iter()

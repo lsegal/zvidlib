@@ -673,7 +673,15 @@ fn aac_track_config(config: &Mp4TrackConfig) -> Result<AacTrackConfig> {
         &config.encoder.decoder_config,
         config.encoder.timescale,
         channels,
-    )?;
+    )
+    .map_err(|error| match error.kind() {
+        ErrorKind::Unsupported => error,
+        // A track declaration is input, not media read from a file.
+        _ => Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid AAC track configuration: {}", error.message()),
+        ),
+    })?;
     if aac.channels != channels {
         return Err(invalid(
             "the audio codec configuration's channel count disagrees with the track format",
