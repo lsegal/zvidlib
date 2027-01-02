@@ -222,8 +222,7 @@ impl DolbyVisionDescriptor {
     /// declared length are not read, so a program map table's descriptor
     /// loop can be handed over as it stands.
     pub fn parse(descriptor: &[u8]) -> Result<Self> {
-        let malformed =
-            |message: &'static str| Error::new(ErrorKind::MalformedMedia, message);
+        let malformed = |message: &'static str| Error::new(ErrorKind::MalformedMedia, message);
         let (&tag, rest) = descriptor
             .split_first()
             .ok_or_else(|| malformed("DOVI descriptor is empty"))?;
@@ -326,7 +325,11 @@ mod tests {
 
         let config = DolbyVisionConfig::parse(&record(127, 63, [true, true, true], 15)).unwrap();
         assert_eq!(
-            (config.profile, config.level, config.bl_signal_compatibility_id),
+            (
+                config.profile,
+                config.level,
+                config.bl_signal_compatibility_id
+            ),
             (127, 63, 15)
         );
         assert!(config.rpu_present && config.el_present && config.bl_present);
@@ -393,7 +396,10 @@ mod tests {
         }
         let other = DolbyVisionProfile::new(8, 6);
         assert_eq!(other.to_string(), "8.6");
-        assert!(matches!(other, DolbyVisionProfile::Other { profile: 8, .. }));
+        assert!(matches!(
+            other,
+            DolbyVisionProfile::Other { profile: 8, .. }
+        ));
         assert_eq!(DolbyVisionProfile::new(4, 2).to_string(), "4");
     }
 
@@ -447,7 +453,10 @@ mod tests {
                 bl_signal_compatibility_id: Some(1),
             }
         );
-        assert_eq!(parsed.config().profile_kind(), DolbyVisionProfile::Profile8_1);
+        assert_eq!(
+            parsed.config().profile_kind(),
+            DolbyVisionProfile::Profile8_1
+        );
 
         // An enhancement-layer stream without its own base layer names the
         // PID of the one it depends on.

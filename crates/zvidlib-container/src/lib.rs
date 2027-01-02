@@ -12,9 +12,9 @@ pub mod alac;
 pub mod codec_config;
 mod colr;
 pub mod conformance;
-pub mod dolby_vision;
 pub mod container;
 pub mod cover;
+pub mod dolby_vision;
 mod ebml;
 pub mod esds;
 pub mod mp3;
@@ -60,10 +60,10 @@ pub use conformance::{
     verify_video_encoder_conformance,
 };
 pub use container::{container_capabilities, probe_container};
+pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 pub use dolby_vision::{
     DOVI_VIDEO_STREAM_DESCRIPTOR_TAG, DolbyVisionConfig, DolbyVisionDescriptor, DolbyVisionProfile,
 };
-pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 pub use mp3::{
     MAX_MP3_INFO_FRAME_BYTES, MAX_MP3_PREROLL_PACKETS, MP3_DECODER_DELAY, Mp3FrameHeader,
     Mp3InfoFrame, mp3_frame_samples, mp3_preroll_packets,

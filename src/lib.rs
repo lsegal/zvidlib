@@ -19,8 +19,8 @@ pub use zvidlib_av1::{
 pub use zvidlib_av1_syntax as av1;
 #[doc(inline)]
 pub use zvidlib_container::{
-    codec_config, conformance, container, cover, mp4, mp4_demux, prefetch, track, webm, webm_cues,
-    webm_demux,
+    codec_config, conformance, container, cover, dolby_vision, mp4, mp4_demux, prefetch, track,
+    webm, webm_cues, webm_demux,
 };
 #[doc(inline)]
 pub use zvidlib_core::{api, audio, codec, io, media, timeline, transfer};
@@ -255,6 +255,10 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 #[doc(no_inline)]
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
+#[doc(no_inline)]
+pub use dolby_vision::{
+    DOVI_VIDEO_STREAM_DESCRIPTOR_TAG, DolbyVisionConfig, DolbyVisionDescriptor, DolbyVisionProfile,
+};
 #[cfg(feature = "flac-decoder")]
 #[doc(no_inline)]
 pub use flac::NativeFlacDecoder;
