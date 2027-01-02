@@ -12,3 +12,7 @@ categories.workspace = true
 [dependencies]
 zvidlib-core = { workspace = true }
 zvidlib-container = { workspace = true }
+
+[dev-dependencies]
+symphonia-bundle-mp3 = "0.5.5"
+symphonia-core = { workspace = true }

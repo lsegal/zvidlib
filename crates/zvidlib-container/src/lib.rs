@@ -17,6 +17,7 @@ pub mod cover;
 mod ebml;
 pub mod esds;
 pub mod mp3;
+pub mod mp3_mux;
 pub mod mp4;
 pub mod mp4_demux;
 pub mod pcm;
@@ -61,7 +62,8 @@ pub use conformance::{
 pub use container::{container_capabilities, probe_container};
 pub use cover::{COVER_THUMBNAIL_MAX_EDGE, CoverSource, DEFAULT_COVER_FRAME};
 pub use mp3::{
-    MAX_MP3_INFO_FRAME_BYTES, MAX_MP3_PREROLL_PACKETS, MP3_DECODER_DELAY, Mp3FrameHeader,
+    MAX_MP3_INFO_FRAME_BYTES, MAX_MP3_PREROLL_PACKETS, MP3_CODEC_DELAY, MP3_DECODER_DELAY,
+    Mp3FrameHeader,
     Mp3InfoFrame, mp3_frame_samples, mp3_preroll_packets,
 };
 pub use mp4::{CoverArt, CoverArtFormat};
@@ -73,6 +75,7 @@ pub use prefetch::{
     PrefetchedAudioPacketProvider, PrefetchedSampleProvider, SampleCache, TrackSampleLoader,
 };
 pub use track::{EditMapping, Track, TrackAudioPacketProvider, TrackSample, TrackSampleProvider};
+pub use mp3_mux::Mp3Muxer;
 pub use webm::WebmMuxer;
 pub use webm_cues::{WebmCueSpan, WebmCuedIndex};
 pub use webm_demux::{

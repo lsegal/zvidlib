@@ -263,9 +263,10 @@ impl AttackDetector {
         Self { history: [0.0; 3] }
     }
 
-    /// Whether `subbands` has an attack in it.
-    pub(crate) fn detect(&mut self, subbands: &Subbands) -> bool {
-        let mut attack = false;
+    /// Which thirds of `subbands` have an attack in them: bit 0 for the
+    /// first, bit 2 for the last.
+    pub(crate) fn detect(&mut self, subbands: &Subbands) -> u8 {
+        let mut attack = 0;
         for segment in 0..3 {
             let energy: f32 = subbands[2..]
                 .iter()
@@ -274,7 +275,7 @@ impl AttackDetector {
                 .sum();
             let before = self.history.iter().sum::<f32>() / 3.0;
             if energy > ATTACK_FLOOR && energy > ATTACK_RATIO * before.max(ATTACK_FLOOR / 10.0) {
-                attack = true;
+                attack |= 1 << segment;
             }
             self.history.rotate_left(1);
             self.history[2] = energy;
@@ -473,16 +474,17 @@ mod tests {
             attacks.push(detector.detect(&subbands));
         }
         // The tone's onset is an attack; its steady state is not.
-        assert!(attacks[0]);
-        assert!(!attacks[2] && !attacks[3]);
+        assert_ne!(attacks[0], 0);
+        assert_eq!((attacks[2], attacks[3]), (0, 0));
         let mut click = vec![0.0; GRANULE];
         click[300] = 0.9;
         analysis.granule(&vec![0.0; GRANULE], &mut subbands);
         detector.detect(&subbands);
         let mut quiet = [[0.0; 18]; 32];
         analysis.granule(&vec![0.0; GRANULE], &mut quiet);
-        assert!(!detector.detect(&quiet) || attacks[0]);
+        detector.detect(&quiet);
         analysis.granule(&click, &mut subbands);
-        assert!(detector.detect(&subbands));
+        // The click at sample 300 is in the middle third.
+        assert_eq!(detector.detect(&subbands) & 0b011, 0b010);
     }
 }

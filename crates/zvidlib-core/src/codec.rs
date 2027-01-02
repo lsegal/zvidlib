@@ -153,6 +153,8 @@ pub trait VideoEncoder {
 ///   A/52 encoder on every target, sharing its bit allocation with zvidlib's
 ///   AC-3 decoder, and Media Foundation's Dolby Digital encoder on Windows
 ///   where it is installed (issue #962).
+/// * MP3: `native_mp3_audio_encoder_factory` runs zvidlib's own pure-Rust
+///   MPEG-1 and MPEG-2 Layer III encoder on every target (issue #1001).
 ///
 /// `crate::MediaOutput` muxes an audio track given any `AudioEncoder`, so a
 /// caller with an encoder of its own still plugs it in here.
@@ -222,6 +224,9 @@ pub enum CodecProfile {
     Pcm,
     /// AC-3 (ATSC A/52) has a single profile.
     Ac3,
+    /// MPEG-1 and MPEG-2 Audio Layer III (MP3) has a single profile; the
+    /// sample rate selects the version.
+    Mp3,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.
