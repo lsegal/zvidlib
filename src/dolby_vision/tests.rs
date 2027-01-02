@@ -349,6 +349,100 @@ fn editing_a_block_in_place_keeps_its_padding_bits() {
 }
 
 #[test]
+fn level8_blocks_are_rewritten_at_every_length() {
+    let base = Level8 {
+        target_display_index: 1,
+        trim_slope: 100,
+        ms_weight: 200,
+        ..Level8::default()
+    };
+    let mid = Level8 {
+        target_mid_contrast: Some(300),
+        ..base
+    };
+    let clip = Level8 {
+        clip_trim: Some(400),
+        ..mid
+    };
+    let saturation = Level8 {
+        saturation_vector_field: Some([1, 2, 3, 4, 5, 6]),
+        ..clip
+    };
+    let hue = Level8 {
+        hue_vector_field: Some([6, 5, 4, 3, 2, 1]),
+        ..saturation
+    };
+    let steps = [
+        (base, 10),
+        (mid, 12),
+        (clip, 13),
+        (saturation, 19),
+        (hue, 25),
+    ];
+    for (from, _) in steps {
+        for (to, length) in steps {
+            let mut block = ExtBlock::from_metadata(&DmLevel::Level8(from)).unwrap();
+            block.set_metadata(&DmLevel::Level8(to)).unwrap();
+            assert_eq!(block.payload().len(), length);
+            assert_eq!(block.metadata().unwrap(), DmLevel::Level8(to));
+        }
+    }
+    // Rewriting a block of the same length keeps the bits after its fields.
+    let mut padded = ExtBlock::from_metadata(&DmLevel::Level8(mid)).unwrap();
+    let mut payload = padded.payload().to_vec();
+    payload[11] |= 0x0F;
+    padded = ExtBlock::new(8, payload);
+    let edited = Level8 {
+        target_mid_contrast: Some(301),
+        ..mid
+    };
+    padded.set_metadata(&DmLevel::Level8(edited)).unwrap();
+    assert_eq!(padded.metadata().unwrap(), DmLevel::Level8(edited));
+    assert_eq!(padded.payload()[11] & 0x0F, 0x0F);
+}
+
+#[test]
+fn other_levels_have_no_encoding() {
+    let typed = [
+        (DmLevel::Level1(Level1::default()), 1),
+        (DmLevel::Level2(Level2::default()), 2),
+        (DmLevel::Level5(Level5::default()), 5),
+        (DmLevel::Level6(Level6::default()), 6),
+        (DmLevel::Level8(Level8::default()), 8),
+    ];
+    for (metadata, level) in typed {
+        assert_eq!(metadata.level(), Some(level));
+        assert_eq!(ExtBlock::from_metadata(&metadata).unwrap().level(), level);
+    }
+    assert_eq!(DmLevel::Other.level(), None);
+    assert_eq!(
+        ExtBlock::from_metadata(&DmLevel::Other).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut block = ExtBlock::new(4, vec![0xAB]);
+    assert_eq!(
+        block.set_metadata(&DmLevel::Other).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(block.payload(), [0xAB]);
+}
+
+#[test]
+fn setting_a_level_past_a_malformed_block_of_it_appends_a_new_one() {
+    let short = ExtBlock::new(1, vec![0xFF]);
+    let mut dm = dm(vec![short.clone()], None);
+    let l1 = Level1 {
+        min_pq: 1,
+        max_pq: 2,
+        avg_pq: 3,
+    };
+    dm.set(DmLevel::Level1(l1)).unwrap();
+    assert_eq!(dm.cmv29_blocks.len(), 2);
+    assert_eq!(dm.cmv29_blocks[0], short);
+    assert_eq!(dm.level1(), Some(l1));
+}
+
+#[test]
 fn a_short_typed_block_is_malformed() {
     let block = ExtBlock::new(6, vec![0; 7]);
     assert_eq!(
