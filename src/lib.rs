@@ -34,6 +34,7 @@ pub use zvidlib_opus as opus;
 pub use zvidlib_opus_syntax as opus;
 pub mod ac3;
 pub mod alac;
+pub mod dolby_vision;
 pub mod flac;
 pub mod mp3;
 pub mod output;
