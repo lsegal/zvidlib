@@ -47,6 +47,14 @@ impl BitWriter {
         self.bytes.len() * 8 + self.pending as usize
     }
 
+    /// Appends everything `other` holds.
+    pub(super) fn append(&mut self, other: &Self) {
+        for &byte in &other.bytes {
+            self.write(u32::from(byte), 8);
+        }
+        self.write(other.accumulator as u32, other.pending);
+    }
+
     /// Pads with zero bits up to the next byte boundary.
     pub(super) fn byte_align(&mut self) {
         let remainder = self.pending % 8;
@@ -75,6 +83,17 @@ mod tests {
         assert_eq!(writer.bit_len(), 13);
         // 101 111111111 1 -> 1011_1111 1111_1000
         assert_eq!(writer.into_bytes(), vec![0xbf, 0xf8]);
+    }
+
+    #[test]
+    fn appends_another_writer_s_bits() {
+        let mut other = BitWriter::new();
+        other.write(0x1ff, 9);
+        let mut writer = BitWriter::new();
+        writer.write(0b10, 2);
+        writer.append(&other);
+        assert_eq!(writer.bit_len(), 11);
+        assert_eq!(writer.into_bytes(), vec![0xbf, 0xe0]);
     }
 
     #[test]
