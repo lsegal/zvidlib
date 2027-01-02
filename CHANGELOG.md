@@ -3,6 +3,8 @@
 All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
+
+## 0.5.1036 - 2027-01-02
 - The pure-Rust HEVC decoder converts `Rgba8` output with the matrix the stream's SPS signals: BT.709 and BT.2020 non-constant luminance video, including HDR10, HLG and Dolby Vision 8.1 and 8.4 base layers, no longer comes back with BT.601 colors. Streams that signal BT.601, another matrix or none decode as before. **Breaking:** `zvidlib_color::color_convert`'s conversion functions take the new `StudioMatrix` as their first argument (issue #1021).
 
 ## 0.5.1035 - 2027-01-02
