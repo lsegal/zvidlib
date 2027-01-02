@@ -415,6 +415,7 @@ mod tests {
             decoder_config,
             color_description: None,
             color_range: None,
+            dolby_vision: None,
             edits: Vec::new(),
             samples: vec![TrackSample {
                 offset: 0,

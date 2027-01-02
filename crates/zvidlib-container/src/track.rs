@@ -240,6 +240,12 @@ pub struct Track {
     /// Whether an MP4 video track's `nclx` `colr` box marks its samples
     /// full or limited range, or `None` when it has no such box.
     pub color_range: Option<ColorRange>,
+    /// The Dolby Vision configuration of a video track that carries one: an
+    /// MP4 sample entry's `dvcC`, `dvvC` or `dvwC` box, or a Matroska
+    /// track's `BlockAdditionMapping`. `None` for a track without Dolby
+    /// Vision. The track's [`Self::codec`] is its base layer's, which
+    /// decodes as any other track of that codec.
+    pub dolby_vision: Option<crate::DolbyVisionConfig>,
     pub edits: Vec<EditMapping>,
     /// Samples in decode order.
     pub samples: Vec<TrackSample>,
