@@ -9,7 +9,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.1033"
+version = "0.5.1034"
 license = "MIT"
 edition = "2024"
 rust-version = "1.85"
@@ -18,38 +18,38 @@ keywords = ["video", "audio", "webassembly", "webgl", "mp4"]
 categories = ["multimedia", "wasm"]
 
 [workspace.dependencies]
-zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.1033" }
-zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.1033" }
-zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.1033" }
-zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.1033" }
-zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.1033" }
-zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.1033", default-features = false }
-zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.1033", default-features = false }
-zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.1033" }
-zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.1033" }
-zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.1033" }
-zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.1033", default-features = false }
-zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.1033", default-features = false }
-zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.1033", default-features = false }
-zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.1033" }
-zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.1033", default-features = false }
-zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.1033" }
-zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.1033", default-features = false }
-zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.1033", default-features = false }
-zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.1033" }
-zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.1033" }
-zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.1033" }
-zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.1033" }
-zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.1033" }
-zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.1033" }
-zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.1033" }
-zvidlib-alac-encoder = { path = "crates/zvidlib-alac-encoder", version = "=0.5.1033" }
-zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.1033" }
-zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.1033" }
-zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.1033" }
-zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.1033" }
-zvidlib-ac3-encoder = { path = "crates/zvidlib-ac3-encoder", version = "=0.5.1033" }
-zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.1033" }
+zvidlib-build = { path = "crates/zvidlib-build", version = "=0.5.1034" }
+zvidlib-core = { path = "crates/zvidlib-core", version = "=0.5.1034" }
+zvidlib-color = { path = "crates/zvidlib-color", version = "=0.5.1034" }
+zvidlib-av1-syntax = { path = "crates/zvidlib-av1-syntax", version = "=0.5.1034" }
+zvidlib-av1 = { path = "crates/zvidlib-av1", version = "=0.5.1034" }
+zvidlib-av1-decoder = { path = "crates/zvidlib-av1-decoder", version = "=0.5.1034", default-features = false }
+zvidlib-av1-encoder = { path = "crates/zvidlib-av1-encoder", version = "=0.5.1034", default-features = false }
+zvidlib-vp9-syntax = { path = "crates/zvidlib-vp9-syntax", version = "=0.5.1034" }
+zvidlib-hevc-syntax = { path = "crates/zvidlib-hevc-syntax", version = "=0.5.1034" }
+zvidlib-hardware = { path = "crates/zvidlib-hardware", version = "=0.5.1034" }
+zvidlib-vp8 = { path = "crates/zvidlib-vp8", version = "=0.5.1034", default-features = false }
+zvidlib-vp9-decoder = { path = "crates/zvidlib-vp9-decoder", version = "=0.5.1034", default-features = false }
+zvidlib-vp9-encoder = { path = "crates/zvidlib-vp9-encoder", version = "=0.5.1034", default-features = false }
+zvidlib-hevc = { path = "crates/zvidlib-hevc", version = "=0.5.1034" }
+zvidlib-hevc-decoder = { path = "crates/zvidlib-hevc-decoder", version = "=0.5.1034", default-features = false }
+zvidlib-h264 = { path = "crates/zvidlib-h264", version = "=0.5.1034" }
+zvidlib-h264-decoder = { path = "crates/zvidlib-h264-decoder", version = "=0.5.1034", default-features = false }
+zvidlib-hevc-encoder = { path = "crates/zvidlib-hevc-encoder", version = "=0.5.1034", default-features = false }
+zvidlib-h264-encoder = { path = "crates/zvidlib-h264-encoder", version = "=0.5.1034" }
+zvidlib-opus = { path = "crates/zvidlib-opus", version = "=0.5.1034" }
+zvidlib-opus-syntax = { path = "crates/zvidlib-opus-syntax", version = "=0.5.1034" }
+zvidlib-vorbis-syntax = { path = "crates/zvidlib-vorbis-syntax", version = "=0.5.1034" }
+zvidlib-flac-syntax = { path = "crates/zvidlib-flac-syntax", version = "=0.5.1034" }
+zvidlib-flac-decoder = { path = "crates/zvidlib-flac-decoder", version = "=0.5.1034" }
+zvidlib-flac-encoder = { path = "crates/zvidlib-flac-encoder", version = "=0.5.1034" }
+zvidlib-alac-encoder = { path = "crates/zvidlib-alac-encoder", version = "=0.5.1034" }
+zvidlib-vorbis-decoder = { path = "crates/zvidlib-vorbis-decoder", version = "=0.5.1034" }
+zvidlib-vorbis-encoder = { path = "crates/zvidlib-vorbis-encoder", version = "=0.5.1034" }
+zvidlib-ac3-decoder = { path = "crates/zvidlib-ac3-decoder", version = "=0.5.1034" }
+zvidlib-aac-encoder = { path = "crates/zvidlib-aac-encoder", version = "=0.5.1034" }
+zvidlib-ac3-encoder = { path = "crates/zvidlib-ac3-encoder", version = "=0.5.1034" }
+zvidlib-container = { path = "crates/zvidlib-container", version = "=0.5.1034" }
 
 criterion = { version = "0.7", features = ["html_reports"] }
 opus-pure = "0.2.2"
@@ -324,7 +324,7 @@ aac = ["aac-decoder", "aac-encoder"]
 flac = ["flac-decoder", "flac-encoder"]
 # MP3 is decode-only, so its shorthand is its decoder.
 mp3 = ["mp3-decoder"]
-# AC-3 encodes as well as decodes; E-AC-3 decodes only.
+# AC-3 and E-AC-3 encode as well as decode.
 ac3 = ["ac3-decoder", "ac3-encoder"]
 pcm = ["pcm-decoder", "pcm-encoder"]
 alac = ["alac-decoder", "alac-encoder"]
@@ -374,9 +374,10 @@ mp3-decoder = ["dep:symphonia-bundle-mp3", "dep:symphonia-core"]
 # other target and wherever the platform's decoder refuses a stream (#809);
 # E-AC-3 is unsupported without a platform decoder.
 ac3-decoder = ["dep:zvidlib-aac-encoder", "dep:windows", "dep:zvidlib-ac3-decoder"]
-# AC-3 encodes through Media Foundation's Dolby Digital encoder on Windows
-# where it is installed, and through zvidlib's own pure-Rust encoder on every
-# other target and for any configuration the platform encoder refuses.
+# AC-3 and E-AC-3 encode through Media Foundation's Dolby Digital and Dolby
+# Digital Plus encoders on Windows where they are installed, and through
+# zvidlib's own pure-Rust encoder on every other target and for any
+# configuration the platform encoder refuses.
 ac3-encoder = ["dep:zvidlib-ac3-encoder"]
 # Uncompressed PCM is converted in pure Rust on every target; the features
 # need no dependency, since the format code is built with the containers.

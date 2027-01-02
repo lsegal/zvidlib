@@ -153,6 +153,10 @@ pub trait VideoEncoder {
 ///   A/52 encoder on every target, sharing its bit allocation with zvidlib's
 ///   AC-3 decoder, and Media Foundation's Dolby Digital encoder on Windows
 ///   where it is installed (issue #962).
+/// * E-AC-3: `native_eac3_audio_encoder_factory` extends that encoder to
+///   Dolby Digital Plus, mono through 7.1, and uses Media Foundation's
+///   Dolby Digital Plus encoder on Windows where it is installed (issue
+///   #1002).
 ///
 /// `crate::MediaOutput` muxes an audio track given any `AudioEncoder`, so a
 /// caller with an encoder of its own still plugs it in here.
@@ -229,6 +233,9 @@ pub enum CodecProfile {
     Pcm,
     /// AC-3 (ATSC A/52) has a single profile.
     Ac3,
+    /// E-AC-3 (Dolby Digital Plus, ETSI TS 102 366 Annex E) has a single
+    /// profile.
+    Eac3,
 }
 
 /// Whether a caller permits or requires a hardware codec implementation.
