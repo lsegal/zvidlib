@@ -1,4 +1,5 @@
-//! The bit writer and the sync frame's two CRCs (A/52 section 7.10.1).
+//! The bit writer and the sync frame CRCs (A/52 section 7.10.1): the two
+//! of AC-3 and the one of E-AC-3.
 
 use zvidlib_ac3_decoder::shared::crc16;
 
@@ -74,6 +75,15 @@ pub(crate) fn write_crcs(frame: &mut [u8]) {
     let zeros = five_eighths - 4;
     let crc1 = solve_leading_crc(target, zeros);
     frame[2..4].copy_from_slice(&crc1.to_be_bytes());
+    let end = frame.len() - 2;
+    let crc2 = crc16(&frame[2..end]);
+    frame[end..].copy_from_slice(&crc2.to_be_bytes());
+}
+
+/// Fills in an E-AC-3 sync frame's `crc2`, its last two bytes, which are
+/// zero on entry, so that the CRC of everything after the sync word comes
+/// out zero. E-AC-3 has no `crc1`.
+pub(crate) fn write_crc2(frame: &mut [u8]) {
     let end = frame.len() - 2;
     let crc2 = crc16(&frame[2..end]);
     frame[end..].copy_from_slice(&crc2.to_be_bytes());

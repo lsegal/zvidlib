@@ -33,9 +33,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AudioData as JsAudioData, AudioDataInit, AudioEncoder as JsAudioEncoder,
-    AudioEncoderConfig as JsAudioEncoderConfig, AudioEncoderInit, AudioSampleFormat,
-    EncodedAudioChunk, EncodedAudioChunkMetadata, EncodedAudioChunkType, EncodedVideoChunk,
-    EncodedVideoChunkMetadata, PlaneLayout, VideoEncoder as JsVideoEncoder,
+    AudioEncoderConfig as JsAudioEncoderConfig, AudioEncoderInit, AudioEncoderSupport,
+    AudioSampleFormat, EncodedAudioChunk, EncodedAudioChunkMetadata, EncodedAudioChunkType,
+    EncodedVideoChunk, EncodedVideoChunkMetadata, PlaneLayout, VideoEncoder as JsVideoEncoder,
     VideoEncoderConfig as JsVideoEncoderConfig, VideoEncoderEncodeOptions, VideoEncoderInit,
     VideoEncoderSupport, VideoFrame as JsVideoFrame, VideoFrameBufferInit, VideoPixelFormat,
 };
@@ -579,6 +579,33 @@ pub fn audio_encode_capability(
     }
 }
 
+/// Whether the browser's `WebCodecs` `AudioEncoder` says it encodes `codec`
+/// at `sample_rate` and `channels`, asked through `isConfigSupported()`.
+/// A browser without an `AudioEncoder`, or one whose query fails, does not.
+pub async fn webcodecs_audio_encoder_supports(
+    codec: Codec,
+    sample_rate: u32,
+    channels: u16,
+) -> bool {
+    let codec_string = match codec {
+        Codec::Aac => "mp4a.40.2",
+        Codec::Opus => "opus",
+        _ => return false,
+    };
+    let global = js_sys::global();
+    if !js_sys::Reflect::has(&global, &JsValue::from_str("AudioEncoder")).unwrap_or(false) {
+        return false;
+    }
+    let config = JsAudioEncoderConfig::new(codec_string, u32::from(channels), sample_rate);
+    match JsFuture::from(js_to_promise(JsAudioEncoder::is_config_supported(&config))).await {
+        Ok(support) => support
+            .unchecked_into::<AudioEncoderSupport>()
+            .get_supported()
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 /// A lazily-driven `WebCodecs` encode session producing AAC-LC or Opus chunks
 /// from interleaved `f32` PCM.
 ///
@@ -813,7 +840,7 @@ fn opus_dops(description: Option<&[u8]>, channels: u16) -> Result<Vec<u8>> {
     const LIBOPUS_AUDIO_PRE_SKIP: u16 = 312;
     let head = match description {
         Some(description) => crate::OpusHead::from_identification_header(description)?,
-        None => crate::OpusHead::new(
+        None => crate::OpusHead::vorbis_surround(
             u8::try_from(channels)
                 .map_err(|_| Error::new(ErrorKind::Unsupported, "too many Opus channels"))?,
             LIBOPUS_AUDIO_PRE_SKIP,

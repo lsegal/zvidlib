@@ -250,6 +250,7 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
         Codec::Alac => b"alac",
         Codec::Ac3 => b"dac3",
         Codec::Mp3 => b"esds",
+        Codec::Eac3 => b"dec3",
         Codec::Vp9 => b"vpcC",
         // VP8-in-MP4 is not a standard mapping; VP8 is carried in WebM.
         Codec::Vp8 => return Err(invalid("VP8 is not an MP4 output codec")),
@@ -374,6 +375,23 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
             }
             if !(1..=2).contains(&channels) {
                 return Err(invalid("an MP3 track has one or two channels"));
+            }
+            Ok(())
+        }
+        (Codec::Eac3, Mp4TrackFormat::Audio { channels }) => {
+            // ETSI TS 102 366 Annex F: an `ec-3` sample entry's `dec3`
+            // describes the stream's substreams, and every sample is 1536
+            // samples of sync frames.
+            let eac3 = crate::Eac3Config::from_dec3(&config.encoder.decoder_config)?;
+            if config.encoder.timescale != eac3.sample_rate() {
+                return Err(invalid(
+                    "an E-AC-3 track's timescale must equal its dec3 sample rate",
+                ));
+            }
+            if eac3.channels() != channels {
+                return Err(invalid(
+                    "the E-AC-3 dec3 channel count disagrees with the track format",
+                ));
             }
             Ok(())
         }
@@ -799,7 +817,7 @@ fn video_sample_entry(track: &TrackState, dimensions: VideoDimensions) -> Result
             Codec::Hevc => *b"hvc1",
             Codec::Av1 => *b"av01",
             Codec::Vp9 => *b"vp09",
-            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Ac3 => {
+            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Ac3 | Codec::Eac3 => {
                 return Err(internal("audio codec used for a video sample entry"));
             }
             Codec::Vp8 => return Err(internal("VP8 used for an MP4 video sample entry")),
@@ -857,6 +875,7 @@ fn audio_sample_entry(track: &TrackState, channels: u16) -> Result<Vec<u8>> {
             Codec::Opus => *b"Opus",
             Codec::Flac => *b"fLaC",
             Codec::Ac3 => *b"ac-3",
+            Codec::Eac3 => *b"ec-3",
             _ => {
                 return Err(internal(
                     "non-MP4 audio codec used for an audio sample entry",

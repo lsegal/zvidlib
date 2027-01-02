@@ -150,7 +150,7 @@ impl<S: ByteSink> WebmMuxer<S> {
         let matroska = configs.iter().any(|config| {
             matches!(
                 config.encoder.codec,
-                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Mp3
+                Codec::Pcm | Codec::Alac | Codec::Ac3 | Codec::Eac3 | Codec::Mp3
             )
         });
         sink.write(&ebml_header(if matroska { "matroska" } else { "webm" }))
@@ -580,6 +580,19 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
                 ));
             }
         }
+        (Codec::Eac3, Mp4TrackFormat::Audio { channels }) => {
+            let eac3 = crate::Eac3Config::from_dec3(&config.encoder.decoder_config)?;
+            if eac3.channels() != channels {
+                return Err(invalid(
+                    "the audio codec configuration's channel count disagrees with the track format",
+                ));
+            }
+            if config.encoder.timescale != eac3.sample_rate() {
+                return Err(invalid(
+                    "an E-AC-3 track's timescale must equal its sample rate",
+                ));
+            }
+        }
         (Codec::Aac, _) | (_, Mp4TrackFormat::Audio { .. }) => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -603,14 +616,14 @@ fn validate_track_config(config: &Mp4TrackConfig) -> Result<()> {
 }
 
 /// The decoded samples a track's `CodecDelay` declares: an Opus stream's
-/// pre-skip, an AC-3 stream's transform delay, an MP3 stream's encoder and
-/// decoder delay, and none for any other codec.
+/// pre-skip, an AC-3 or E-AC-3 stream's transform delay, an MP3 stream's
+/// encoder and decoder delay, and none for any other codec.
 fn codec_delay(config: &Mp4TrackConfig) -> Result<u32> {
     match config.encoder.codec {
         Codec::Opus => Ok(u32::from(
             OpusHead::from_dops(&config.encoder.decoder_config)?.pre_skip,
         )),
-        Codec::Ac3 => Ok(crate::AC3_CODEC_DELAY),
+        Codec::Ac3 | Codec::Eac3 => Ok(crate::AC3_CODEC_DELAY),
         Codec::Mp3 => Ok(crate::MP3_CODEC_DELAY),
         _ => Ok(0),
     }
@@ -673,9 +686,10 @@ fn codec_private(config: &Mp4TrackConfig) -> Result<(&'static str, Vec<u8>)> {
             crate::PcmConfig::from_bytes(&config.encoder.decoder_config)?.matroska_codec_id()?,
             Vec::new(),
         )),
-        // Matroska's AC-3 mapping has no CodecPrivate: every sync frame
+        // Matroska's AC-3 and E-AC-3 mappings have no CodecPrivate: every sync frame
         // describes itself.
         Codec::Ac3 => Ok(("A_AC3", Vec::new())),
+        Codec::Eac3 => Ok(("A_EAC3", Vec::new())),
         // Matroska's MP3 mapping has no CodecPrivate either.
         Codec::Mp3 => Ok(("A_MPEG/L3", Vec::new())),
         // The Matroska ALAC mapping's CodecPrivate is the magic cookie, its

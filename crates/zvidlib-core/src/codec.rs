@@ -153,6 +153,10 @@ pub trait VideoEncoder {
 ///   A/52 encoder on every target, sharing its bit allocation with zvidlib's
 ///   AC-3 decoder, and Media Foundation's Dolby Digital encoder on Windows
 ///   where it is installed (issue #962).
+/// * E-AC-3: `native_eac3_audio_encoder_factory` extends that encoder to
+///   Dolby Digital Plus, mono through 7.1, and uses Media Foundation's
+///   Dolby Digital Plus encoder on Windows where it is installed (issue
+///   #1002).
 /// * MP3: `native_mp3_audio_encoder_factory` runs zvidlib's own pure-Rust
 ///   MPEG-1 and MPEG-2 Layer III encoder on every target (issue #1001).
 ///
@@ -224,6 +228,9 @@ pub enum CodecProfile {
     Pcm,
     /// AC-3 (ATSC A/52) has a single profile.
     Ac3,
+    /// E-AC-3 (Dolby Digital Plus, ETSI TS 102 366 Annex E) has a single
+    /// profile.
+    Eac3,
     /// MPEG-1 and MPEG-2 Audio Layer III (MP3) has a single profile; the
     /// sample rate selects the version.
     Mp3,

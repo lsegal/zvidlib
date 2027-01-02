@@ -113,9 +113,9 @@ pub enum Codec {
     /// entry whose `esds` names object type `0xA6`; Matroska carries it as
     /// `A_EAC3` with no `CodecPrivate`. The demuxers give every E-AC-3 track
     /// a `dec3` configuration, read from its first packet's sync frames when
-    /// the container has none. See `crate::Eac3Config`. zvidlib has no
-    /// E-AC-3 decoder, so tracks are listed but decoding them reports
-    /// `ErrorKind::Unsupported`.
+    /// the container has none. See `crate::Eac3Config`. Tracks decode with
+    /// `NativeAc3Decoder`, built with the `ac3-decoder` feature, and encode
+    /// with `native_eac3_audio_encoder_factory`, built with `ac3-encoder`.
     Eac3,
 }
 
