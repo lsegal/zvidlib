@@ -7,8 +7,10 @@
 use libfuzzer_sys::fuzz_target;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
-use zvidlib::io::MemorySource;
-use zvidlib::{Limits, MpegTsDemuxer, MpegTsDemuxerOptions};
+use zvidlib_container::MpegTsDemuxer;
+use zvidlib_container::MpegTsDemuxerOptions;
+use zvidlib_core::Limits;
+use zvidlib_core::io::MemorySource;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
