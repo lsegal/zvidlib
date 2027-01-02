@@ -456,6 +456,22 @@ fn foreign_carriage_is_malformed() {
         Rpu::from_av1_t35(&t35).unwrap_err().kind(),
         ErrorKind::MalformedMedia
     );
+    // An EMDF payload ID short of the extended range: 00 110 00010.
+    let t35 = [
+        0xB5,
+        0x00,
+        0x3B,
+        0x00,
+        0x00,
+        0x08,
+        0x00,
+        0b0011_0000,
+        0b1000_0000,
+    ];
+    assert_eq!(
+        Rpu::from_av1_t35(&t35).unwrap_err().kind(),
+        ErrorKind::MalformedMedia
+    );
     assert!(Rpu::parse(&[]).is_err());
     assert!(Rpu::from_hevc_nal(&[0x7C]).is_err());
 }
@@ -615,6 +631,8 @@ fn emdf_payload_without_the_nal_trailing_byte_parses() {
     }
 }
 
+type SizeWriter = Box<dyn FnOnce(&mut bits::BitWriter)>;
+
 #[test]
 fn malformed_emdf_sizes_are_refused() {
     let config = |w: &mut bits::BitWriter| {
@@ -622,13 +640,14 @@ fn malformed_emdf_sizes_are_refused() {
         w.flag(true);
     };
     let payload = [0u8; 8];
-    let cases: [(&str, Box<dyn FnOnce(&mut bits::BitWriter)>); 3] = [
+    let cases: [(&str, SizeWriter); 3] = [
         (
-            "longer than the T.35 payload",
+            "EMDF payload is longer than the T.35 payload",
             Box::new(payload_size(payload.len() + 1)),
         ),
         (
-            "more variable_bits groups than zvidlib reads",
+            // More variable_bits groups than zvidlib reads.
+            "EMDF value is too large",
             Box::new(|w: &mut bits::BitWriter| {
                 for _ in 0..4 {
                     w.u(8, 0);
@@ -637,7 +656,8 @@ fn malformed_emdf_sizes_are_refused() {
             }),
         ),
         (
-            "a value past u32",
+            // A value past u32.
+            "EMDF value is too large",
             Box::new(|w: &mut bits::BitWriter| {
                 for _ in 0..3 {
                     w.u(8, 0xFF);
@@ -648,20 +668,22 @@ fn malformed_emdf_sizes_are_refused() {
             }),
         ),
     ];
-    for (what, size) in cases {
+    for (message, size) in cases {
         let t35 = emdf_t35(config, size, &payload);
-        assert_eq!(
-            Rpu::from_av1_t35(&t35).unwrap_err().kind(),
-            ErrorKind::MalformedMedia,
-            "{what}"
-        );
+        let error = Rpu::from_av1_t35(&t35).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MalformedMedia);
+        assert!(error.to_string().contains(message), "{error}");
     }
 }
 
 #[test]
 fn hevc_carriage_framing_errors() {
     // Type 62 units whose payload is not 0x19, RPU, 0x80.
-    for nal in [&[0x7C, 0x01][..], &[0x7C, 0x01, 0x00, 0x80], &[0x7C, 0x01, 0x19, 0x7F]] {
+    for nal in [
+        &[0x7C, 0x01][..],
+        &[0x7C, 0x01, 0x00, 0x80],
+        &[0x7C, 0x01, 0x19, 0x7F],
+    ] {
         assert_eq!(
             Rpu::from_hevc_nal(nal).unwrap_err().kind(),
             ErrorKind::MalformedMedia
