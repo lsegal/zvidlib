@@ -4,6 +4,8 @@ All notable changes to zvidlib will be documented in this file.
 
 ## Unreleased
 - `zvidlib::tone_map` tone maps HDR video to SDR (BT.709, 100 nits) and to HDR10 (PQ at a chosen peak). Dolby Vision frames are mapped using each frame's RPU level 1 range, with the target's level 8 or level 2 trims (slope, offset, power, saturation gain and chroma weight). `DmData::tone_map_metadata()` gets that metadata from an RPU. `Hdr10Metadata::from_dolby_vision` derives the HDR10 mastering display and MaxCLL/MaxFALL from level 6 or from the per-frame levels. Video without a usable RPU (none, no level 1, or an HLG base layer) falls back to a BT.2390 tone map from its static PQ or HLG metadata (issue #982).
+
+## 0.5.1031 - 2027-01-02
 - zvidlib detects Dolby Vision. `Mp4Demuxer` reads the `dvh1`, `dvhe`, `dav1`, `dva1` and `dvav` sample entries, which it refused as unsupported before, as HEVC, AV1 and H.264 tracks, and reads a `dvcC`, `dvvC` or `dvwC` box in those and in `hvc1`, `hev1`, `av01`, `avc1` and `avc3` entries. `WebmDemuxer` reads a Matroska track's Dolby Vision `BlockAdditionMapping`. The new `Track::dolby_vision` field holds the record as a `DolbyVisionConfig`: profile, level, RPU, enhancement-layer and base-layer flags, and base-layer compatibility ID, with `DolbyVisionConfig::profile_kind` naming the profile (5, 7, 8.1, 8.2, 8.4, 9, 10, 10.1, 10.2 or 10.4). `DolbyVisionDescriptor::parse` reads an MPEG-TS `DOVI_video_stream_descriptor`, ready for a transport stream demuxer. Detection does not change how a track decodes. Files without Dolby Vision read as before. **Breaking:** `Track` has a new `dolby_vision` field (issue #976).
 
 ## 0.5.1030 - 2027-01-02
