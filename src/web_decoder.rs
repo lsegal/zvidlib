@@ -353,7 +353,8 @@ impl SoftwareDecoder {
             HardwarePreference::Avoid,
             limits,
         )?;
-        let reader = ExactFrameReader::new(factory.as_ref(), configuration, samples, *limits)?;
+        let reader = ExactFrameReader::new(factory.as_ref(), configuration, samples, *limits)?
+            .with_color_description(track.coded_color_description());
         Ok(Self { reader })
     }
 
