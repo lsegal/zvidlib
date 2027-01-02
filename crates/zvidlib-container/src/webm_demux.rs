@@ -14,6 +14,10 @@ use crate::aac_config::AudioSpecificConfig;
 use crate::alac::AlacConfig;
 use crate::audio::AudioTrackTiming;
 use crate::codec::{SampleDependency, TrackKind};
+use crate::dolby_vision::{
+    DolbyVisionConfig, MATROSKA_BLOCK_ADD_ID_TYPE_DVCC, MATROSKA_BLOCK_ADD_ID_TYPE_DVVC,
+    MATROSKA_BLOCK_ADD_ID_TYPE_DVWC,
+};
 use crate::ebml::{
     self, children, read_float, read_id, read_int, read_known_vint, read_string, read_uint,
 };
@@ -452,6 +456,9 @@ pub(crate) struct IndexedTrack {
     pub(crate) mpeg_audio_layer: Option<u8>,
     /// An AAC track's access-unit length; see [`Track::aac_frame_length`].
     pub(crate) aac_frame_length: Option<u32>,
+    /// A video track's Dolby Vision configuration; see
+    /// [`Track::dolby_vision`].
+    pub(crate) dolby_vision: Option<DolbyVisionConfig>,
 }
 
 /// What an indexed track carries.
@@ -1046,6 +1053,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
     let mut output_sampling_frequency = None;
     let mut channels = None;
     let mut bit_depth = None;
+    let mut dolby_vision = None;
     for child in children(payload) {
         let (id, value) = child?;
         match id {
@@ -1070,6 +1078,11 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 }
             }
             ebml::CONTENT_ENCODINGS => encoded = true,
+            ebml::BLOCK_ADDITION_MAPPING => {
+                if dolby_vision.is_none() {
+                    dolby_vision = dolby_vision_mapping(value)?;
+                }
+            }
             ebml::VIDEO => {
                 for child in children(value) {
                     let (id, value) = child?;
@@ -1234,6 +1247,7 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
                 alac_config,
                 mpeg_audio_layer,
                 aac_frame_length,
+                dolby_vision: None,
             }),
         });
     }
@@ -1278,8 +1292,37 @@ fn parse_track_entry(payload: &[u8], options: &WebmDemuxerOptions) -> Result<Tra
             alac_config: None,
             mpeg_audio_layer: None,
             aac_frame_length: None,
+            dolby_vision,
         }),
     })
+}
+
+/// The Dolby Vision configuration a `BlockAdditionMapping` declares, or
+/// `None` when it maps some other kind of block addition. A Dolby Vision
+/// mapping whose record is missing or too short to read is ignored like an
+/// unknown one, so the track still plays as its base layer.
+fn dolby_vision_mapping(payload: &[u8]) -> Result<Option<DolbyVisionConfig>> {
+    let mut kind = None;
+    let mut extra_data = None;
+    for child in children(payload) {
+        let (id, value) = child?;
+        match id {
+            ebml::BLOCK_ADD_ID_TYPE => kind = Some(read_uint(value)?),
+            ebml::BLOCK_ADD_ID_EXTRA_DATA => extra_data = Some(value),
+            _ => {}
+        }
+    }
+    let is_dolby_vision = matches!(
+        kind,
+        Some(
+            MATROSKA_BLOCK_ADD_ID_TYPE_DVCC
+                | MATROSKA_BLOCK_ADD_ID_TYPE_DVVC
+                | MATROSKA_BLOCK_ADD_ID_TYPE_DVWC
+        )
+    );
+    Ok(extra_data
+        .filter(|_| is_dolby_vision)
+        .and_then(|record| DolbyVisionConfig::parse(record).ok()))
 }
 
 /// The codec indexed for a Matroska video `CodecID`, or `None` when zvidlib
@@ -1942,6 +1985,7 @@ pub(crate) fn build_track(
         decoder_config: track.decoder_config,
         color_description: None,
         color_range: None,
+        dolby_vision: track.dolby_vision,
         edits: Vec::new(),
         samples,
         presentation_order,
