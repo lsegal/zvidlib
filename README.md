@@ -387,6 +387,21 @@ With the `hevc-decoder` feature, `zvidlib::dolby_vision` also decodes **profile 
 - **Fallback.** When a picture cannot be composed, the base layer comes back unchanged, tagged HDR10 (PQ and BT.2020, which profile 7's base layer is), with `CompositionOutcome::BaseLayerOnly` and a `FallbackReason`: no RPU, no enhancement layer where the RPU needs one, an RPU that reuses mapping data not seen yet (such as after a seek), mismatched layers, or unsupported RPU syntax.
 - **Limits.** Only YCbCr 4:2:0 mapping with a single partition and a 10- or 12-bit VDR signal is composed. An enhancement layer must be the base layer's size or half of it, and a half-size one is upsampled by sample replication rather than the RPU's explicit resampling filters. Chroma-site MMR uses the mean of four luma samples. Composition is checked against a floating-point reference on synthetic, losslessly coded streams, not against Dolby's reference decoder. Profiles 5, 8 and tone mapping are not part of this path, and hardware decoders never compose.
 
+#### Platform decode paths
+
+`dolby_vision::dolby_vision_video_decoder_factory(config)` opens a Dolby Vision track on the platform's own Dolby Vision decoder where the platform reports one, and on the pure-Rust decoder otherwise. Native readers opened on a profile 8 HEVC track with `HardwarePreference::Prefer` or `Require` use it; `DolbyVisionDecoder::path` reports the `DolbyVisionDecodePath` a decoder's pictures come from.
+
+| Platform | Dolby Vision path | Profiles | Chosen when |
+| --- | --- | --- | --- |
+| macOS | VideoToolbox: the `dvh1` codec type, with the track's `hvcC` and Dolby Vision records as sample description extensions | 8.1, 8.2, 8.4 | `VTIsHardwareDecodeSupported('dvh1')` reports it and a hardware session opens |
+| Windows | Media Foundation: a synchronous, D3D11-aware decoder MFT registered for the `dvhe` input subtype, on an adapter with the HEVC Main 10 decoder profile | 8.1, 8.2, 8.4 | `MFTEnumEx` finds one; Windows' own HEVC decoder takes no Dolby Vision subtype |
+| Browsers | WebCodecs: the `dvh1.08.LL`, `dav1.10.LL` or `dva1.09.LL` codec string (`dolby_vision::webcodecs_codec_string`) | 8.x, 10.x, 9 | `VideoDecoder.isConfigSupported` accepts it; `VideoStream.dolbyVisionDecodePath` reports `"WebCodecs"` |
+| Everywhere | Pure Rust | every profile | always available, and the fallback for everything above |
+
+- **Fallback.** A track no platform path takes, a platform that does not report Dolby Vision decoding, and a platform decoder that fails to open all fall back to the pure-Rust decoder; under `Require` they are refused instead. A platform decoder that opens but fails before its first picture (VideoToolbox's does on a stream whose samples carry no RPU) is replaced by the pure-Rust decoder, which replays the samples submitted so far. In the browser, a Dolby Vision codec string the browser refuses leaves the track to the plain codec's WebCodecs decoder, or to pure Rust, as before.
+- **Output.** The native platform paths return the base layer's 10-bit samples, read back as 10-bit 4:2:0 and returned as `Yuv420p10` unchanged or converted to `Rgba8` exactly as the pure-Rust HEVC decoder converts Main 10: on a Mac that reports the path, frames from the profile 8.1 RPU fixture match the pure-Rust decode bit for bit. The RPU is not applied, so frames are tagged with the base layer's color, as above.
+- **Not on a platform path.** Profile 5, whose IPT-PQ-c2 base layer only the pure-Rust reconstruction turns into viewable pictures, and profile 7, which only the pure-Rust composition decodes, always decode in pure Rust, as do AV1 profile 10 and H.264 profile 9 outside the browser. The Media Foundation path is built against the `dvhe` subtype without a Windows host that registers a Dolby Vision decoder to verify it on, so on the CI runners it reports itself unavailable and the track falls back.
+
 #### Tone mapping
 
 `zvidlib::tone_map` converts decoded HDR frames (10- or 12-bit planar YUV, BT.2020) to SDR (8-bit 4:2:0, BT.709, a 100-nit display) or to HDR10 (10-bit 4:2:0 PQ for a display of a given peak). It runs on every platform, WebAssembly included.

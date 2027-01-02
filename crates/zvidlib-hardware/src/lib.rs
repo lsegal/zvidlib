@@ -38,6 +38,11 @@ pub mod h264;
 ))]
 #[doc(hidden)]
 pub mod avc;
+// The stream format and 10-bit picture conversion the Media Foundation and VideoToolbox Dolby
+// Vision paths share.
+#[cfg(any(windows, target_os = "macos"))]
+#[doc(hidden)]
+pub mod dolby_vision;
 // The worker thread, probe and Annex B sample source shared by the NVDEC and Media Foundation
 // decoders.
 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
