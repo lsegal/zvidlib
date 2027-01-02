@@ -103,7 +103,9 @@ pub fn native_aac_audio_encoder_factory() -> impl AudioEncoderFactory {
 /// HE-AAC v1 ([`CodecProfile::AacHighEfficiency`]) and v2
 /// ([`CodecProfile::AacHighEfficiencyV2`]) take mono or stereo input (v2
 /// stereo only) at 16, 22.05, 24, 32, 44.1 or 48 kHz, the output rate; the
-/// AAC-LC core runs at half of it. Only a platform encoder produces them, so
+/// AAC-LC core runs at half of it. Only a platform encoder produces them:
+/// AudioToolbox on macOS, and Media Foundation on Windows only where its AAC
+/// encoder accepts HE-AAC, which the stock one does not. So
 /// [`HardwarePreference::Avoid`], and any target or configuration without
 /// one, reports [`CodecSupport::UnsupportedProfile`] or
 /// [`CodecSupport::HardwareUnavailable`] rather than falling back.

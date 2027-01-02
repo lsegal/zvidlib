@@ -403,7 +403,7 @@ fn native_aac_impulse_survives_mux_and_demux_at_a_requested_bit_rate() {
 }
 
 /// Whether this target has a platform encoder for HE-AAC `profile` at
-/// `sample_rate`/`channels`. macOS and Windows must; every other target must
+/// `sample_rate`/`channels`. macOS must; any other target without one must
 /// report the profile unsupported rather than fall back to the pure-Rust
 /// AAC-LC encoder.
 fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: u16) -> bool {
@@ -416,9 +416,12 @@ fn high_efficiency_available(profile: CodecProfile, sample_rate: u32, channels: 
         configuration: Vec::new(),
     };
     let support = native_aac_audio_encoder_factory().capability(&configuration);
-    // Both platform encoders take HE-AAC at the 44.1 and 48 kHz these tests
-    // use, so a skip there would hide a broken backend.
-    if cfg!(any(target_os = "macos", windows)) {
+    // AudioToolbox always takes HE-AAC at the rates these tests use, so a
+    // skip there would hide a broken backend. Windows is only probed: the
+    // AAC encoder MFT on the `windows-latest` runners rejects the HE-AAC
+    // profile indications and reports `HardwareUnavailable`, which must then
+    // surface as `Unsupported` rather than AAC-LC.
+    if cfg!(target_os = "macos") {
         assert!(
             support.is_supported(),
             "the platform encoder encodes {profile:?}: {support:?}"

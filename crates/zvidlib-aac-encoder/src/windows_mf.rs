@@ -3,9 +3,11 @@
 //! Encodes through Microsoft's AAC encoder MFT, a synchronous transform that
 //! takes 16-bit interleaved PCM at 44.1 or 48 kHz, mono or stereo, and returns
 //! one raw access unit per output sample: 1024 PCM frames for AAC-LC, and
-//! 2048 for HE-AAC v1 and v2, which the MFT produces when its
-//! `MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION` names an HE-AAC profile. The
-//! crate's `f32` input is converted to 16-bit on the way in.
+//! 2048 for HE-AAC v1 and v2 when its `MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION`
+//! names an HE-AAC profile and the MFT accepts it. The stock MFT on current
+//! Windows (the `windows-latest` CI runners) rejects those output types, so
+//! HE-AAC normally reports `HardwareUnavailable` here. The crate's `f32`
+//! input is converted to 16-bit on the way in.
 
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
