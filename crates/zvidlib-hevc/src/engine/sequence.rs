@@ -158,6 +158,9 @@ pub struct DecodedFrame {
     /// What the §C.5.2 output process needs to know about the picture;
     /// [`OutputQueue`] consumes it.
     pub output_context: OutputContext,
+    /// The §E.3.1 `matrix_coeffs` of the picture's SPS VUI, or `None` when
+    /// the SPS signals no color description (issue #1021).
+    pub matrix_coeffs: Option<u8>,
 }
 
 /// One slice segment of the picture being assembled.
@@ -687,6 +690,12 @@ impl SequenceDecoder {
             output,
             picture: picture.clone(),
             output_context,
+            matrix_coeffs: sps
+                .vui_parameters
+                .as_ref()
+                .and_then(|vui| vui.video_signal_type.as_ref())
+                .and_then(|signal| signal.color_description.as_ref())
+                .map(|color| color.matrix_coeffs),
         });
         self.state
             .store_picture(poc, indep.layer_id, picture, motion);
