@@ -472,6 +472,7 @@ web-sys = { version = "0.3.104", optional = true, features = [
     "AudioEncoder",
     "AudioEncoderConfig",
     "AudioEncoderInit",
+    "AudioEncoderSupport",
     "AudioNode",
     "AudioSampleFormat",
     "AudioScheduledSourceNode",
