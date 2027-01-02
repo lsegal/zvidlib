@@ -33,6 +33,12 @@ import subprocess  # nosec B404 - runs the offline ffmpeg fixture tool
 import tempfile
 
 FIXTURES = "tests/fixtures/dolby_vision"
+HEVC = "hevc"
+AV1 = "av1"
+DVCC = b"dvcC"
+DVVC = b"dvvC"
+# FFmpeg and ffprobe options that print errors only.
+QUIET = ["-v", "error"]
 # FFmpeg options that keep the output byte-for-byte reproducible.
 BITEXACT = ["-map_metadata", "-1", "-fflags", "+bitexact"]
 
@@ -56,12 +62,12 @@ HLG = [
 # name, base codec, sample entry, config box, profile, level, (rpu, el, bl),
 # compatibility ID, color flags.
 FIXTURE_SPECS = [
-    ("dv_p5_dvh1", "hevc", b"dvh1", b"dvcC", 5, 1, (1, 0, 1), 0, PQ),
-    ("dv_p7_dvhe", "hevc", b"dvhe", b"dvcC", 7, 2, (1, 1, 1), 6, PQ),
-    ("dv_p8_1_hvc1", "hevc", b"hvc1", b"dvvC", 8, 3, (1, 0, 1), 1, PQ),
-    ("dv_p8_4_dvh1", "hevc", b"dvh1", b"dvvC", 8, 4, (1, 0, 1), 4, HLG),
-    ("dv_p10_dav1", "av1", b"dav1", b"dvvC", 10, 5, (1, 0, 1), 0, PQ),
-    ("dv_p10_1_av01", "av1", b"av01", b"dvvC", 10, 6, (1, 0, 1), 1, PQ),
+    ("dv_p5_dvh1", HEVC, b"dvh1", DVCC, 5, 1, (1, 0, 1), 0, PQ),
+    ("dv_p7_dvhe", HEVC, b"dvhe", DVCC, 7, 2, (1, 1, 1), 6, PQ),
+    ("dv_p8_1_hvc1", HEVC, b"hvc1", DVVC, 8, 3, (1, 0, 1), 1, PQ),
+    ("dv_p8_4_dvh1", HEVC, b"dvh1", DVVC, 8, 4, (1, 0, 1), 4, HLG),
+    ("dv_p10_dav1", AV1, b"dav1", DVVC, 10, 5, (1, 0, 1), 0, PQ),
+    ("dv_p10_1_av01", AV1, b"av01", DVVC, 10, 6, (1, 0, 1), 1, PQ),
 ]
 
 # Boxes between the file and the sample entry, each of which grows with it.
@@ -69,7 +75,7 @@ PATH = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"]
 
 
 def run(*args):
-    subprocess.run(args, check=True, capture_output=True)  # nosec B603
+    subprocess.run(args, check=True, capture_output=True)  # nosec B603 B607 - fixed arguments to the offline tool
 
 
 def encode(codec, color, path):
@@ -81,14 +87,13 @@ def encode(codec, color, path):
         "-x265-params",
         "log-level=error:info=0",
     ]
-    if codec == "av1":
+    if codec == AV1:
         video = ["-c:v", "libsvtav1", "-preset", "12", "-svtav1-params", "tune=0"]
     run(
         "ffmpeg",
         "-nostdin",
         "-y",
-        "-v",
-        "error",
+        *QUIET,
         "-f",
         "lavfi",
         "-i",
@@ -154,8 +159,8 @@ def rewrite(data, entry_kind, config_box):
 
 
 def probe_record(path):
-    out = subprocess.run(  # nosec B603
-        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", path],
+    out = subprocess.run(  # nosec B603 B607 - fixed arguments to the offline tool
+        ["ffprobe", *QUIET, "-show_streams", "-of", "json", path],
         check=True,
         capture_output=True,
     ).stdout
@@ -192,7 +197,7 @@ def main():
             # fourccs, so it remuxes a copy that keeps the plain entry with
             # the same record.
             source = os.path.join(scratch, f"{name}.plain-entry.mp4")
-            plain_entry = b"av01" if codec == "av1" else b"hvc1"
+            plain_entry = b"av01" if codec == AV1 else b"hvc1"
             with open(source, "wb") as file:
                 file.write(rewrite(data, plain_entry, config))
             mkv = os.path.join(FIXTURES, f"{name}.mkv")
@@ -200,8 +205,7 @@ def main():
                 "ffmpeg",
                 "-nostdin",
                 "-y",
-                "-v",
-                "error",
+                *QUIET,
                 "-i",
                 source,
                 "-c",
